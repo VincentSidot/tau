@@ -149,6 +149,50 @@ pub const HttpClient = struct {
         return self.simpleControlRequest("POST", "/v1/vram/budget", body);
     }
 
+    /// Proxies `GET /v1/vram/budget` or `POST /v1/vram/budget` to `neutrino-serve`
+    /// and returns the raw JSON body (caller frees).
+    pub fn proxyVramBudget(self: *HttpClient, gpa: Allocator, post_body: ?[]const u8) Error![]u8 {
+        const hp = protocol.parseHostPort(self.base_url) catch return error.InvalidUrl;
+        const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch return error.InvalidUrl;
+        const stream = addr.connect(self.io, .{ .mode = .stream }) catch return error.ConnectionFailed;
+        defer stream.close(self.io);
+
+        const method: []const u8 = if (post_body != null) "POST" else "GET";
+        const body = post_body orelse "";
+        var wbuf: [1024]u8 = undefined;
+        var sw = stream.writer(self.io, &wbuf);
+        var hbuf: [512]u8 = undefined;
+        const hdr = if (post_body != null)
+            std.mem.print(
+                &hbuf,
+                "{s} /v1/vram/budget HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+                .{ method, hp.host, hp.port, body.len },
+            ) catch return error.IoFailed
+        else
+            std.mem.print(
+                &hbuf,
+                "{s} /v1/vram/budget HTTP/1.1\r\nHost: {s}:{d}\r\nConnection: close\r\n\r\n",
+                .{ method, hp.host, hp.port },
+            ) catch return error.IoFailed;
+        sw.interface.writeAll(hdr) catch return error.IoFailed;
+        if (body.len > 0) sw.interface.writeAll(body) catch return error.IoFailed;
+        sw.interface.flush() catch return error.IoFailed;
+
+        var rbuf: [4096]u8 = undefined;
+        var sr = stream.reader(self.io, &rbuf);
+        const raw = sr.interface.allocRemaining(gpa, .limited(256 * 1024)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.IoFailed,
+        };
+        defer gpa.free(raw);
+
+        const sep = std.mem.find(u8, raw, "\r\n\r\n") orelse return error.HttpError;
+        const line_end = std.mem.find(u8, raw[0..sep], "\r\n") orelse sep;
+        const st = parseHttpStatus(raw[0..line_end]) orelse return error.HttpError;
+        if (st < 200 or st >= 300) return error.HttpError;
+        return gpa.dupe(u8, raw[sep + 4 ..]);
+    }
+
     fn simpleControlRequest(self: *HttpClient, method: []const u8, path: []const u8, body_opt: ?[]const u8) bool {
         const hp = protocol.parseHostPort(self.base_url) catch return false;
         const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch return false;

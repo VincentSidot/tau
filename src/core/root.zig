@@ -8,7 +8,9 @@ const protocol = @import("protocol");
 const store = @import("store");
 const llm = @import("llm");
 const tools = @import("tools");
-const mcp = @import("mcp");
+/// MCP stdio bridge for `core.Engine`.
+pub const mcp_bridge_mod = @import("mcp_bridge.zig");
+const McpBridge = mcp_bridge_mod.McpBridge;
 
 const Allocator = std.mem.Allocator;
 
@@ -96,9 +98,38 @@ pub const Engine = struct {
         return self.store.count();
     }
 
-    /// Returns total registered tool count.
+    /// Returns total registered core tool count.
     pub fn toolCount(_: *const Engine) u32 {
         return @intCast(tools.core_tools.len);
+    }
+
+    /// Returns merged core + custom `.zon` tool summaries for `cwd` (caller owns arena).
+    pub fn listToolsForCwd(
+        self: *const Engine,
+        gpa: Allocator,
+        cwd: []const u8,
+    ) Allocator.Error!struct { arena: std.heap.ArenaAllocator, items: []protocol.ToolSummary } {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+
+        var cfg = try self.tools_reg.loadConfig(gpa, cwd);
+        defer cfg.deinit();
+
+        var list: std.ArrayList(protocol.ToolSummary) = .empty;
+        for (tools.core_tools) |ct| {
+            if (cfg.findTool(ct.name) != null) continue;
+            try list.append(a, ct);
+        }
+        for (cfg.tools) |custom| {
+            try list.append(a, .{
+                .name = try a.dupe(u8, custom.name),
+                .description = try a.dupe(u8, custom.description),
+                .source = "custom.zon",
+                .gpu_vram_mib = custom.gpu_vram_mib,
+            });
+        }
+        return .{ .arena = arena, .items = try list.toOwnedSlice(a) };
     }
 
     /// Runs one full user turn on `session_id`: appends the `user` node, loops
@@ -117,6 +148,24 @@ pub const Engine = struct {
         defer owned_refs.deinit();
 
         const target_branch = req.branch orelse owned_refs.refs.active_branch;
+
+        var cfg = try self.tools_reg.loadConfig(gpa, owned_refs.refs.cwd);
+        defer cfg.deinit();
+
+        var mcp_bridge = try McpBridge.init(gpa, self.tools_reg.io, cfg.mcp_servers, owned_refs.refs.cwd);
+        defer mcp_bridge.deinit(gpa);
+
+        // Append-only MCP essential instructions injection on the first user turn
+        // of a fresh session (keeps position-0 system prompt `n1` immutable for 100% KV hit).
+        if (mcp_bridge.instructions.items.len > 0 and owned_refs.refs.next_seq == 2) {
+            const inst_id = try self.store.appendNodeOnBranch(session_id, target_branch, null, .{
+                .id = "",
+                .kind = .user,
+                .content = mcp_bridge.instructions.items,
+            });
+            gpa.free(inst_id);
+        }
+
         var last_head = try self.store.appendNodeOnBranch(session_id, target_branch, null, .{
             .id = "",
             .kind = .user,
@@ -124,12 +173,6 @@ pub const Engine = struct {
             .images = req.images,
         });
         errdefer gpa.free(last_head);
-
-        var cfg = try self.tools_reg.loadConfig(gpa, owned_refs.refs.cwd);
-        defer cfg.deinit();
-
-        var mcp_bridge = try McpBridge.init(gpa, self.tools_reg.io, cfg.mcp_servers, owned_refs.refs.cwd);
-        defer mcp_bridge.deinit(gpa);
 
         const schemas = try self.buildToolSchemas(gpa, &cfg, &mcp_bridge);
         defer gpa.free(schemas);
@@ -581,90 +624,6 @@ pub const Engine = struct {
     }
 };
 
-const McpBridge = struct {
-    const Entry = struct {
-        exposed_name: []u8,
-        remote_name: []u8,
-        description: []u8,
-        schema_json: []u8,
-        client_idx: usize,
-    };
-
-    clients: std.ArrayList(mcp.Client) = .empty,
-    entries: std.ArrayList(Entry) = .empty,
-
-    fn init(gpa: Allocator, io: std.Io, servers: []const tools.config.McpServerSpec, cwd: []const u8) Allocator.Error!McpBridge {
-        var b: McpBridge = .{};
-        errdefer b.deinit(gpa);
-        for (servers) |srv| {
-            var client = mcp.Client.connect(gpa, io, srv.exec, cwd) catch |err| {
-                std.log.warn("mcp server '{s}' connect failed: {t}", .{ srv.name, err });
-                continue;
-            };
-            const list = client.listTools() catch |err| {
-                std.log.warn("mcp server '{s}' tools/list failed: {t}", .{ srv.name, err });
-                client.deinit();
-                continue;
-            };
-            defer {
-                for (list) |*t| t.deinit(gpa);
-                gpa.free(list);
-            }
-            const cidx = b.clients.items.len;
-            try b.clients.append(gpa, client);
-            for (list) |t| {
-                const exposed = try gpa.print("mcp_{s}_{s}", .{ srv.name, t.name });
-                errdefer gpa.free(exposed);
-                const remote = try gpa.dupe(u8, t.name);
-                errdefer gpa.free(remote);
-                const desc = try gpa.dupe(u8, t.description);
-                errdefer gpa.free(desc);
-                const schema = try gpa.dupe(u8, t.input_schema_json);
-                errdefer gpa.free(schema);
-                try b.entries.append(gpa, .{
-                    .exposed_name = exposed,
-                    .remote_name = remote,
-                    .description = desc,
-                    .schema_json = schema,
-                    .client_idx = cidx,
-                });
-            }
-        }
-        return b;
-    }
-
-    fn deinit(self: *McpBridge, gpa: Allocator) void {
-        for (self.entries.items) |e| {
-            gpa.free(e.exposed_name);
-            gpa.free(e.remote_name);
-            gpa.free(e.description);
-            gpa.free(e.schema_json);
-        }
-        self.entries.deinit(gpa);
-        for (self.clients.items) |*c| c.deinit();
-        self.clients.deinit(gpa);
-    }
-
-    fn hasTool(self: *const McpBridge, name: []const u8) bool {
-        for (self.entries.items) |e| {
-            if (std.mem.eql(u8, e.exposed_name, name)) return true;
-        }
-        return false;
-    }
-
-    fn call(self: *McpBridge, gpa: Allocator, name: []const u8, arguments_json: []const u8) Allocator.Error!tools.ToolResult {
-        for (self.entries.items) |e| {
-            if (std.mem.eql(u8, e.exposed_name, name)) {
-                const out = self.clients.items[e.client_idx].callTool(e.remote_name, arguments_json) catch |err| {
-                    return .{ .output = try gpa.print("error: mcp tool '{s}' failed: {t}", .{ name, err }), .exit_code = 1 };
-                };
-                return .{ .output = out, .exit_code = 0 };
-            }
-        }
-        return .{ .output = try gpa.print("error: unknown mcp tool '{s}'", .{name}), .exit_code = 1 };
-    }
-};
-
 const SinkBridge = struct {
     sink: ?EventSink,
 
@@ -819,4 +778,8 @@ test "Engine executes custom .zon GPU tool with VRAM handoff and enforces pre_to
     try std.testing.expectEqualStrings("{\"ok\":true}", lin.nodes[4].content.?);
     try std.testing.expectEqual(@as(i32, 2), lin.nodes[5].exit_code.?);
     try std.testing.expect(std.mem.find(u8, lin.nodes[5].content.?, "bash forbidden by policy") != null);
+}
+
+test {
+    _ = mcp_bridge_mod;
 }

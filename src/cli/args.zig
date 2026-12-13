@@ -22,7 +22,16 @@ pub const Command = union(enum) {
         default_model: []const u8 = "qwen4-35b-a3b",
     },
     health: ConnOpts,
-    tools: ConnOpts,
+    tools: struct {
+        conn: ConnOpts = .{},
+        cwd: ?[]const u8 = null,
+    },
+    vram: struct {
+        conn: ConnOpts = .{},
+        free_mib: ?u64 = null,
+        ceiling_mib: ?u64 = null,
+        auto_vram: ?bool = null,
+    },
     ls: ConnOpts,
     new_session: struct {
         conn: ConnOpts = .{},
@@ -34,6 +43,11 @@ pub const Command = union(enum) {
     tree: struct {
         conn: ConnOpts = .{},
         session_id: []const u8,
+    },
+    show: struct {
+        conn: ConnOpts = .{},
+        session_id: []const u8,
+        node_id: []const u8,
     },
     fork: struct {
         conn: ConnOpts = .{},
@@ -98,16 +112,18 @@ pub fn parseArgs(args: []const []const u8) ParseError!Command {
 
     if (std.mem.eql(u8, sub, "daemon")) return parseDaemonArgs(args[1..]);
     if (std.mem.eql(u8, sub, "health")) return .{ .health = try parseSimpleConn(args[1..]) };
-    if (std.mem.eql(u8, sub, "tools")) return .{ .tools = try parseSimpleConn(args[1..]) };
+    if (std.mem.eql(u8, sub, "tools")) return parseToolsArgs(args[1..]);
+    if (std.mem.eql(u8, sub, "vram")) return parseVramArgs(args[1..]);
     if (std.mem.eql(u8, sub, "ls")) return .{ .ls = try parseSimpleConn(args[1..]) };
     if (std.mem.eql(u8, sub, "new")) return parseNewArgs(args[1..]);
     if (std.mem.eql(u8, sub, "tree")) return parseSessionOnlyArgs(args[1..], .tree);
+    if (std.mem.eql(u8, sub, "show")) return parseNodePairArgs(args[1..], .show);
     if (std.mem.eql(u8, sub, "rm")) return parseSessionOnlyArgs(args[1..], .rm);
     if (std.mem.eql(u8, sub, "cancel")) return parseSessionOnlyArgs(args[1..], .cancel);
     if (std.mem.eql(u8, sub, "fork")) return parseForkArgs(args[1..]);
     if (std.mem.eql(u8, sub, "distill")) return parseDistillArgs(args[1..]);
     if (std.mem.eql(u8, sub, "compact")) return parseCompactArgs(args[1..]);
-    if (std.mem.eql(u8, sub, "rollback")) return parseRollbackArgs(args[1..]);
+    if (std.mem.eql(u8, sub, "rollback")) return parseNodePairArgs(args[1..], .rollback);
     if (std.mem.eql(u8, sub, "send")) return parseSendArgs(args[1..]);
 
     return error.UnknownCommand;
@@ -333,7 +349,52 @@ fn parseCompactArgs(rest: []const []const u8) ParseError!Command {
     return .{ .compact = .{ .conn = conn, .session_id = sid orelse return error.MissingSessionId, .instructions = instructions } };
 }
 
-fn parseRollbackArgs(rest: []const []const u8) ParseError!Command {
+fn parseToolsArgs(rest: []const []const u8) ParseError!Command {
+    var conn: ConnOpts = .{};
+    var cwd: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        if (try tryParseConnFlag(rest, &i, &conn)) continue;
+        if (std.mem.eql(u8, rest[i], "--cwd")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            cwd = rest[i];
+        } else {
+            return error.UnknownFlag;
+        }
+    }
+    return .{ .tools = .{ .conn = conn, .cwd = cwd } };
+}
+
+fn parseVramArgs(rest: []const []const u8) ParseError!Command {
+    var conn: ConnOpts = .{};
+    var free_mib: ?u64 = null;
+    var ceiling_mib: ?u64 = null;
+    var auto_vram: ?bool = null;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        if (try tryParseConnFlag(rest, &i, &conn)) continue;
+        const f = rest[i];
+        if (std.mem.eql(u8, f, "--free")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            free_mib = std.fmt.parseInt(u64, rest[i], 10) catch return error.InvalidNumber;
+        } else if (std.mem.eql(u8, f, "--ceiling")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            ceiling_mib = std.fmt.parseInt(u64, rest[i], 10) catch return error.InvalidNumber;
+        } else if (std.mem.eql(u8, f, "--auto")) {
+            auto_vram = true;
+        } else if (std.mem.eql(u8, f, "--no-auto")) {
+            auto_vram = false;
+        } else {
+            return error.UnknownFlag;
+        }
+    }
+    return .{ .vram = .{ .conn = conn, .free_mib = free_mib, .ceiling_mib = ceiling_mib, .auto_vram = auto_vram } };
+}
+
+fn parseNodePairArgs(rest: []const []const u8, kind: enum { rollback, show }) ParseError!Command {
     var conn: ConnOpts = .{};
     var sid: ?[]const u8 = null;
     var node_id: ?[]const u8 = null;
@@ -351,11 +412,12 @@ fn parseRollbackArgs(rest: []const []const u8) ParseError!Command {
             return error.UnknownFlag;
         }
     }
-    return .{ .rollback = .{
-        .conn = conn,
-        .session_id = sid orelse return error.MissingSessionId,
-        .node_id = node_id orelse return error.MissingValue,
-    } };
+    const s = sid orelse return error.MissingSessionId;
+    const n = node_id orelse return error.MissingValue;
+    return switch (kind) {
+        .rollback => .{ .rollback = .{ .conn = conn, .session_id = s, .node_id = n } },
+        .show => .{ .show = .{ .conn = conn, .session_id = s, .node_id = n } },
+    };
 }
 
 fn parseSendArgs(rest: []const []const u8) ParseError!Command {
@@ -433,4 +495,11 @@ test "parseArgs covers fork, distill, compact, and --image" {
     const c4 = try parseArgs(&.{ "send", "-s", "s-1", "-b", "alt", "--image", "a.jpg", "Describe" });
     try std.testing.expectEqualStrings("alt", c4.send.branch.?);
     try std.testing.expectEqualStrings("a.jpg", c4.send.image_path.?);
+
+    const c5 = try parseArgs(&.{ "show", "-s", "s-1", "n4" });
+    try std.testing.expectEqualStrings("n4", c5.show.node_id);
+
+    const c6 = try parseArgs(&.{ "vram", "--free", "4096", "--no-auto" });
+    try std.testing.expectEqual(@as(u64, 4096), c6.vram.free_mib.?);
+    try std.testing.expectEqual(false, c6.vram.auto_vram.?);
 }

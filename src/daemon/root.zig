@@ -1,12 +1,45 @@
 //! Headless `tau daemon` HTTP/1.1 + SSE server over Unix domain socket or TCP.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const protocol = @import("protocol");
 const llm = @import("llm");
 const core = @import("core");
 const routes = @import("routes.zig");
 
 const Allocator = std.mem.Allocator;
+
+/// Signal-safe shutdown state for clean `SIGINT`/`SIGTERM` socket cleanup.
+const signal_stop = struct {
+    var stop_flag = std.atomic.Value(bool).init(false);
+    var listen_fd = std.atomic.Value(i32).init(-1);
+
+    fn install(fd: std.posix.fd_t) void {
+        stop_flag.store(false, .release);
+        listen_fd.store(@intCast(fd), .release);
+        if (comptime builtin.os.tag == .linux) {
+            const act = std.posix.Sigaction{
+                .handler = .{ .handler = handleSignal },
+                .mask = std.posix.sigemptyset(),
+                .flags = 0,
+            };
+            std.posix.sigaction(std.posix.SIG.INT, &act, null);
+            std.posix.sigaction(std.posix.SIG.TERM, &act, null);
+        }
+    }
+
+    fn clear() void {
+        listen_fd.store(-1, .release);
+    }
+
+    fn handleSignal(_: std.posix.SIG) callconv(.c) void {
+        stop_flag.store(true, .release);
+        const fd = listen_fd.swap(-1, .acq_rel);
+        if (fd >= 0 and comptime builtin.os.tag == .linux) {
+            _ = std.os.linux.shutdown(fd, std.posix.SHUT.RDWR);
+        }
+    }
+};
 
 /// Configuration for running `tau daemon`.
 pub const Config = struct {
@@ -141,10 +174,13 @@ pub const Daemon = struct {
         return true;
     }
 
-    /// Runs the blocking multi-threaded accept loop until interrupted.
+    /// Runs the blocking multi-threaded accept loop until `SIGINT`/`SIGTERM`.
     pub fn serveForever(self: *Daemon) void {
-        while (true) {
+        signal_stop.install(self.server.socket.handle);
+        defer signal_stop.clear();
+        while (!signal_stop.stop_flag.load(.acquire)) {
             const stream = self.server.accept(self.io) catch |err| {
+                if (signal_stop.stop_flag.load(.acquire)) break;
                 std.log.warn("accept error: {t}", .{err});
                 break;
             };

@@ -3,7 +3,6 @@
 const std = @import("std");
 const protocol = @import("protocol");
 const store = @import("store");
-const tools = @import("tools");
 const core = @import("core");
 const daemon_mod = @import("root.zig");
 
@@ -24,11 +23,15 @@ pub fn dispatch(
     req: *std.http.Server.Request,
 ) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
     const raw_target = req.head.target;
-    const raw_path = if (std.mem.findScalar(u8, raw_target, '?')) |q| raw_target[0..q] else raw_target;
-    // Duplicate path before any `readerExpectContinue` call, which reuses the
-    // HTTP server's read buffer and invalidates slices into `req.head.target`.
+    const q_idx = std.mem.findScalar(u8, raw_target, '?');
+    const raw_path = if (q_idx) |q| raw_target[0..q] else raw_target;
+    const raw_query = if (q_idx) |q| raw_target[q + 1 ..] else "";
+    // Duplicate path & query before any `readerExpectContinue` call, which reuses
+    // the HTTP server's read buffer and invalidates slices into `req.head.target`.
     const path = try d.gpa.dupe(u8, raw_path);
     defer d.gpa.free(path);
+    const query = try d.gpa.dupe(u8, raw_query);
+    defer d.gpa.free(query);
     const method = req.head.method;
 
     if (method == .GET and std.mem.eql(u8, path, "/health")) {
@@ -47,9 +50,38 @@ pub fn dispatch(
     }
 
     if (method == .GET and std.mem.eql(u8, path, "/tools")) {
-        const payload: protocol.ToolsResponse = .{ .tools = &tools.core_tools };
+        const cwd = queryParam(query, "cwd") orelse "";
+        var listed = try d.engine.listToolsForCwd(d.gpa, cwd);
+        defer listed.arena.deinit();
+        const payload: protocol.ToolsResponse = .{ .tools = listed.items };
         try respondJson(d.gpa, req, .ok, payload);
         return;
+    }
+
+    if (std.mem.eql(u8, path, "/vram")) {
+        if (method == .GET) {
+            const raw_json = d.http_llm.proxyVramBudget(d.gpa, null) catch |err| {
+                try respondVramError(d.gpa, req, err);
+                return;
+            };
+            defer d.gpa.free(raw_json);
+            try req.respond(raw_json, .{ .status = .ok, .extra_headers = &json_headers });
+            return;
+        }
+        if (method == .POST) {
+            const body = (try readBody(d.gpa, req)) orelse {
+                try respondError(d.gpa, req, .payload_too_large, "request body too large");
+                return;
+            };
+            defer d.gpa.free(body);
+            const raw_json = d.http_llm.proxyVramBudget(d.gpa, body) catch |err| {
+                try respondVramError(d.gpa, req, err);
+                return;
+            };
+            defer d.gpa.free(raw_json);
+            try req.respond(raw_json, .{ .status = .ok, .extra_headers = &json_headers });
+            return;
+        }
     }
 
     if (std.mem.eql(u8, path, "/sessions")) {
@@ -548,4 +580,26 @@ fn respondStoreError(
         error.IoFailed => try respondError(gpa, req, .internal_server_error, "session store I/O error"),
         error.OutOfMemory => return error.OutOfMemory,
     }
+}
+
+fn respondVramError(
+    gpa: Allocator,
+    req: *std.http.Server.Request,
+    err: anytype,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ConnectionFailed => try respondError(gpa, req, .bad_gateway, "cannot connect to upstream neutrino-serve"),
+        else => try respondError(gpa, req, .bad_gateway, "upstream neutrino /v1/vram/budget request failed"),
+    }
+}
+
+fn queryParam(query: []const u8, key: []const u8) ?[]const u8 {
+    if (query.len == 0) return null;
+    var it = std.mem.splitScalar(u8, query, '&');
+    while (it.next()) |pair| {
+        const eq = std.mem.findScalar(u8, pair, '=') orelse continue;
+        if (std.mem.eql(u8, pair[0..eq], key)) return pair[eq + 1 ..];
+    }
+    return null;
 }
