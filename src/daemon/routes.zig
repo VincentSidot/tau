@@ -24,7 +24,11 @@ pub fn dispatch(
     req: *std.http.Server.Request,
 ) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
     const raw_target = req.head.target;
-    const path = if (std.mem.findScalar(u8, raw_target, '?')) |q| raw_target[0..q] else raw_target;
+    const raw_path = if (std.mem.findScalar(u8, raw_target, '?')) |q| raw_target[0..q] else raw_target;
+    // Duplicate path before any `readerExpectContinue` call, which reuses the
+    // HTTP server's read buffer and invalidates slices into `req.head.target`.
+    const path = try d.gpa.dupe(u8, raw_path);
+    defer d.gpa.free(path);
     const method = req.head.method;
 
     if (method == .GET and std.mem.eql(u8, path, "/health")) {
@@ -500,7 +504,7 @@ fn readBody(
 ) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!?[]u8 {
     var transfer_buf: [4096]u8 = undefined;
     const reader = try req.readerExpectContinue(&transfer_buf);
-    const data = reader.allocRemaining(gpa, .limited(4 << 20)) catch |err| switch (err) {
+    const data = reader.allocRemaining(gpa, .limited(32 << 20)) catch |err| switch (err) {
         error.StreamTooLong => return null,
         error.OutOfMemory => return error.OutOfMemory,
         error.ReadFailed => return error.ReadFailed,

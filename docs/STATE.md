@@ -15,3 +15,4 @@ All V0 milestones (**M0 → M4**) are implemented and verified (2026-12-13).
 - `src/daemon/`: multi-threaded HTTP/1.1 + SSE server over Unix socket or TCP (`/health`, `/tools`, `/sessions`, `/turns`, `/fork`, `/distill`, `/compact`, `/rollback`, `/cancel`).
 - `src/cli/`: thin stateless CLI (`args.zig`, `http.zig`, `root.zig`) with fail-fast (no auto-start), `--json`, `--image`, `--branch`, `--tool-mode`, `--allowed-tools`, piped `stdin`.
 - `zlinter`: **0 errors, 0 warnings** across all 8 modules.
+- **Live GPU E2E verified** against `neutrino-serve` (`full-1m`, Qwen4-35B-A3B, RTX 3090, peak `22,298 MiB`, `1950 MHz`, `47.1 °C`): multi-step `read` (`cached 576/695`), custom `.zon` GPU tool with real `/v1/vram/budget` handoff (`GPU_HANDOFF_OK`), multimodal `--image test-1.jpeg` (*folded copy of The New York Times newspaper*), `tau distill` (1 clean parent node), and `tau compact` (`evicted_cache: true`, `* n13 <- n1 [compact]`).
