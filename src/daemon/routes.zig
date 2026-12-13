@@ -17,6 +17,14 @@ const sse_headers = [_]std.http.Header{
     .{ .name = "cache-control", .value = "no-cache" },
 };
 
+const pcm_headers = [_]std.http.Header{
+    .{ .name = "content-type", .value = "audio/pcm" },
+};
+
+const wav_headers = [_]std.http.Header{
+    .{ .name = "content-type", .value = "audio/wav" },
+};
+
 /// Dispatches one HTTP request received by `daemon_mod.Daemon`.
 pub fn dispatch(
     d: *daemon_mod.Daemon,
@@ -117,6 +125,16 @@ pub fn dispatch(
             try respondError(d.gpa, req, .not_found, "task not found");
             return;
         }
+    }
+
+    if (method == .POST and std.mem.eql(u8, path, "/v1/audio/transcriptions")) {
+        try handleAudioTranscriptions(d, req);
+        return;
+    }
+
+    if (method == .POST and std.mem.eql(u8, path, "/v1/audio/speech")) {
+        try handleAudioSpeech(d, req);
+        return;
     }
 
     if (std.mem.eql(u8, path, "/sessions")) {
@@ -770,6 +788,97 @@ fn respondVramError(
         error.OutOfMemory => return error.OutOfMemory,
         error.ConnectionFailed => try respondError(gpa, req, .bad_gateway, "cannot connect to upstream neutrino-serve"),
         else => try respondError(gpa, req, .bad_gateway, "upstream neutrino /v1/vram/budget request failed"),
+    }
+}
+
+fn handleAudioTranscriptions(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    const raw_ct = req.head.content_type orelse "audio/wav";
+    const ct = try d.gpa.dupe(u8, raw_ct);
+    defer d.gpa.free(ct);
+
+    const body = (try readBody(d.gpa, req)) orelse {
+        try respondError(d.gpa, req, .payload_too_large, "audio upload exceeds 32 MiB limit");
+        return;
+    };
+    defer d.gpa.free(body);
+
+    const raw_json = d.http_llm.proxyAudioTranscriptions(d.gpa, body, ct) catch |err| {
+        try respondAudioError(d.gpa, req, err);
+        return;
+    };
+    defer d.gpa.free(raw_json);
+    try req.respond(raw_json, .{ .status = .ok, .extra_headers = &json_headers });
+}
+
+fn handleAudioSpeech(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    const body = (try readBody(d.gpa, req)) orelse {
+        try respondError(d.gpa, req, .payload_too_large, "speech request body too large");
+        return;
+    };
+    defer d.gpa.free(body);
+
+    const is_wav = std.mem.find(u8, body, "\"wav\"") != null and std.mem.find(u8, body, "\"pcm\"") == null;
+    const hdrs: []const std.http.Header = if (is_wav) &wav_headers else &pcm_headers;
+
+    var stream_buf: [8192]u8 = undefined;
+    var bw = try req.respondStreaming(&stream_buf, .{
+        .respond_options = .{
+            .status = .ok,
+            .extra_headers = hdrs,
+        },
+    });
+
+    const StreamRelay = struct {
+        bw: *std.http.BodyWriter,
+        failed: bool = false,
+
+        fn onChunk(ctx: *anyopaque, bytes: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.failed) return false;
+            self.bw.writer.writeAll(bytes) catch {
+                self.failed = true;
+                return false;
+            };
+            self.bw.flush() catch {
+                self.failed = true;
+                return false;
+            };
+            return true;
+        }
+    };
+    var relay: StreamRelay = .{ .bw = &bw };
+    d.http_llm.proxyAudioSpeechStream(body, .{ .ctx = &relay, .onChunkFn = StreamRelay.onChunk }) catch |err| switch (err) {
+        error.Cancelled => {
+            req.head.keep_alive = false;
+            return;
+        },
+        else => {
+            req.head.keep_alive = false;
+            return;
+        },
+    };
+    if (!relay.failed) {
+        bw.end() catch |err| {
+            std.log.warn("failed ending audio speech relay: {t}", .{err});
+        };
+    }
+}
+
+fn respondAudioError(
+    gpa: Allocator,
+    req: *std.http.Server.Request,
+    err: anytype,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ConnectionFailed => try respondError(gpa, req, .bad_gateway, "cannot connect to upstream neutrino-serve"),
+        else => try respondError(gpa, req, .bad_gateway, "upstream neutrino /v1/audio request failed"),
     }
 }
 

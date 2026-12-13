@@ -117,6 +117,18 @@ pub const Command = union(enum) {
         reasoning_effort: ?[]const u8 = null,
         max_steps: ?u32 = null,
     },
+    voice: struct {
+        conn: ConnOpts = .{},
+        session_id: ?[]const u8 = null,
+        cwd: ?[]const u8 = null,
+        persona: ?[]const u8 = null,
+        voice: []const u8 = "amy",
+        lang: []const u8 = "fr",
+        speed: f32 = 1.0,
+        thinking: []const u8 = "off",
+        toggle: bool = false,
+        once: bool = false,
+    },
 };
 
 /// Errors returned while parsing CLI arguments.
@@ -156,6 +168,7 @@ pub fn parseArgs(args: []const []const u8) ParseError!Command {
     if (std.mem.eql(u8, sub, "compact")) return parseCompactArgs(args[1..]);
     if (std.mem.eql(u8, sub, "rollback")) return parseNodePairArgs(args[1..], .rollback);
     if (std.mem.eql(u8, sub, "send")) return parseSendArgs(args[1..]);
+    if (std.mem.eql(u8, sub, "voice")) return parseVoiceArgs(args[1..]);
 
     return error.UnknownCommand;
 }
@@ -627,6 +640,74 @@ fn parseEventsArgs(rest: []const []const u8) ParseError!Command {
     } };
 }
 
+fn parseVoiceArgs(rest: []const []const u8) ParseError!Command {
+    var conn: ConnOpts = .{};
+    var sid: ?[]const u8 = null;
+    var cwd: ?[]const u8 = null;
+    var persona: ?[]const u8 = null;
+    var voice_name: []const u8 = "amy";
+    var lang: []const u8 = "fr";
+    var speed: f32 = 1.0;
+    var thinking: []const u8 = "off";
+    var toggle = false;
+    var once = false;
+
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        if (try tryParseConnFlag(rest, &i, &conn)) continue;
+        const f = rest[i];
+        if (std.mem.eql(u8, f, "-s") or std.mem.eql(u8, f, "--session")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            sid = rest[i];
+        } else if (std.mem.eql(u8, f, "--cwd")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            cwd = rest[i];
+        } else if (std.mem.eql(u8, f, "--persona")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            persona = rest[i];
+        } else if (std.mem.eql(u8, f, "--voice")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            voice_name = rest[i];
+        } else if (std.mem.eql(u8, f, "--lang")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            lang = rest[i];
+        } else if (std.mem.eql(u8, f, "--speed")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            speed = std.fmt.parseFloat(f32, rest[i]) catch return error.InvalidNumber;
+        } else if (std.mem.eql(u8, f, "--thinking") or std.mem.eql(u8, f, "--reasoning")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            thinking = rest[i];
+        } else if (std.mem.eql(u8, f, "--toggle")) {
+            toggle = true;
+        } else if (std.mem.eql(u8, f, "--once")) {
+            once = true;
+        } else if (std.mem.eql(u8, f, "--help") or std.mem.eql(u8, f, "-h")) {
+            return .help;
+        } else {
+            return error.UnknownFlag;
+        }
+    }
+    return .{ .voice = .{
+        .conn = conn,
+        .session_id = sid,
+        .cwd = cwd,
+        .persona = persona,
+        .voice = voice_name,
+        .lang = lang,
+        .speed = speed,
+        .thinking = thinking,
+        .toggle = toggle,
+        .once = once,
+    } };
+}
+
 test "parseArgs covers fork, distill, compact, and --image" {
     const c1 = try parseArgs(&.{ "fork", "-s", "s-1", "--name", "alt" });
     try std.testing.expectEqualStrings("alt", c1.fork.name.?);
@@ -661,4 +742,10 @@ test "parseArgs covers fork, distill, compact, and --image" {
 
     const c10 = try parseArgs(&.{ "events", "-s", "s-1", "--wait-ms", "250" });
     try std.testing.expectEqual(@as(u64, 250), c10.events.wait_ms);
+
+    const c11 = try parseArgs(&.{ "voice", "--voice", "gaspard", "--speed", "1.2", "--thinking", "low", "--once" });
+    try std.testing.expectEqualStrings("gaspard", c11.voice.voice);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.2), c11.voice.speed, 1.0e-5);
+    try std.testing.expectEqualStrings("low", c11.voice.thinking);
+    try std.testing.expect(c11.voice.once);
 }

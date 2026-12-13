@@ -132,6 +132,146 @@ fn decodeChunkedBody(gpa: Allocator, raw: []const u8) error{ OutOfMemory, Malfor
     return out.toOwnedSlice(gpa);
 }
 
+/// Callback invoked for each raw PCM byte chunk streamed by `streamAudioPcm`.
+/// Returning `false` aborts the HTTP stream immediately (barge-in).
+pub const PcmCallback = struct {
+    ctx: *anyopaque,
+    onBytesFn: *const fn (ctx: *anyopaque, bytes: []const u8) bool,
+};
+
+/// Executes a `POST` with raw `audio/wav` bytes (e.g. `POST /v1/audio/transcriptions`)
+/// and returns the JSON response payload.
+pub fn postAudioWav(
+    gpa: Allocator,
+    io: std.Io,
+    endpoint: protocol.Endpoint,
+    path: []const u8,
+    wav_bytes: []const u8,
+) ClientError!HttpResponse {
+    const stream = try connectEndpoint(io, endpoint);
+    defer stream.close(io);
+
+    var wbuf: [4096]u8 = undefined;
+    var sw = stream.writer(io, &wbuf);
+    var hbuf: [512]u8 = undefined;
+    const head = std.mem.print(
+        &hbuf,
+        "POST {s} HTTP/1.1\r\nHost: localhost\r\nContent-Type: audio/wav\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+        .{ path, wav_bytes.len },
+    ) catch return error.IoFailed;
+    sw.interface.writeAll(head) catch return error.IoFailed;
+    if (wav_bytes.len > 0) sw.interface.writeAll(wav_bytes) catch return error.IoFailed;
+    sw.interface.flush() catch return error.IoFailed;
+
+    var rbuf: [8192]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+    const raw = sr.interface.allocRemaining(gpa, .limited(1 << 20)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.IoFailed,
+    };
+    defer gpa.free(raw);
+
+    const sep = std.mem.find(u8, raw, "\r\n\r\n") orelse return error.MalformedResponse;
+    const head_slice = raw[0..sep];
+    const status = parseStatus(head_slice) orelse return error.MalformedResponse;
+    const raw_body = raw[sep + 4 ..];
+    const out_body = if (isChunkedHeader(head_slice))
+        decodeChunkedBody(gpa, raw_body) catch return error.MalformedResponse
+    else
+        gpa.dupe(u8, raw_body) catch return error.OutOfMemory;
+    return .{ .status = status, .body = out_body };
+}
+
+/// Streams raw `s16le` PCM audio from `POST /v1/audio/speech`, delivering chunks
+/// incrementally to `cb` and closing the socket immediately if `cancel_flag` trips
+/// or `cb` returns `false`.
+pub fn streamAudioPcm(
+    gpa: Allocator,
+    io: std.Io,
+    endpoint: protocol.Endpoint,
+    path: []const u8,
+    json_body: []const u8,
+    cancel_flag: *const std.atomic.Value(bool),
+    cb: PcmCallback,
+) ClientError!void {
+    if (cancel_flag.load(.acquire)) return;
+    const stream = try connectEndpoint(io, endpoint);
+    defer stream.close(io);
+
+    var wbuf: [4096]u8 = undefined;
+    var sw = stream.writer(io, &wbuf);
+    var hbuf: [512]u8 = undefined;
+    const head = std.mem.print(
+        &hbuf,
+        "POST {s} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+        .{ path, json_body.len },
+    ) catch return error.IoFailed;
+    sw.interface.writeAll(head) catch return error.IoFailed;
+    if (json_body.len > 0) sw.interface.writeAll(json_body) catch return error.IoFailed;
+    sw.interface.flush() catch return error.IoFailed;
+
+    var rbuf: [8192]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+
+    const status_line = readLineAlloc(gpa, &sr.interface) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.IoFailed,
+    };
+    defer gpa.free(status_line);
+    const status = parseStatus(status_line) orelse return error.MalformedResponse;
+
+    var is_chunked = false;
+    while (true) {
+        const hline = readLineAlloc(gpa, &sr.interface) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.IoFailed,
+        };
+        defer gpa.free(hline);
+        if (hline.len == 0) break;
+        if (std.ascii.startsWithIgnoreCase(hline, "transfer-encoding:") and
+            std.ascii.findIgnoreCase(hline, "chunked") != null)
+        {
+            is_chunked = true;
+        }
+    }
+    if (status < 200 or status >= 300) return error.HttpError;
+
+    var tmp: [4096]u8 = undefined;
+    if (is_chunked) {
+        while (!cancel_flag.load(.acquire)) {
+            const size_line = readLineAlloc(gpa, &sr.interface) catch |err| switch (err) {
+                error.EndOfStream => break,
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.IoFailed,
+            };
+            defer gpa.free(size_line);
+            const semi = std.mem.findScalar(u8, size_line, ';') orelse size_line.len;
+            const hex = std.mem.trim(u8, size_line[0..semi], " \t\r");
+            if (hex.len == 0) continue;
+            const chunk_len = std.fmt.parseInt(usize, hex, 16) catch return error.MalformedResponse;
+            if (chunk_len == 0) break;
+
+            var rem = chunk_len;
+            while (rem > 0) {
+                if (cancel_flag.load(.acquire)) return;
+                const want = @min(rem, tmp.len);
+                const n = sr.interface.readSliceShort(tmp[0..want]) catch return error.IoFailed;
+                if (n == 0) return error.IoFailed;
+                rem -= n;
+                if (!cb.onBytesFn(cb.ctx, tmp[0..n])) return;
+            }
+            var crlf: [2]u8 = undefined;
+            sr.interface.readSliceAll(&crlf) catch return error.IoFailed;
+        }
+    } else {
+        while (!cancel_flag.load(.acquire)) {
+            const n = sr.interface.readSliceShort(&tmp) catch return error.IoFailed;
+            if (n == 0) break;
+            if (!cb.onBytesFn(cb.ctx, tmp[0..n])) return;
+        }
+    }
+}
+
 /// Callback invoked for each raw JSON event line streamed over SSE.
 pub const LineCallback = struct {
     ctx: *anyopaque,
@@ -147,7 +287,20 @@ pub fn postSse(
     body: []const u8,
     cb: LineCallback,
 ) ClientError!void {
-    return streamSse(gpa, io, endpoint, "POST", path, body, cb);
+    return streamSse(gpa, io, endpoint, "POST", path, body, null, cb);
+}
+
+/// Executes a cancelable streaming SSE `POST` request.
+pub fn postSseCancelable(
+    gpa: Allocator,
+    io: std.Io,
+    endpoint: protocol.Endpoint,
+    path: []const u8,
+    body: []const u8,
+    cancel_flag: *const std.atomic.Value(bool),
+    cb: LineCallback,
+) ClientError!void {
+    return streamSse(gpa, io, endpoint, "POST", path, body, cancel_flag, cb);
 }
 
 /// Executes a streaming SSE `GET` request (e.g. `GET /sessions/:id/events`).
@@ -158,7 +311,19 @@ pub fn getSse(
     path: []const u8,
     cb: LineCallback,
 ) ClientError!void {
-    return streamSse(gpa, io, endpoint, "GET", path, null, cb);
+    return streamSse(gpa, io, endpoint, "GET", path, null, null, cb);
+}
+
+/// Executes a cancelable streaming SSE `GET` request.
+pub fn getSseCancelable(
+    gpa: Allocator,
+    io: std.Io,
+    endpoint: protocol.Endpoint,
+    path: []const u8,
+    cancel_flag: *const std.atomic.Value(bool),
+    cb: LineCallback,
+) ClientError!void {
+    return streamSse(gpa, io, endpoint, "GET", path, null, cancel_flag, cb);
 }
 
 fn streamSse(
@@ -168,8 +333,12 @@ fn streamSse(
     method: []const u8,
     path: []const u8,
     body_opt: ?[]const u8,
+    cancel_flag: ?*const std.atomic.Value(bool),
     cb: LineCallback,
 ) ClientError!void {
+    if (cancel_flag) |cf| {
+        if (cf.load(.acquire)) return;
+    }
     const stream = try connectEndpoint(io, endpoint);
     defer stream.close(io);
 
@@ -221,9 +390,12 @@ fn streamSse(
     if (status < 200 or status >= 300) return error.HttpError;
 
     if (is_chunked) {
-        try readChunkedLines(gpa, &sr.interface, cb);
+        try readChunkedLines(gpa, &sr.interface, cancel_flag, cb);
     } else {
         while (true) {
+            if (cancel_flag) |cf| {
+                if (cf.load(.acquire)) break;
+            }
             const line = readLineAlloc(gpa, &sr.interface) catch |err| switch (err) {
                 error.EndOfStream => break,
                 error.OutOfMemory => return error.OutOfMemory,
@@ -243,11 +415,19 @@ fn dispatchSseLine(raw_line: []const u8, cb: LineCallback) void {
     cb.onJsonLineFn(cb.ctx, payload);
 }
 
-fn readChunkedLines(gpa: Allocator, reader: *std.Io.Reader, cb: LineCallback) ClientError!void {
+fn readChunkedLines(
+    gpa: Allocator,
+    reader: *std.Io.Reader,
+    cancel_flag: ?*const std.atomic.Value(bool),
+    cb: LineCallback,
+) ClientError!void {
     var line_buf: std.ArrayList(u8) = .empty;
     defer line_buf.deinit(gpa);
 
     while (true) {
+        if (cancel_flag) |cf| {
+            if (cf.load(.acquire)) break;
+        }
         const size_line = readLineAlloc(gpa, reader) catch |err| switch (err) {
             error.EndOfStream => break,
             error.OutOfMemory => return error.OutOfMemory,

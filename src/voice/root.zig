@@ -1,0 +1,1152 @@
+//! Native `tau voice` frontend orchestrator — pure-Zig replacement for `squawk`
+//! talking exclusively to `tau daemon` (sessions, heard-boundary, async tasks,
+//! and `/v1/audio/*` streaming relay).
+
+const std = @import("std");
+const protocol = @import("protocol");
+const http = @import("http");
+/// Zero-libc PipeWire/PulseAudio streaming capture, playback, and WAV DSP.
+pub const audio = @import("audio.zig");
+/// Streaming clause/sentence splitter and UTF-8 `heard_bytes` mapper.
+pub const splitter = @import("splitter.zig");
+/// Minimalist full-screen ANSI TUI and Kitty keyboard protocol decoder.
+pub const tui = @import("tui.zig");
+
+const Allocator = std.mem.Allocator;
+
+/// Default concise spoken voice persona when creating a new `tau voice` session.
+pub const default_voice_persona: []const u8 =
+    \\Tu es tau, un assistant vocal concis, naturel et direct.
+    \\Réponds en français parlé clair et bref (1 à 3 phrases), sans markdown ni listes à puces sauf si demandé.
+    \\Pour toute recherche lourde, lecture de code ou tâche multi-étapes, appelle delegate_async en arrière-plan et préviens l'utilisateur en une courte phrase.
+;
+
+const available_voices = [_][]const u8{ "amy", "gaspard", "jm" };
+const thinking_levels = [_][]const u8{ "off", "low", "high" };
+
+/// Startup options for `tau voice`.
+pub const VoiceOptions = struct {
+    endpoint: protocol.Endpoint,
+    session_id: ?[]const u8 = null,
+    cwd: []const u8 = ".",
+    persona: ?[]const u8 = null,
+    voice: []const u8 = "amy",
+    lang: []const u8 = "fr",
+    speed: f32 = 1.0,
+    thinking: []const u8 = "off",
+    force_toggle: bool = false,
+    once: bool = false,
+};
+
+const TtsJob = struct {
+    epoch: u64,
+    turn_idx: usize,
+    chunk: splitter.SpeechChunk,
+    voice: [32]u8,
+    voice_len: usize,
+    lang: [16]u8,
+    lang_len: usize,
+    speed: f32,
+    turn_start_ns: i96,
+    track_heard: bool,
+
+    fn deinit(self: *TtsJob, gpa: Allocator) void {
+        self.chunk.deinit(gpa);
+    }
+};
+
+const VoiceApp = struct {
+    gpa: Allocator,
+    io: std.Io,
+    endpoint: protocol.Endpoint,
+    cwd: []const u8,
+    persona: []const u8,
+    lang: []const u8,
+    force_toggle: bool,
+
+    mu: std.Io.Mutex = .init,
+    session_id: []u8,
+    state: tui.VoiceState = .idle,
+    voice_idx: usize = 0,
+    custom_voice: ?[]const u8 = null,
+    thinking_idx: usize = 0,
+    speed: f32 = 1.0,
+    show_thoughts: bool = false,
+    scroll_offset: usize = 0,
+    active_tasks: u32 = 0,
+    notice_buf: [128]u8 = @splat(0),
+    notice_len: usize = 0,
+    items: std.ArrayList(tui.TranscriptItem) = .empty,
+    active_assistant_idx: ?usize = null,
+    turn_stream_done: bool = true,
+    heard_mapper: splitter.HeardMapper = .{},
+
+    quit_flag: std.atomic.Value(bool) = .init(false),
+    epoch: std.atomic.Value(u64) = .init(1),
+    turn_cancel: std.atomic.Value(bool) = .init(false),
+
+    // Active playback & TTS queue.
+    tts_mu: std.Io.Mutex = .init,
+    tts_queue: std.ArrayList(TtsJob) = .empty,
+    player_mu: std.Io.Mutex = .init,
+    active_player: ?audio.Player = null,
+    active_player_epoch: u64 = 0,
+
+    // Active recording & worker threads.
+    recorder: ?*audio.Recorder = null,
+    turn_thread: ?std.Thread = null,
+    tts_thread: ?std.Thread = null,
+    events_thread: ?std.Thread = null,
+
+    fn init(gpa: Allocator, io: std.Io, opts: VoiceOptions, sid: []u8) VoiceApp {
+        var v_idx: usize = 0;
+        var custom_v: ?[]const u8 = opts.voice;
+        for (available_voices, 0..) |v, i| {
+            if (std.mem.eql(u8, v, opts.voice)) {
+                v_idx = i;
+                custom_v = null;
+                break;
+            }
+        }
+        var t_idx: usize = 0;
+        for (thinking_levels, 0..) |lvl, i| {
+            if (std.mem.eql(u8, lvl, opts.thinking)) {
+                t_idx = i;
+                break;
+            }
+        }
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .endpoint = opts.endpoint,
+            .cwd = opts.cwd,
+            .persona = opts.persona orelse default_voice_persona,
+            .lang = opts.lang,
+            .force_toggle = opts.force_toggle,
+            .session_id = sid,
+            .voice_idx = v_idx,
+            .custom_voice = custom_v,
+            .thinking_idx = t_idx,
+            .speed = std.math.clamp(opts.speed, 0.5, 1.5),
+        };
+    }
+
+    fn deinit(self: *VoiceApp) void {
+        self.quit_flag.store(true, .release);
+        _ = self.epoch.fetchAdd(1, .acq_rel);
+        self.turn_cancel.store(true, .release);
+
+        if (self.recorder) |rec| {
+            rec.abort();
+            self.recorder = null;
+        }
+        self.abortPlayer();
+
+        if (self.turn_thread) |t| t.join();
+        if (self.tts_thread) |t| t.join();
+        if (self.events_thread) |t| t.join();
+
+        for (self.tts_queue.items) |*j| j.deinit(self.gpa);
+        self.tts_queue.deinit(self.gpa);
+        self.heard_mapper.deinit(self.gpa);
+        for (self.items.items) |*it| it.deinit(self.gpa);
+        self.items.deinit(self.gpa);
+        self.gpa.free(self.session_id);
+    }
+
+    fn currentVoiceLocked(self: *const VoiceApp) []const u8 {
+        return self.custom_voice orelse available_voices[self.voice_idx];
+    }
+
+    fn currentThinkingLocked(self: *const VoiceApp) []const u8 {
+        return thinking_levels[self.thinking_idx];
+    }
+
+    fn setNoticeLocked(self: *VoiceApp, msg: []const u8) void {
+        const n = @min(msg.len, self.notice_buf.len);
+        @memcpy(self.notice_buf[0..n], msg[0..n]);
+        self.notice_len = n;
+    }
+
+    fn abortPlayer(self: *VoiceApp) void {
+        self.player_mu.lockUncancelable(self.io);
+        defer self.player_mu.unlock(self.io);
+        if (self.active_player) |*p| {
+            p.abort();
+            self.active_player = null;
+            self.active_player_epoch = 0;
+        }
+    }
+
+    fn clearTtsQueue(self: *VoiceApp) void {
+        self.tts_mu.lockUncancelable(self.io);
+        defer self.tts_mu.unlock(self.io);
+        for (self.tts_queue.items) |*j| j.deinit(self.gpa);
+        self.tts_queue.clearRetainingCapacity();
+    }
+
+    fn enqueueTts(
+        self: *VoiceApp,
+        ep: u64,
+        turn_idx: usize,
+        chunk: splitter.SpeechChunk,
+        turn_start_ns: i96,
+        track_heard: bool,
+    ) void {
+        self.mu.lockUncancelable(self.io);
+        const v_name = self.currentVoiceLocked();
+        const spd = self.speed;
+        self.mu.unlock(self.io);
+
+        var job: TtsJob = .{
+            .epoch = ep,
+            .turn_idx = turn_idx,
+            .chunk = chunk,
+            .voice = @splat(0),
+            .voice_len = @min(v_name.len, 32),
+            .lang = @splat(0),
+            .lang_len = @min(self.lang.len, 16),
+            .speed = spd,
+            .turn_start_ns = turn_start_ns,
+            .track_heard = track_heard,
+        };
+        @memcpy(job.voice[0..job.voice_len], v_name[0..job.voice_len]);
+        @memcpy(job.lang[0..job.lang_len], self.lang[0..job.lang_len]);
+
+        self.tts_mu.lockUncancelable(self.io);
+        self.tts_queue.append(self.gpa, job) catch |err| {
+            std.log.warn("voice tts queue append failed: {t}", .{err});
+            job.deinit(self.gpa);
+        };
+        self.tts_mu.unlock(self.io);
+    }
+
+    /// Interrupts active TTS playback + LLM turn, computes exact `heard_bytes`,
+    /// marks the `✂` cut in the TUI, and notifies `tau daemon` (`cancel` + `heard`).
+    fn interruptActive(self: *VoiceApp) void {
+        _ = self.epoch.fetchAdd(1, .acq_rel);
+        self.turn_cancel.store(true, .release);
+        self.clearTtsQueue();
+
+        // Measure played duration and cut PipeWire playback in < 5 ms.
+        var played_ms: u64 = 0;
+        self.player_mu.lockUncancelable(self.io);
+        if (self.active_player) |*p| {
+            played_ms = p.playedMs();
+            p.abort();
+            self.active_player = null;
+            self.active_player_epoch = 0;
+        }
+        self.player_mu.unlock(self.io);
+
+        var heard_opt: ?usize = null;
+        var sid_copy: ?[]u8 = null;
+        self.mu.lockUncancelable(self.io);
+        if (self.active_assistant_idx) |a_idx| {
+            if (a_idx < self.items.items.len) {
+                const it = &self.items.items[a_idx];
+                if (it.text.items.len > 0 and it.cut_bytes == null) {
+                    const hb = self.heard_mapper.heardBytesAt(it.text.items, played_ms);
+                    if (hb < it.text.items.len) {
+                        it.cut_bytes = hb;
+                        heard_opt = hb;
+                    }
+                }
+            }
+        }
+        self.turn_stream_done = true;
+        sid_copy = self.gpa.dupe(u8, self.session_id) catch null;
+        self.mu.unlock(self.io);
+
+        if (sid_copy) |sid| {
+            defer self.gpa.free(sid);
+            sendDaemonCancelAndHeard(self.gpa, self.io, self.endpoint, sid, heard_opt);
+        }
+    }
+
+    fn startRecording(self: *VoiceApp) void {
+        if (self.recorder != null) return;
+        self.mu.lockUncancelable(self.io);
+        const busy = self.state == .speaking or self.state == .thinking or self.state == .transcribing;
+        self.mu.unlock(self.io);
+        if (busy) self.interruptActive();
+
+        const rec = audio.Recorder.start(self.gpa, self.io) catch {
+            self.mu.lockUncancelable(self.io);
+            self.setNoticeLocked("mic failed (need pw-cat or parec)");
+            self.mu.unlock(self.io);
+            return;
+        };
+        self.recorder = rec;
+        self.mu.lockUncancelable(self.io);
+        self.state = .recording;
+        self.notice_len = 0;
+        self.mu.unlock(self.io);
+    }
+
+    fn stopRecordingAndSubmit(self: *VoiceApp) void {
+        const rec = self.recorder orelse return;
+        self.recorder = null;
+
+        var clip = rec.stopAndFinish() catch {
+            self.mu.lockUncancelable(self.io);
+            self.state = .idle;
+            self.setNoticeLocked("capture OOM");
+            self.mu.unlock(self.io);
+            return;
+        };
+        if (!clip.has_speech or clip.duration_ms < 150) {
+            clip.deinit(self.gpa);
+            self.mu.lockUncancelable(self.io);
+            self.state = .idle;
+            self.setNoticeLocked("too quiet / short");
+            self.mu.unlock(self.io);
+            return;
+        }
+
+        // Wait for any previous turn worker before launching a new one.
+        if (self.turn_thread) |t| {
+            t.join();
+            self.turn_thread = null;
+        }
+
+        const new_epoch = self.epoch.fetchAdd(1, .acq_rel) + 1;
+        self.turn_cancel.store(false, .release);
+        self.mu.lockUncancelable(self.io);
+        self.state = .transcribing;
+        self.turn_stream_done = false;
+        self.heard_mapper.reset();
+        self.scroll_offset = 0;
+        self.mu.unlock(self.io);
+
+        const ctx = self.gpa.create(TurnCtx) catch {
+            clip.deinit(self.gpa);
+            return;
+        };
+        ctx.* = .{ .app = self, .clip = clip, .epoch = new_epoch };
+        self.turn_thread = std.Thread.spawn(.{}, turnWorkerMain, .{ctx}) catch {
+            ctx.clip.deinit(self.gpa);
+            self.gpa.destroy(ctx);
+            self.mu.lockUncancelable(self.io);
+            self.state = .idle;
+            self.mu.unlock(self.io);
+            return;
+        };
+    }
+
+    fn replayLastAssistant(self: *VoiceApp) void {
+        self.mu.lockUncancelable(self.io);
+        var last_idx: ?usize = null;
+        var i = self.items.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.items.items[i].role == .assistant and self.items.items[i].text.items.len > 0) {
+                last_idx = i;
+                break;
+            }
+        }
+        const idx = last_idx orelse {
+            self.setNoticeLocked("nothing to replay");
+            self.mu.unlock(self.io);
+            return;
+        };
+        const raw_dup = self.gpa.dupe(u8, self.items.items[idx].text.items) catch {
+            self.mu.unlock(self.io);
+            return;
+        };
+        self.mu.unlock(self.io);
+        defer self.gpa.free(raw_dup);
+
+        self.interruptActive();
+        const ep = self.epoch.fetchAdd(1, .acq_rel) + 1;
+        self.turn_cancel.store(false, .release);
+
+        const cleaned = splitter.cleanForSpeech(self.gpa, raw_dup) catch return;
+        if (cleaned.len == 0) {
+            self.gpa.free(cleaned);
+            return;
+        }
+        self.mu.lockUncancelable(self.io);
+        self.state = .speaking;
+        self.turn_stream_done = true;
+        self.setNoticeLocked("replaying...");
+        self.mu.unlock(self.io);
+
+        self.enqueueTts(ep, idx, .{
+            .text = cleaned,
+            .src_start = 0,
+            .src_end = raw_dup.len,
+        }, nowNs(self.io), false);
+    }
+
+    fn resetNewSession(self: *VoiceApp) void {
+        self.interruptActive();
+        const new_sid = createVoiceSession(self.gpa, self.io, self.endpoint, self.cwd, self.persona) catch {
+            self.mu.lockUncancelable(self.io);
+            self.setNoticeLocked("failed creating new session");
+            self.mu.unlock(self.io);
+            return;
+        };
+        self.mu.lockUncancelable(self.io);
+        self.gpa.free(self.session_id);
+        self.session_id = new_sid;
+        for (self.items.items) |*it| it.deinit(self.gpa);
+        self.items.clearRetainingCapacity();
+        self.active_assistant_idx = null;
+        self.scroll_offset = 0;
+        self.state = .idle;
+        self.setNoticeLocked("new session");
+        self.mu.unlock(self.io);
+    }
+
+    fn render(self: *VoiceApp, kitty_seen: bool) void {
+        const vu = if (self.recorder) |r| r.vuMilli() else 0;
+        const rec_ms = if (self.recorder) |r| r.durationMs() else 0;
+
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const snap: tui.ViewSnapshot = .{
+            .session_id = self.session_id,
+            .state = self.state,
+            .ptt_hold_mode = kitty_seen and !self.force_toggle,
+            .voice_name = self.currentVoiceLocked(),
+            .lang = self.lang,
+            .speed = self.speed,
+            .thinking = self.currentThinkingLocked(),
+            .show_thoughts = self.show_thoughts,
+            .vu_milli = vu,
+            .rec_ms = rec_ms,
+            .active_tasks = self.active_tasks,
+            .notice = self.notice_buf[0..self.notice_len],
+            .scroll_offset = self.scroll_offset,
+            .items = self.items.items,
+        };
+        tui.renderFrame(self.gpa, snap) catch |err| {
+            std.log.warn("tui render failed: {t}", .{err});
+        };
+    }
+};
+
+const TurnCtx = struct {
+    app: *VoiceApp,
+    clip: audio.RecordedClip,
+    epoch: u64,
+};
+
+fn turnWorkerMain(ctx: *TurnCtx) void {
+    const app = ctx.app;
+    const ep = ctx.epoch;
+    defer {
+        ctx.clip.deinit(app.gpa);
+        app.gpa.destroy(ctx);
+    }
+
+    // 1. Transcribe recorded WAV via `tau daemon` -> `neutrino-serve` STT.
+    const stt_t0 = nowNs(app.io);
+    var stt_resp = http.postAudioWav(app.gpa, app.io, app.endpoint, "/v1/audio/transcriptions", ctx.clip.wav) catch {
+        app.mu.lockUncancelable(app.io);
+        if (app.epoch.load(.acquire) == ep) {
+            app.state = .idle;
+            app.setNoticeLocked("STT request failed");
+        }
+        app.mu.unlock(app.io);
+        return;
+    };
+    defer stt_resp.deinit(app.gpa);
+    const stt_ms = elapsedMs(app.io, stt_t0);
+
+    if (app.epoch.load(.acquire) != ep or app.quit_flag.load(.acquire)) return;
+
+    const SttJson = struct { text: []const u8 = "" };
+    const stt_parsed = std.json.parseFromSlice(SttJson, app.gpa, stt_resp.body, .{ .ignore_unknown_fields = true }) catch {
+        app.mu.lockUncancelable(app.io);
+        if (app.epoch.load(.acquire) == ep) {
+            app.state = .idle;
+            app.setNoticeLocked("bad STT JSON");
+        }
+        app.mu.unlock(app.io);
+        return;
+    };
+    defer stt_parsed.deinit();
+
+    const transcript = std.mem.trim(u8, stt_parsed.value.text, " \t\r\n");
+    if (transcript.len == 0) {
+        app.mu.lockUncancelable(app.io);
+        if (app.epoch.load(.acquire) == ep) {
+            app.state = .idle;
+            app.setNoticeLocked("empty transcription");
+        }
+        app.mu.unlock(app.io);
+        return;
+    }
+
+    // Append user turn + placeholder assistant turn.
+    var sid_copy: []u8 = undefined;
+    var effort_str: []const u8 = undefined;
+    var assistant_idx: usize = 0;
+    {
+        app.mu.lockUncancelable(app.io);
+        defer app.mu.unlock(app.io);
+        if (app.epoch.load(.acquire) != ep) return;
+
+        var u_item: tui.TranscriptItem = .{
+            .role = .user,
+            .voice_ms = ctx.clip.duration_ms,
+            .stt_ms = stt_ms,
+        };
+        u_item.text.appendSlice(app.gpa, transcript) catch return;
+        app.items.append(app.gpa, u_item) catch {
+            u_item.deinit(app.gpa);
+            return;
+        };
+
+        const a_item: tui.TranscriptItem = .{ .role = .assistant };
+        app.items.append(app.gpa, a_item) catch return;
+        assistant_idx = app.items.items.len - 1;
+        app.active_assistant_idx = assistant_idx;
+        app.state = .thinking;
+        sid_copy = app.gpa.dupe(u8, app.session_id) catch return;
+        effort_str = app.currentThinkingLocked();
+    }
+    defer app.gpa.free(sid_copy);
+
+    // 2. Stream LLM turn from `tau daemon` (`POST /sessions/:id/turns`).
+    const turn_start_ns = nowNs(app.io);
+    const turn_path = app.gpa.print("/sessions/{s}/turns", .{sid_copy}) catch return;
+    defer app.gpa.free(turn_path);
+    const req_payload: protocol.TurnRequest = .{
+        .content = transcript,
+        .reasoning_effort = effort_str,
+    };
+    const req_body = std.json.Stringify.valueAlloc(app.gpa, req_payload, .{ .emit_null_optional_fields = false }) catch return;
+    defer app.gpa.free(req_body);
+
+    const TurnStreamState = struct {
+        app: *VoiceApp,
+        epoch: u64,
+        assistant_idx: usize,
+        turn_start_ns: i96,
+        got_first_tok: bool = false,
+        sp: splitter.Splitter = .{},
+        chunks: std.ArrayList(splitter.SpeechChunk) = .empty,
+
+        fn onJsonLine(raw_ctx: *anyopaque, json_payload: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+            if (self.app.epoch.load(.acquire) != self.epoch) return;
+
+            const parsed = std.json.parseFromSlice(protocol.TurnEvent, self.app.gpa, json_payload, .{
+                .ignore_unknown_fields = true,
+            }) catch return;
+            defer parsed.deinit();
+            const ev = parsed.value;
+
+            switch (ev.type) {
+                .reasoning => {
+                    if (ev.text) |t| {
+                        self.app.mu.lockUncancelable(self.app.io);
+                        if (self.assistant_idx < self.app.items.items.len) {
+                            const it = &self.app.items.items[self.assistant_idx];
+                            if (!self.got_first_tok) {
+                                self.got_first_tok = true;
+                                it.ttft_ms = elapsedMs(self.app.io, self.turn_start_ns);
+                            }
+                            it.thoughts.appendSlice(self.app.gpa, t) catch |err| {
+                                std.log.warn("voice thoughts append failed: {t}", .{err});
+                            };
+                        }
+                        self.app.mu.unlock(self.app.io);
+                    }
+                },
+                .delta => {
+                    if (ev.text) |t| {
+                        self.app.mu.lockUncancelable(self.app.io);
+                        if (self.assistant_idx < self.app.items.items.len) {
+                            const it = &self.app.items.items[self.assistant_idx];
+                            if (!self.got_first_tok) {
+                                self.got_first_tok = true;
+                                it.ttft_ms = elapsedMs(self.app.io, self.turn_start_ns);
+                            }
+                            it.text.appendSlice(self.app.gpa, t) catch |err| {
+                                std.log.warn("voice delta append failed: {t}", .{err});
+                            };
+                        }
+                        self.app.mu.unlock(self.app.io);
+
+                        self.chunks.clearRetainingCapacity();
+                        self.sp.pushDelta(self.app.gpa, t, &self.chunks) catch return;
+                        for (self.chunks.items) |ch| {
+                            self.app.enqueueTts(self.epoch, self.assistant_idx, ch, self.turn_start_ns, true);
+                        }
+                        self.chunks.clearRetainingCapacity();
+                    }
+                },
+                .tool_start => {
+                    if (ev.name) |n| {
+                        self.app.mu.lockUncancelable(self.app.io);
+                        if (std.mem.eql(u8, n, "delegate_async")) self.app.active_tasks += 1;
+                        if (self.assistant_idx < self.app.items.items.len) {
+                            const it = &self.app.items.items[self.assistant_idx];
+                            if (it.tools_note.items.len > 0) it.tools_note.appendSlice(self.app.gpa, " · ") catch |err| {
+                                std.log.warn("tools_note sep failed: {t}", .{err});
+                            };
+                            const icon: []const u8 = if (std.mem.eql(u8, n, "delegate_async")) "⚡" else "⚙";
+                            it.tools_note.print(self.app.gpa, "{s} {s}", .{ icon, n }) catch |err| {
+                                std.log.warn("tools_note append failed: {t}", .{err});
+                            };
+                        }
+                        self.app.mu.unlock(self.app.io);
+                    }
+                },
+                .@"error" => {
+                    self.app.mu.lockUncancelable(self.app.io);
+                    self.app.setNoticeLocked(ev.message orelse "turn error");
+                    self.app.mu.unlock(self.app.io);
+                },
+                .tool_end, .turn_done, .task_done => {},
+            }
+        }
+    };
+
+    var st: TurnStreamState = .{
+        .app = app,
+        .epoch = ep,
+        .assistant_idx = assistant_idx,
+        .turn_start_ns = turn_start_ns,
+    };
+    defer {
+        for (st.chunks.items) |*c| c.deinit(app.gpa);
+        st.chunks.deinit(app.gpa);
+        st.sp.deinit(app.gpa);
+    }
+
+    http.postSseCancelable(
+        app.gpa,
+        app.io,
+        app.endpoint,
+        turn_path,
+        req_body,
+        &app.turn_cancel,
+        .{ .ctx = &st, .onJsonLineFn = TurnStreamState.onJsonLine },
+    ) catch |err| {
+        if (app.epoch.load(.acquire) == ep) {
+            app.mu.lockUncancelable(app.io);
+            app.setNoticeLocked(switch (err) {
+                error.DaemonNotRunning => "tau daemon disconnected",
+                else => "LLM stream error",
+            });
+            app.mu.unlock(app.io);
+        }
+    };
+
+    // Flush trailing sentence fragment into TTS queue.
+    if (app.epoch.load(.acquire) == ep and !app.turn_cancel.load(.acquire)) {
+        st.chunks.clearRetainingCapacity();
+        st.sp.finish(app.gpa, &st.chunks) catch |err| {
+            std.log.warn("splitter finish failed: {t}", .{err});
+        };
+        for (st.chunks.items) |ch| {
+            app.enqueueTts(ep, assistant_idx, ch, turn_start_ns, true);
+        }
+        st.chunks.clearRetainingCapacity();
+    }
+
+    app.mu.lockUncancelable(app.io);
+    if (app.epoch.load(.acquire) == ep) {
+        app.turn_stream_done = true;
+    }
+    app.mu.unlock(app.io);
+}
+
+fn ttsWorkerMain(app: *VoiceApp) void {
+    while (!app.quit_flag.load(.acquire)) {
+        var next_job: ?TtsJob = null;
+        app.tts_mu.lockUncancelable(app.io);
+        if (app.tts_queue.items.len > 0) {
+            next_job = app.tts_queue.orderedRemove(0);
+        }
+        app.tts_mu.unlock(app.io);
+
+        if (next_job == null) {
+            // If no more jobs and the current turn finished streaming, drain player cleanly.
+            app.mu.lockUncancelable(app.io);
+            const done_streaming = app.turn_stream_done;
+            const cur_state = app.state;
+            app.mu.unlock(app.io);
+
+            if (done_streaming) {
+                var drained = false;
+                app.player_mu.lockUncancelable(app.io);
+                if (app.active_player) |*p| {
+                    p.finish();
+                    app.active_player = null;
+                    app.active_player_epoch = 0;
+                    drained = true;
+                }
+                app.player_mu.unlock(app.io);
+
+                if (drained or cur_state == .speaking or (cur_state == .thinking and done_streaming)) {
+                    app.mu.lockUncancelable(app.io);
+                    if (app.state == .speaking or (app.state == .thinking and app.turn_stream_done)) {
+                        app.state = .idle;
+                    }
+                    app.mu.unlock(app.io);
+                }
+            }
+            app.io.sleep(.fromMilliseconds(15), .awake) catch |err| {
+                std.log.warn("tts worker sleep interrupted: {t}", .{err});
+            };
+            continue;
+        }
+
+        var job = next_job.?;
+        defer job.deinit(app.gpa);
+
+        if (job.epoch != app.epoch.load(.acquire) or app.turn_cancel.load(.acquire)) {
+            continue;
+        }
+
+        // Ensure a live gapless `audio.Player` exists for `job.epoch`.
+        var chunk_audio_start_ms: u64 = 0;
+        {
+            app.player_mu.lockUncancelable(app.io);
+            defer app.player_mu.unlock(app.io);
+            if (app.active_player != null and app.active_player_epoch != job.epoch) {
+                app.active_player.?.abort();
+                app.active_player = null;
+            }
+            if (app.active_player == null) {
+                app.active_player = audio.Player.start(app.io) catch {
+                    app.mu.lockUncancelable(app.io);
+                    app.setNoticeLocked("playback failed (need pw-cat or pacat)");
+                    app.mu.unlock(app.io);
+                    continue;
+                };
+                app.active_player_epoch = job.epoch;
+            }
+            chunk_audio_start_ms = app.active_player.?.writtenMs();
+        }
+
+        app.mu.lockUncancelable(app.io);
+        if (app.epoch.load(.acquire) == job.epoch) app.state = .speaking;
+        app.mu.unlock(app.io);
+
+        // Stream raw s16le 24 kHz PCM from `tau daemon` `/v1/audio/speech`.
+        const SpeechPayload = struct {
+            model: []const u8 = "voxtream3",
+            input: []const u8,
+            voice: []const u8,
+            language: []const u8,
+            response_format: []const u8 = "pcm",
+            speed: f32,
+        };
+        const speech_json = std.json.Stringify.valueAlloc(app.gpa, SpeechPayload{
+            .input = job.chunk.text,
+            .voice = job.voice[0..job.voice_len],
+            .language = job.lang[0..job.lang_len],
+            .speed = job.speed,
+        }, .{}) catch continue;
+        defer app.gpa.free(speech_json);
+
+        const StreamSink = struct {
+            app: *VoiceApp,
+            epoch: u64,
+            turn_idx: usize,
+            turn_start_ns: i96,
+            got_first_audio: bool = false,
+
+            fn onBytes(raw_ctx: *anyopaque, bytes: []const u8) bool {
+                const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+                if (self.app.epoch.load(.acquire) != self.epoch or self.app.turn_cancel.load(.acquire)) {
+                    return false;
+                }
+                if (!self.got_first_audio and bytes.len > 0) {
+                    self.got_first_audio = true;
+                    const ttfa = elapsedMs(self.app.io, self.turn_start_ns);
+                    self.app.mu.lockUncancelable(self.app.io);
+                    if (self.turn_idx < self.app.items.items.len and self.app.items.items[self.turn_idx].ttfa_ms == null) {
+                        self.app.items.items[self.turn_idx].ttfa_ms = ttfa;
+                    }
+                    self.app.mu.unlock(self.app.io);
+                }
+                self.app.player_mu.lockUncancelable(self.app.io);
+                defer self.app.player_mu.unlock(self.app.io);
+                if (self.app.active_player) |*p| {
+                    p.writeBytes(bytes) catch return false;
+                    return true;
+                }
+                return false;
+            }
+        };
+
+        var sink: StreamSink = .{
+            .app = app,
+            .epoch = job.epoch,
+            .turn_idx = job.turn_idx,
+            .turn_start_ns = job.turn_start_ns,
+        };
+        http.streamAudioPcm(
+            app.gpa,
+            app.io,
+            app.endpoint,
+            "/v1/audio/speech",
+            speech_json,
+            &app.turn_cancel,
+            .{ .ctx = &sink, .onBytesFn = StreamSink.onBytes },
+        ) catch |err| {
+            if (app.epoch.load(.acquire) == job.epoch and !app.turn_cancel.load(.acquire)) {
+                app.mu.lockUncancelable(app.io);
+                app.setNoticeLocked("TTS stream error");
+                app.mu.unlock(app.io);
+                std.log.warn("voice TTS stream error: {t}", .{err});
+            }
+        };
+
+        // Record audio span for accurate barge-in `heard_bytes`.
+        if (job.track_heard and app.epoch.load(.acquire) == job.epoch) {
+            app.player_mu.lockUncancelable(app.io);
+            const end_ms = if (app.active_player) |*p| p.writtenMs() else chunk_audio_start_ms;
+            app.player_mu.unlock(app.io);
+            app.mu.lockUncancelable(app.io);
+            app.heard_mapper.record(app.gpa, .{
+                .src_start = job.chunk.src_start,
+                .src_end = job.chunk.src_end,
+                .audio_start_ms = chunk_audio_start_ms,
+                .audio_end_ms = @max(end_ms, chunk_audio_start_ms + 80),
+            }) catch |err| {
+                std.log.warn("heard_mapper record failed: {t}", .{err});
+            };
+            app.mu.unlock(app.io);
+        }
+    }
+}
+
+fn eventsWorkerMain(app: *VoiceApp) void {
+    var cursor: u64 = 0;
+    while (!app.quit_flag.load(.acquire)) {
+        app.mu.lockUncancelable(app.io);
+        const sid = app.gpa.dupe(u8, app.session_id) catch {
+            app.mu.unlock(app.io);
+            return;
+        };
+        app.mu.unlock(app.io);
+        defer app.gpa.free(sid);
+
+        const path = app.gpa.print("/sessions/{s}/events?after={d}&wait_ms=2500", .{ sid, cursor }) catch return;
+        defer app.gpa.free(path);
+
+        const EvSink = struct {
+            app: *VoiceApp,
+            cursor: *u64,
+
+            fn onJsonLine(raw_ctx: *anyopaque, payload: []const u8) void {
+                const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+                const parsed = std.json.parseFromSlice(protocol.TurnEvent, self.app.gpa, payload, .{
+                    .ignore_unknown_fields = true,
+                }) catch return;
+                defer parsed.deinit();
+                const ev = parsed.value;
+                self.cursor.* += 1;
+
+                if (ev.type == .task_done) {
+                    const summary = ev.text orelse ev.message orelse "tâche terminée";
+                    const tid = ev.task_id orelse "task";
+                    const is_ok = if (ev.status) |st| std.mem.eql(u8, st, "done") else true;
+                    var speak_copy: ?[]u8 = null;
+                    var item_idx: usize = 0;
+
+                    self.app.mu.lockUncancelable(self.app.io);
+                    if (self.app.active_tasks > 0) self.app.active_tasks -= 1;
+                    var item: tui.TranscriptItem = .{ .role = .system };
+                    item.text.print(self.app.gpa, "⚡ [{s}] {s}", .{ tid, summary }) catch |err| {
+                        std.log.warn("async event append failed: {t}", .{err});
+                    };
+                    self.app.items.append(self.app.gpa, item) catch {
+                        item.deinit(self.app.gpa);
+                        self.app.mu.unlock(self.app.io);
+                        return;
+                    };
+                    item_idx = self.app.items.items.len - 1;
+                    if (self.app.state == .idle and is_ok) {
+                        speak_copy = splitter.cleanForSpeech(self.app.gpa, summary) catch null;
+                    }
+                    self.app.mu.unlock(self.app.io);
+
+                    if (speak_copy) |sc| {
+                        if (sc.len > 0) {
+                            const ep = self.app.epoch.load(.acquire);
+                            self.app.enqueueTts(ep, item_idx, .{
+                                .text = sc,
+                                .src_start = 0,
+                                .src_end = sc.len,
+                            }, nowNs(self.app.io), false);
+                        } else {
+                            self.app.gpa.free(sc);
+                        }
+                    }
+                }
+            }
+        };
+
+        var ev_sink: EvSink = .{ .app = app, .cursor = &cursor };
+        http.getSseCancelable(
+            app.gpa,
+            app.io,
+            app.endpoint,
+            path,
+            &app.quit_flag,
+            .{ .ctx = &ev_sink, .onJsonLineFn = EvSink.onJsonLine },
+        ) catch {
+            app.io.sleep(.fromMilliseconds(400), .awake) catch |err| {
+                std.log.warn("events worker backoff sleep interrupted: {t}", .{err});
+            };
+        };
+    }
+}
+
+/// Runs the interactive `tau voice` TUI (or `--once` headless one-shot mode) and
+/// returns a POSIX exit code (`0` OK, `1` runtime error).
+pub fn run(gpa: Allocator, io: std.Io, opts: VoiceOptions) u8 {
+    // 1. Verify `tau daemon` is reachable before entering alt-screen.
+    var health = http.requestJson(gpa, io, opts.endpoint, "GET", "/health", null) catch {
+        writeErr("tau voice: daemon is not running (start with: tau daemon)\n");
+        return 1;
+    };
+    defer health.deinit(gpa);
+    if (health.status != 200) {
+        writeErr("tau voice: daemon /health returned non-200\n");
+        return 1;
+    }
+
+    // 2. Resume explicit `-s <id>` or create a fresh voice-persona session on `tau daemon`.
+    const sid = if (opts.session_id) |existing|
+        gpa.dupe(u8, existing) catch return 1
+    else
+        createVoiceSession(gpa, io, opts.endpoint, opts.cwd, opts.persona orelse default_voice_persona) catch {
+            writeErr("tau voice: failed to create voice session on tau daemon\n");
+            return 1;
+        };
+
+    if (opts.once) {
+        return runOnce(gpa, io, opts, sid);
+    }
+
+    var term = tui.Terminal.enter() catch {
+        gpa.free(sid);
+        writeErr("tau voice: stdout/stdin is not a TTY (use --once for headless mode)\n");
+        return 1;
+    };
+    defer term.deinit();
+
+    var app = VoiceApp.init(gpa, io, opts, sid);
+    defer app.deinit();
+
+    app.tts_thread = std.Thread.spawn(.{}, ttsWorkerMain, .{&app}) catch {
+        writeErr("tau voice: failed to start TTS worker thread\n");
+        return 1;
+    };
+    app.events_thread = std.Thread.spawn(.{}, eventsWorkerMain, .{&app}) catch null;
+
+    app.render(term.kitty_seen);
+
+    while (!app.quit_flag.load(.acquire)) {
+        const key_opt = term.pollKey(33); // ~30 fps UI refresh for VU meter & streaming text
+        if (key_opt) |key| {
+            switch (key) {
+                .quit => {
+                    app.quit_flag.store(true, .release);
+                    break;
+                },
+                .space_press => {
+                    if (app.force_toggle) {
+                        if (app.recorder != null) app.stopRecordingAndSubmit() else app.startRecording();
+                    } else {
+                        app.startRecording();
+                    }
+                },
+                .space_release => {
+                    if (!app.force_toggle and app.recorder != null) {
+                        app.stopRecordingAndSubmit();
+                    }
+                },
+                .space_legacy => {
+                    if (app.recorder != null) {
+                        app.stopRecordingAndSubmit();
+                    } else {
+                        app.startRecording();
+                    }
+                },
+                .cycle_thinking => {
+                    app.mu.lockUncancelable(io);
+                    app.thinking_idx = (app.thinking_idx + 1) % thinking_levels.len;
+                    var nbuf: [48]u8 = undefined;
+                    const msg = std.mem.print(&nbuf, "thinking: {s}", .{app.currentThinkingLocked()}) catch "thinking updated";
+                    app.setNoticeLocked(msg);
+                    app.mu.unlock(io);
+                },
+                .speed_up => {
+                    app.mu.lockUncancelable(io);
+                    app.speed = @min(1.5, @round((app.speed + 0.1) * 10.0) / 10.0);
+                    var nbuf: [48]u8 = undefined;
+                    const msg = std.mem.print(&nbuf, "speed: {d:.1}x", .{app.speed}) catch "speed updated";
+                    app.setNoticeLocked(msg);
+                    app.mu.unlock(io);
+                },
+                .speed_down => {
+                    app.mu.lockUncancelable(io);
+                    app.speed = @max(0.5, @round((app.speed - 0.1) * 10.0) / 10.0);
+                    var nbuf: [48]u8 = undefined;
+                    const msg = std.mem.print(&nbuf, "speed: {d:.1}x", .{app.speed}) catch "speed updated";
+                    app.setNoticeLocked(msg);
+                    app.mu.unlock(io);
+                },
+                .cycle_voice => {
+                    app.mu.lockUncancelable(io);
+                    app.custom_voice = null;
+                    app.voice_idx = (app.voice_idx + 1) % available_voices.len;
+                    var nbuf: [48]u8 = undefined;
+                    const msg = std.mem.print(&nbuf, "voice: {s}", .{app.currentVoiceLocked()}) catch "voice updated";
+                    app.setNoticeLocked(msg);
+                    app.mu.unlock(io);
+                },
+                .toggle_thoughts => {
+                    app.mu.lockUncancelable(io);
+                    app.show_thoughts = !app.show_thoughts;
+                    app.setNoticeLocked(if (app.show_thoughts) "thoughts: shown" else "thoughts: hidden");
+                    app.mu.unlock(io);
+                },
+                .replay => app.replayLastAssistant(),
+                .clear_session => app.resetNewSession(),
+                .scroll_up => {
+                    app.mu.lockUncancelable(io);
+                    app.scroll_offset += 3;
+                    app.mu.unlock(io);
+                },
+                .scroll_down => {
+                    app.mu.lockUncancelable(io);
+                    app.scroll_offset = if (app.scroll_offset >= 3) app.scroll_offset - 3 else 0;
+                    app.mu.unlock(io);
+                },
+            }
+        }
+        app.render(term.kitty_seen);
+    }
+
+    return 0;
+}
+
+/// Headless one-shot mode (`tau voice --once`): records until Enter, transcribes,
+/// streams reply to speakers, prints transcript to stdout, and exits.
+fn runOnce(gpa: Allocator, io: std.Io, opts: VoiceOptions, sid: []u8) u8 {
+    var app = VoiceApp.init(gpa, io, opts, sid);
+    defer app.deinit();
+
+    app.tts_thread = std.Thread.spawn(.{}, ttsWorkerMain, .{&app}) catch return 1;
+    writeErr("tau voice --once: recording... press Enter to send\n");
+    app.startRecording();
+    if (app.recorder == null) return 1;
+
+    var buf: [16]u8 = undefined;
+    _ = std.os.linux.read(0, &buf, buf.len);
+    app.stopRecordingAndSubmit();
+
+    if (app.turn_thread) |t| {
+        t.join();
+        app.turn_thread = null;
+    }
+    // Wait for TTS queue + playback to finish cleanly.
+    while (true) {
+        app.tts_mu.lockUncancelable(io);
+        const q_empty = app.tts_queue.items.len == 0;
+        app.tts_mu.unlock(io);
+        app.mu.lockUncancelable(io);
+        const idle = (app.state == .idle);
+        app.mu.unlock(io);
+        if (q_empty and idle) break;
+        io.sleep(.fromMilliseconds(25), .awake) catch break;
+    }
+
+    app.mu.lockUncancelable(io);
+    defer app.mu.unlock(io);
+    for (app.items.items) |it| {
+        if (it.role == .assistant and it.text.items.len > 0) {
+            _ = std.os.linux.write(1, it.text.items.ptr, it.text.items.len);
+            _ = std.os.linux.write(1, "\n", 1);
+        }
+    }
+    return 0;
+}
+
+fn createVoiceSession(
+    gpa: Allocator,
+    io: std.Io,
+    endpoint: protocol.Endpoint,
+    cwd: []const u8,
+    persona: []const u8,
+) error{ OutOfMemory, RequestFailed }![]u8 {
+    const req: protocol.CreateSessionRequest = .{
+        .cwd = cwd,
+        .persona = persona,
+    };
+    const body = try std.json.Stringify.valueAlloc(gpa, req, .{ .emit_null_optional_fields = false });
+    defer gpa.free(body);
+
+    var resp = http.requestJson(gpa, io, endpoint, "POST", "/sessions", body) catch return error.RequestFailed;
+    defer resp.deinit(gpa);
+    if (resp.status != 200 and resp.status != 201) return error.RequestFailed;
+
+    const parsed = std.json.parseFromSlice(protocol.SessionSummary, gpa, resp.body, .{ .ignore_unknown_fields = true }) catch return error.RequestFailed;
+    defer parsed.deinit();
+    return try gpa.dupe(u8, parsed.value.id);
+}
+
+fn sendDaemonCancelAndHeard(
+    gpa: Allocator,
+    io: std.Io,
+    endpoint: protocol.Endpoint,
+    sid: []const u8,
+    heard_opt: ?usize,
+) void {
+    const cancel_path = gpa.print("/sessions/{s}/cancel", .{sid}) catch return;
+    defer gpa.free(cancel_path);
+    if (http.requestJson(gpa, io, endpoint, "POST", cancel_path, "{}")) |*r_const| {
+        var r = r_const.*;
+        r.deinit(gpa);
+    } else |err| {
+        std.log.warn("voice cancel notify failed: {t}", .{err});
+    }
+
+    if (heard_opt) |hb| {
+        const heard_path = gpa.print("/sessions/{s}/heard", .{sid}) catch return;
+        defer gpa.free(heard_path);
+        const hbody = std.json.Stringify.valueAlloc(gpa, protocol.HeardRequest{
+            .heard_bytes = hb,
+        }, .{ .emit_null_optional_fields = false }) catch return;
+        defer gpa.free(hbody);
+        if (http.requestJson(gpa, io, endpoint, "PATCH", heard_path, hbody)) |*r_const| {
+            var r = r_const.*;
+            r.deinit(gpa);
+        } else |err| {
+            std.log.warn("voice heard notify failed: {t}", .{err});
+        }
+    }
+}
+
+fn nowNs(io: std.Io) i96 {
+    return std.Io.Clock.awake.now(io).nanoseconds;
+}
+
+fn elapsedMs(io: std.Io, start_ns: i96) u64 {
+    const now = nowNs(io);
+    return if (now > start_ns) @intCast(@divTrunc(now - start_ns, std.time.ns_per_ms)) else 0;
+}
+
+fn writeErr(msg: []const u8) void {
+    _ = std.os.linux.write(2, msg.ptr, msg.len);
+}
+
+test {
+    _ = audio;
+    _ = splitter;
+    _ = tui;
+}

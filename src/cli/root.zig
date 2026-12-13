@@ -4,7 +4,8 @@
 const std = @import("std");
 const protocol = @import("protocol");
 const daemon = @import("daemon");
-const http = @import("http.zig");
+const http = @import("http");
+const voice = @import("voice");
 const render = @import("render.zig");
 /// Pure CLI argument parser and command definitions.
 pub const args_mod = @import("args.zig");
@@ -61,6 +62,7 @@ pub fn run(
         .task_cancel => |opt| runTaskCancel(gpa, io, environ_map, opt.conn, opt.task_id),
         .events => |opt| runEvents(gpa, io, environ_map, opt),
         .send => |opt| runSend(gpa, io, environ_map, opt),
+        .voice => |opt| runVoice(gpa, io, environ_map, opt),
     };
 }
 
@@ -650,6 +652,37 @@ fn runSend(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.M
     return if (renderer.had_error) 1 else 0;
 }
 
+fn runVoice(
+    gpa: Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    opt: anytype,
+) u8 {
+    var ep = resolveEndpoint(gpa, io, environ_map, opt.conn) orelse return 2;
+    defer ep.deinit(gpa);
+
+    var owned_cwd: ?[]u8 = null;
+    defer if (owned_cwd) |c| gpa.free(c);
+    const cwd = opt.cwd orelse blk: {
+        const cur = std.process.currentPathAlloc(io, gpa) catch break :blk ".";
+        owned_cwd = cur;
+        break :blk cur;
+    };
+
+    return voice.run(gpa, io, .{
+        .endpoint = ep.endpoint,
+        .session_id = opt.session_id,
+        .cwd = cwd,
+        .persona = opt.persona,
+        .voice = opt.voice,
+        .lang = opt.lang,
+        .speed = opt.speed,
+        .thinking = opt.thinking,
+        .force_toggle = opt.toggle,
+        .once = opt.once,
+    });
+}
+
 const usage_text =
     \\tau - minimal neutrino-first agent harness (single static binary)
     \\
@@ -661,6 +694,7 @@ const usage_text =
     \\  tau new      [--cwd <dir>] [--system <text>] [--persona <text>] [--model <id>] [--quiet] [--json]
     \\  tau ls       [--json]
     \\  tau send     -s <id> [-b <branch>] [--image <file>] [--tool-mode <m>] [--allowed-tools <a,b>] [--reasoning <lvl>] [--json] [<msg>]
+    \\  tau voice    [-s <id>] [--voice <name>] [--lang <code>] [--speed <f>] [--thinking <lvl>] [--persona <text>] [--toggle] [--once]
     \\  tau heard    -s <id> --bytes <N> [--node <id>] [--branch <name>] [--json]
     \\  tau tasks    [-s <id>] [--json]
     \\  tau task     <task_id> [--json]

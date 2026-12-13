@@ -424,3 +424,132 @@ test "daemon supports PATCH /sessions/:id/heard, GET /tasks, and GET /sessions/:
 
     srv_thread.join();
 }
+
+test "Daemon relays /v1/audio/transcriptions and streaming /v1/audio/speech to upstream neutrino" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Bind a mock upstream neutrino HTTP server on an ephemeral loopback port.
+    const up_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var up_srv = try up_addr.listen(io, .{ .reuse_address = true });
+    defer up_srv.deinit(io);
+    const up_port = up_srv.socket.address.getPort();
+    const up_url = try gpa.print("http://127.0.0.1:{d}", .{up_port});
+    defer gpa.free(up_url);
+
+    const up_thread = try std.Thread.spawn(.{}, struct {
+        fn drainReqHead(sr: *std.Io.Reader) void {
+            var tail: [4]u8 = .{ 0, 0, 0, 0 };
+            var n: usize = 0;
+            while (n < 4096) : (n += 1) {
+                const b = sr.takeByte() catch return;
+                tail[0] = tail[1];
+                tail[1] = tail[2];
+                tail[2] = tail[3];
+                tail[3] = b;
+                if (std.mem.eql(u8, &tail, "\r\n\r\n")) return;
+            }
+        }
+
+        fn run(srv: *std.Io.net.Server, io_inst: std.Io) void {
+            // Request 1: /v1/audio/transcriptions
+            if (srv.accept(io_inst)) |s| {
+                defer s.close(io_inst);
+                var rbuf: [2048]u8 = undefined;
+                var sr = s.reader(io_inst, &rbuf);
+                drainReqHead(&sr.interface);
+                const resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 23\r\nConnection: close\r\n\r\n{\"text\":\"Bonjour tau!\"}";
+                var wbuf: [512]u8 = undefined;
+                var sw = s.writer(io_inst, &wbuf);
+                sw.interface.writeAll(resp) catch return;
+                sw.interface.flush() catch return;
+            } else |err| {
+                std.log.warn("mock upstream stt accept failed: {t}", .{err});
+            }
+
+            // Request 2: /v1/audio/speech (chunked raw PCM)
+            if (srv.accept(io_inst)) |s| {
+                defer s.close(io_inst);
+                var rbuf: [2048]u8 = undefined;
+                var sr = s.reader(io_inst, &rbuf);
+                drainReqHead(&sr.interface);
+                const resp = "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nABCD\r\n4\r\nEFGH\r\n0\r\n\r\n";
+                var wbuf: [512]u8 = undefined;
+                var sw = s.writer(io_inst, &wbuf);
+                sw.interface.writeAll(resp) catch return;
+                sw.interface.flush() catch return;
+            } else |err| {
+                std.log.warn("mock upstream tts accept failed: {t}", .{err});
+            }
+        }
+    }.run, .{ &up_srv, io });
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base_dir = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", gpa);
+    defer gpa.free(base_dir);
+    const sock_path = try gpa.print("{s}/audio_relay.sock", .{base_dir});
+    defer gpa.free(sock_path);
+    const store_dir = try gpa.print("{s}/sessions", .{base_dir});
+    defer gpa.free(store_dir);
+
+    var d = try Daemon.bind(gpa, io, .{
+        .endpoint = .{ .unix = sock_path },
+        .sessions_dir = store_dir,
+        .neutrino_url = up_url,
+    });
+    defer d.deinit();
+
+    const d_thread = try std.Thread.spawn(.{}, struct {
+        fn run(daemon: *Daemon) void {
+            _ = daemon.serveOne(); // /v1/audio/transcriptions
+            _ = daemon.serveOne(); // /v1/audio/speech
+        }
+    }.run, .{&d});
+
+    const ua = try std.Io.net.UnixAddress.init(sock_path);
+    const send_req = struct {
+        fn call(alloc: Allocator, io_inst: std.Io, addr: std.Io.net.UnixAddress, raw_req: []const u8) ![]u8 {
+            const stream = try addr.connect(io_inst);
+            defer stream.close(io_inst);
+            var wbuf: [1024]u8 = undefined;
+            var sw = stream.writer(io_inst, &wbuf);
+            try sw.interface.writeAll(raw_req);
+            try sw.interface.flush();
+            var rbuf: [4096]u8 = undefined;
+            var sr = stream.reader(io_inst, &rbuf);
+            return sr.interface.allocRemaining(alloc, .limited(64 * 1024));
+        }
+    }.call;
+
+    // 1. POST /v1/audio/transcriptions
+    {
+        const wav_stub = "RIFF\x00\x00\x00\x00WAVE";
+        const req = try gpa.print(
+            "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: localhost\r\nContent-Type: audio/wav\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ wav_stub.len, wav_stub },
+        );
+        defer gpa.free(req);
+        const raw = try send_req(gpa, io, ua, req);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.find(u8, raw, "Bonjour tau!") != null);
+    }
+
+    // 2. POST /v1/audio/speech (streaming PCM relay)
+    {
+        const body = "{\"input\":\"Salut\",\"response_format\":\"pcm\"}";
+        const req = try gpa.print(
+            "POST /v1/audio/speech HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ body.len, body },
+        );
+        defer gpa.free(req);
+        const raw = try send_req(gpa, io, ua, req);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.find(u8, raw, "audio/pcm") != null);
+        try std.testing.expect(std.mem.find(u8, raw, "ABCD") != null);
+        try std.testing.expect(std.mem.find(u8, raw, "EFGH") != null);
+    }
+
+    d_thread.join();
+    up_thread.join();
+}

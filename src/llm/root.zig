@@ -193,6 +193,147 @@ pub const HttpClient = struct {
         return gpa.dupe(u8, raw[sep + 4 ..]);
     }
 
+    /// Callback invoked for each raw audio chunk streamed by `proxyAudioSpeechStream`.
+    /// Returning `false` aborts the upstream connection immediately (barge-in).
+    pub const AudioChunkCallback = struct {
+        ctx: *anyopaque,
+        onChunkFn: *const fn (ctx: *anyopaque, bytes: []const u8) bool,
+    };
+
+    /// Proxies `POST /v1/audio/transcriptions` (raw `audio/wav` or `multipart/form-data`)
+    /// to `neutrino-serve` and returns the raw JSON transcription body (caller frees).
+    pub fn proxyAudioTranscriptions(
+        self: *HttpClient,
+        gpa: Allocator,
+        body: []const u8,
+        content_type: []const u8,
+    ) Error![]u8 {
+        const hp = protocol.parseHostPort(self.base_url) catch return error.InvalidUrl;
+        const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch return error.InvalidUrl;
+        const stream = addr.connect(self.io, .{ .mode = .stream }) catch return error.ConnectionFailed;
+        defer stream.close(self.io);
+
+        const ct = if (content_type.len > 0) content_type else "audio/wav";
+        var wbuf: [4096]u8 = undefined;
+        var sw = stream.writer(self.io, &wbuf);
+        var hbuf: [512]u8 = undefined;
+        const hdr = std.mem.print(
+            &hbuf,
+            "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+            .{ hp.host, hp.port, ct, body.len },
+        ) catch return error.IoFailed;
+        sw.interface.writeAll(hdr) catch return error.IoFailed;
+        if (body.len > 0) sw.interface.writeAll(body) catch return error.IoFailed;
+        sw.interface.flush() catch return error.IoFailed;
+
+        var rbuf: [8192]u8 = undefined;
+        var sr = stream.reader(self.io, &rbuf);
+        const raw = sr.interface.allocRemaining(gpa, .limited(1 << 20)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.IoFailed,
+        };
+        defer gpa.free(raw);
+
+        const sep = std.mem.find(u8, raw, "\r\n\r\n") orelse return error.HttpError;
+        const line_end = std.mem.find(u8, raw[0..sep], "\r\n") orelse sep;
+        const st = parseHttpStatus(raw[0..line_end]) orelse return error.HttpError;
+        if (st < 200 or st >= 300) return error.HttpError;
+        return gpa.dupe(u8, raw[sep + 4 ..]);
+    }
+
+    /// Proxies `POST /v1/audio/speech` to `neutrino-serve`, streaming raw audio chunks
+    /// (`audio/pcm` or `audio/wav`) live to `cb`. Returning `false` from `cb` closes the
+    /// upstream TCP socket immediately so `neutrino-serve` aborts GPU synthesis in `< 5 ms`.
+    pub fn proxyAudioSpeechStream(
+        self: *HttpClient,
+        json_body: []const u8,
+        cb: AudioChunkCallback,
+    ) Error!void {
+        const hp = protocol.parseHostPort(self.base_url) catch return error.InvalidUrl;
+        const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch return error.InvalidUrl;
+        const stream = addr.connect(self.io, .{ .mode = .stream }) catch return error.ConnectionFailed;
+        defer stream.close(self.io);
+
+        var wbuf: [4096]u8 = undefined;
+        var sw = stream.writer(self.io, &wbuf);
+        var hbuf: [512]u8 = undefined;
+        const hdr = std.mem.print(
+            &hbuf,
+            "POST /v1/audio/speech HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+            .{ hp.host, hp.port, json_body.len },
+        ) catch return error.IoFailed;
+        sw.interface.writeAll(hdr) catch return error.IoFailed;
+        if (json_body.len > 0) sw.interface.writeAll(json_body) catch return error.IoFailed;
+        sw.interface.flush() catch return error.IoFailed;
+
+        var rbuf: [8192]u8 = undefined;
+        var sr = stream.reader(self.io, &rbuf);
+
+        var line_buf: [512]u8 = undefined;
+        const status_line = readHttpLine(&sr.interface, &line_buf) catch return error.IoFailed;
+        const st = parseHttpStatus(status_line) orelse return error.HttpError;
+        var is_chunked = false;
+        while (true) {
+            const hline = readHttpLine(&sr.interface, &line_buf) catch return error.IoFailed;
+            if (hline.len == 0) break;
+            if (std.ascii.startsWithIgnoreCase(hline, "transfer-encoding:") and
+                std.ascii.findIgnoreCase(hline, "chunked") != null)
+            {
+                is_chunked = true;
+            }
+        }
+        if (st < 200 or st >= 300) return error.HttpError;
+
+        var chunk_buf: [4096]u8 = undefined;
+        if (is_chunked) {
+            while (true) {
+                const sz_line = readHttpLine(&sr.interface, &line_buf) catch break;
+                const semi = std.mem.findScalar(u8, sz_line, ';') orelse sz_line.len;
+                const hex = std.mem.trim(u8, sz_line[0..semi], " \t");
+                const chunk_len = std.fmt.parseInt(usize, hex, 16) catch return error.HttpError;
+                if (chunk_len == 0) break;
+
+                var remaining = chunk_len;
+                while (remaining > 0) {
+                    const want = @min(remaining, chunk_buf.len);
+                    var got: usize = 0;
+                    while (got < want) {
+                        const slice = chunk_buf[got..want];
+                        const n = sr.interface.readSliceShort(slice) catch return error.IoFailed;
+                        if (n == 0) return error.IoFailed;
+                        got += n;
+                    }
+                    remaining -= got;
+                    if (!cb.onChunkFn(cb.ctx, chunk_buf[0..got])) return error.Cancelled;
+                }
+                // Consume trailing CRLF after chunk payload.
+                _ = readHttpLine(&sr.interface, &line_buf) catch break;
+            }
+        } else {
+            while (true) {
+                const n = sr.interface.readSliceShort(&chunk_buf) catch return error.IoFailed;
+                if (n == 0) break;
+                if (!cb.onChunkFn(cb.ctx, chunk_buf[0..n])) return error.Cancelled;
+            }
+        }
+    }
+
+    fn readHttpLine(reader: *std.Io.Reader, buf: []u8) error{ IoFailed, EndOfStream }![]const u8 {
+        var n: usize = 0;
+        while (n < buf.len) {
+            const b = reader.takeByte() catch |err| switch (err) {
+                error.EndOfStream => return if (n == 0) error.EndOfStream else buf[0..n],
+                else => return error.IoFailed,
+            };
+            if (b == '\n') break;
+            if (b != '\r') {
+                buf[n] = b;
+                n += 1;
+            }
+        }
+        return buf[0..n];
+    }
+
     fn simpleControlRequest(self: *HttpClient, method: []const u8, path: []const u8, body_opt: ?[]const u8) bool {
         const hp = protocol.parseHostPort(self.base_url) catch return false;
         const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch return false;
