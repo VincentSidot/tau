@@ -53,6 +53,21 @@ pub const core_tools = [_]protocol.ToolSummary{
         .description = "Explore noisy context on a disposable CoW branch and return a clean summary.",
         .source = "core",
     },
+    .{
+        .name = "delegate_async",
+        .description = "Spawn a background thinking=high sub-agent on an ephemeral branch without blocking this turn.",
+        .source = "core",
+    },
+    .{
+        .name = "task_status",
+        .description = "Inspect the status and distilled summary of delegated background tasks.",
+        .source = "core",
+    },
+    .{
+        .name = "cancel_task",
+        .description = "Cancel a running delegated background task by task_id.",
+        .source = "core",
+    },
 };
 
 /// OpenAI function schemas for the tools actively wired into M1 (`read`, `edit`, `bash`).
@@ -83,6 +98,27 @@ pub const builtin_defs = [_]ToolDef{
         .description = "Run a noisy sub-task (log inspection, wide search) on a disposable branch and return only the concise summary.",
         .parameters_json =
         \\{"type":"object","properties":{"task":{"type":"string","description":"Focused exploration task to run on the disposable branch"},"allowed_tools":{"type":"array","items":{"type":"string"},"description":"Optional tool subset (e.g. [\"read\",\"bash\"])"}},"required":["task"]}
+        ,
+    },
+    .{
+        .name = "delegate_async",
+        .description = "Offload deep reasoning or multi-step tool work onto a background thinking=high sub-agent so the current (voice) turn can reply immediately. Returns a task_id.",
+        .parameters_json =
+        \\{"type":"object","properties":{"goal":{"type":"string","description":"Focused goal for the background sub-agent"},"tools_scope":{"type":"array","items":{"type":"string"},"description":"Optional tool subset (default [\"read\",\"bash\"])"},"reasoning_effort":{"type":"string","description":"Optional reasoning effort (default \"high\")"}},"required":["goal"]}
+        ,
+    },
+    .{
+        .name = "task_status",
+        .description = "Check the status and distilled result of a delegated background task, or list all tasks for this session when task_id is omitted.",
+        .parameters_json =
+        \\{"type":"object","properties":{"task_id":{"type":"string","description":"Optional task_id returned by delegate_async"}}}
+        ,
+    },
+    .{
+        .name = "cancel_task",
+        .description = "Cancel a running delegated background task by task_id.",
+        .parameters_json =
+        \\{"type":"object","properties":{"task_id":{"type":"string","description":"Task ID returned by delegate_async"}},"required":["task_id"]}
         ,
     },
 };

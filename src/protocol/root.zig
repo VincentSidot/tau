@@ -70,6 +70,7 @@ pub const NodeKind = enum {
     assistant,
     tool,
     compact,
+    heard,
 };
 
 /// One append-only node in `~/.local/share/tau/sessions/<id>.jsonl`.
@@ -88,6 +89,11 @@ pub const SessionNode = struct {
     cwd: ?[]const u8 = null,
     model: ?[]const u8 = null,
     neutrino_ns: ?[]const u8 = null,
+    /// Optional byte offset heard by the user on an interrupted assistant reply
+    /// (persisted via append-only `.heard` nodes and applied during linearization).
+    heard_bytes: ?usize = null,
+    /// Target assistant node ID referenced by a `.heard` annotation node.
+    target_node_id: ?[]const u8 = null,
 };
 
 /// Named branch pointer stored inside `<id>.refs.json`.
@@ -137,6 +143,8 @@ pub const SessionDetailResponse = struct {
 pub const CreateSessionRequest = struct {
     cwd: []const u8,
     system: ?[]const u8 = null,
+    /// Optional voice/assistant persona system prompt alias (used when `system` is omitted).
+    persona: ?[]const u8 = null,
     model: ?[]const u8 = null,
 };
 
@@ -206,12 +214,55 @@ pub const RollbackResponse = struct {
     head: []const u8,
 };
 
+/// Request body for `PATCH /sessions/:id/heard` (and optional body on `POST /sessions/:id/cancel`).
+pub const HeardRequest = struct {
+    heard_bytes: usize,
+    node_id: ?[]const u8 = null,
+    branch: ?[]const u8 = null,
+};
+
+/// Response body for `PATCH /sessions/:id/heard`.
+pub const HeardResponse = struct {
+    id: []const u8,
+    node_id: []const u8,
+    heard_bytes: usize,
+    content_bytes: usize,
+    truncated: bool,
+};
+
+/// Lifecycle state of an asynchronous background sub-agent task (`delegate_async`).
+pub const TaskStatus = enum {
+    running,
+    done,
+    failed,
+    cancelled,
+};
+
+/// Snapshot describing a delegated background sub-agent task.
+pub const TaskInfo = struct {
+    id: []const u8,
+    session_id: []const u8,
+    goal: []const u8,
+    status: TaskStatus,
+    reasoning_effort: []const u8,
+    steps: u32 = 0,
+    summary: ?[]const u8 = null,
+    @"error": ?[]const u8 = null,
+    created_ts: i64 = 0,
+    finished_ts: ?i64 = null,
+};
+
+/// Response body for `GET /tasks`.
+pub const TasksListResponse = struct {
+    tasks: []const TaskInfo,
+};
+
 /// Response body for `DELETE /sessions/:id` and `POST /sessions/:id/cancel`.
 pub const OkResponse = struct {
     ok: bool = true,
 };
 
-/// Tagged JSON event streamed over SSE on `POST /sessions/:id/turns`.
+/// Tagged JSON event streamed over SSE on `POST /sessions/:id/turns` and `GET /sessions/:id/events`.
 pub const TurnEvent = struct {
     type: EventKind,
     text: ?[]const u8 = null,
@@ -225,6 +276,8 @@ pub const TurnEvent = struct {
     prompt_tokens: ?u32 = null,
     completion_tokens: ?u32 = null,
     cached_tokens: ?u32 = null,
+    task_id: ?[]const u8 = null,
+    status: ?[]const u8 = null,
     message: ?[]const u8 = null,
 };
 
@@ -235,6 +288,7 @@ pub const EventKind = enum {
     tool_start,
     tool_end,
     turn_done,
+    task_done,
     @"error",
 };
 
@@ -324,6 +378,14 @@ pub fn urlEncode(gpa: Allocator, raw: []const u8) Allocator.Error![]u8 {
         }
     }
     return out.toOwnedSlice(gpa);
+}
+
+/// Clamps `byte_offset` down to the nearest valid UTF-8 codepoint boundary `<= text.len`.
+pub fn clampUtf8Boundary(text: []const u8, byte_offset: usize) usize {
+    if (byte_offset >= text.len) return text.len;
+    var i = byte_offset;
+    while (i > 0 and (text[i] & 0xC0) == 0x80) : (i -= 1) {}
+    return i;
 }
 
 /// Decodes a percent-encoded query parameter value.

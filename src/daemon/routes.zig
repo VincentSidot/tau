@@ -86,6 +86,39 @@ pub fn dispatch(
         }
     }
 
+    if (method == .GET and std.mem.eql(u8, path, "/tasks")) {
+        const sid_filter = queryParam(query, "session_id");
+        var listed = try d.engine.tasks.list(sid_filter);
+        defer listed.deinit();
+        try respondJson(d.gpa, req, .ok, protocol.TasksListResponse{ .tasks = listed.items });
+        return;
+    }
+
+    if (std.mem.startsWith(u8, path, "/tasks/")) {
+        const rest = path["/tasks/".len..];
+        if (std.mem.findScalar(u8, rest, '/')) |slash| {
+            const tid = rest[0..slash];
+            const action = rest[slash + 1 ..];
+            if (method == .POST and std.mem.eql(u8, action, "cancel")) {
+                if (!d.engine.tasks.cancel(tid)) {
+                    try respondError(d.gpa, req, .not_found, "task not found");
+                    return;
+                }
+                try respondJson(d.gpa, req, .ok, protocol.OkResponse{});
+                return;
+            }
+        } else if (rest.len > 0 and method == .GET) {
+            var owned_opt = try d.engine.tasks.get(rest);
+            if (owned_opt) |*owned| {
+                defer owned.deinit();
+                try respondJson(d.gpa, req, .ok, owned.info);
+                return;
+            }
+            try respondError(d.gpa, req, .not_found, "task not found");
+            return;
+        }
+    }
+
     if (std.mem.eql(u8, path, "/sessions")) {
         if (method == .GET) {
             try handleListSessions(d, req);
@@ -124,6 +157,14 @@ pub fn dispatch(
             }
             if (method == .POST and std.mem.eql(u8, action, "cancel")) {
                 try handleCancel(d, req, sid);
+                return;
+            }
+            if (method == .PATCH and std.mem.eql(u8, action, "heard")) {
+                try handleHeard(d, req, sid);
+                return;
+            }
+            if (method == .GET and std.mem.eql(u8, action, "events")) {
+                try handleSessionEvents(d, req, sid, query);
                 return;
             }
         } else if (rest.len > 0) {
@@ -177,7 +218,7 @@ fn handleCreateSession(
     defer parsed.deinit();
 
     const model = parsed.value.model orelse d.config.default_model;
-    const system_prompt = parsed.value.system orelse protocol.default_system_prompt;
+    const system_prompt = parsed.value.system orelse parsed.value.persona orelse protocol.default_system_prompt;
 
     d.mu.lockUncancelable(d.io);
     const sid = d.engine.store.createSession(parsed.value.cwd, model, system_prompt) catch |err| {
@@ -306,9 +347,112 @@ fn handleCancel(
     d: *daemon_mod.Daemon,
     req: *std.http.Server.Request,
     sid: []const u8,
-) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
     d.cancelSession(sid);
+    // Optional body with `{ "heard_bytes": N, "node_id"?: "..." }` records voice barge-in boundary in one RTT.
+    if (try readBody(d.gpa, req)) |body| {
+        defer d.gpa.free(body);
+        if (std.mem.trim(u8, body, " \t\r\n").len > 0) {
+            if (std.json.parseFromSlice(protocol.HeardRequest, d.gpa, body, .{ .ignore_unknown_fields = true })) |parsed| {
+                defer parsed.deinit();
+                var rec = d.engine.store.recordHeard(sid, parsed.value.branch, parsed.value.node_id, parsed.value.heard_bytes) catch |err| {
+                    std.log.warn("cancel heard_bytes ignored for {s}: {t}", .{ sid, err });
+                    try respondJson(d.gpa, req, .ok, protocol.OkResponse{});
+                    return;
+                };
+                defer rec.deinit(d.gpa);
+            } else |err| {
+                std.log.warn("cancel body ignored for {s}: {t}", .{ sid, err });
+            }
+        }
+    }
     try respondJson(d.gpa, req, .ok, protocol.OkResponse{});
+}
+
+fn handleHeard(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    const body = (try readBody(d.gpa, req)) orelse {
+        try respondError(d.gpa, req, .payload_too_large, "request body too large");
+        return;
+    };
+    defer d.gpa.free(body);
+
+    const parsed = std.json.parseFromSlice(protocol.HeardRequest, d.gpa, body, .{
+        .ignore_unknown_fields = true,
+    }) catch {
+        try respondError(d.gpa, req, .bad_request, "invalid JSON payload");
+        return;
+    };
+    defer parsed.deinit();
+
+    var rec = d.engine.store.recordHeard(sid, parsed.value.branch, parsed.value.node_id, parsed.value.heard_bytes) catch |err| {
+        try respondStoreError(d.gpa, req, err);
+        return;
+    };
+    defer rec.deinit(d.gpa);
+
+    try respondJson(d.gpa, req, .ok, protocol.HeardResponse{
+        .id = sid,
+        .node_id = rec.node_id,
+        .heard_bytes = rec.heard_bytes,
+        .content_bytes = rec.content_bytes,
+        .truncated = rec.truncated,
+    });
+}
+
+fn handleSessionEvents(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+    query: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    var check_refs = d.engine.store.loadRefs(sid) catch |err| {
+        try respondStoreError(d.gpa, req, err);
+        return;
+    };
+    check_refs.deinit();
+
+    var cursor: u64 = 0;
+    if (queryParam(query, "after")) |raw_after| {
+        cursor = std.fmt.parseInt(u64, raw_after, 10) catch 0;
+    }
+    const wait_ms: u64 = if (queryParam(query, "wait_ms")) |raw_w|
+        @min(std.fmt.parseInt(u64, raw_w, 10) catch 5000, 60_000)
+    else
+        5000;
+
+    var stream_buf: [4096]u8 = undefined;
+    var bw = try req.respondStreaming(&stream_buf, .{
+        .respond_options = .{
+            .status = .ok,
+            .extra_headers = &sse_headers,
+        },
+    });
+    var dummy_cancel = std.atomic.Value(bool).init(false);
+    var emitter: SseEmitter = .{ .gpa = d.gpa, .bw = &bw, .cancel_flag = &dummy_cancel };
+
+    var waited: u64 = 0;
+    while (!emitter.failed) {
+        var batch = try d.engine.tasks.collectEvents(sid, cursor);
+        defer batch.deinit();
+        cursor = batch.last_seq;
+        for (batch.events) |ev| {
+            SseEmitter.emit(&emitter, ev);
+        }
+        if (batch.events.len > 0 or waited >= wait_ms) break;
+        const step = @min(@as(u64, 15), wait_ms - waited);
+        d.io.sleep(.fromMilliseconds(@intCast(step)), .awake) catch break;
+        waited += step;
+    }
+
+    if (!emitter.failed) {
+        bw.end() catch |err| {
+            std.log.warn("failed ending events SSE response: {t}", .{err});
+        };
+    }
 }
 
 fn handleFork(

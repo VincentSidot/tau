@@ -308,3 +308,119 @@ test "daemon serves session create, SSE turn over MockClient, and health over Un
 
     srv_thread.join();
 }
+
+test "daemon supports PATCH /sessions/:id/heard, GET /tasks, and GET /sessions/:id/events" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const sock_path = "/tmp/tau-voice-daemon-test.sock";
+    const store_dir = "/tmp/tau-voice-daemon-store";
+    try std.Io.Dir.cwd().deleteTree(io, store_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, store_dir) catch |err| {
+        std.log.warn("cleanup failed: {t}", .{err});
+    };
+
+    const delegate_calls = [_]protocol.ToolCall{.{
+        .id = "c_del",
+        .name = "delegate_async",
+        .arguments = "{\"goal\":\"Check status\"}",
+    }};
+    const replies = [_]llm.MockReply{
+        .{ .tool_calls = &delegate_calls, .match_reasoning = "none" },
+        .{ .content = "Bonjour voici la longue reponse vocale.", .match_reasoning = "none" },
+        .{ .content = "Status green.", .match_reasoning = "high" },
+    };
+    var mock: llm.MockClient = .{ .replies = &replies, .io = io };
+
+    var d = try Daemon.bind(gpa, io, .{
+        .endpoint = .{ .unix = sock_path },
+        .sessions_dir = store_dir,
+        .llm_override = mock.client(),
+    });
+    defer d.deinit();
+
+    const srv_thread = try std.Thread.spawn(.{}, struct {
+        fn run(daemon: *Daemon) void {
+            _ = daemon.serveOne(); // POST /sessions (persona)
+            _ = daemon.serveOne(); // POST /sessions/:id/turns
+            _ = daemon.serveOne(); // PATCH /sessions/:id/heard
+            _ = daemon.serveOne(); // GET /tasks
+            _ = daemon.serveOne(); // GET /sessions/:id/events
+        }
+    }.run, .{&d});
+
+    const ua = try std.Io.net.UnixAddress.init(sock_path);
+    const send_req = struct {
+        fn call(alloc: Allocator, io_inst: std.Io, addr: std.Io.net.UnixAddress, raw_req: []const u8) ![]u8 {
+            const stream = try addr.connect(io_inst);
+            defer stream.close(io_inst);
+            var wbuf: [1024]u8 = undefined;
+            var sw = stream.writer(io_inst, &wbuf);
+            try sw.interface.writeAll(raw_req);
+            try sw.interface.flush();
+            var rbuf: [4096]u8 = undefined;
+            var sr = stream.reader(io_inst, &rbuf);
+            return sr.interface.allocRemaining(alloc, .limited(64 * 1024));
+        }
+    }.call;
+
+    // 1. Create session with `persona`
+    var sid_owned: []u8 = undefined;
+    {
+        const body = "{\"cwd\":\"/tmp\",\"persona\":\"Tu es Jarvis.\"}";
+        const req = try gpa.print("POST /sessions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body });
+        defer gpa.free(req);
+        const raw = try send_req(gpa, io, ua, req);
+        defer gpa.free(raw);
+        const sep = std.mem.find(u8, raw, "\r\n\r\n") orelse return error.TestUnexpectedResult;
+        const parsed = try std.json.parseFromSlice(protocol.SessionSummary, gpa, raw[sep + 4 ..], .{});
+        defer parsed.deinit();
+        sid_owned = try gpa.dupe(u8, parsed.value.id);
+    }
+    defer gpa.free(sid_owned);
+
+    // 2. Run turn that spawns delegate_async
+    {
+        const body = "{\"content\":\"Check\",\"reasoning_effort\":\"none\"}";
+        const req = try gpa.print("POST /sessions/{s}/turns HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ sid_owned, body.len, body });
+        defer gpa.free(req);
+        const raw = try send_req(gpa, io, ua, req);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.find(u8, raw, "\"type\":\"turn_done\"") != null);
+    }
+
+    // 3. PATCH /sessions/:id/heard
+    {
+        const body = "{\"heard_bytes\":13}";
+        const req = try gpa.print("PATCH /sessions/{s}/heard HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ sid_owned, body.len, body });
+        defer gpa.free(req);
+        const raw = try send_req(gpa, io, ua, req);
+        defer gpa.free(raw);
+        const sep = std.mem.find(u8, raw, "\r\n\r\n") orelse return error.TestUnexpectedResult;
+        const parsed = try std.json.parseFromSlice(protocol.HeardResponse, gpa, raw[sep + 4 ..], .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(usize, 13), parsed.value.heard_bytes);
+        try std.testing.expect(parsed.value.truncated);
+    }
+
+    // Wait for background task t-1 before querying /tasks and /events.
+    try std.testing.expect(d.engine.tasks.waitUntilDone("t-1", 2000));
+
+    // 4. GET /tasks
+    {
+        const raw = try send_req(gpa, io, ua, "GET /tasks HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.find(u8, raw, "Status green.") != null);
+    }
+
+    // 5. GET /sessions/:id/events?wait_ms=100
+    {
+        const req = try gpa.print("GET /sessions/{s}/events?wait_ms=100 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", .{sid_owned});
+        defer gpa.free(req);
+        const raw = try send_req(gpa, io, ua, req);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.find(u8, raw, "\"type\":\"task_done\"") != null);
+        try std.testing.expect(std.mem.find(u8, raw, "Status green.") != null);
+    }
+
+    srv_thread.join();
+}

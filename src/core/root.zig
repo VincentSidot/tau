@@ -11,6 +11,9 @@ const tools = @import("tools");
 /// MCP stdio bridge for `core.Engine`.
 pub const mcp_bridge_mod = @import("mcp_bridge.zig");
 const McpBridge = mcp_bridge_mod.McpBridge;
+/// Background `thinking=high` sub-agent task manager (`delegate_async`).
+pub const tasks_mod = @import("tasks.zig");
+const TaskManager = tasks_mod.TaskManager;
 
 const Allocator = std.mem.Allocator;
 
@@ -45,6 +48,12 @@ pub const TurnOutcome = struct {
     }
 };
 
+/// Result returned by an ephemeral exploration (`fork_distill` or `delegate_async`).
+pub const ExplorationResult = struct {
+    summary: []u8,
+    steps: u32,
+};
+
 /// Result returned by `Engine.runDistill` (Read-Distill-Drop).
 pub const DistillOutcome = struct {
     head: []u8,
@@ -75,21 +84,24 @@ pub const CompactOutcome = struct {
     }
 };
 
-/// Stateful core engine orchestrating `store.Store`, `tools.Registry`, and an `llm.Client`.
+/// Stateful core engine orchestrating `store.Store`, `tools.Registry`, `TaskManager`, and an `llm.Client`.
 pub const Engine = struct {
     store: store.Store,
     tools_reg: tools.Registry,
+    tasks: TaskManager,
 
     /// Initializes the engine over a session store directory and optional global config dir.
     pub fn init(gpa: Allocator, io: std.Io, sessions_dir: []const u8, global_config_dir: ?[]const u8) store.Error!Engine {
         return .{
             .store = try store.Store.init(gpa, io, sessions_dir),
             .tools_reg = tools.Registry.init(io, global_config_dir),
+            .tasks = TaskManager.init(gpa, io),
         };
     }
 
-    /// Releases store resources.
+    /// Cancels/joins background tasks and releases store resources.
     pub fn deinit(self: *Engine) void {
+        self.tasks.deinit();
         self.store.deinit();
     }
 
@@ -242,6 +254,12 @@ pub const Engine = struct {
 
                 var tr = if (std.mem.eql(u8, tc.name, "fork_distill"))
                     try self.execInlineForkDistill(gpa, session_id, owned_refs.refs, tc.arguments, client, cancel_flag)
+                else if (std.mem.eql(u8, tc.name, "delegate_async"))
+                    try self.execDelegateAsync(gpa, session_id, tc.arguments, client)
+                else if (std.mem.eql(u8, tc.name, "task_status"))
+                    try self.execTaskStatus(gpa, session_id, tc.arguments)
+                else if (std.mem.eql(u8, tc.name, "cancel_task"))
+                    try self.execCancelTask(gpa, tc.arguments)
                 else if (mcp_bridge.hasTool(tc.name))
                     try mcp_bridge.call(gpa, tc.name, tc.arguments)
                 else
@@ -484,6 +502,128 @@ pub const Engine = struct {
         return .{ .output = sub.summary, .exit_code = 0 };
     }
 
+    fn execDelegateAsync(
+        self: *Engine,
+        gpa: Allocator,
+        session_id: []const u8,
+        args_json: []const u8,
+        client: llm.Client,
+    ) Allocator.Error!tools.ToolResult {
+        const Args = struct {
+            goal: []const u8,
+            tools_scope: ?[]const []const u8 = null,
+            reasoning_effort: ?[]const u8 = null,
+            max_steps: ?u32 = null,
+        };
+        const parsed = std.json.parseFromSlice(Args, gpa, args_json, .{ .ignore_unknown_fields = true }) catch {
+            return .{ .output = try gpa.dupe(u8, "error: invalid arguments for delegate_async (expected {\"goal\": \"...\"})"), .exit_code = 2 };
+        };
+        defer parsed.deinit();
+
+        const max_steps: u32 = @min(parsed.value.max_steps orelse 8, 32);
+        const task_id = self.tasks.spawn(
+            self,
+            session_id,
+            parsed.value.goal,
+            parsed.value.tools_scope,
+            parsed.value.reasoning_effort,
+            max_steps,
+            client,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.SpawnFailed => return .{ .output = try gpa.dupe(u8, "error: failed to spawn background worker thread"), .exit_code = 1 },
+        };
+        defer gpa.free(task_id);
+
+        const payload = try std.json.Stringify.valueAlloc(gpa, .{
+            .task_id = task_id,
+            .status = "running",
+            .reasoning_effort = parsed.value.reasoning_effort orelse "high",
+        }, .{});
+        return .{ .output = payload, .exit_code = 0 };
+    }
+
+    fn execTaskStatus(
+        self: *Engine,
+        gpa: Allocator,
+        session_id: []const u8,
+        args_json: []const u8,
+    ) Allocator.Error!tools.ToolResult {
+        const Args = struct {
+            task_id: ?[]const u8 = null,
+        };
+        const parsed = std.json.parseFromSlice(Args, gpa, args_json, .{ .ignore_unknown_fields = true }) catch {
+            return .{ .output = try gpa.dupe(u8, "error: invalid arguments for task_status"), .exit_code = 2 };
+        };
+        defer parsed.deinit();
+
+        if (parsed.value.task_id) |tid| {
+            var info_opt = try self.tasks.get(tid);
+            if (info_opt) |*owned| {
+                defer owned.deinit();
+                const body = try std.json.Stringify.valueAlloc(gpa, owned.info, .{ .emit_null_optional_fields = false });
+                return .{ .output = body, .exit_code = 0 };
+            }
+            return .{ .output = try gpa.print("error: task '{s}' not found", .{tid}), .exit_code = 1 };
+        }
+
+        var listed = try self.tasks.list(session_id);
+        defer listed.deinit();
+        const body = try std.json.Stringify.valueAlloc(gpa, protocol.TasksListResponse{
+            .tasks = listed.items,
+        }, .{ .emit_null_optional_fields = false });
+        return .{ .output = body, .exit_code = 0 };
+    }
+
+    fn execCancelTask(
+        self: *Engine,
+        gpa: Allocator,
+        args_json: []const u8,
+    ) Allocator.Error!tools.ToolResult {
+        const Args = struct {
+            task_id: []const u8,
+        };
+        const parsed = std.json.parseFromSlice(Args, gpa, args_json, .{ .ignore_unknown_fields = true }) catch {
+            return .{ .output = try gpa.dupe(u8, "error: invalid arguments for cancel_task (expected {\"task_id\": \"...\"})"), .exit_code = 2 };
+        };
+        defer parsed.deinit();
+
+        if (!self.tasks.cancel(parsed.value.task_id)) {
+            return .{ .output = try gpa.print("error: task '{s}' not found", .{parsed.value.task_id}), .exit_code = 1 };
+        }
+        return .{
+            .output = try gpa.print("{{\"task_id\":\"{s}\",\"cancelled\":true}}", .{parsed.value.task_id}),
+            .exit_code = 0,
+        };
+    }
+
+    /// Runs an isolated `cache_policy = "ephemeral"` exploration for `TaskManager`.
+    pub fn runBackgroundExploration(
+        self: *Engine,
+        gpa: Allocator,
+        session_id: []const u8,
+        refs: protocol.SessionRefs,
+        goal: []const u8,
+        allowed_tools: ?[]const []const u8,
+        reasoning_effort: ?[]const u8,
+        max_steps: u32,
+        client: llm.Client,
+        cancel_flag: *const std.atomic.Value(bool),
+    ) Error!ExplorationResult {
+        return self.runEphemeralExploration(
+            gpa,
+            session_id,
+            refs,
+            goal,
+            &.{},
+            allowed_tools,
+            reasoning_effort,
+            max_steps,
+            client,
+            cancel_flag,
+        );
+    }
+
     fn runEphemeralExploration(
         self: *Engine,
         gpa: Allocator,
@@ -496,7 +636,7 @@ pub const Engine = struct {
         max_steps: u32,
         client: llm.Client,
         cancel_flag: *const std.atomic.Value(bool),
-    ) Error!struct { summary: []u8, steps: u32 } {
+    ) Error!ExplorationResult {
         var base = try self.store.linearizeHead(session_id);
         defer base.deinit();
 
@@ -568,13 +708,13 @@ pub const Engine = struct {
 
             for (comp.tool_calls) |tc| {
                 if (cancel_flag.load(.acquire)) return error.Cancelled;
-                if (std.mem.eql(u8, tc.name, "fork_distill")) {
+                if (std.mem.eql(u8, tc.name, "fork_distill") or std.mem.eql(u8, tc.name, "delegate_async")) {
                     try scratch_nodes.append(a, .{
                         .id = "distill-tool",
                         .kind = .tool,
                         .call_id = try a.dupe(u8, tc.id),
-                        .tool_name = "fork_distill",
-                        .content = "error: nested fork_distill is disabled",
+                        .tool_name = try a.dupe(u8, tc.name),
+                        .content = "error: nested sub-agent delegation is disabled",
                         .exit_code = 1,
                     });
                     continue;
@@ -703,7 +843,7 @@ test "Engine.runTurn, runDistill (zero parent pollution), and runCompact (namesp
     var cmp = try eng.runCompact(gpa, sid, .{}, mock.client(), &cancel);
     defer cmp.deinit(gpa);
     try std.testing.expect(cmp.evicted_cache);
-    try std.testing.expectEqual(@as(u32, 1), mock.evictions_seen);
+    try std.testing.expectEqual(@as(u32, 1), mock.evictions_seen.load(.acquire));
 
     var after_cmp = try eng.store.linearizeHead(sid);
     defer after_cmp.deinit();
@@ -770,7 +910,7 @@ test "Engine executes custom .zon GPU tool with VRAM handoff and enforces pre_to
     var out = try eng.runTurn(gpa, sid, .{ .content = "Run tools" }, mock.client(), null, &cancel);
     defer out.deinit(gpa);
 
-    try std.testing.expectEqual(@as(u32, 2), mock.vram_calls_seen);
+    try std.testing.expectEqual(@as(u32, 2), mock.vram_calls_seen.load(.acquire));
 
     var lin = try eng.store.linearizeHead(sid);
     defer lin.deinit();
@@ -780,6 +920,80 @@ test "Engine executes custom .zon GPU tool with VRAM handoff and enforces pre_to
     try std.testing.expect(std.mem.find(u8, lin.nodes[5].content.?, "bash forbidden by policy") != null);
 }
 
+test "Engine delegate_async offloads thinking=high task while voice turn returns immediately" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const work_dir = "/tmp/tau-voice-async-work";
+    const store_dir = "/tmp/tau-voice-async-store";
+    for ([_][]const u8{ work_dir, store_dir }) |d| try std.Io.Dir.cwd().deleteTree(io, d);
+    try std.Io.Dir.cwd().createDirPath(io, work_dir);
+    defer {
+        for ([_][]const u8{ work_dir, store_dir }) |d| {
+            std.Io.Dir.cwd().deleteTree(io, d) catch |err| {
+                std.log.warn("cleanup {s} failed: {t}", .{ d, err });
+            };
+        }
+    }
+
+    var eng = try Engine.init(gpa, io, store_dir, null);
+    defer eng.deinit();
+    const sid = try eng.store.createSession(work_dir, "qwen4-35b-a3b", "Tu es un assistant vocal concis.");
+    defer gpa.free(sid);
+
+    // Scripted replies:
+    // 0: Foreground voice turn (`reasoning_effort = "none"`) emits `delegate_async`
+    // 1: Foreground voice turn replies immediately while background task sleeps 30ms
+    // 2: Background `thinking=high` worker finishes with distilled summary
+    // 3: Slow background task that will be cancelled via `cancel_task`
+    const delegate_calls = [_]protocol.ToolCall{.{
+        .id = "c_del",
+        .name = "delegate_async",
+        .arguments = "{\"goal\":\"Analyze build logs\",\"tools_scope\":[\"read\"]}",
+    }};
+    const replies = [_]llm.MockReply{
+        .{ .tool_calls = &delegate_calls, .match_reasoning = "none" },
+        .{ .content = "Je lance l'analyse en arriere-plan.", .match_reasoning = "none" },
+        .{ .content = "Build failed in foo.zig:42.", .delay_ms = 25, .match_reasoning = "high" },
+        .{ .content = "Never reached", .delay_ms = 2000, .match_reasoning = "high" },
+    };
+    var mock: llm.MockClient = .{ .replies = &replies, .io = io };
+    var cancel = std.atomic.Value(bool).init(false);
+
+    var t1 = try eng.runTurn(gpa, sid, .{
+        .content = "Regarde pourquoi le build casse",
+        .reasoning_effort = "none",
+    }, mock.client(), null, &cancel);
+    defer t1.deinit(gpa);
+
+    // Wait for background task t-1 to complete and verify thinking=high + ephemeral policy.
+    try std.testing.expect(eng.tasks.waitUntilDone("t-1", 2000));
+    try std.testing.expectEqual(@as(u32, 1), mock.high_reasoning_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), mock.ephemeral_calls.load(.acquire));
+
+    var info_opt = try eng.tasks.get("t-1");
+    try std.testing.expect(info_opt != null);
+    defer info_opt.?.deinit();
+    try std.testing.expectEqual(protocol.TaskStatus.done, info_opt.?.info.status);
+    try std.testing.expectEqualStrings("Build failed in foo.zig:42.", info_opt.?.info.summary.?);
+
+    var evs = try eng.tasks.collectEvents(sid, 0);
+    defer evs.deinit();
+    try std.testing.expectEqual(@as(usize, 1), evs.events.len);
+    try std.testing.expectEqual(protocol.EventKind.task_done, evs.events[0].type);
+    try std.testing.expectEqualStrings("t-1", evs.events[0].task_id.?);
+
+    // Spawn a second slow task and cancel it cleanly.
+    const t2 = try eng.tasks.spawn(&eng, sid, "Long audit", null, "high", 4, mock.client());
+    defer gpa.free(t2);
+    try std.testing.expect(eng.tasks.cancel(t2));
+    try std.testing.expect(eng.tasks.waitUntilDone(t2, 2000));
+    var info2_opt = try eng.tasks.get(t2);
+    try std.testing.expect(info2_opt != null);
+    defer info2_opt.?.deinit();
+    try std.testing.expectEqual(protocol.TaskStatus.cancelled, info2_opt.?.info.status);
+}
+
 test {
     _ = mcp_bridge_mod;
+    _ = tasks_mod;
 }

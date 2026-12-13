@@ -52,6 +52,19 @@ pub const OwnedRefs = struct {
     }
 };
 
+/// Result returned by `Store.recordHeard` when recording a voice heard-boundary.
+pub const HeardRecord = struct {
+    node_id: []u8,
+    heard_bytes: usize,
+    content_bytes: usize,
+    truncated: bool,
+
+    /// Releases owned `node_id`.
+    pub fn deinit(self: *HeardRecord, gpa: Allocator) void {
+        gpa.free(self.node_id);
+    }
+};
+
 /// Persistent append-only session tree store backed by a directory of
 /// `<id>.jsonl` and `<id>.refs.json` files.
 pub const Store = struct {
@@ -366,8 +379,114 @@ pub const Store = struct {
         }
 
         std.mem.reverse(protocol.SessionNode, rev.items);
-        all.nodes = rev.toOwnedSlice(a) catch return error.OutOfMemory;
+
+        // Apply append-only `.heard` annotations onto their target `.assistant` nodes
+        // in chronological order and exclude synthetic `.heard` records from the
+        // linearized conversation view.
+        var clean: std.ArrayList(protocol.SessionNode) = .empty;
+        for (rev.items) |node| {
+            if (node.kind == .heard) {
+                if (node.target_node_id) |tid| {
+                    for (clean.items) |*existing| {
+                        if (existing.kind == .assistant and std.mem.eql(u8, existing.id, tid)) {
+                            existing.heard_bytes = node.heard_bytes;
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            clean.append(a, node) catch return error.OutOfMemory;
+        }
+
+        all.nodes = clean.toOwnedSlice(a) catch return error.OutOfMemory;
         return all;
+    }
+
+    /// Records a voice **heard-boundary** annotation (`kind = .heard`) on `branch_opt`
+    /// (or active branch) for `target_node_id_opt` (or the latest assistant node with
+    /// non-empty content). JSONL stays strictly append-only; `linearizeBranch` merges
+    /// the latest `heard_bytes` onto the referenced assistant node.
+    pub fn recordHeard(
+        self: *Store,
+        session_id: []const u8,
+        branch_opt: ?[]const u8,
+        target_node_id_opt: ?[]const u8,
+        heard_bytes: usize,
+    ) Error!HeardRecord {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        try validateSessionId(session_id);
+        var owned_refs = try self.loadRefsUnlocked(session_id);
+        defer owned_refs.deinit();
+
+        const target_branch = branch_opt orelse owned_refs.refs.active_branch;
+        const start_head = if (branch_opt) |b|
+            findBranchHead(owned_refs.refs, b) orelse return error.BranchNotFound
+        else
+            owned_refs.refs.head;
+
+        var all = try self.loadAllNodesUnlocked(session_id);
+        defer all.deinit();
+
+        var by_id = std.StringHashMap(usize).init(self.gpa);
+        defer by_id.deinit();
+        for (all.nodes, 0..) |node, idx| {
+            by_id.put(node.id, idx) catch return error.OutOfMemory;
+        }
+
+        var found_target: ?protocol.SessionNode = null;
+        var cur: ?[]const u8 = start_head;
+        var guard: usize = 0;
+        while (cur) |cid| : (guard += 1) {
+            if (guard > all.nodes.len) return error.CorruptSession;
+            const idx = by_id.get(cid) orelse return error.NodeNotFound;
+            const n = all.nodes[idx];
+            if (target_node_id_opt) |want| {
+                if (std.mem.eql(u8, n.id, want) and n.kind == .assistant) {
+                    found_target = n;
+                    break;
+                }
+            } else if (n.kind == .assistant and n.content != null and n.content.?.len > 0) {
+                found_target = n;
+                break;
+            }
+            cur = n.parent;
+        }
+
+        const target = found_target orelse return error.NodeNotFound;
+        const content = target.content orelse "";
+        const clamped = protocol.clampUtf8Boundary(content, heard_bytes);
+
+        const now_s: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(self.io, .real).toNanoseconds(), std.time.ns_per_s));
+        const ann_id = self.gpa.print("n{d}", .{owned_refs.refs.next_seq}) catch return error.OutOfMemory;
+        defer self.gpa.free(ann_id);
+
+        try self.appendJsonLine(session_id, .{
+            .id = ann_id,
+            .parent = start_head,
+            .ts = now_s,
+            .kind = .heard,
+            .target_node_id = target.id,
+            .heard_bytes = clamped,
+        }, false);
+
+        const updated_branches = try self.upsertBranchSlice(owned_refs.refs.branches, target_branch, ann_id);
+        defer self.gpa.free(updated_branches);
+
+        var next_refs = owned_refs.refs;
+        next_refs.active_branch = target_branch;
+        next_refs.head = ann_id;
+        next_refs.branches = updated_branches;
+        next_refs.next_seq += 1;
+        try self.writeRefsAtomic(session_id, next_refs);
+
+        return .{
+            .node_id = self.gpa.dupe(u8, target.id) catch return error.OutOfMemory,
+            .heard_bytes = clamped,
+            .content_bytes = content.len,
+            .truncated = clamped < content.len,
+        };
     }
 
     /// Moves the active branch's `head` pointer to `target_node_id` without deleting history.
@@ -602,4 +721,40 @@ test "Store supports forkBranch, independent branches, rollback, and surgical co
     try std.testing.expectEqual(@as(usize, 3), after_cmp.nodes.len);
     try std.testing.expectEqualStrings("n1", after_cmp.nodes[1].id);
     try std.testing.expectEqual(protocol.NodeKind.compact, after_cmp.nodes[2].kind);
+}
+
+test "Store.recordHeard appends heard-boundary annotations and merges on linearizeHead" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const test_dir = "/tmp/tau-voice-heard-store-test";
+    try std.Io.Dir.cwd().deleteTree(io, test_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, test_dir) catch |err| {
+        std.log.warn("cleanup failed: {t}", .{err});
+    };
+
+    var st = try Store.init(gpa, io, test_dir);
+    defer st.deinit();
+
+    const sid = try st.createSession("/tmp", "qwen4-35b-a3b", "Voice persona");
+    defer gpa.free(sid);
+
+    const n2 = try st.appendNode(sid, .{ .id = "", .kind = .user, .content = "Parle moi de Zig" });
+    defer gpa.free(n2);
+    const reply = "Zig est un langage syst\xc3\xa8me rapide.";
+    const n3 = try st.appendNode(sid, .{ .id = "", .kind = .assistant, .content = reply });
+    defer gpa.free(n3);
+
+    // Byte 24 lands inside 'è' (0xC3 at 23, 0xA8 at 24) -> clamps to 23.
+    var rec = try st.recordHeard(sid, null, null, 24);
+    defer rec.deinit(gpa);
+    try std.testing.expectEqualStrings("n3", rec.node_id);
+    try std.testing.expectEqual(@as(usize, 23), rec.heard_bytes);
+    try std.testing.expect(rec.truncated);
+
+    var lin = try st.linearizeHead(sid);
+    defer lin.deinit();
+    // Synthetic `.heard` node is merged onto n3 and excluded from linearized conversation!
+    try std.testing.expectEqual(@as(usize, 4), lin.nodes.len);
+    try std.testing.expectEqualStrings("n3", lin.nodes[3].id);
+    try std.testing.expectEqual(@as(?usize, 23), lin.nodes[3].heard_bytes);
 }

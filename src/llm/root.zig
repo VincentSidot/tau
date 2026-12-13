@@ -450,11 +450,11 @@ pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: ChatR
     try out.appendSlice(gpa, ",\"messages\":[");
     var first_msg = true;
     for (req.nodes) |node| {
-        if (node.kind == .meta) continue;
+        if (node.kind == .meta or node.kind == .heard) continue;
         if (!first_msg) try out.append(gpa, ',');
         first_msg = false;
         switch (node.kind) {
-            .meta => unreachable,
+            .meta, .heard => unreachable,
             .system => {
                 try out.appendSlice(gpa, "{\"role\":\"system\",\"content\":");
                 try sse.appendJsonString(gpa, out, node.content orelse "");
@@ -491,7 +491,29 @@ pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: ChatR
             .assistant => {
                 try out.appendSlice(gpa, "{\"role\":\"assistant\",\"content\":");
                 if (node.content) |c| {
-                    try sse.appendJsonString(gpa, out, c);
+                    if (node.heard_bytes) |hb| {
+                        const cut = protocol.clampUtf8Boundary(c, hb);
+                        if (cut < c.len) {
+                            const heard = c[0..cut];
+                            const unheard = c[cut..];
+                            const annotated = if (heard.len > 0)
+                                try gpa.print(
+                                    "{s}\n\n[interrupted: the user stopped you here and did NOT hear the rest of your reply: \"{s}\"]",
+                                    .{ heard, unheard },
+                                )
+                            else
+                                try gpa.print(
+                                    "[interrupted: the user stopped you before hearing any of your reply: \"{s}\"]",
+                                    .{unheard},
+                                );
+                            defer gpa.free(annotated);
+                            try sse.appendJsonString(gpa, out, annotated);
+                        } else {
+                            try sse.appendJsonString(gpa, out, c);
+                        }
+                    } else {
+                        try sse.appendJsonString(gpa, out, c);
+                    }
                 } else {
                     try out.appendSlice(gpa, "null");
                 }
@@ -531,15 +553,24 @@ pub const MockReply = struct {
     prompt_tokens: u32 = 32,
     completion_tokens: u32 = 12,
     cached_tokens: u32 = 16,
+    /// Optional artificial delay (ms) used to simulate slow background thinking tasks in tests.
+    delay_ms: u64 = 0,
+    /// Optional `reasoning_effort` filter (e.g. `"high"` or `"none"`) so concurrent
+    /// foreground/background turns claim deterministic replies without races.
+    match_reasoning: ?[]const u8 = null,
 };
 
-/// Deterministic in-memory LLM stub for testing `core.AgentLoop`.
+/// Deterministic thread-safe in-memory LLM stub for testing `core.AgentLoop` and async tasks.
 pub const MockClient = struct {
     replies: []const MockReply,
-    cursor: usize = 0,
-    calls_seen: u32 = 0,
-    evictions_seen: u32 = 0,
-    vram_calls_seen: u32 = 0,
+    used_mask: std.atomic.Value(u64) = .init(0),
+    calls_seen: std.atomic.Value(u32) = .init(0),
+    evictions_seen: std.atomic.Value(u32) = .init(0),
+    vram_calls_seen: std.atomic.Value(u32) = .init(0),
+    high_reasoning_calls: std.atomic.Value(u32) = .init(0),
+    ephemeral_calls: std.atomic.Value(u32) = .init(0),
+    /// Optional `std.Io` handle used when a scripted `MockReply.delay_ms > 0`.
+    io: ?std.Io = null,
 
     /// Returns the generic `Client` handle backed by this `MockClient`.
     pub fn client(self: *MockClient) Client {
@@ -551,31 +582,91 @@ pub const MockClient = struct {
         };
     }
 
+    fn claimReplyIndex(self: *MockClient, reasoning_effort: ?[]const u8) ?usize {
+        const limit = @min(self.replies.len, 64);
+        while (true) {
+            const mask = self.used_mask.load(.acquire);
+            var chosen: ?usize = null;
+            // First pass: exact `match_reasoning` match if available.
+            if (reasoning_effort) |re| {
+                for (self.replies[0..limit], 0..) |rep, i| {
+                    if ((mask & (@as(u64, 1) << @intCast(i))) != 0) continue;
+                    if (rep.match_reasoning) |mr| {
+                        if (std.mem.eql(u8, mr, re)) {
+                            chosen = i;
+                            break;
+                        }
+                    }
+                }
+            }
+            // Second pass: first unclaimed wildcard reply (`match_reasoning == null`).
+            if (chosen == null) {
+                for (self.replies[0..limit], 0..) |rep, i| {
+                    if ((mask & (@as(u64, 1) << @intCast(i))) != 0) continue;
+                    if (rep.match_reasoning == null) {
+                        chosen = i;
+                        break;
+                    }
+                }
+            }
+            const idx = chosen orelse return null;
+            const next_mask = mask | (@as(u64, 1) << @intCast(idx));
+            if (self.used_mask.cmpxchgWeak(mask, next_mask, .acq_rel, .acquire) == null) {
+                return idx;
+            }
+        }
+    }
+
     fn evictErased(ctx: *anyopaque, _: Allocator, _: []const u8) bool {
         const self: *MockClient = @ptrCast(@alignCast(ctx));
-        self.evictions_seen += 1;
+        _ = self.evictions_seen.fetchAdd(1, .acq_rel);
         return true;
     }
 
     fn vramErased(ctx: *anyopaque, _: Allocator, _: ?u64, _: bool) bool {
         const self: *MockClient = @ptrCast(@alignCast(ctx));
-        self.vram_calls_seen += 1;
+        _ = self.vram_calls_seen.fetchAdd(1, .acq_rel);
         return true;
     }
 
     fn completeStreamErased(
         ctx: *anyopaque,
         gpa: Allocator,
-        _: ChatRequest,
+        req: ChatRequest,
         sink: ?DeltaSink,
         cancel_flag: *const std.atomic.Value(bool),
     ) Error!CompletionResult {
         const self: *MockClient = @ptrCast(@alignCast(ctx));
         if (cancel_flag.load(.acquire)) return error.Cancelled;
-        if (self.cursor >= self.replies.len) return error.NoMockReply;
-        const r = self.replies[self.cursor];
-        self.cursor += 1;
-        self.calls_seen += 1;
+        const idx = self.claimReplyIndex(req.reasoning_effort) orelse return error.NoMockReply;
+        const r = self.replies[idx];
+        _ = self.calls_seen.fetchAdd(1, .acq_rel);
+
+        if (req.reasoning_effort) |re| {
+            if (std.mem.eql(u8, re, "high")) {
+                _ = self.high_reasoning_calls.fetchAdd(1, .acq_rel);
+            }
+        }
+        if (req.cache_policy) |cp| {
+            if (std.mem.eql(u8, cp, "ephemeral")) {
+                _ = self.ephemeral_calls.fetchAdd(1, .acq_rel);
+            }
+        }
+
+        if (r.delay_ms > 0) {
+            if (self.io) |io_inst| {
+                var elapsed: u64 = 0;
+                while (elapsed < r.delay_ms) : (elapsed += 5) {
+                    if (cancel_flag.load(.acquire)) return error.Cancelled;
+                    const step = @min(@as(u64, 5), r.delay_ms - elapsed);
+                    io_inst.sleep(.fromMilliseconds(@intCast(step)), .awake) catch |err| {
+                        std.log.warn("mock sleep interrupted: {t}", .{err});
+                        break;
+                    };
+                }
+            }
+        }
+        if (cancel_flag.load(.acquire)) return error.Cancelled;
 
         if (sink) |s| {
             if (r.reasoning.len > 0) s.onReasoning(r.reasoning);
@@ -635,4 +726,32 @@ test "encodeChatRequestBody produces valid JSON with neutrino extensions" {
     try std.testing.expectEqualStrings("required", obj.get("tool_mode").?.string);
     try std.testing.expectEqualStrings("tau-s1", obj.get("cache_namespace").?.string);
     try std.testing.expectEqual(@as(usize, 2), obj.get("messages").?.array.items.len);
+}
+
+test "encodeChatRequestBody renders heard-boundary interruption on UTF-8 boundaries" {
+    const gpa = std.testing.allocator;
+    // "Bonjour à tous" -> "Bonjour " (8B) + "à" (2B: 0xC3 0xA0) + " tous"
+    const text = "Bonjour \xc3\xa0 tous, voici la suite";
+    const nodes = [_]protocol.SessionNode{
+        .{ .id = "n1", .kind = .system, .content = "Voice persona" },
+        .{ .id = "n2", .kind = .assistant, .content = text, .heard_bytes = 9 }, // mid-char inside 'à' -> clamps to 8
+        .{ .id = "n3", .kind = .assistant, .content = "Complete reply", .heard_bytes = 100 },
+        .{ .id = "n4", .kind = .assistant, .content = "Not heard", .heard_bytes = 0 },
+    };
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try encodeChatRequestBody(gpa, &out, .{ .model = "qwen4-35b-a3b", .nodes = &nodes });
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
+    defer parsed.deinit();
+    const msgs = parsed.value.object.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), msgs.len);
+    const m1 = msgs[1].object.get("content").?.string;
+    try std.testing.expect(std.mem.startsWith(u8, m1, "Bonjour \n\n[interrupted:"));
+    try std.testing.expect(std.mem.find(u8, m1, "\xc3\xa0 tous, voici la suite") != null);
+    // Full heard -> exact original string without interruption annotation.
+    try std.testing.expectEqualStrings("Complete reply", msgs[2].object.get("content").?.string);
+    // Zero heard -> before hearing any annotation.
+    const m3 = msgs[3].object.get("content").?.string;
+    try std.testing.expect(std.mem.find(u8, m3, "before hearing any") != null);
 }
