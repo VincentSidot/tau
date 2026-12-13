@@ -5,309 +5,20 @@ const std = @import("std");
 const protocol = @import("protocol");
 const daemon = @import("daemon");
 const http = @import("http.zig");
+/// Pure CLI argument parser and command definitions.
+pub const args_mod = @import("args.zig");
 
 const Allocator = std.mem.Allocator;
-
-/// Common client connection options shared across CLI subcommands.
-pub const ConnOpts = struct {
-    socket: ?[]const u8 = null,
-    host: ?[]const u8 = null,
-    json: bool = false,
-};
-
-/// Parsed CLI subcommand and flags.
-pub const Command = union(enum) {
-    help,
-    version,
-    daemon: struct {
-        socket: ?[]const u8 = null,
-        listen: ?[]const u8 = null,
-        data_dir: ?[]const u8 = null,
-        neutrino_url: []const u8 = "http://127.0.0.1:8081",
-        default_model: []const u8 = "qwen4-35b-a3b",
-    },
-    health: ConnOpts,
-    tools: ConnOpts,
-    ls: ConnOpts,
-    new_session: struct {
-        conn: ConnOpts = .{},
-        cwd: ?[]const u8 = null,
-        system: ?[]const u8 = null,
-        model: ?[]const u8 = null,
-        quiet: bool = false,
-    },
-    tree: struct {
-        conn: ConnOpts = .{},
-        session_id: []const u8,
-    },
-    rollback: struct {
-        conn: ConnOpts = .{},
-        session_id: []const u8,
-        node_id: []const u8,
-    },
-    rm: struct {
-        conn: ConnOpts = .{},
-        session_id: []const u8,
-    },
-    cancel: struct {
-        conn: ConnOpts = .{},
-        session_id: []const u8,
-    },
-    send: struct {
-        conn: ConnOpts = .{},
-        session_id: []const u8,
-        message: ?[]const u8 = null,
-        tool_mode: ?[]const u8 = null,
-        allowed_tools_csv: ?[]const u8 = null,
-        reasoning_effort: ?[]const u8 = null,
-        max_steps: ?u32 = null,
-    },
-};
-
-/// Errors returned while parsing CLI arguments.
-pub const ParseError = error{
-    UnknownCommand,
-    UnknownFlag,
-    MissingValue,
-    MissingSessionId,
-    InvalidNumber,
-};
-
-/// Parses `argv` (excluding `argv[0]`) into a `Command`.
-pub fn parseArgs(args: []const []const u8) ParseError!Command {
-    if (args.len == 0) return .help;
-    const sub = args[0];
-
-    if (std.mem.eql(u8, sub, "--help") or std.mem.eql(u8, sub, "-h") or std.mem.eql(u8, sub, "help")) return .help;
-    if (std.mem.eql(u8, sub, "--version") or std.mem.eql(u8, sub, "-V") or std.mem.eql(u8, sub, "version")) return .version;
-
-    if (std.mem.eql(u8, sub, "daemon")) return parseDaemonArgs(args[1..]);
-    if (std.mem.eql(u8, sub, "health")) return .{ .health = try parseSimpleConn(args[1..]) };
-    if (std.mem.eql(u8, sub, "tools")) return .{ .tools = try parseSimpleConn(args[1..]) };
-    if (std.mem.eql(u8, sub, "ls")) return .{ .ls = try parseSimpleConn(args[1..]) };
-    if (std.mem.eql(u8, sub, "new")) return parseNewArgs(args[1..]);
-    if (std.mem.eql(u8, sub, "tree")) return parseSessionOnlyArgs(args[1..], .tree);
-    if (std.mem.eql(u8, sub, "rm")) return parseSessionOnlyArgs(args[1..], .rm);
-    if (std.mem.eql(u8, sub, "cancel")) return parseSessionOnlyArgs(args[1..], .cancel);
-    if (std.mem.eql(u8, sub, "rollback")) return parseRollbackArgs(args[1..]);
-    if (std.mem.eql(u8, sub, "send")) return parseSendArgs(args[1..]);
-
-    return error.UnknownCommand;
-}
-
-fn parseDaemonArgs(rest: []const []const u8) ParseError!Command {
-    var socket: ?[]const u8 = null;
-    var listen: ?[]const u8 = null;
-    var data_dir: ?[]const u8 = null;
-    var neutrino_url: []const u8 = "http://127.0.0.1:8081";
-    var default_model: []const u8 = "qwen4-35b-a3b";
-    var i: usize = 0;
-    while (i < rest.len) : (i += 1) {
-        const f = rest[i];
-        if (std.mem.eql(u8, f, "--socket")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            socket = rest[i];
-        } else if (std.mem.eql(u8, f, "--listen")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            listen = rest[i];
-        } else if (std.mem.eql(u8, f, "--data-dir")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            data_dir = rest[i];
-        } else if (std.mem.eql(u8, f, "--neutrino")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            neutrino_url = rest[i];
-        } else if (std.mem.eql(u8, f, "--model")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            default_model = rest[i];
-        } else if (std.mem.eql(u8, f, "--help") or std.mem.eql(u8, f, "-h")) {
-            return .help;
-        } else {
-            return error.UnknownFlag;
-        }
-    }
-    return .{ .daemon = .{
-        .socket = socket,
-        .listen = listen,
-        .data_dir = data_dir,
-        .neutrino_url = neutrino_url,
-        .default_model = default_model,
-    } };
-}
-
-fn tryParseConnFlag(args: []const []const u8, idx: *usize, conn: *ConnOpts) ParseError!bool {
-    const f = args[idx.*];
-    if (std.mem.eql(u8, f, "--socket")) {
-        idx.* += 1;
-        if (idx.* >= args.len) return error.MissingValue;
-        conn.socket = args[idx.*];
-        return true;
-    }
-    if (std.mem.eql(u8, f, "--host")) {
-        idx.* += 1;
-        if (idx.* >= args.len) return error.MissingValue;
-        conn.host = args[idx.*];
-        return true;
-    }
-    if (std.mem.eql(u8, f, "--json")) {
-        conn.json = true;
-        return true;
-    }
-    return false;
-}
-
-fn parseSimpleConn(rest: []const []const u8) ParseError!ConnOpts {
-    var conn: ConnOpts = .{};
-    var i: usize = 0;
-    while (i < rest.len) : (i += 1) {
-        if (try tryParseConnFlag(rest, &i, &conn)) continue;
-        return error.UnknownFlag;
-    }
-    return conn;
-}
-
-fn parseNewArgs(rest: []const []const u8) ParseError!Command {
-    var conn: ConnOpts = .{};
-    var cwd: ?[]const u8 = null;
-    var system: ?[]const u8 = null;
-    var model: ?[]const u8 = null;
-    var quiet = false;
-    var i: usize = 0;
-    while (i < rest.len) : (i += 1) {
-        if (try tryParseConnFlag(rest, &i, &conn)) continue;
-        const f = rest[i];
-        if (std.mem.eql(u8, f, "--cwd")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            cwd = rest[i];
-        } else if (std.mem.eql(u8, f, "--system")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            system = rest[i];
-        } else if (std.mem.eql(u8, f, "--model")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            model = rest[i];
-        } else if (std.mem.eql(u8, f, "--quiet") or std.mem.eql(u8, f, "-q")) {
-            quiet = true;
-        } else {
-            return error.UnknownFlag;
-        }
-    }
-    return .{ .new_session = .{ .conn = conn, .cwd = cwd, .system = system, .model = model, .quiet = quiet } };
-}
-
-fn parseSessionOnlyArgs(rest: []const []const u8, kind: enum { tree, rm, cancel }) ParseError!Command {
-    var conn: ConnOpts = .{};
-    var sid: ?[]const u8 = null;
-    var i: usize = 0;
-    while (i < rest.len) : (i += 1) {
-        if (try tryParseConnFlag(rest, &i, &conn)) continue;
-        const f = rest[i];
-        if (std.mem.eql(u8, f, "-s") or std.mem.eql(u8, f, "--session")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            sid = rest[i];
-        } else if (f.len > 0 and f[0] != '-' and sid == null) {
-            sid = f;
-        } else {
-            return error.UnknownFlag;
-        }
-    }
-    const session_id = sid orelse return error.MissingSessionId;
-    return switch (kind) {
-        .tree => .{ .tree = .{ .conn = conn, .session_id = session_id } },
-        .rm => .{ .rm = .{ .conn = conn, .session_id = session_id } },
-        .cancel => .{ .cancel = .{ .conn = conn, .session_id = session_id } },
-    };
-}
-
-fn parseRollbackArgs(rest: []const []const u8) ParseError!Command {
-    var conn: ConnOpts = .{};
-    var sid: ?[]const u8 = null;
-    var node_id: ?[]const u8 = null;
-    var i: usize = 0;
-    while (i < rest.len) : (i += 1) {
-        if (try tryParseConnFlag(rest, &i, &conn)) continue;
-        const f = rest[i];
-        if (std.mem.eql(u8, f, "-s") or std.mem.eql(u8, f, "--session")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            sid = rest[i];
-        } else if (f.len > 0 and f[0] != '-') {
-            if (node_id == null) node_id = f else return error.UnknownFlag;
-        } else {
-            return error.UnknownFlag;
-        }
-    }
-    return .{ .rollback = .{
-        .conn = conn,
-        .session_id = sid orelse return error.MissingSessionId,
-        .node_id = node_id orelse return error.MissingValue,
-    } };
-}
-
-fn parseSendArgs(rest: []const []const u8) ParseError!Command {
-    var conn: ConnOpts = .{};
-    var sid: ?[]const u8 = null;
-    var message: ?[]const u8 = null;
-    var tool_mode: ?[]const u8 = null;
-    var allowed_tools_csv: ?[]const u8 = null;
-    var reasoning_effort: ?[]const u8 = null;
-    var max_steps: ?u32 = null;
-    var i: usize = 0;
-    while (i < rest.len) : (i += 1) {
-        if (try tryParseConnFlag(rest, &i, &conn)) continue;
-        const f = rest[i];
-        if (std.mem.eql(u8, f, "-s") or std.mem.eql(u8, f, "--session")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            sid = rest[i];
-        } else if (std.mem.eql(u8, f, "--tool-mode")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            tool_mode = rest[i];
-        } else if (std.mem.eql(u8, f, "--allowed-tools")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            allowed_tools_csv = rest[i];
-        } else if (std.mem.eql(u8, f, "--reasoning")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            reasoning_effort = rest[i];
-        } else if (std.mem.eql(u8, f, "--max-steps")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            max_steps = std.fmt.parseInt(u32, rest[i], 10) catch return error.InvalidNumber;
-        } else if (f.len > 0 and f[0] != '-' and message == null) {
-            message = f;
-        } else {
-            return error.UnknownFlag;
-        }
-    }
-    return .{ .send = .{
-        .conn = conn,
-        .session_id = sid orelse return error.MissingSessionId,
-        .message = message,
-        .tool_mode = tool_mode,
-        .allowed_tools_csv = allowed_tools_csv,
-        .reasoning_effort = reasoning_effort,
-        .max_steps = max_steps,
-    } };
-}
+const ConnOpts = args_mod.ConnOpts;
 
 /// Runs the CLI command and returns a POSIX exit code (`0` OK, `1` runtime error, `2` usage error).
 pub fn run(
     gpa: Allocator,
     io: std.Io,
-    args: []const []const u8,
+    argv: []const []const u8,
     environ_map: *const std.process.Environ.Map,
 ) u8 {
-    const cmd = parseArgs(args) catch |err| {
+    const cmd = args_mod.parseArgs(argv) catch |err| {
         writeStderr(io, switch (err) {
             error.UnknownCommand => "tau: unknown command (try: tau --help)\n",
             error.UnknownFlag => "tau: unknown flag (try: tau --help)\n",
@@ -335,6 +46,9 @@ pub fn run(
         .ls => |conn| runListSessions(gpa, io, environ_map, conn),
         .new_session => |opt| runNewSession(gpa, io, environ_map, opt.conn, opt.cwd, opt.system, opt.model, opt.quiet),
         .tree => |opt| runTree(gpa, io, environ_map, opt.conn, opt.session_id),
+        .fork => |opt| runFork(gpa, io, environ_map, opt.conn, opt.session_id, opt.name),
+        .distill => |opt| runDistill(gpa, io, environ_map, opt),
+        .compact => |opt| runCompact(gpa, io, environ_map, opt.conn, opt.session_id, opt.instructions),
         .rollback => |opt| runRollback(gpa, io, environ_map, opt.conn, opt.session_id, opt.node_id),
         .rm => |opt| runDelete(gpa, io, environ_map, opt.conn, opt.session_id),
         .cancel => |opt| runCancel(gpa, io, environ_map, opt.conn, opt.session_id),
@@ -351,12 +65,7 @@ const ResolvedEndpoint = struct {
     }
 };
 
-fn resolveEndpoint(
-    gpa: Allocator,
-    io: std.Io,
-    environ_map: *const std.process.Environ.Map,
-    conn: ConnOpts,
-) ?ResolvedEndpoint {
+fn resolveEndpoint(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, conn: ConnOpts) ?ResolvedEndpoint {
     const effective_host = conn.host orelse environ_map.get("TAU_HOST");
     if (conn.socket) |s| return .{ .endpoint = .{ .unix = s } };
     if (effective_host) |raw_h| {
@@ -384,6 +93,32 @@ fn reportClientError(io: std.Io, err: http.ClientError) u8 {
         error.OutOfMemory => "tau: out of memory\n",
     });
     return 1;
+}
+
+fn encodeImageFileToDataUri(gpa: Allocator, io: std.Io, path: []const u8) error{ OutOfMemory, ReadFailed }![]u8 {
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(16 << 20)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.ReadFailed,
+    };
+    defer gpa.free(raw);
+
+    const mime: []const u8 = if (std.ascii.endsWithIgnoreCase(path, ".png"))
+        "image/png"
+    else if (std.ascii.endsWithIgnoreCase(path, ".jpg") or std.ascii.endsWithIgnoreCase(path, ".jpeg"))
+        "image/jpeg"
+    else if (std.ascii.endsWithIgnoreCase(path, ".bmp"))
+        "image/bmp"
+    else
+        "application/octet-stream";
+
+    const enc_len = std.base64.standard.Encoder.calcSize(raw.len);
+    const prefix = try gpa.print("data:{s};base64,", .{mime});
+    defer gpa.free(prefix);
+
+    const out = try gpa.alloc(u8, prefix.len + enc_len);
+    @memcpy(out[0..prefix.len], prefix);
+    _ = std.base64.standard.Encoder.encode(out[prefix.len..], raw);
+    return out;
 }
 
 fn runDaemon(
@@ -497,16 +232,7 @@ fn runSimpleGet(gpa: Allocator, io: std.Io, environ_map: *const std.process.Envi
     return 0;
 }
 
-fn runNewSession(
-    gpa: Allocator,
-    io: std.Io,
-    environ_map: *const std.process.Environ.Map,
-    conn: ConnOpts,
-    cwd_opt: ?[]const u8,
-    system_opt: ?[]const u8,
-    model_opt: ?[]const u8,
-    quiet: bool,
-) u8 {
+fn runNewSession(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, conn: ConnOpts, cwd_opt: ?[]const u8, system_opt: ?[]const u8, model_opt: ?[]const u8, quiet: bool) u8 {
     var ep = resolveEndpoint(gpa, io, environ_map, conn) orelse return 2;
     defer ep.deinit(gpa);
 
@@ -520,15 +246,11 @@ fn runNewSession(
         break :blk owned_cwd.?;
     };
 
-    const req_payload: protocol.CreateSessionRequest = .{
+    const body = std.json.Stringify.valueAlloc(gpa, protocol.CreateSessionRequest{
         .cwd = cwd,
         .system = system_opt,
         .model = model_opt,
-    };
-    const body = std.json.Stringify.valueAlloc(gpa, req_payload, .{ .emit_null_optional_fields = false }) catch {
-        writeStderr(io, "tau: out of memory\n");
-        return 1;
-    };
+    }, .{ .emit_null_optional_fields = false }) catch return 1;
     defer gpa.free(body);
 
     var resp = http.requestJson(gpa, io, ep.endpoint, "POST", "/sessions", body) catch |err| return reportClientError(io, err);
@@ -539,7 +261,6 @@ fn runNewSession(
         writeStdout(io, "\n");
         return if (resp.status == 200 or resp.status == 201) 0 else 1;
     }
-
     const parsed = std.json.parseFromSlice(protocol.SessionSummary, gpa, resp.body, .{ .ignore_unknown_fields = true }) catch {
         writeStdout(io, resp.body);
         writeStdout(io, "\n");
@@ -551,8 +272,8 @@ fn runNewSession(
         writeStdout(io, "\n");
     } else {
         var buf: [256]u8 = undefined;
-        const line = std.mem.print(&buf, "{s}\thead={s}\tcwd={s}\tmodel={s}\n", .{
-            parsed.value.id, parsed.value.head, parsed.value.cwd, parsed.value.model,
+        const line = std.mem.print(&buf, "{s}\tbranch={s}\thead={s}\tcwd={s}\n", .{
+            parsed.value.id, parsed.value.branch, parsed.value.head, parsed.value.cwd,
         }) catch "created\n";
         writeStdout(io, line);
     }
@@ -570,15 +291,13 @@ fn runListSessions(gpa: Allocator, io: std.Io, environ_map: *const std.process.E
         writeStdout(io, "\n");
         return if (resp.status == 200) 0 else 1;
     }
-    const parsed = std.json.parseFromSlice(protocol.SessionsListResponse, gpa, resp.body, .{ .ignore_unknown_fields = true }) catch {
-        writeStdout(io, resp.body);
-        writeStdout(io, "\n");
-        return 0;
-    };
+    const parsed = std.json.parseFromSlice(protocol.SessionsListResponse, gpa, resp.body, .{ .ignore_unknown_fields = true }) catch return 0;
     defer parsed.deinit();
     var buf: [320]u8 = undefined;
     for (parsed.value.sessions) |s| {
-        const line = std.mem.print(&buf, "{s}\thead={s}\tnodes={d}\tcwd={s}\n", .{ s.id, s.head, s.node_count, s.cwd }) catch continue;
+        const line = std.mem.print(&buf, "{s}\tbranch={s}\thead={s}\tnodes={d}\tcwd={s}\n", .{
+            s.id, s.branch, s.head, s.node_count, s.cwd,
+        }) catch continue;
         writeStdout(io, line);
     }
     return 0;
@@ -597,25 +316,105 @@ fn runTree(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.M
         writeStdout(io, "\n");
         return if (resp.status == 200) 0 else 1;
     }
-
-    const parsed = std.json.parseFromSlice(protocol.SessionDetailResponse, gpa, resp.body, .{ .ignore_unknown_fields = true }) catch {
-        writeStdout(io, resp.body);
-        writeStdout(io, "\n");
-        return 0;
-    };
+    const parsed = std.json.parseFromSlice(protocol.SessionDetailResponse, gpa, resp.body, .{ .ignore_unknown_fields = true }) catch return 0;
     defer parsed.deinit();
     var buf: [320]u8 = undefined;
     for (parsed.value.nodes) |n| {
         const mark: []const u8 = if (std.mem.eql(u8, n.id, parsed.value.summary.head)) "*" else " ";
         const parent = n.parent orelse "-";
         const preview_raw = n.content orelse n.tool_name orelse "";
-        const preview_len = @min(preview_raw.len, 60);
         const line = std.mem.print(&buf, "{s} {s}\t<- {s}\t[{s}]\t{s}\n", .{
-            mark, n.id, parent, @tagName(n.kind), preview_raw[0..preview_len],
+            mark, n.id, parent, @tagName(n.kind), preview_raw[0..@min(preview_raw.len, 60)],
         }) catch continue;
         writeStdout(io, line);
     }
     return 0;
+}
+
+fn runFork(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, conn: ConnOpts, sid: []const u8, name: ?[]const u8) u8 {
+    var ep = resolveEndpoint(gpa, io, environ_map, conn) orelse return 2;
+    defer ep.deinit(gpa);
+    const path = gpa.print("/sessions/{s}/fork", .{sid}) catch return 1;
+    defer gpa.free(path);
+    const body = std.json.Stringify.valueAlloc(gpa, protocol.ForkRequest{ .name = name }, .{ .emit_null_optional_fields = false }) catch return 1;
+    defer gpa.free(body);
+
+    var resp = http.requestJson(gpa, io, ep.endpoint, "POST", path, body) catch |err| return reportClientError(io, err);
+    defer resp.deinit(gpa);
+    writeStdout(io, resp.body);
+    writeStdout(io, "\n");
+    return if (resp.status == 200) 0 else 1;
+}
+
+fn runDistill(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, opt: anytype) u8 {
+    var ep = resolveEndpoint(gpa, io, environ_map, opt.conn) orelse return 2;
+    defer ep.deinit(gpa);
+
+    var owned_img: ?[]u8 = null;
+    defer if (owned_img) |im| gpa.free(im);
+    var imgs_slice: []const []const u8 = &.{};
+    var img_arr: [1][]const u8 = undefined;
+    if (opt.image_path) |p| {
+        owned_img = encodeImageFileToDataUri(gpa, io, p) catch {
+            writeStderr(io, "tau: failed to read image file\n");
+            return 1;
+        };
+        img_arr[0] = owned_img.?;
+        imgs_slice = &img_arr;
+    }
+
+    var allowed_list: std.ArrayList([]const u8) = .empty;
+    defer allowed_list.deinit(gpa);
+    if (opt.allowed_tools_csv) |csv| {
+        var it = std.mem.splitScalar(u8, csv, ',');
+        while (it.next()) |item| {
+            const t = std.mem.trim(u8, item, " \t");
+            if (t.len > 0) allowed_list.append(gpa, t) catch return 1;
+        }
+    }
+
+    const body = std.json.Stringify.valueAlloc(gpa, protocol.DistillRequest{
+        .task = opt.task,
+        .images = imgs_slice,
+        .allowed_tools = if (opt.allowed_tools_csv != null) allowed_list.items else null,
+        .reasoning_effort = opt.reasoning_effort,
+    }, .{ .emit_null_optional_fields = false }) catch return 1;
+    defer gpa.free(body);
+
+    const path = gpa.print("/sessions/{s}/distill", .{opt.session_id}) catch return 1;
+    defer gpa.free(path);
+    var resp = http.requestJson(gpa, io, ep.endpoint, "POST", path, body) catch |err| return reportClientError(io, err);
+    defer resp.deinit(gpa);
+
+    if (opt.conn.json or resp.status != 200) {
+        writeStdout(io, resp.body);
+        writeStdout(io, "\n");
+        return if (resp.status == 200) 0 else 1;
+    }
+    const parsed = std.json.parseFromSlice(protocol.DistillResponse, gpa, resp.body, .{ .ignore_unknown_fields = true }) catch {
+        writeStdout(io, resp.body);
+        writeStdout(io, "\n");
+        return 0;
+    };
+    defer parsed.deinit();
+    writeStdout(io, parsed.value.summary);
+    writeStdout(io, "\n");
+    return 0;
+}
+
+fn runCompact(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, conn: ConnOpts, sid: []const u8, instructions: ?[]const u8) u8 {
+    var ep = resolveEndpoint(gpa, io, environ_map, conn) orelse return 2;
+    defer ep.deinit(gpa);
+    const path = gpa.print("/sessions/{s}/compact", .{sid}) catch return 1;
+    defer gpa.free(path);
+    const body = std.json.Stringify.valueAlloc(gpa, protocol.CompactRequest{ .instructions = instructions }, .{ .emit_null_optional_fields = false }) catch return 1;
+    defer gpa.free(body);
+
+    var resp = http.requestJson(gpa, io, ep.endpoint, "POST", path, body) catch |err| return reportClientError(io, err);
+    defer resp.deinit(gpa);
+    writeStdout(io, resp.body);
+    writeStdout(io, "\n");
+    return if (resp.status == 200) 0 else 1;
 }
 
 fn runRollback(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, conn: ConnOpts, sid: []const u8, node_id: []const u8) u8 {
@@ -668,7 +467,6 @@ fn runSend(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.M
     var prompt_buf: std.ArrayList(u8) = .empty;
     defer prompt_buf.deinit(gpa);
 
-    // Read piped stdin if stdin is a pipe or regular file.
     const stdin_file = std.Io.File.stdin();
     const stdin_is_pipe = blk: {
         const st = stdin_file.stat(io) catch break :blk false;
@@ -688,9 +486,22 @@ fn runSend(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.M
         if (prompt_buf.items.len > 0) prompt_buf.appendSlice(gpa, "\n\n") catch return 1;
         prompt_buf.appendSlice(gpa, msg) catch return 1;
     }
-    if (prompt_buf.items.len == 0) {
-        writeStderr(io, "tau: send requires a message argument or piped stdin\n");
+    if (prompt_buf.items.len == 0 and opt.image_path == null) {
+        writeStderr(io, "tau: send requires a message, --image, or piped stdin\n");
         return 2;
+    }
+
+    var owned_img: ?[]u8 = null;
+    defer if (owned_img) |im| gpa.free(im);
+    var imgs_slice: []const []const u8 = &.{};
+    var img_arr: [1][]const u8 = undefined;
+    if (opt.image_path) |p| {
+        owned_img = encodeImageFileToDataUri(gpa, io, p) catch {
+            writeStderr(io, "tau: failed to read image file\n");
+            return 1;
+        };
+        img_arr[0] = owned_img.?;
+        imgs_slice = &img_arr;
     }
 
     var allowed_list: std.ArrayList([]const u8) = .empty;
@@ -703,14 +514,15 @@ fn runSend(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.M
         }
     }
 
-    const req_payload: protocol.TurnRequest = .{
+    const body = std.json.Stringify.valueAlloc(gpa, protocol.TurnRequest{
         .content = prompt_buf.items,
+        .images = imgs_slice,
+        .branch = opt.branch,
         .tool_mode = opt.tool_mode,
         .allowed_tools = if (opt.allowed_tools_csv != null) allowed_list.items else null,
         .reasoning_effort = opt.reasoning_effort,
         .max_steps = opt.max_steps,
-    };
-    const body = std.json.Stringify.valueAlloc(gpa, req_payload, .{ .emit_null_optional_fields = false }) catch return 1;
+    }, .{ .emit_null_optional_fields = false }) catch return 1;
     defer gpa.free(body);
 
     const path = gpa.print("/sessions/{s}/turns", .{opt.session_id}) catch return 1;
@@ -730,9 +542,7 @@ fn runSend(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.M
                 writeStdout(self.io, "\n");
                 return;
             }
-            const parsed = std.json.parseFromSlice(protocol.TurnEvent, self.gpa, json_line, .{
-                .ignore_unknown_fields = true,
-            }) catch return;
+            const parsed = std.json.parseFromSlice(protocol.TurnEvent, self.gpa, json_line, .{ .ignore_unknown_fields = true }) catch return;
             defer parsed.deinit();
             const ev = parsed.value;
             switch (ev.type) {
@@ -811,7 +621,10 @@ const usage_text =
     \\  tau tools    [--socket <path> | --host <host:port>] [--json]
     \\  tau new      [--cwd <dir>] [--system <text>] [--model <id>] [--quiet] [--json]
     \\  tau ls       [--json]
-    \\  tau send     -s <id> [--tool-mode <auto|none|required>] [--allowed-tools <a,b>] [--reasoning <lvl>] [--json] [<msg>]
+    \\  tau send     -s <id> [-b <branch>] [--image <file>] [--tool-mode <m>] [--allowed-tools <a,b>] [--reasoning <lvl>] [--json] [<msg>]
+    \\  tau fork     -s <id> [--name <branch>] [--json]
+    \\  tau distill  -s <id> [--image <file>] [--allowed-tools <a,b>] [--json] <task>
+    \\  tau compact  -s <id> [--json] [<instructions>]
     \\  tau tree     -s <id> [--json]
     \\  tau rollback -s <id> <node_id> [--json]
     \\  tau cancel   -s <id> [--json]
@@ -820,19 +633,6 @@ const usage_text =
     \\
 ;
 
-test "parseArgs covers M1 subcommands and flags" {
-    const c1 = try parseArgs(&.{ "new", "--cwd", "/tmp", "--quiet" });
-    try std.testing.expectEqualStrings("/tmp", c1.new_session.cwd.?);
-    try std.testing.expect(c1.new_session.quiet);
-
-    const c2 = try parseArgs(&.{ "send", "-s", "s-1", "--tool-mode", "required", "--allowed-tools", "read,edit", "Hello" });
-    try std.testing.expectEqualStrings("s-1", c2.send.session_id);
-    try std.testing.expectEqualStrings("required", c2.send.tool_mode.?);
-    try std.testing.expectEqualStrings("read,edit", c2.send.allowed_tools_csv.?);
-    try std.testing.expectEqualStrings("Hello", c2.send.message.?);
-
-    const c3 = try parseArgs(&.{ "rollback", "-s", "s-1", "n2" });
-    try std.testing.expectEqualStrings("n2", c3.rollback.node_id);
-
-    try std.testing.expectError(error.MissingSessionId, parseArgs(&.{ "send", "hi" }));
+test {
+    _ = args_mod;
 }

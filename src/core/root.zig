@@ -1,6 +1,7 @@
 //! Pure agent loop (`Store` + `Llm` + `Tools` -> `TurnEvent`s).
-//! Knows neither HTTP/sockets nor terminal I/O so every agent behavior is
-//! deterministically unit-testable in milliseconds using `llm.MockClient`.
+//! Knows neither HTTP/sockets nor terminal I/O so every agent behavior (multi-step
+//! tools, `fork_distill`, surgical `compact`, rollback) is deterministically
+//! unit-testable in milliseconds using `llm.MockClient`.
 
 const std = @import("std");
 const protocol = @import("protocol");
@@ -21,7 +22,7 @@ pub const EventSink = struct {
     }
 };
 
-/// Errors returned while executing an agent turn.
+/// Errors returned while executing an agent turn, distill, or compact.
 pub const Error = error{
     OutOfMemory,
     Cancelled,
@@ -38,6 +39,36 @@ pub const TurnOutcome = struct {
     /// Releases the owned `head` node ID string.
     pub fn deinit(self: *TurnOutcome, gpa: Allocator) void {
         gpa.free(self.head);
+    }
+};
+
+/// Result returned by `Engine.runDistill` (Read-Distill-Drop).
+pub const DistillOutcome = struct {
+    head: []u8,
+    steps: u32,
+    summary: []u8,
+
+    /// Releases owned strings.
+    pub fn deinit(self: *DistillOutcome, gpa: Allocator) void {
+        gpa.free(self.head);
+        gpa.free(self.summary);
+    }
+};
+
+/// Result returned by `Engine.runCompact` (surgical compaction).
+pub const CompactOutcome = struct {
+    head: []u8,
+    old_namespace: []u8,
+    new_namespace: []u8,
+    evicted_cache: bool,
+    summary: []u8,
+
+    /// Releases owned strings.
+    pub fn deinit(self: *CompactOutcome, gpa: Allocator) void {
+        gpa.free(self.head);
+        gpa.free(self.old_namespace);
+        gpa.free(self.new_namespace);
+        gpa.free(self.summary);
     }
 };
 
@@ -84,25 +115,17 @@ pub const Engine = struct {
         var owned_refs = try self.store.loadRefs(session_id);
         defer owned_refs.deinit();
 
-        // 1. Append the user message node.
-        var last_head = try self.store.appendNode(session_id, .{
+        const target_branch = req.branch orelse owned_refs.refs.active_branch;
+        var last_head = try self.store.appendNodeOnBranch(session_id, target_branch, null, .{
             .id = "",
             .kind = .user,
             .content = req.content,
+            .images = req.images,
         });
         errdefer gpa.free(last_head);
 
-        // Build LLM tool schema slice from the active registry.
-        const defs = self.tools_reg.definitions();
-        const schemas = try gpa.alloc(llm.ToolSchema, defs.len);
+        const schemas = try self.buildToolSchemas(gpa);
         defer gpa.free(schemas);
-        for (defs, 0..) |d, i| {
-            schemas[i] = .{
-                .name = d.name,
-                .description = d.description,
-                .parameters_json = d.parameters_json,
-            };
-        }
 
         const max_steps: u32 = @min(req.max_steps orelse 16, 64);
         var steps: u32 = 0;
@@ -120,7 +143,7 @@ pub const Engine = struct {
         while (steps < max_steps) : (steps += 1) {
             if (cancel_flag.load(.acquire)) return error.Cancelled;
 
-            var branch = try self.store.linearizeHead(session_id);
+            var branch = try self.store.linearizeBranch(session_id, target_branch);
             defer branch.deinit();
 
             var completion = try client.completeStream(gpa, .{
@@ -141,7 +164,7 @@ pub const Engine = struct {
             const proto_calls = try llm.sse.asProtocolCalls(gpa, completion.tool_calls);
             defer gpa.free(proto_calls);
 
-            const asst_id = try self.store.appendNode(session_id, .{
+            const asst_id = try self.store.appendNodeOnBranch(session_id, target_branch, null, .{
                 .id = "",
                 .kind = .assistant,
                 .content = if (completion.content.len > 0) completion.content else null,
@@ -156,7 +179,6 @@ pub const Engine = struct {
                 break;
             }
 
-            // Execute each requested tool call in order and persist its output node.
             for (completion.tool_calls) |tc| {
                 if (cancel_flag.load(.acquire)) return error.Cancelled;
                 if (sink) |s| {
@@ -168,10 +190,13 @@ pub const Engine = struct {
                     });
                 }
 
-                var tr = try self.tools_reg.execute(gpa, owned_refs.refs.cwd, tc.name, tc.arguments);
+                var tr = if (std.mem.eql(u8, tc.name, "fork_distill"))
+                    try self.execInlineForkDistill(gpa, session_id, owned_refs.refs, tc.arguments, client, cancel_flag)
+                else
+                    try self.tools_reg.execute(gpa, owned_refs.refs.cwd, tc.name, tc.arguments);
                 defer tr.deinit(gpa);
 
-                const tool_node_id = try self.store.appendNode(session_id, .{
+                const tool_node_id = try self.store.appendNodeOnBranch(session_id, target_branch, null, .{
                     .id = "",
                     .kind = .tool,
                     .call_id = tc.id,
@@ -213,6 +238,266 @@ pub const Engine = struct {
             .cached_tokens = last_cached_toks,
         };
     }
+
+    /// **Read-Distill-Drop (`tau distill`)**: explores `req.task` on a disposable
+    /// in-memory branch (marked `cache_policy = "ephemeral"` so noisy logs never
+    /// pollute parent KV/L3 cache), then commits ONLY the concise distilled summary
+    /// onto the parent session branch.
+    pub fn runDistill(
+        self: *Engine,
+        gpa: Allocator,
+        session_id: []const u8,
+        req: protocol.DistillRequest,
+        client: llm.Client,
+        cancel_flag: *const std.atomic.Value(bool),
+    ) Error!DistillOutcome {
+        var owned_refs = try self.store.loadRefs(session_id);
+        defer owned_refs.deinit();
+
+        const sub = try self.runEphemeralExploration(
+            gpa,
+            session_id,
+            owned_refs.refs,
+            req.task,
+            req.images,
+            req.allowed_tools,
+            req.reasoning_effort,
+            req.max_steps orelse 8,
+            client,
+            cancel_flag,
+        );
+        errdefer gpa.free(sub.summary);
+
+        const note = try gpa.print("[distill] {s}\n\n{s}", .{ req.task, sub.summary });
+        defer gpa.free(note);
+
+        const new_head = try self.store.appendNode(session_id, .{
+            .id = "",
+            .kind = .user,
+            .content = note,
+        });
+        return .{
+            .head = new_head,
+            .steps = sub.steps,
+            .summary = sub.summary,
+        };
+    }
+
+    /// **Surgical Compaction (`tau compact`)**: asks the model for a concise state
+    /// summary (`tool_mode: "none"`), purges the old `neutrino` cache namespace
+    /// (`DELETE /v1/cache/namespace/:ns`), rewinds `head` directly onto `refs.pinned`
+    /// (`n1`), and appends a `.compact` node with the summary.
+    pub fn runCompact(
+        self: *Engine,
+        gpa: Allocator,
+        session_id: []const u8,
+        req: protocol.CompactRequest,
+        client: llm.Client,
+        cancel_flag: *const std.atomic.Value(bool),
+    ) Error!CompactOutcome {
+        var owned_refs = try self.store.loadRefs(session_id);
+        defer owned_refs.deinit();
+
+        var branch = try self.store.linearizeHead(session_id);
+        defer branch.deinit();
+
+        var nodes: std.ArrayList(protocol.SessionNode) = .empty;
+        defer nodes.deinit(gpa);
+        try nodes.appendSlice(gpa, branch.nodes);
+
+        const prompt = req.instructions orelse
+            "Summarize our session so far concisely for seamless continuation: preserve goals, key decisions, modified files, and open next steps. Do not call tools.";
+        try nodes.append(gpa, .{
+            .id = "compact-req",
+            .kind = .user,
+            .content = prompt,
+        });
+
+        const schemas = try self.buildToolSchemas(gpa);
+        defer gpa.free(schemas);
+
+        var completion = try client.completeStream(gpa, .{
+            .model = owned_refs.refs.model,
+            .nodes = nodes.items,
+            .tools = schemas,
+            .tool_mode = "none",
+            .cache_namespace = owned_refs.refs.neutrino_ns,
+            .cache_policy = "ephemeral",
+        }, null, cancel_flag);
+        defer completion.deinit(gpa);
+
+        const summary = try gpa.dupe(u8, completion.content);
+        errdefer gpa.free(summary);
+
+        const cmp = try self.store.commitCompact(session_id, summary);
+        errdefer {
+            gpa.free(cmp.node_id);
+            gpa.free(cmp.old_ns);
+            gpa.free(cmp.new_ns);
+        }
+
+        const evicted = client.evictNamespace(gpa, cmp.old_ns);
+        return .{
+            .head = cmp.node_id,
+            .old_namespace = cmp.old_ns,
+            .new_namespace = cmp.new_ns,
+            .evicted_cache = evicted,
+            .summary = summary,
+        };
+    }
+
+    fn execInlineForkDistill(
+        self: *Engine,
+        gpa: Allocator,
+        session_id: []const u8,
+        refs: protocol.SessionRefs,
+        args_json: []const u8,
+        client: llm.Client,
+        cancel_flag: *const std.atomic.Value(bool),
+    ) Error!tools.ToolResult {
+        const Args = struct {
+            task: []const u8,
+            allowed_tools: ?[]const []const u8 = null,
+        };
+        const parsed = std.json.parseFromSlice(Args, gpa, args_json, .{ .ignore_unknown_fields = true }) catch {
+            return .{ .output = try gpa.dupe(u8, "error: invalid arguments for fork_distill (expected {\"task\": \"...\"})"), .exit_code = 2 };
+        };
+        defer parsed.deinit();
+
+        const sub = try self.runEphemeralExploration(
+            gpa,
+            session_id,
+            refs,
+            parsed.value.task,
+            &.{},
+            parsed.value.allowed_tools,
+            null,
+            6,
+            client,
+            cancel_flag,
+        );
+        return .{ .output = sub.summary, .exit_code = 0 };
+    }
+
+    fn runEphemeralExploration(
+        self: *Engine,
+        gpa: Allocator,
+        session_id: []const u8,
+        refs: protocol.SessionRefs,
+        task: []const u8,
+        images: []const []const u8,
+        allowed_tools: ?[]const []const u8,
+        reasoning_effort: ?[]const u8,
+        max_steps: u32,
+        client: llm.Client,
+        cancel_flag: *const std.atomic.Value(bool),
+    ) Error!struct { summary: []u8, steps: u32 } {
+        var base = try self.store.linearizeHead(session_id);
+        defer base.deinit();
+
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        var scratch_nodes: std.ArrayList(protocol.SessionNode) = .empty;
+        try scratch_nodes.appendSlice(a, base.nodes);
+
+        const distill_prompt = try a.print(
+            "[DISPOSABLE BRANCH — READ-DISTILL-DROP]\nTask: {s}\nInspect what is needed, then reply with a compact, factual summary for the parent session.",
+            .{task},
+        );
+        try scratch_nodes.append(a, .{
+            .id = "distill-0",
+            .kind = .user,
+            .content = distill_prompt,
+            .images = images,
+        });
+
+        const schemas = try self.buildToolSchemas(gpa);
+        defer gpa.free(schemas);
+
+        // Default sub-exploration tools exclude recursive `fork_distill`.
+        const default_sub_tools = [_][]const u8{ "read", "bash" };
+        const eff_allowed: []const []const u8 = allowed_tools orelse &default_sub_tools;
+
+        var steps: u32 = 0;
+        var final_text: []const u8 = "";
+        while (steps < max_steps) : (steps += 1) {
+            if (cancel_flag.load(.acquire)) return error.Cancelled;
+
+            var comp = try client.completeStream(gpa, .{
+                .model = refs.model,
+                .nodes = scratch_nodes.items,
+                .tools = schemas,
+                .allowed_tools = eff_allowed,
+                .reasoning_effort = reasoning_effort,
+                .cache_namespace = refs.neutrino_ns,
+                .cache_policy = "ephemeral",
+            }, null, cancel_flag);
+            defer comp.deinit(gpa);
+
+            const content_copy = if (comp.content.len > 0) try a.dupe(u8, comp.content) else null;
+            const calls_copy = try a.alloc(protocol.ToolCall, comp.tool_calls.len);
+            for (comp.tool_calls, 0..) |tc, i| {
+                calls_copy[i] = .{
+                    .id = try a.dupe(u8, tc.id),
+                    .name = try a.dupe(u8, tc.name),
+                    .arguments = try a.dupe(u8, tc.arguments),
+                };
+            }
+            try scratch_nodes.append(a, .{
+                .id = "distill-asst",
+                .kind = .assistant,
+                .content = content_copy,
+                .tool_calls = calls_copy,
+            });
+
+            if (comp.tool_calls.len == 0) {
+                final_text = content_copy orelse "";
+                steps += 1;
+                break;
+            }
+
+            for (comp.tool_calls) |tc| {
+                if (cancel_flag.load(.acquire)) return error.Cancelled;
+                if (std.mem.eql(u8, tc.name, "fork_distill")) {
+                    try scratch_nodes.append(a, .{
+                        .id = "distill-tool",
+                        .kind = .tool,
+                        .call_id = try a.dupe(u8, tc.id),
+                        .tool_name = "fork_distill",
+                        .content = "error: nested fork_distill is disabled",
+                        .exit_code = 1,
+                    });
+                    continue;
+                }
+                var tr = try self.tools_reg.execute(gpa, refs.cwd, tc.name, tc.arguments);
+                defer tr.deinit(gpa);
+                try scratch_nodes.append(a, .{
+                    .id = "distill-tool",
+                    .kind = .tool,
+                    .call_id = try a.dupe(u8, tc.id),
+                    .tool_name = try a.dupe(u8, tc.name),
+                    .content = try a.dupe(u8, tr.output),
+                    .exit_code = tr.exit_code,
+                });
+            }
+        }
+        return .{ .summary = try gpa.dupe(u8, final_text), .steps = steps };
+    }
+
+    fn buildToolSchemas(self: *const Engine, gpa: Allocator) Allocator.Error![]llm.ToolSchema {
+        const defs = self.tools_reg.definitions();
+        const schemas = try gpa.alloc(llm.ToolSchema, defs.len);
+        for (defs, 0..) |d, i| {
+            schemas[i] = .{
+                .name = d.name,
+                .description = d.description,
+                .parameters_json = d.parameters_json,
+            };
+        }
+        return schemas;
+    }
 };
 
 const SinkBridge = struct {
@@ -229,11 +514,11 @@ const SinkBridge = struct {
     }
 };
 
-test "Engine.runTurn executes multi-step edit -> read -> final reply deterministically" {
+test "Engine.runTurn, runDistill (zero parent pollution), and runCompact (namespace eviction)" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const work_dir = "/tmp/tau-m1-core-work";
-    const store_dir = "/tmp/tau-m1-core-store";
+    const work_dir = "/tmp/tau-m2-core-work";
+    const store_dir = "/tmp/tau-m2-core-store";
     for ([_][]const u8{ work_dir, store_dir }) |d| {
         try std.Io.Dir.cwd().deleteTree(io, d);
     }
@@ -252,54 +537,52 @@ test "Engine.runTurn executes multi-step edit -> read -> final reply determinist
     const sid = try eng.store.createSession(work_dir, "qwen4-35b-a3b", protocol.default_system_prompt);
     defer gpa.free(sid);
 
-    const step1_calls = [_]protocol.ToolCall{.{
-        .id = "call_1",
+    // 1. Multi-step turn: edit -> reply
+    const edit_calls = [_]protocol.ToolCall{.{
+        .id = "c1",
         .name = "edit",
-        .arguments = "{\"path\":\"note.txt\",\"old_text\":\"\",\"new_text\":\"tau works!\\n\"}",
+        .arguments = "{\"path\":\"log.txt\",\"old_text\":\"\",\"new_text\":\"NOISY_1\\nROOT_CAUSE=42\\nNOISY_2\\n\"}",
     }};
-    const step2_calls = [_]protocol.ToolCall{.{
-        .id = "call_2",
+    const read_calls = [_]protocol.ToolCall{.{
+        .id = "c2",
         .name = "read",
-        .arguments = "{\"path\":\"note.txt\"}",
+        .arguments = "{\"path\":\"log.txt\"}",
     }};
     const replies = [_]llm.MockReply{
-        .{ .reasoning = "Create note.txt", .tool_calls = &step1_calls },
-        .{ .reasoning = "Verify note.txt", .tool_calls = &step2_calls },
-        .{ .content = "Created and verified note.txt." },
+        .{ .tool_calls = &edit_calls },
+        .{ .content = "Wrote log.txt." },
+        // Distill branch: calls read on disposable branch, then returns concise summary
+        .{ .tool_calls = &read_calls },
+        .{ .content = "Root cause is 42." },
+        // Compact: returns concise summary
+        .{ .content = "State: log.txt created, root cause = 42." },
     };
     var mock: llm.MockClient = .{ .replies = &replies };
+    var cancel = std.atomic.Value(bool).init(false);
 
-    const Collector = struct {
-        events: u32 = 0,
-        tool_ends: u32 = 0,
-        saw_done: bool = false,
+    var t1 = try eng.runTurn(gpa, sid, .{ .content = "Write log" }, mock.client(), null, &cancel);
+    defer t1.deinit(gpa);
 
-        fn onEvent(ctx: *anyopaque, ev: protocol.TurnEvent) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.events += 1;
-            if (ev.type == .tool_end) self.tool_ends += 1;
-            if (ev.type == .turn_done) self.saw_done = true;
-        }
-    };
-    var col: Collector = .{};
-    var cancel_flag = std.atomic.Value(bool).init(false);
+    // 2. Run distill: parent branch should ONLY receive 1 clean distilled node (no `read` tool node!)
+    var dist = try eng.runDistill(gpa, sid, .{ .task = "Find root cause in log.txt" }, mock.client(), &cancel);
+    defer dist.deinit(gpa);
+    try std.testing.expectEqualStrings("Root cause is 42.", dist.summary);
+    try std.testing.expectEqual(@as(u32, 2), dist.steps);
 
-    var outcome = try eng.runTurn(gpa, sid, .{ .content = "Write note.txt and read it back." }, mock.client(), .{
-        .ctx = &col,
-        .emitFn = Collector.onEvent,
-    }, &cancel_flag);
-    defer outcome.deinit(gpa);
+    var after_dist = try eng.store.linearizeHead(sid);
+    defer after_dist.deinit();
+    // n0(meta), n1(sys), n2(user), n3(asst), n4(tool:edit), n5(asst), n6(distill user note) = 7 nodes!
+    try std.testing.expectEqual(@as(usize, 7), after_dist.nodes.len);
+    try std.testing.expect(std.mem.find(u8, after_dist.nodes[6].content.?, "Root cause is 42.") != null);
 
-    try std.testing.expectEqual(@as(u32, 3), mock.calls_seen);
-    try std.testing.expectEqual(@as(u32, 3), outcome.steps);
-    try std.testing.expectEqual(@as(u32, 2), col.tool_ends);
-    try std.testing.expect(col.saw_done);
+    // 3. Run surgical compact: rewinds to pinned n1, rotates namespace, evicts old namespace!
+    var cmp = try eng.runCompact(gpa, sid, .{}, mock.client(), &cancel);
+    defer cmp.deinit(gpa);
+    try std.testing.expect(cmp.evicted_cache);
+    try std.testing.expectEqual(@as(u32, 1), mock.evictions_seen);
 
-    // Verify full persisted chain: n0(meta), n1(system), n2(user), n3(asst), n4(tool), n5(asst), n6(tool), n7(asst).
-    var lin = try eng.store.linearizeHead(sid);
-    defer lin.deinit();
-    try std.testing.expectEqual(@as(usize, 8), lin.nodes.len);
-    try std.testing.expectEqual(protocol.NodeKind.tool, lin.nodes[6].kind);
-    try std.testing.expect(std.mem.find(u8, lin.nodes[6].content.?, "1: tau works!") != null);
-    try std.testing.expectEqualStrings("Created and verified note.txt.", lin.nodes[7].content.?);
+    var after_cmp = try eng.store.linearizeHead(sid);
+    defer after_cmp.deinit();
+    try std.testing.expectEqual(@as(usize, 3), after_cmp.nodes.len);
+    try std.testing.expectEqual(protocol.NodeKind.compact, after_cmp.nodes[2].kind);
 }

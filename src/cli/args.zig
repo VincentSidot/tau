@@ -1,0 +1,436 @@
+//! Pure CLI argument parser for `tau` (split from `src/cli/root.zig` to keep
+//! every file concise and easily testable).
+
+const std = @import("std");
+
+/// Common client connection options shared across CLI subcommands.
+pub const ConnOpts = struct {
+    socket: ?[]const u8 = null,
+    host: ?[]const u8 = null,
+    json: bool = false,
+};
+
+/// Parsed CLI subcommand and flags.
+pub const Command = union(enum) {
+    help,
+    version,
+    daemon: struct {
+        socket: ?[]const u8 = null,
+        listen: ?[]const u8 = null,
+        data_dir: ?[]const u8 = null,
+        neutrino_url: []const u8 = "http://127.0.0.1:8081",
+        default_model: []const u8 = "qwen4-35b-a3b",
+    },
+    health: ConnOpts,
+    tools: ConnOpts,
+    ls: ConnOpts,
+    new_session: struct {
+        conn: ConnOpts = .{},
+        cwd: ?[]const u8 = null,
+        system: ?[]const u8 = null,
+        model: ?[]const u8 = null,
+        quiet: bool = false,
+    },
+    tree: struct {
+        conn: ConnOpts = .{},
+        session_id: []const u8,
+    },
+    fork: struct {
+        conn: ConnOpts = .{},
+        session_id: []const u8,
+        name: ?[]const u8 = null,
+    },
+    distill: struct {
+        conn: ConnOpts = .{},
+        session_id: []const u8,
+        task: []const u8,
+        image_path: ?[]const u8 = null,
+        allowed_tools_csv: ?[]const u8 = null,
+        reasoning_effort: ?[]const u8 = null,
+    },
+    compact: struct {
+        conn: ConnOpts = .{},
+        session_id: []const u8,
+        instructions: ?[]const u8 = null,
+    },
+    rollback: struct {
+        conn: ConnOpts = .{},
+        session_id: []const u8,
+        node_id: []const u8,
+    },
+    rm: struct {
+        conn: ConnOpts = .{},
+        session_id: []const u8,
+    },
+    cancel: struct {
+        conn: ConnOpts = .{},
+        session_id: []const u8,
+    },
+    send: struct {
+        conn: ConnOpts = .{},
+        session_id: []const u8,
+        branch: ?[]const u8 = null,
+        message: ?[]const u8 = null,
+        image_path: ?[]const u8 = null,
+        tool_mode: ?[]const u8 = null,
+        allowed_tools_csv: ?[]const u8 = null,
+        reasoning_effort: ?[]const u8 = null,
+        max_steps: ?u32 = null,
+    },
+};
+
+/// Errors returned while parsing CLI arguments.
+pub const ParseError = error{
+    UnknownCommand,
+    UnknownFlag,
+    MissingValue,
+    MissingSessionId,
+    InvalidNumber,
+};
+
+/// Parses `argv` (excluding `argv[0]`) into a `Command`.
+pub fn parseArgs(args: []const []const u8) ParseError!Command {
+    if (args.len == 0) return .help;
+    const sub = args[0];
+
+    if (std.mem.eql(u8, sub, "--help") or std.mem.eql(u8, sub, "-h") or std.mem.eql(u8, sub, "help")) return .help;
+    if (std.mem.eql(u8, sub, "--version") or std.mem.eql(u8, sub, "-V") or std.mem.eql(u8, sub, "version")) return .version;
+
+    if (std.mem.eql(u8, sub, "daemon")) return parseDaemonArgs(args[1..]);
+    if (std.mem.eql(u8, sub, "health")) return .{ .health = try parseSimpleConn(args[1..]) };
+    if (std.mem.eql(u8, sub, "tools")) return .{ .tools = try parseSimpleConn(args[1..]) };
+    if (std.mem.eql(u8, sub, "ls")) return .{ .ls = try parseSimpleConn(args[1..]) };
+    if (std.mem.eql(u8, sub, "new")) return parseNewArgs(args[1..]);
+    if (std.mem.eql(u8, sub, "tree")) return parseSessionOnlyArgs(args[1..], .tree);
+    if (std.mem.eql(u8, sub, "rm")) return parseSessionOnlyArgs(args[1..], .rm);
+    if (std.mem.eql(u8, sub, "cancel")) return parseSessionOnlyArgs(args[1..], .cancel);
+    if (std.mem.eql(u8, sub, "fork")) return parseForkArgs(args[1..]);
+    if (std.mem.eql(u8, sub, "distill")) return parseDistillArgs(args[1..]);
+    if (std.mem.eql(u8, sub, "compact")) return parseCompactArgs(args[1..]);
+    if (std.mem.eql(u8, sub, "rollback")) return parseRollbackArgs(args[1..]);
+    if (std.mem.eql(u8, sub, "send")) return parseSendArgs(args[1..]);
+
+    return error.UnknownCommand;
+}
+
+fn parseDaemonArgs(rest: []const []const u8) ParseError!Command {
+    var socket: ?[]const u8 = null;
+    var listen: ?[]const u8 = null;
+    var data_dir: ?[]const u8 = null;
+    var neutrino_url: []const u8 = "http://127.0.0.1:8081";
+    var default_model: []const u8 = "qwen4-35b-a3b";
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        const f = rest[i];
+        if (std.mem.eql(u8, f, "--socket")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            socket = rest[i];
+        } else if (std.mem.eql(u8, f, "--listen")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            listen = rest[i];
+        } else if (std.mem.eql(u8, f, "--data-dir")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            data_dir = rest[i];
+        } else if (std.mem.eql(u8, f, "--neutrino")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            neutrino_url = rest[i];
+        } else if (std.mem.eql(u8, f, "--model")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            default_model = rest[i];
+        } else if (std.mem.eql(u8, f, "--help") or std.mem.eql(u8, f, "-h")) {
+            return .help;
+        } else {
+            return error.UnknownFlag;
+        }
+    }
+    return .{ .daemon = .{
+        .socket = socket,
+        .listen = listen,
+        .data_dir = data_dir,
+        .neutrino_url = neutrino_url,
+        .default_model = default_model,
+    } };
+}
+
+fn tryParseConnFlag(args: []const []const u8, idx: *usize, conn: *ConnOpts) ParseError!bool {
+    const f = args[idx.*];
+    if (std.mem.eql(u8, f, "--socket")) {
+        idx.* += 1;
+        if (idx.* >= args.len) return error.MissingValue;
+        conn.socket = args[idx.*];
+        return true;
+    }
+    if (std.mem.eql(u8, f, "--host")) {
+        idx.* += 1;
+        if (idx.* >= args.len) return error.MissingValue;
+        conn.host = args[idx.*];
+        return true;
+    }
+    if (std.mem.eql(u8, f, "--json")) {
+        conn.json = true;
+        return true;
+    }
+    return false;
+}
+
+fn parseSimpleConn(rest: []const []const u8) ParseError!ConnOpts {
+    var conn: ConnOpts = .{};
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        if (try tryParseConnFlag(rest, &i, &conn)) continue;
+        return error.UnknownFlag;
+    }
+    return conn;
+}
+
+fn parseNewArgs(rest: []const []const u8) ParseError!Command {
+    var conn: ConnOpts = .{};
+    var cwd: ?[]const u8 = null;
+    var system: ?[]const u8 = null;
+    var model: ?[]const u8 = null;
+    var quiet = false;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        if (try tryParseConnFlag(rest, &i, &conn)) continue;
+        const f = rest[i];
+        if (std.mem.eql(u8, f, "--cwd")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            cwd = rest[i];
+        } else if (std.mem.eql(u8, f, "--system")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            system = rest[i];
+        } else if (std.mem.eql(u8, f, "--model")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            model = rest[i];
+        } else if (std.mem.eql(u8, f, "--quiet") or std.mem.eql(u8, f, "-q")) {
+            quiet = true;
+        } else {
+            return error.UnknownFlag;
+        }
+    }
+    return .{ .new_session = .{ .conn = conn, .cwd = cwd, .system = system, .model = model, .quiet = quiet } };
+}
+
+fn parseSessionOnlyArgs(rest: []const []const u8, kind: enum { tree, rm, cancel }) ParseError!Command {
+    var conn: ConnOpts = .{};
+    var sid: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        if (try tryParseConnFlag(rest, &i, &conn)) continue;
+        const f = rest[i];
+        if (std.mem.eql(u8, f, "-s") or std.mem.eql(u8, f, "--session")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            sid = rest[i];
+        } else if (f.len > 0 and f[0] != '-' and sid == null) {
+            sid = f;
+        } else {
+            return error.UnknownFlag;
+        }
+    }
+    const session_id = sid orelse return error.MissingSessionId;
+    return switch (kind) {
+        .tree => .{ .tree = .{ .conn = conn, .session_id = session_id } },
+        .rm => .{ .rm = .{ .conn = conn, .session_id = session_id } },
+        .cancel => .{ .cancel = .{ .conn = conn, .session_id = session_id } },
+    };
+}
+
+fn parseForkArgs(rest: []const []const u8) ParseError!Command {
+    var conn: ConnOpts = .{};
+    var sid: ?[]const u8 = null;
+    var name: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        if (try tryParseConnFlag(rest, &i, &conn)) continue;
+        const f = rest[i];
+        if (std.mem.eql(u8, f, "-s") or std.mem.eql(u8, f, "--session")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            sid = rest[i];
+        } else if (std.mem.eql(u8, f, "--name") or std.mem.eql(u8, f, "-n")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            name = rest[i];
+        } else if (f.len > 0 and f[0] != '-' and name == null) {
+            name = f;
+        } else {
+            return error.UnknownFlag;
+        }
+    }
+    return .{ .fork = .{ .conn = conn, .session_id = sid orelse return error.MissingSessionId, .name = name } };
+}
+
+fn parseDistillArgs(rest: []const []const u8) ParseError!Command {
+    var conn: ConnOpts = .{};
+    var sid: ?[]const u8 = null;
+    var task: ?[]const u8 = null;
+    var image_path: ?[]const u8 = null;
+    var allowed_csv: ?[]const u8 = null;
+    var reasoning: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        if (try tryParseConnFlag(rest, &i, &conn)) continue;
+        const f = rest[i];
+        if (std.mem.eql(u8, f, "-s") or std.mem.eql(u8, f, "--session")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            sid = rest[i];
+        } else if (std.mem.eql(u8, f, "--image")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            image_path = rest[i];
+        } else if (std.mem.eql(u8, f, "--allowed-tools")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            allowed_csv = rest[i];
+        } else if (std.mem.eql(u8, f, "--reasoning")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            reasoning = rest[i];
+        } else if (f.len > 0 and f[0] != '-' and task == null) {
+            task = f;
+        } else {
+            return error.UnknownFlag;
+        }
+    }
+    return .{ .distill = .{
+        .conn = conn,
+        .session_id = sid orelse return error.MissingSessionId,
+        .task = task orelse return error.MissingValue,
+        .image_path = image_path,
+        .allowed_tools_csv = allowed_csv,
+        .reasoning_effort = reasoning,
+    } };
+}
+
+fn parseCompactArgs(rest: []const []const u8) ParseError!Command {
+    var conn: ConnOpts = .{};
+    var sid: ?[]const u8 = null;
+    var instructions: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        if (try tryParseConnFlag(rest, &i, &conn)) continue;
+        const f = rest[i];
+        if (std.mem.eql(u8, f, "-s") or std.mem.eql(u8, f, "--session")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            sid = rest[i];
+        } else if (f.len > 0 and f[0] != '-' and instructions == null) {
+            instructions = f;
+        } else {
+            return error.UnknownFlag;
+        }
+    }
+    return .{ .compact = .{ .conn = conn, .session_id = sid orelse return error.MissingSessionId, .instructions = instructions } };
+}
+
+fn parseRollbackArgs(rest: []const []const u8) ParseError!Command {
+    var conn: ConnOpts = .{};
+    var sid: ?[]const u8 = null;
+    var node_id: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        if (try tryParseConnFlag(rest, &i, &conn)) continue;
+        const f = rest[i];
+        if (std.mem.eql(u8, f, "-s") or std.mem.eql(u8, f, "--session")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            sid = rest[i];
+        } else if (f.len > 0 and f[0] != '-' and node_id == null) {
+            node_id = f;
+        } else {
+            return error.UnknownFlag;
+        }
+    }
+    return .{ .rollback = .{
+        .conn = conn,
+        .session_id = sid orelse return error.MissingSessionId,
+        .node_id = node_id orelse return error.MissingValue,
+    } };
+}
+
+fn parseSendArgs(rest: []const []const u8) ParseError!Command {
+    var conn: ConnOpts = .{};
+    var sid: ?[]const u8 = null;
+    var branch: ?[]const u8 = null;
+    var message: ?[]const u8 = null;
+    var image_path: ?[]const u8 = null;
+    var tool_mode: ?[]const u8 = null;
+    var allowed_tools_csv: ?[]const u8 = null;
+    var reasoning_effort: ?[]const u8 = null;
+    var max_steps: ?u32 = null;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        if (try tryParseConnFlag(rest, &i, &conn)) continue;
+        const f = rest[i];
+        if (std.mem.eql(u8, f, "-s") or std.mem.eql(u8, f, "--session")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            sid = rest[i];
+        } else if (std.mem.eql(u8, f, "--branch") or std.mem.eql(u8, f, "-b")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            branch = rest[i];
+        } else if (std.mem.eql(u8, f, "--image")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            image_path = rest[i];
+        } else if (std.mem.eql(u8, f, "--tool-mode")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            tool_mode = rest[i];
+        } else if (std.mem.eql(u8, f, "--allowed-tools")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            allowed_tools_csv = rest[i];
+        } else if (std.mem.eql(u8, f, "--reasoning")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            reasoning_effort = rest[i];
+        } else if (std.mem.eql(u8, f, "--max-steps")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            max_steps = std.fmt.parseInt(u32, rest[i], 10) catch return error.InvalidNumber;
+        } else if (f.len > 0 and f[0] != '-' and message == null) {
+            message = f;
+        } else {
+            return error.UnknownFlag;
+        }
+    }
+    return .{ .send = .{
+        .conn = conn,
+        .session_id = sid orelse return error.MissingSessionId,
+        .branch = branch,
+        .message = message,
+        .image_path = image_path,
+        .tool_mode = tool_mode,
+        .allowed_tools_csv = allowed_tools_csv,
+        .reasoning_effort = reasoning_effort,
+        .max_steps = max_steps,
+    } };
+}
+
+test "parseArgs covers fork, distill, compact, and --image" {
+    const c1 = try parseArgs(&.{ "fork", "-s", "s-1", "--name", "alt" });
+    try std.testing.expectEqualStrings("alt", c1.fork.name.?);
+
+    const c2 = try parseArgs(&.{ "distill", "-s", "s-1", "--image", "shot.png", "Summarize error" });
+    try std.testing.expectEqualStrings("shot.png", c2.distill.image_path.?);
+    try std.testing.expectEqualStrings("Summarize error", c2.distill.task);
+
+    const c3 = try parseArgs(&.{ "compact", "-s", "s-1" });
+    try std.testing.expectEqualStrings("s-1", c3.compact.session_id);
+
+    const c4 = try parseArgs(&.{ "send", "-s", "s-1", "-b", "alt", "--image", "a.jpg", "Describe" });
+    try std.testing.expectEqualStrings("alt", c4.send.branch.?);
+    try std.testing.expectEqualStrings("a.jpg", c4.send.image_path.?);
+}

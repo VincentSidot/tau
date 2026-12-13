@@ -15,6 +15,7 @@ pub const ToolDef = struct {
     description: []const u8,
     parameters_json: []const u8,
     source: []const u8 = "core",
+    gpu_vram_mib: u64 = 0,
 };
 
 /// Result returned by executing one tool call.
@@ -73,6 +74,13 @@ pub const builtin_defs = [_]ToolDef{
         .description = "Execute a shell command in the session working directory and return stdout/stderr.",
         .parameters_json =
         \\{"type":"object","properties":{"cmd":{"type":"string","description":"Shell command passed to /bin/sh -c"},"cwd":{"type":"string","description":"Optional working directory override"},"timeout_ms":{"type":"integer","description":"Timeout in milliseconds (default 30000)"}},"required":["cmd"]}
+        ,
+    },
+    .{
+        .name = "fork_distill",
+        .description = "Run a noisy sub-task (log inspection, wide search) on a disposable branch and return only the concise summary.",
+        .parameters_json =
+        \\{"type":"object","properties":{"task":{"type":"string","description":"Focused exploration task to run on the disposable branch"},"allowed_tools":{"type":"array","items":{"type":"string"},"description":"Optional tool subset (e.g. [\"read\",\"bash\"])"}},"required":["task"]}
         ,
     },
 };

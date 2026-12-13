@@ -37,6 +37,7 @@ pub const ChatRequest = struct {
     allowed_tools: ?[]const []const u8 = null,
     reasoning_effort: ?[]const u8 = null,
     cache_namespace: ?[]const u8 = null,
+    cache_policy: ?[]const u8 = null,
     temperature: f32 = 0.0,
     max_tokens: u32 = 4096,
 };
@@ -62,6 +63,8 @@ pub const Client = struct {
         sink: ?DeltaSink,
         cancel_flag: *const std.atomic.Value(bool),
     ) Error!CompletionResult,
+    evictNamespaceFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, namespace: []const u8) bool = null,
+    setVramFreeMibFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, free_mib: ?u64, auto_vram: bool) bool = null,
 
     /// Executes a streaming chat completion.
     pub fn completeStream(
@@ -72,6 +75,18 @@ pub const Client = struct {
         cancel_flag: *const std.atomic.Value(bool),
     ) Error!CompletionResult {
         return self.completeStreamFn(self.ctx, gpa, req, sink, cancel_flag);
+    }
+
+    /// Best-effort cache namespace purge (`DELETE /v1/cache/namespace/:ns`).
+    pub fn evictNamespace(self: Client, gpa: Allocator, namespace: []const u8) bool {
+        if (self.evictNamespaceFn) |f| return f(self.ctx, gpa, namespace);
+        return false;
+    }
+
+    /// Best-effort elastic VRAM budget handoff (`POST /v1/vram/budget`).
+    pub fn setVramFreeMib(self: Client, gpa: Allocator, free_mib: ?u64, auto_vram: bool) bool {
+        if (self.setVramFreeMibFn) |f| return f(self.ctx, gpa, free_mib, auto_vram);
+        return false;
     }
 };
 
@@ -87,7 +102,12 @@ pub const HttpClient = struct {
 
     /// Returns the generic `Client` handle backed by this `HttpClient`.
     pub fn client(self: *HttpClient) Client {
-        return .{ .ctx = self, .completeStreamFn = completeStreamErased };
+        return .{
+            .ctx = self,
+            .completeStreamFn = completeStreamErased,
+            .evictNamespaceFn = evictNamespaceErased,
+            .setVramFreeMibFn = setVramFreeMibErased,
+        };
     }
 
     fn completeStreamErased(
@@ -99,6 +119,76 @@ pub const HttpClient = struct {
     ) Error!CompletionResult {
         const self: *HttpClient = @ptrCast(@alignCast(ctx));
         return self.completeStream(gpa, req, sink, cancel_flag);
+    }
+
+    fn evictNamespaceErased(ctx: *anyopaque, gpa: Allocator, namespace: []const u8) bool {
+        const self: *HttpClient = @ptrCast(@alignCast(ctx));
+        return self.evictNamespace(gpa, namespace);
+    }
+
+    fn setVramFreeMibErased(ctx: *anyopaque, gpa: Allocator, free_mib: ?u64, auto_vram: bool) bool {
+        const self: *HttpClient = @ptrCast(@alignCast(ctx));
+        return self.setVramFreeMib(gpa, free_mib, auto_vram);
+    }
+
+    /// Calls `DELETE /v1/cache/namespace/<namespace>` on `neutrino-serve`.
+    pub fn evictNamespace(self: *HttpClient, gpa: Allocator, namespace: []const u8) bool {
+        const path = gpa.print("/v1/cache/namespace/{s}", .{namespace}) catch return false;
+        defer gpa.free(path);
+        return self.simpleControlRequest("DELETE", path, null);
+    }
+
+    /// Calls `POST /v1/vram/budget` on `neutrino-serve` for GPU tool VRAM handoff.
+    pub fn setVramFreeMib(self: *HttpClient, gpa: Allocator, free_mib: ?u64, auto_vram: bool) bool {
+        var buf: [128]u8 = undefined;
+        const body = if (free_mib) |m|
+            std.mem.print(&buf, "{{\"free_mib\":{d},\"auto_vram\":{}}}", .{ m, auto_vram }) catch return false
+        else
+            std.mem.print(&buf, "{{\"auto_vram\":{}}}", .{auto_vram}) catch return false;
+        _ = gpa;
+        return self.simpleControlRequest("POST", "/v1/vram/budget", body);
+    }
+
+    fn simpleControlRequest(self: *HttpClient, method: []const u8, path: []const u8, body_opt: ?[]const u8) bool {
+        const hp = protocol.parseHostPort(self.base_url) catch return false;
+        const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch return false;
+        const stream = addr.connect(self.io, .{ .mode = .stream }) catch return false;
+        defer stream.close(self.io);
+
+        const body = body_opt orelse "";
+        var wbuf: [1024]u8 = undefined;
+        var sw = stream.writer(self.io, &wbuf);
+        var hbuf: [512]u8 = undefined;
+        const hdr = if (body_opt != null)
+            std.mem.print(
+                &hbuf,
+                "{s} {s} HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+                .{ method, path, hp.host, hp.port, body.len },
+            ) catch return false
+        else
+            std.mem.print(
+                &hbuf,
+                "{s} {s} HTTP/1.1\r\nHost: {s}:{d}\r\nConnection: close\r\n\r\n",
+                .{ method, path, hp.host, hp.port },
+            ) catch return false;
+        sw.interface.writeAll(hdr) catch return false;
+        if (body.len > 0) sw.interface.writeAll(body) catch return false;
+        sw.interface.flush() catch return false;
+
+        var rbuf: [1024]u8 = undefined;
+        var sr = stream.reader(self.io, &rbuf);
+        var line_buf: [128]u8 = undefined;
+        var n: usize = 0;
+        while (n < line_buf.len) {
+            const b = sr.interface.takeByte() catch break;
+            if (b == '\n') break;
+            if (b != '\r') {
+                line_buf[n] = b;
+                n += 1;
+            }
+        }
+        const st = parseHttpStatus(line_buf[0..n]) orelse return false;
+        return st >= 200 and st < 300;
     }
 
     /// Streams `POST /v1/chat/completions` and accumulates the full assistant turn.
@@ -272,6 +362,10 @@ pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: ChatR
         try out.appendSlice(gpa, ",\"cache_namespace\":");
         try sse.appendJsonString(gpa, out, ns);
     }
+    if (req.cache_policy) |cp| {
+        try out.appendSlice(gpa, ",\"cache_policy\":");
+        try sse.appendJsonString(gpa, out, cp);
+    }
     if (req.tool_mode) |tm| {
         try out.appendSlice(gpa, ",\"tool_mode\":");
         try sse.appendJsonString(gpa, out, tm);
@@ -315,7 +409,25 @@ pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: ChatR
             },
             .user => {
                 try out.appendSlice(gpa, "{\"role\":\"user\",\"content\":");
-                try sse.appendJsonString(gpa, out, node.content orelse "");
+                if (node.images.len > 0) {
+                    try out.append(gpa, '[');
+                    for (node.images, 0..) |uri, ii| {
+                        if (ii > 0) try out.append(gpa, ',');
+                        try out.appendSlice(gpa, "{\"type\":\"image_url\",\"image_url\":{\"url\":");
+                        try sse.appendJsonString(gpa, out, uri);
+                        try out.appendSlice(gpa, "}}");
+                    }
+                    if (node.content) |txt| {
+                        if (txt.len > 0) {
+                            try out.appendSlice(gpa, ",{\"type\":\"text\",\"text\":");
+                            try sse.appendJsonString(gpa, out, txt);
+                            try out.append(gpa, '}');
+                        }
+                    }
+                    try out.append(gpa, ']');
+                } else {
+                    try sse.appendJsonString(gpa, out, node.content orelse "");
+                }
                 try out.append(gpa, '}');
             },
             .compact => {
@@ -373,10 +485,29 @@ pub const MockClient = struct {
     replies: []const MockReply,
     cursor: usize = 0,
     calls_seen: u32 = 0,
+    evictions_seen: u32 = 0,
+    vram_calls_seen: u32 = 0,
 
     /// Returns the generic `Client` handle backed by this `MockClient`.
     pub fn client(self: *MockClient) Client {
-        return .{ .ctx = self, .completeStreamFn = completeStreamErased };
+        return .{
+            .ctx = self,
+            .completeStreamFn = completeStreamErased,
+            .evictNamespaceFn = evictErased,
+            .setVramFreeMibFn = vramErased,
+        };
+    }
+
+    fn evictErased(ctx: *anyopaque, _: Allocator, _: []const u8) bool {
+        const self: *MockClient = @ptrCast(@alignCast(ctx));
+        self.evictions_seen += 1;
+        return true;
+    }
+
+    fn vramErased(ctx: *anyopaque, _: Allocator, _: ?u64, _: bool) bool {
+        const self: *MockClient = @ptrCast(@alignCast(ctx));
+        self.vram_calls_seen += 1;
+        return true;
     }
 
     fn completeStreamErased(

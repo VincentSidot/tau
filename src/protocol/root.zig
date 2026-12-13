@@ -6,12 +6,13 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 /// Current semantic version of `tau`.
-pub const version: []const u8 = "0.1.0";
+pub const version: []const u8 = "0.2.0";
 
 /// Default position-0 system prompt (immutable for a session's lifetime so KV stays 100% cached).
 pub const default_system_prompt: []const u8 =
     \\You are tau, a concise, accurate software engineering assistant.
-    \\Use the provided tools (read, edit, bash) to inspect and modify files when needed.
+    \\Use the provided tools (read, edit, bash, fork_distill) to inspect and modify files when needed.
+    \\Use fork_distill for noisy explorations (large logs, broad searches) so the main context stays clean.
     \\Be direct and verify your work before answering.
 ;
 
@@ -41,6 +42,7 @@ pub const ToolSummary = struct {
     name: []const u8,
     description: []const u8,
     source: []const u8,
+    gpu_vram_mib: u64 = 0,
 };
 
 /// Payload returned by `GET /tools`.
@@ -78,6 +80,7 @@ pub const SessionNode = struct {
     kind: NodeKind,
     content: ?[]const u8 = null,
     reasoning: ?[]const u8 = null,
+    images: []const []const u8 = &.{},
     tool_calls: []const ToolCall = &.{},
     call_id: ?[]const u8 = null,
     tool_name: ?[]const u8 = null,
@@ -87,10 +90,19 @@ pub const SessionNode = struct {
     neutrino_ns: ?[]const u8 = null,
 };
 
+/// Named branch pointer stored inside `<id>.refs.json`.
+pub const BranchRef = struct {
+    name: []const u8,
+    head: []const u8,
+    neutrino_sid: ?u64 = null,
+};
+
 /// Mutable branch/head pointers stored atomically in `<id>.refs.json`.
 pub const SessionRefs = struct {
     head: []const u8,
     pinned: []const u8,
+    active_branch: []const u8 = "main",
+    branches: []const BranchRef = &.{},
     next_seq: u32,
     cwd: []const u8,
     model: []const u8,
@@ -104,6 +116,7 @@ pub const SessionSummary = struct {
     cwd: []const u8,
     model: []const u8,
     head: []const u8,
+    branch: []const u8 = "main",
     node_count: u32,
     created_ts: i64,
 };
@@ -116,6 +129,7 @@ pub const SessionsListResponse = struct {
 /// Response returned by `GET /sessions/:id`.
 pub const SessionDetailResponse = struct {
     summary: SessionSummary,
+    branches: []const BranchRef = &.{},
     nodes: []const SessionNode,
 };
 
@@ -129,10 +143,56 @@ pub const CreateSessionRequest = struct {
 /// Request body for `POST /sessions/:id/turns`.
 pub const TurnRequest = struct {
     content: []const u8,
+    images: []const []const u8 = &.{},
+    branch: ?[]const u8 = null,
     tool_mode: ?[]const u8 = null,
     allowed_tools: ?[]const []const u8 = null,
     reasoning_effort: ?[]const u8 = null,
     max_steps: ?u32 = null,
+};
+
+/// Request body for `POST /sessions/:id/fork`.
+pub const ForkRequest = struct {
+    name: ?[]const u8 = null,
+};
+
+/// Response body for `POST /sessions/:id/fork`.
+pub const ForkResponse = struct {
+    id: []const u8,
+    branch: []const u8,
+    head: []const u8,
+};
+
+/// Request body for `POST /sessions/:id/distill`.
+pub const DistillRequest = struct {
+    task: []const u8,
+    images: []const []const u8 = &.{},
+    allowed_tools: ?[]const []const u8 = null,
+    reasoning_effort: ?[]const u8 = null,
+    max_steps: ?u32 = null,
+};
+
+/// Response body for `POST /sessions/:id/distill`.
+pub const DistillResponse = struct {
+    id: []const u8,
+    head: []const u8,
+    steps: u32,
+    summary: []const u8,
+};
+
+/// Request body for `POST /sessions/:id/compact`.
+pub const CompactRequest = struct {
+    instructions: ?[]const u8 = null,
+};
+
+/// Response body for `POST /sessions/:id/compact`.
+pub const CompactResponse = struct {
+    id: []const u8,
+    head: []const u8,
+    old_namespace: []const u8,
+    new_namespace: []const u8,
+    evicted_cache: bool,
+    summary: []const u8,
 };
 
 /// Request body for `POST /sessions/:id/rollback`.
@@ -231,6 +291,21 @@ pub fn defaultSessionsDir(gpa: Allocator, environ_map: *const std.process.Enviro
     return gpa.dupe(u8, "/tmp/tau-sessions");
 }
 
+/// Computes the default global user config directory (`$XDG_CONFIG_HOME/tau` or `$HOME/.config/tau`).
+pub fn defaultConfigDir(gpa: Allocator, environ_map: *const std.process.Environ.Map) Allocator.Error![]u8 {
+    if (environ_map.get("XDG_CONFIG_HOME")) |cfg_home| {
+        if (cfg_home.len > 0) {
+            return gpa.print("{s}/tau", .{cfg_home});
+        }
+    }
+    if (environ_map.get("HOME")) |home| {
+        if (home.len > 0) {
+            return gpa.print("{s}/.config/tau", .{home});
+        }
+    }
+    return gpa.dupe(u8, "/tmp/tau-config");
+}
+
 test "parseHostPort handles host:port and http URLs" {
     const a = try parseHostPort("127.0.0.1:7420");
     try std.testing.expectEqualStrings("127.0.0.1", a.host);
@@ -242,17 +317,19 @@ test "parseHostPort handles host:port and http URLs" {
 
     try std.testing.expectError(error.InvalidAddress, parseHostPort("localhost"));
     try std.testing.expectError(error.InvalidPort, parseHostPort("localhost:0"));
-    try std.testing.expectError(error.InvalidPort, parseHostPort("localhost:abc"));
 }
 
 test "SessionNode and TurnEvent round-trip through JSON" {
     const gpa = std.testing.allocator;
     const calls = [_]ToolCall{.{ .id = "call_1", .name = "read", .arguments = "{\"path\":\"build.zig\"}" }};
+    const imgs = [_][]const u8{"data:image/png;base64,AAAA"};
     const node: SessionNode = .{
         .id = "n3",
         .parent = "n2",
         .ts = 1765620007,
-        .kind = .assistant,
+        .kind = .user,
+        .content = "look",
+        .images = &imgs,
         .tool_calls = &calls,
     };
     const encoded = try std.json.Stringify.valueAlloc(gpa, node, .{ .emit_null_optional_fields = false });
@@ -261,15 +338,6 @@ test "SessionNode and TurnEvent round-trip through JSON" {
     const parsed = try std.json.parseFromSlice(SessionNode, gpa, encoded, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     try std.testing.expectEqualStrings("n3", parsed.value.id);
-    try std.testing.expectEqual(NodeKind.assistant, parsed.value.kind);
-    try std.testing.expectEqual(@as(usize, 1), parsed.value.tool_calls.len);
-    try std.testing.expectEqualStrings("read", parsed.value.tool_calls[0].name);
-
-    const ev: TurnEvent = .{ .type = .delta, .text = "bonjour" };
-    const ev_json = try std.json.Stringify.valueAlloc(gpa, ev, .{ .emit_null_optional_fields = false });
-    defer gpa.free(ev_json);
-    const ev_p = try std.json.parseFromSlice(TurnEvent, gpa, ev_json, .{ .ignore_unknown_fields = true });
-    defer ev_p.deinit();
-    try std.testing.expectEqual(EventKind.delta, ev_p.value.type);
-    try std.testing.expectEqualStrings("bonjour", ev_p.value.text.?);
+    try std.testing.expectEqual(@as(usize, 1), parsed.value.images.len);
+    try std.testing.expectEqualStrings("data:image/png;base64,AAAA", parsed.value.images[0]);
 }

@@ -68,6 +68,18 @@ pub fn dispatch(
                 try handleTurn(d, req, sid);
                 return;
             }
+            if (method == .POST and std.mem.eql(u8, action, "fork")) {
+                try handleFork(d, req, sid);
+                return;
+            }
+            if (method == .POST and std.mem.eql(u8, action, "distill")) {
+                try handleDistill(d, req, sid);
+                return;
+            }
+            if (method == .POST and std.mem.eql(u8, action, "compact")) {
+                try handleCompact(d, req, sid);
+                return;
+            }
             if (method == .POST and std.mem.eql(u8, action, "rollback")) {
                 try handleRollback(d, req, sid);
                 return;
@@ -149,6 +161,7 @@ fn handleCreateSession(
         .cwd = refs.refs.cwd,
         .model = refs.refs.model,
         .head = refs.refs.head,
+        .branch = refs.refs.active_branch,
         .node_count = refs.refs.next_seq,
         .created_ts = refs.refs.created_ts,
     };
@@ -182,9 +195,11 @@ fn handleGetSession(
             .cwd = refs.refs.cwd,
             .model = refs.refs.model,
             .head = refs.refs.head,
+            .branch = refs.refs.active_branch,
             .node_count = refs.refs.next_seq,
             .created_ts = refs.refs.created_ts,
         },
+        .branches = refs.refs.branches,
         .nodes = nodes.nodes,
     };
     try respondJson(d.gpa, req, .ok, payload);
@@ -245,6 +260,139 @@ fn handleCancel(
 ) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
     d.cancelSession(sid);
     try respondJson(d.gpa, req, .ok, protocol.OkResponse{});
+}
+
+fn handleFork(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    const body = (try readBody(d.gpa, req)) orelse {
+        try respondError(d.gpa, req, .payload_too_large, "request body too large");
+        return;
+    };
+    defer d.gpa.free(body);
+
+    var name_opt: ?[]const u8 = null;
+    var parsed_opt: ?std.json.Parsed(protocol.ForkRequest) = null;
+    defer if (parsed_opt) |p| p.deinit();
+    if (std.mem.trim(u8, body, " \t\r\n").len > 0) {
+        const p = std.json.parseFromSlice(protocol.ForkRequest, d.gpa, body, .{ .ignore_unknown_fields = true }) catch {
+            try respondError(d.gpa, req, .bad_request, "invalid JSON payload");
+            return;
+        };
+        parsed_opt = p;
+        name_opt = p.value.name;
+    }
+
+    d.mu.lockUncancelable(d.io);
+    const bname = d.engine.store.forkBranch(sid, name_opt) catch |err| {
+        d.mu.unlock(d.io);
+        try respondStoreError(d.gpa, req, err);
+        return;
+    };
+    defer d.gpa.free(bname);
+    var refs = d.engine.store.loadRefs(sid) catch |err| {
+        d.mu.unlock(d.io);
+        try respondStoreError(d.gpa, req, err);
+        return;
+    };
+    d.mu.unlock(d.io);
+    defer refs.deinit();
+
+    try respondJson(d.gpa, req, .ok, protocol.ForkResponse{
+        .id = sid,
+        .branch = bname,
+        .head = refs.refs.head,
+    });
+}
+
+fn handleDistill(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    const body = (try readBody(d.gpa, req)) orelse {
+        try respondError(d.gpa, req, .payload_too_large, "request body too large");
+        return;
+    };
+    defer d.gpa.free(body);
+
+    const parsed = std.json.parseFromSlice(protocol.DistillRequest, d.gpa, body, .{ .ignore_unknown_fields = true }) catch {
+        try respondError(d.gpa, req, .bad_request, "invalid JSON payload");
+        return;
+    };
+    defer parsed.deinit();
+
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    try d.registerActiveTurn(sid, &cancel_flag);
+    defer d.unregisterActiveTurn(sid);
+
+    var outcome = d.engine.runDistill(d.gpa, sid, parsed.value, d.activeLlmClient(), &cancel_flag) catch |err| {
+        switch (err) {
+            error.SessionNotFound => try respondError(d.gpa, req, .not_found, "session not found"),
+            error.ConnectionFailed => try respondError(d.gpa, req, .bad_gateway, "cannot connect to upstream neutrino-serve"),
+            error.OutOfMemory => return error.OutOfMemory,
+            else => try respondError(d.gpa, req, .internal_server_error, "distill failed"),
+        }
+        return;
+    };
+    defer outcome.deinit(d.gpa);
+
+    try respondJson(d.gpa, req, .ok, protocol.DistillResponse{
+        .id = sid,
+        .head = outcome.head,
+        .steps = outcome.steps,
+        .summary = outcome.summary,
+    });
+}
+
+fn handleCompact(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    const body = (try readBody(d.gpa, req)) orelse {
+        try respondError(d.gpa, req, .payload_too_large, "request body too large");
+        return;
+    };
+    defer d.gpa.free(body);
+
+    var req_val: protocol.CompactRequest = .{};
+    var parsed_opt: ?std.json.Parsed(protocol.CompactRequest) = null;
+    defer if (parsed_opt) |p| p.deinit();
+    if (std.mem.trim(u8, body, " \t\r\n").len > 0) {
+        const p = std.json.parseFromSlice(protocol.CompactRequest, d.gpa, body, .{ .ignore_unknown_fields = true }) catch {
+            try respondError(d.gpa, req, .bad_request, "invalid JSON payload");
+            return;
+        };
+        parsed_opt = p;
+        req_val = p.value;
+    }
+
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    try d.registerActiveTurn(sid, &cancel_flag);
+    defer d.unregisterActiveTurn(sid);
+
+    var outcome = d.engine.runCompact(d.gpa, sid, req_val, d.activeLlmClient(), &cancel_flag) catch |err| {
+        switch (err) {
+            error.SessionNotFound => try respondError(d.gpa, req, .not_found, "session not found"),
+            error.ConnectionFailed => try respondError(d.gpa, req, .bad_gateway, "cannot connect to upstream neutrino-serve"),
+            error.OutOfMemory => return error.OutOfMemory,
+            else => try respondError(d.gpa, req, .internal_server_error, "compact failed"),
+        }
+        return;
+    };
+    defer outcome.deinit(d.gpa);
+
+    try respondJson(d.gpa, req, .ok, protocol.CompactResponse{
+        .id = sid,
+        .head = outcome.head,
+        .old_namespace = outcome.old_namespace,
+        .new_namespace = outcome.new_namespace,
+        .evicted_cache = outcome.evicted_cache,
+        .summary = outcome.summary,
+    });
 }
 
 const SseEmitter = struct {
@@ -388,6 +536,9 @@ fn respondStoreError(
     switch (err) {
         error.SessionNotFound => try respondError(gpa, req, .not_found, "session not found"),
         error.NodeNotFound => try respondError(gpa, req, .not_found, "node not found"),
+        error.BranchNotFound => try respondError(gpa, req, .not_found, "branch not found"),
+        error.BranchExists => try respondError(gpa, req, .conflict, "branch already exists"),
+        error.InvalidBranchName => try respondError(gpa, req, .bad_request, "invalid branch name"),
         error.InvalidSessionId => try respondError(gpa, req, .bad_request, "invalid session id"),
         error.CorruptSession => try respondError(gpa, req, .internal_server_error, "corrupt session file"),
         error.IoFailed => try respondError(gpa, req, .internal_server_error, "session store I/O error"),
