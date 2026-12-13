@@ -201,7 +201,11 @@ fn runTools(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.
         owned_cwd = std.process.currentPathAlloc(io, gpa) catch break :blk "";
         break :blk owned_cwd.?;
     };
-    const path = if (cwd.len > 0) gpa.print("/tools?cwd={s}", .{cwd}) catch return 1 else gpa.dupe(u8, "/tools") catch return 1;
+    const path = if (cwd.len > 0) blk: {
+        const enc = protocol.urlEncode(gpa, cwd) catch return 1;
+        defer gpa.free(enc);
+        break :blk gpa.print("/tools?cwd={s}", .{enc}) catch return 1;
+    } else gpa.dupe(u8, "/tools") catch return 1;
     defer gpa.free(path);
 
     var resp = http.requestJson(gpa, io, ep.endpoint, "GET", path, null) catch |err| return reportClientError(io, err);

@@ -306,6 +306,52 @@ pub fn defaultConfigDir(gpa: Allocator, environ_map: *const std.process.Environ.
     return gpa.dupe(u8, "/tmp/tau-config");
 }
 
+/// Percent-encodes a query parameter value (RFC 3986 unreserved characters kept raw).
+pub fn urlEncode(gpa: Allocator, raw: []const u8) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.ensureTotalCapacity(gpa, raw.len);
+    const hex = "0123456789ABCDEF";
+    for (raw) |c| {
+        const unreserved = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
+            (c >= '0' and c <= '9') or c == '-' or c == '_' or c == '.' or c == '~' or c == '/';
+        if (unreserved) {
+            try out.append(gpa, c);
+        } else {
+            try out.append(gpa, '%');
+            try out.append(gpa, hex[c >> 4]);
+            try out.append(gpa, hex[c & 0x0f]);
+        }
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+/// Decodes a percent-encoded query parameter value.
+pub fn urlDecode(gpa: Allocator, raw: []const u8) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.ensureTotalCapacity(gpa, raw.len);
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] == '%' and i + 2 < raw.len) {
+            const hi = std.fmt.charToDigit(raw[i + 1], 16) catch null;
+            const lo = std.fmt.charToDigit(raw[i + 2], 16) catch null;
+            if (hi != null and lo != null) {
+                try out.append(gpa, (@as(u8, hi.?) << 4) | @as(u8, lo.?));
+                i += 3;
+                continue;
+            }
+        } else if (raw[i] == '+') {
+            try out.append(gpa, ' ');
+            i += 1;
+            continue;
+        }
+        try out.append(gpa, raw[i]);
+        i += 1;
+    }
+    return out.toOwnedSlice(gpa);
+}
+
 test "parseHostPort handles host:port and http URLs" {
     const a = try parseHostPort("127.0.0.1:7420");
     try std.testing.expectEqualStrings("127.0.0.1", a.host);
@@ -340,4 +386,16 @@ test "SessionNode and TurnEvent round-trip through JSON" {
     try std.testing.expectEqualStrings("n3", parsed.value.id);
     try std.testing.expectEqual(@as(usize, 1), parsed.value.images.len);
     try std.testing.expectEqualStrings("data:image/png;base64,AAAA", parsed.value.images[0]);
+}
+
+test "urlEncode and urlDecode round-trip paths with spaces and symbols" {
+    const gpa = std.testing.allocator;
+    const orig = "/tmp/my project & test/a+b=1";
+    const enc = try urlEncode(gpa, orig);
+    defer gpa.free(enc);
+    try std.testing.expect(std.mem.findScalar(u8, enc, ' ') == null);
+    try std.testing.expect(std.mem.findScalar(u8, enc, '&') == null);
+    const dec = try urlDecode(gpa, enc);
+    defer gpa.free(dec);
+    try std.testing.expectEqualStrings(orig, dec);
 }

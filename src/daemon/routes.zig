@@ -50,7 +50,9 @@ pub fn dispatch(
     }
 
     if (method == .GET and std.mem.eql(u8, path, "/tools")) {
-        const cwd = queryParam(query, "cwd") orelse "";
+        const raw_cwd = queryParam(query, "cwd") orelse "";
+        const cwd = try protocol.urlDecode(d.gpa, raw_cwd);
+        defer d.gpa.free(cwd);
         var listed = try d.engine.listToolsForCwd(d.gpa, cwd);
         defer listed.arena.deinit();
         const payload: protocol.ToolsResponse = .{ .tools = listed.items };
@@ -246,13 +248,23 @@ fn handleDeleteSession(
     req: *std.http.Server.Request,
     sid: []const u8,
 ) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
-    d.mu.lockUncancelable(d.io);
-    d.engine.store.deleteSession(sid) catch |err| {
-        d.mu.unlock(d.io);
+    if (d.isSessionBusy(sid)) {
+        try respondError(d.gpa, req, .conflict, "session is busy");
+        return;
+    }
+    var refs = d.engine.store.loadRefs(sid) catch |err| {
         try respondStoreError(d.gpa, req, err);
         return;
     };
-    d.mu.unlock(d.io);
+    defer refs.deinit();
+    const old_ns = try d.gpa.dupe(u8, refs.refs.neutrino_ns);
+    defer d.gpa.free(old_ns);
+
+    d.engine.store.deleteSession(sid) catch |err| {
+        try respondStoreError(d.gpa, req, err);
+        return;
+    };
+    _ = d.activeLlmClient().evictNamespace(d.gpa, old_ns);
     try respondJson(d.gpa, req, .ok, protocol.OkResponse{});
 }
 
@@ -261,6 +273,10 @@ fn handleRollback(
     req: *std.http.Server.Request,
     sid: []const u8,
 ) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    if (d.isSessionBusy(sid)) {
+        try respondError(d.gpa, req, .conflict, "session is busy");
+        return;
+    }
     const body = (try readBody(d.gpa, req)) orelse {
         try respondError(d.gpa, req, .payload_too_large, "request body too large");
         return;
@@ -275,13 +291,10 @@ fn handleRollback(
     };
     defer parsed.deinit();
 
-    d.mu.lockUncancelable(d.io);
     d.engine.store.rollback(sid, parsed.value.node_id) catch |err| {
-        d.mu.unlock(d.io);
         try respondStoreError(d.gpa, req, err);
         return;
     };
-    d.mu.unlock(d.io);
 
     try respondJson(d.gpa, req, .ok, protocol.RollbackResponse{
         .id = sid,
@@ -361,7 +374,13 @@ fn handleDistill(
     defer parsed.deinit();
 
     var cancel_flag = std.atomic.Value(bool).init(false);
-    try d.registerActiveTurn(sid, &cancel_flag);
+    d.registerActiveTurn(sid, &cancel_flag) catch |err| switch (err) {
+        error.SessionBusy => {
+            try respondError(d.gpa, req, .conflict, "session is busy");
+            return;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
     defer d.unregisterActiveTurn(sid);
 
     var outcome = d.engine.runDistill(d.gpa, sid, parsed.value, d.activeLlmClient(), &cancel_flag) catch |err| {
@@ -407,7 +426,13 @@ fn handleCompact(
     }
 
     var cancel_flag = std.atomic.Value(bool).init(false);
-    try d.registerActiveTurn(sid, &cancel_flag);
+    d.registerActiveTurn(sid, &cancel_flag) catch |err| switch (err) {
+        error.SessionBusy => {
+            try respondError(d.gpa, req, .conflict, "session is busy");
+            return;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
     defer d.unregisterActiveTurn(sid);
 
     var outcome = d.engine.runCompact(d.gpa, sid, req_val, d.activeLlmClient(), &cancel_flag) catch |err| {
@@ -434,32 +459,39 @@ fn handleCompact(
 const SseEmitter = struct {
     gpa: Allocator,
     bw: *std.http.BodyWriter,
+    cancel_flag: *std.atomic.Value(bool),
     failed: bool = false,
 
     fn emit(ctx: *anyopaque, ev: protocol.TurnEvent) void {
         const self: *SseEmitter = @ptrCast(@alignCast(ctx));
         if (self.failed) return;
         const json = std.json.Stringify.valueAlloc(self.gpa, ev, .{ .emit_null_optional_fields = false }) catch {
-            self.failed = true;
+            self.abort();
             return;
         };
         defer self.gpa.free(json);
         self.bw.writer.writeAll("data: ") catch {
-            self.failed = true;
+            self.abort();
             return;
         };
         self.bw.writer.writeAll(json) catch {
-            self.failed = true;
+            self.abort();
             return;
         };
         self.bw.writer.writeAll("\n\n") catch {
-            self.failed = true;
+            self.abort();
             return;
         };
         self.bw.flush() catch {
-            self.failed = true;
+            self.abort();
             return;
         };
+    }
+
+    fn abort(self: *SseEmitter) void {
+        self.failed = true;
+        // Propagate client disconnect immediately to cancel LLM streaming & tools.
+        self.cancel_flag.store(true, .release);
     }
 };
 
@@ -483,17 +515,20 @@ fn handleTurn(
     defer parsed.deinit();
 
     // Verify the session exists before committing to a 200 SSE response.
-    d.mu.lockUncancelable(d.io);
     var check_refs = d.engine.store.loadRefs(sid) catch |err| {
-        d.mu.unlock(d.io);
         try respondStoreError(d.gpa, req, err);
         return;
     };
     check_refs.deinit();
-    d.mu.unlock(d.io);
 
     var cancel_flag = std.atomic.Value(bool).init(false);
-    try d.registerActiveTurn(sid, &cancel_flag);
+    d.registerActiveTurn(sid, &cancel_flag) catch |err| switch (err) {
+        error.SessionBusy => {
+            try respondError(d.gpa, req, .conflict, "session is busy");
+            return;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
     defer d.unregisterActiveTurn(sid);
 
     var stream_buf: [4096]u8 = undefined;
@@ -503,7 +538,7 @@ fn handleTurn(
             .extra_headers = &sse_headers,
         },
     });
-    var emitter: SseEmitter = .{ .gpa = d.gpa, .bw = &bw };
+    var emitter: SseEmitter = .{ .gpa = d.gpa, .bw = &bw, .cancel_flag = &cancel_flag };
     const sink: core.EventSink = .{ .ctx = &emitter, .emitFn = SseEmitter.emit };
 
     const client = d.activeLlmClient();

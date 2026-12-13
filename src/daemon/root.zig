@@ -141,11 +141,24 @@ pub const Daemon = struct {
         return self.http_llm.client();
     }
 
-    /// Registers a per-session cancellation flag while a turn is running.
-    pub fn registerActiveTurn(self: *Daemon, sid: []const u8, flag: *std.atomic.Value(bool)) Allocator.Error!void {
+    /// Registers a per-session cancellation flag while a turn/distill/compact is running.
+    /// Returns `error.SessionBusy` if another mutating turn is already active on `sid`.
+    pub fn registerActiveTurn(
+        self: *Daemon,
+        sid: []const u8,
+        flag: *std.atomic.Value(bool),
+    ) error{ OutOfMemory, SessionBusy }!void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
+        if (self.active_cancels.contains(sid)) return error.SessionBusy;
         try self.active_cancels.put(sid, flag);
+    }
+
+    /// True when a turn/distill/compact is currently executing on `sid`.
+    pub fn isSessionBusy(self: *Daemon, sid: []const u8) bool {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.active_cancels.contains(sid);
     }
 
     /// Unregisters the cancellation flag once the turn finishes.

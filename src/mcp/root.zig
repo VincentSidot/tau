@@ -35,6 +35,10 @@ pub const Client = struct {
     io: std.Io,
     child: std.process.Child,
     next_id: u32 = 1,
+    /// Buffered stdout reader state (avoids 1-byte read syscalls on large MCP responses).
+    read_buf: [4096]u8 = undefined,
+    read_pos: usize = 0,
+    read_end: usize = 0,
     /// Optional server-provided instructions (e.g. `kerr` essential knowledge).
     instructions: ?[]u8 = null,
 
@@ -164,7 +168,14 @@ pub const Client = struct {
         };
         defer parsed.deinit();
         if (parsed.value != .object) return error.ProtocolError;
-        if (parsed.value.object.get("error") != null) return error.ServerError;
+        if (parsed.value.object.get("error")) |ev| {
+            if (ev == .object) {
+                if (ev.object.get("message")) |mv| {
+                    if (mv == .string) std.log.warn("mcp tools/call error: {s}", .{mv.string});
+                }
+            }
+            return error.ServerError;
+        }
         const res = parsed.value.object.get("result") orelse return error.ProtocolError;
         if (res != .object) return error.ProtocolError;
 
@@ -232,20 +243,28 @@ pub const Client = struct {
 
     fn readLine(self: *Client) Error![]u8 {
         const stdout_f = self.child.stdout orelse return error.IoFailed;
-        var rbuf: [1]u8 = undefined;
-        var sr = stdout_f.reader(self.io, &rbuf);
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(self.gpa);
         while (true) {
-            const b = sr.interface.takeByte() catch |err| switch (err) {
-                error.EndOfStream => {
+            if (self.read_pos >= self.read_end) {
+                const n = stdout_f.readStreaming(self.io, &.{&self.read_buf}) catch return error.IoFailed;
+                if (n == 0) {
                     if (out.items.len == 0) return error.IoFailed;
                     break;
-                },
-                error.ReadFailed => return error.IoFailed,
-            };
-            if (b == '\n') break;
-            if (b != '\r') try out.append(self.gpa, b);
+                }
+                self.read_pos = 0;
+                self.read_end = n;
+            }
+            const chunk = self.read_buf[self.read_pos..self.read_end];
+            if (std.mem.findScalar(u8, chunk, '\n')) |nl| {
+                const seg = chunk[0..nl];
+                const trimmed = if (seg.len > 0 and seg[seg.len - 1] == '\r') seg[0 .. seg.len - 1] else seg;
+                try out.appendSlice(self.gpa, trimmed);
+                self.read_pos += nl + 1;
+                break;
+            }
+            try out.appendSlice(self.gpa, chunk);
+            self.read_pos = self.read_end;
             if (out.items.len > 4 << 20) return error.ProtocolError;
         }
         return out.toOwnedSlice(self.gpa);

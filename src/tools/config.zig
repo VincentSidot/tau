@@ -234,6 +234,7 @@ pub fn runWithStdin(
     cwd: []const u8,
     stdin_payload: []const u8,
     max_bytes: usize,
+    timeout_ms: u64,
 ) Allocator.Error!struct { output: []u8, exit_code: i32 } {
     var child = std.process.spawn(io, .{
         .argv = argv,
@@ -259,41 +260,59 @@ pub fn runWithStdin(
         child.stdin = null;
     }
 
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    if (child.stdout) |stdout_f| {
-        var rbuf: [4096]u8 = undefined;
-        var sr = stdout_f.reader(io, &rbuf);
-        const s = sr.interface.allocRemaining(gpa, .limited(max_bytes)) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => try gpa.dupe(u8, ""),
-        };
-        defer gpa.free(s);
-        try out.appendSlice(gpa, s);
-    }
-    if (child.stderr) |stderr_f| {
-        var rbuf: [2048]u8 = undefined;
-        var sr = stderr_f.reader(io, &rbuf);
-        const e = sr.interface.allocRemaining(gpa, .limited(max_bytes)) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => try gpa.dupe(u8, ""),
-        };
-        defer gpa.free(e);
-        if (e.len > 0) {
-            if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') try out.append(gpa, '\n');
-            try out.appendSlice(gpa, e);
+    const eff_timeout_ms: i64 = @intCast(@min(@max(timeout_ms, 100), 300_000));
+    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(eff_timeout_ms), .clock = .awake } };
+
+    var mr_buf: std.Io.File.MultiReader.Buffer(2) = undefined;
+    var mr: std.Io.File.MultiReader = undefined;
+    mr.init(gpa, io, mr_buf.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer mr.deinit();
+
+    const stdout_r = mr.reader(0);
+    const stderr_r = mr.reader(1);
+    var truncated = false;
+
+    while (mr.fill(256, timeout)) |_| {
+        if (stdout_r.buffered().len > max_bytes or stderr_r.buffered().len > max_bytes) {
+            truncated = true;
+            break;
         }
+    } else |err| switch (err) {
+        error.EndOfStream => {},
+        error.Timeout => return .{
+            .output = try gpa.print("error: tool timed out after {d} ms", .{eff_timeout_ms}),
+            .exit_code = 124,
+        },
+        else => {},
     }
 
-    const term = child.wait(io) catch {
-        return .{ .output = try out.toOwnedSlice(gpa), .exit_code = 1 };
+    const stdout_slice = mr.toOwnedSlice(0) catch return error.OutOfMemory;
+    defer gpa.free(stdout_slice);
+    const stderr_slice = mr.toOwnedSlice(1) catch return error.OutOfMemory;
+    defer gpa.free(stderr_slice);
+
+    const code: i32 = if (truncated)
+        1
+    else blk: {
+        const term = child.wait(io) catch break :blk 1;
+        break :blk switch (term) {
+            .exited => |c| @intCast(c),
+            .signal => |s| 128 + @as(i32, @intCast(@backingInt(s))),
+            .stopped => 128,
+            .unknown => 1,
+        };
     };
-    const code: i32 = switch (term) {
-        .exited => |c| @intCast(c),
-        .signal => |s| 128 + @as(i32, @intCast(@backingInt(s))),
-        .stopped => 128,
-        .unknown => 1,
-    };
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    const s_len = @min(stdout_slice.len, max_bytes);
+    if (s_len > 0) try out.appendSlice(gpa, stdout_slice[0..s_len]);
+    if (stderr_slice.len > 0 and out.items.len < max_bytes) {
+        if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') try out.append(gpa, '\n');
+        const rem = max_bytes - out.items.len;
+        try out.appendSlice(gpa, stderr_slice[0..@min(stderr_slice.len, rem)]);
+    }
+    if (truncated) try out.appendSlice(gpa, "\n... (truncated at output limit)\n");
     return .{ .output = try out.toOwnedSlice(gpa), .exit_code = code };
 }
 
@@ -357,8 +376,13 @@ test "loadMerged merges global and project .zon tools (project overrides) and ho
     try std.testing.expectEqual(@as(usize, 1), cfg.pre_tool_hooks.len);
 
     // Execute custom tool with JSON on stdin via runWithStdin
-    const res = try runWithStdin(gpa, io, cfg.tools[0].exec, pdir, "{\"hello\":1}", 4096);
+    const res = try runWithStdin(gpa, io, cfg.tools[0].exec, pdir, "{\"hello\":1}", 4096, cfg.tools[0].timeout_ms);
     defer gpa.free(res.output);
     try std.testing.expectEqual(@as(i32, 0), res.exit_code);
     try std.testing.expectEqualStrings("{\"hello\":1}", res.output);
+
+    // Verify timeout enforcement kills runaway subprocess cleanly (exit 124)
+    const timed = try runWithStdin(gpa, io, &.{ "/bin/sh", "-c", "sleep 5" }, pdir, "", 4096, 150);
+    defer gpa.free(timed.output);
+    try std.testing.expectEqual(@as(i32, 124), timed.exit_code);
 }

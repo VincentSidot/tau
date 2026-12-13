@@ -59,6 +59,7 @@ pub const Store = struct {
     io: std.Io,
     dir_path: []u8,
     id_counter: u64 = 0,
+    mu: std.Io.Mutex = .init,
 
     /// Initializes the store at `dir_path`, creating the directory tree if needed.
     pub fn init(gpa: Allocator, io: std.Io, dir_path: []const u8) Error!Store {
@@ -93,6 +94,8 @@ pub const Store = struct {
         model: []const u8,
         system_prompt: []const u8,
     ) Error![]u8 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
         const now_s: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(self.io, .real).toNanoseconds(), std.time.ns_per_s));
         self.id_counter += 1;
         const sid = self.gpa.print("s-{x}-{d}", .{ @as(u64, @bitCast(now_s)), self.id_counter }) catch return error.OutOfMemory;
@@ -151,8 +154,10 @@ pub const Store = struct {
         parent_opt: ?[]const u8,
         template: protocol.SessionNode,
     ) Error![]u8 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
         try validateSessionId(session_id);
-        var owned_refs = try self.loadRefs(session_id);
+        var owned_refs = try self.loadRefsUnlocked(session_id);
         defer owned_refs.deinit();
 
         const target_branch = branch_opt orelse owned_refs.refs.active_branch;
@@ -184,8 +189,10 @@ pub const Store = struct {
     /// Creates a named fork branch pointing to the current `head` (zero history copied)
     /// and switches `active_branch` to it. Returns allocated branch name (caller frees).
     pub fn forkBranch(self: *Store, session_id: []const u8, name_opt: ?[]const u8) Error![]u8 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
         try validateSessionId(session_id);
-        var owned_refs = try self.loadRefs(session_id);
+        var owned_refs = try self.loadRefsUnlocked(session_id);
         defer owned_refs.deinit();
 
         const bname = if (name_opt) |raw| blk: {
@@ -214,8 +221,10 @@ pub const Store = struct {
         session_id: []const u8,
         summary_text: []const u8,
     ) Error!struct { node_id: []u8, old_ns: []u8, new_ns: []u8 } {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
         try validateSessionId(session_id);
-        var owned_refs = try self.loadRefs(session_id);
+        var owned_refs = try self.loadRefsUnlocked(session_id);
         defer owned_refs.deinit();
 
         const old_ns = self.gpa.dupe(u8, owned_refs.refs.neutrino_ns) catch return error.OutOfMemory;
@@ -248,8 +257,14 @@ pub const Store = struct {
         return .{ .node_id = node_id, .old_ns = old_ns, .new_ns = new_ns };
     }
 
-    /// Reads `<session_id>.refs.json`.
-    pub fn loadRefs(self: *const Store, session_id: []const u8) Error!OwnedRefs {
+    /// Reads `<session_id>.refs.json` (thread-safe).
+    pub fn loadRefs(self: *Store, session_id: []const u8) Error!OwnedRefs {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.loadRefsUnlocked(session_id);
+    }
+
+    fn loadRefsUnlocked(self: *const Store, session_id: []const u8) Error!OwnedRefs {
         try validateSessionId(session_id);
         const path = self.refsPath(session_id) catch return error.OutOfMemory;
         defer self.gpa.free(path);
@@ -273,8 +288,14 @@ pub const Store = struct {
         return .{ .arena = arena, .refs = parsed };
     }
 
-    /// Loads every node from `<session_id>.jsonl` in append order.
-    pub fn loadAllNodes(self: *const Store, session_id: []const u8) Error!OwnedNodes {
+    /// Loads every node from `<session_id>.jsonl` in append order (thread-safe).
+    pub fn loadAllNodes(self: *Store, session_id: []const u8) Error!OwnedNodes {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.loadAllNodesUnlocked(session_id);
+    }
+
+    fn loadAllNodesUnlocked(self: *const Store, session_id: []const u8) Error!OwnedNodes {
         try validateSessionId(session_id);
         const path = self.jsonlPath(session_id) catch return error.OutOfMemory;
         defer self.gpa.free(path);
@@ -309,20 +330,22 @@ pub const Store = struct {
     }
 
     /// Walks parent pointers from `refs.head` (or `branch_opt`) back to root in chronological order.
-    pub fn linearizeHead(self: *const Store, session_id: []const u8) Error!OwnedNodes {
+    pub fn linearizeHead(self: *Store, session_id: []const u8) Error!OwnedNodes {
         return self.linearizeBranch(session_id, null);
     }
 
     /// Walks parent pointers from `branch_opt`'s head (or active `head`) back to root.
-    pub fn linearizeBranch(self: *const Store, session_id: []const u8, branch_opt: ?[]const u8) Error!OwnedNodes {
-        var owned_refs = try self.loadRefs(session_id);
+    pub fn linearizeBranch(self: *Store, session_id: []const u8, branch_opt: ?[]const u8) Error!OwnedNodes {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        var owned_refs = try self.loadRefsUnlocked(session_id);
         defer owned_refs.deinit();
         const start_head = if (branch_opt) |b|
             findBranchHead(owned_refs.refs, b) orelse return error.BranchNotFound
         else
             owned_refs.refs.head;
 
-        var all = try self.loadAllNodes(session_id);
+        var all = try self.loadAllNodesUnlocked(session_id);
         errdefer all.deinit();
 
         const a = all.arena.allocator();
@@ -349,10 +372,12 @@ pub const Store = struct {
 
     /// Moves the active branch's `head` pointer to `target_node_id` without deleting history.
     pub fn rollback(self: *Store, session_id: []const u8, target_node_id: []const u8) Error!void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
         try validateSessionId(session_id);
-        var owned_refs = try self.loadRefs(session_id);
+        var owned_refs = try self.loadRefsUnlocked(session_id);
         defer owned_refs.deinit();
-        var all = try self.loadAllNodes(session_id);
+        var all = try self.loadAllNodesUnlocked(session_id);
         defer all.deinit();
 
         var found = false;
@@ -374,7 +399,9 @@ pub const Store = struct {
     }
 
     /// Lists summaries for all stored sessions sorted by `created_ts` descending.
-    pub fn listSessions(self: *const Store) Error!OwnedSummaries {
+    pub fn listSessions(self: *Store) Error!OwnedSummaries {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         errdefer arena.deinit();
         const a = arena.allocator();
@@ -387,7 +414,7 @@ pub const Store = struct {
         while (it.next(self.io) catch return error.IoFailed) |entry| {
             if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".refs.json")) continue;
             const sid = entry.name[0 .. entry.name.len - ".refs.json".len];
-            var owned_refs = self.loadRefs(sid) catch continue;
+            var owned_refs = self.loadRefsUnlocked(sid) catch continue;
             defer owned_refs.deinit();
 
             list.append(a, .{
@@ -412,6 +439,8 @@ pub const Store = struct {
 
     /// Removes both `<session_id>.jsonl` and `<session_id>.refs.json`.
     pub fn deleteSession(self: *Store, session_id: []const u8) Error!void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
         try validateSessionId(session_id);
         const rpath = self.refsPath(session_id) catch return error.OutOfMemory;
         defer self.gpa.free(rpath);

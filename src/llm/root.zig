@@ -291,7 +291,16 @@ pub const HttpClient = struct {
                 is_chunked = true;
             }
         }
-        if (status < 200 or status >= 300) return error.HttpError;
+        if (status < 200 or status >= 300) {
+            const snippet = sr.interface.allocRemaining(gpa, .limited(512)) catch null;
+            if (snippet) |s| {
+                defer gpa.free(s);
+                std.log.warn("upstream LLM HTTP {d}: {s}", .{ status, std.mem.trim(u8, s, " \t\r\n") });
+            } else {
+                std.log.warn("upstream LLM HTTP {d}", .{status});
+            }
+            return error.HttpError;
+        }
 
         var acc = sse.StreamAccumulator.init(gpa);
         defer acc.deinit();

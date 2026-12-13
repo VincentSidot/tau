@@ -129,7 +129,7 @@ pub const Registry = struct {
         defer gpa.free(payload);
 
         for (cfg.pre_tool_hooks) |script| {
-            const r = try config.runWithStdin(gpa, self.io, &.{ "/bin/sh", "-c", script }, session_cwd, payload, 4096);
+            const r = try config.runWithStdin(gpa, self.io, &.{ "/bin/sh", "-c", script }, session_cwd, payload, 4096, 10_000);
             if (r.exit_code == 2) {
                 if (r.output.len > 0) return r.output;
                 gpa.free(r.output);
@@ -149,7 +149,7 @@ pub const Registry = struct {
         payload_json: []const u8,
     ) Allocator.Error!void {
         for (hooks) |script| {
-            const r = try config.runWithStdin(gpa, self.io, &.{ "/bin/sh", "-c", script }, session_cwd, payload_json, 4096);
+            const r = try config.runWithStdin(gpa, self.io, &.{ "/bin/sh", "-c", script }, session_cwd, payload_json, 4096, 10_000);
             gpa.free(r.output);
         }
     }
@@ -165,7 +165,7 @@ pub const Registry = struct {
         arguments_json: []const u8,
     ) Allocator.Error!ToolResult {
         if (cfg.findTool(name)) |spec| {
-            const r = try config.runWithStdin(gpa, self.io, spec.exec, session_cwd, arguments_json, max_output_bytes);
+            const r = try config.runWithStdin(gpa, self.io, spec.exec, session_cwd, arguments_json, max_output_bytes, spec.timeout_ms);
             return .{ .output = r.output, .exit_code = r.exit_code };
         }
         return self.execute(gpa, session_cwd, name, arguments_json);

@@ -90,9 +90,46 @@ pub fn requestJson(
     defer gpa.free(raw);
 
     const sep = std.mem.find(u8, raw, "\r\n\r\n") orelse return error.MalformedResponse;
-    const status = parseStatus(raw[0..sep]) orelse return error.MalformedResponse;
-    const out_body = gpa.dupe(u8, raw[sep + 4 ..]) catch return error.OutOfMemory;
+    const head_slice = raw[0..sep];
+    const status = parseStatus(head_slice) orelse return error.MalformedResponse;
+    const raw_body = raw[sep + 4 ..];
+    const out_body = if (isChunkedHeader(head_slice))
+        decodeChunkedBody(gpa, raw_body) catch return error.MalformedResponse
+    else
+        gpa.dupe(u8, raw_body) catch return error.OutOfMemory;
     return .{ .status = status, .body = out_body };
+}
+
+fn isChunkedHeader(head: []const u8) bool {
+    var it = std.mem.splitSequence(u8, head, "\r\n");
+    while (it.next()) |line| {
+        if (std.ascii.startsWithIgnoreCase(line, "transfer-encoding:") and
+            std.ascii.findIgnoreCase(line, "chunked") != null)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn decodeChunkedBody(gpa: Allocator, raw: []const u8) error{ OutOfMemory, Malformed }![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var pos: usize = 0;
+    while (pos < raw.len) {
+        const crlf = std.mem.findPos(u8, raw, pos, "\r\n") orelse return error.Malformed;
+        const size_line = raw[pos..crlf];
+        const semi = std.mem.findScalar(u8, size_line, ';') orelse size_line.len;
+        const hex = std.mem.trim(u8, size_line[0..semi], " \t");
+        const len = std.fmt.parseInt(usize, hex, 16) catch return error.Malformed;
+        pos = crlf + 2;
+        if (len == 0) break;
+        if (pos + len > raw.len) return error.Malformed;
+        try out.appendSlice(gpa, raw[pos .. pos + len]);
+        pos += len;
+        if (pos + 2 <= raw.len and raw[pos] == '\r' and raw[pos + 1] == '\n') pos += 2;
+    }
+    return out.toOwnedSlice(gpa);
 }
 
 /// Callback invoked for each raw JSON event line streamed over SSE.
