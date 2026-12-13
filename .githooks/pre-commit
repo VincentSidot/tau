@@ -1,0 +1,21 @@
+#!/bin/sh
+# pre-commit: lint + tests (blocking).
+# Enabled per clone with: git config core.hooksPath .githooks
+set -u
+
+ZIG=${ZIG:-zig}
+command -v "$ZIG" >/dev/null 2>&1 || { echo "pre-commit: '$ZIG' not found" >&2; exit 1; }
+
+cd "$(git rev-parse --show-toplevel)" || exit 1
+
+echo "pre-commit: zig build lint"
+if ! "$ZIG" build lint; then
+    echo "pre-commit: lint failed -- commit aborted" >&2
+    exit 1
+fi
+
+echo "pre-commit: zig build test"
+if ! "$ZIG" build test; then
+    echo "pre-commit: tests failed -- commit aborted" >&2
+    exit 1
+fi

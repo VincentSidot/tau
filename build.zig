@@ -1,0 +1,141 @@
+const std = @import("std");
+const zlinter = @import("zlinter");
+
+/// Builds the single static `tau` binary (daemon + scriptable CLI), unit tests,
+/// `fmt`, and `lint` steps.
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{
+        // Default to pure static ELF (no libc dependency) on Linux.
+        .default_target = .{ .abi = .none },
+    });
+    const optimize = b.standardOptimizeOption(.{});
+    const strip = b.option(bool, "strip", "Strip debug info from the static tau binary") orelse (optimize != .debug);
+
+    const protocol_mod = b.createModule(.{
+        .root_source_file = b.path("src/protocol/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const store_mod = b.createModule(.{
+        .root_source_file = b.path("src/store/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "protocol", .module = protocol_mod }},
+    });
+    const llm_mod = b.createModule(.{
+        .root_source_file = b.path("src/llm/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "protocol", .module = protocol_mod }},
+    });
+    const tools_mod = b.createModule(.{
+        .root_source_file = b.path("src/tools/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "protocol", .module = protocol_mod }},
+    });
+    const core_mod = b.createModule(.{
+        .root_source_file = b.path("src/core/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "protocol", .module = protocol_mod },
+            .{ .name = "store", .module = store_mod },
+            .{ .name = "llm", .module = llm_mod },
+            .{ .name = "tools", .module = tools_mod },
+        },
+    });
+    const daemon_mod = b.createModule(.{
+        .root_source_file = b.path("src/daemon/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "protocol", .module = protocol_mod },
+            .{ .name = "store", .module = store_mod },
+            .{ .name = "llm", .module = llm_mod },
+            .{ .name = "tools", .module = tools_mod },
+            .{ .name = "core", .module = core_mod },
+        },
+    });
+    const cli_mod = b.createModule(.{
+        .root_source_file = b.path("src/cli/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "protocol", .module = protocol_mod },
+            .{ .name = "daemon", .module = daemon_mod },
+        },
+    });
+
+    const exe_mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .imports = &.{
+            .{ .name = "cli", .module = cli_mod },
+            .{ .name = "daemon", .module = daemon_mod },
+        },
+    });
+
+    const exe = b.addExecutable(.{
+        .name = "tau",
+        .root_module = exe_mod,
+        .linkage = .static,
+    });
+    b.installArtifact(exe);
+
+    const run_cmd = b.addRunArtifact(exe);
+    run_cmd.step.dependOn(b.getInstallStep());
+    run_cmd.addPassthruArgs();
+    b.step("run", "Run tau").dependOn(&run_cmd.step);
+
+    // ---- Unit tests -----------------------------------------------------------
+    const test_step = b.step("test", "Run all unit tests");
+    const test_modules = [_]struct { name: []const u8, mod: *std.Build.Module }{
+        .{ .name = "protocol", .mod = protocol_mod },
+        .{ .name = "store", .mod = store_mod },
+        .{ .name = "llm", .mod = llm_mod },
+        .{ .name = "tools", .mod = tools_mod },
+        .{ .name = "core", .mod = core_mod },
+        .{ .name = "daemon", .mod = daemon_mod },
+        .{ .name = "cli", .mod = cli_mod },
+    };
+    for (test_modules) |tm| {
+        const t = b.addTest(.{ .name = tm.name, .root_module = tm.mod });
+        test_step.dependOn(&b.addRunArtifact(t).step);
+    }
+
+    // ---- Formatting and lint --------------------------------------------------
+    const fmt_step = b.step("fmt", "Format sources in place");
+    fmt_step.dependOn(&b.addFmt(.{
+        .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src") },
+    }).step);
+
+    const lint_step = b.step("lint", "Lint sources (zlinter)");
+    lint_step.dependOn(lint: {
+        var lint = zlinter.builder(b, .{});
+        lint.addRule(.{ .builtin = .require_fmt }, .{});
+        lint.addRule(.{ .builtin = .build_zig_zon }, .{});
+        lint.addRule(.{ .builtin = .field_naming }, .{
+            .struct_field_min_len = .off,
+            .enum_field_min_len = .off,
+            .union_field_min_len = .off,
+        });
+        lint.addRule(.{ .builtin = .declaration_naming }, .{
+            .decl_name_min_len = .off,
+        });
+        lint.addRule(.{ .builtin = .function_naming }, .{});
+        lint.addRule(.{ .builtin = .file_naming }, .{});
+        lint.addRule(.{ .builtin = .no_unused }, .{});
+        lint.addRule(.{ .builtin = .no_deprecated }, .{});
+        lint.addRule(.{ .builtin = .no_swallow_error }, .{});
+        lint.addRule(.{ .builtin = .no_orelse_unreachable }, .{});
+        lint.addRule(.{ .builtin = .no_empty_block }, .{});
+        lint.addRule(.{ .builtin = .no_comment_out_code }, .{});
+        lint.addRule(.{ .builtin = .require_exhaustive_enum_switch }, .{});
+        lint.addRule(.{ .builtin = .no_inferred_error_unions }, .{});
+        lint.addRule(.{ .builtin = .require_doc_comment }, .{});
+        break :lint lint.build();
+    });
+}
