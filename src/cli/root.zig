@@ -46,7 +46,7 @@ pub fn run(
         .tools => |opt| runTools(gpa, io, environ_map, opt.conn, opt.cwd),
         .vram => |opt| runVram(gpa, io, environ_map, opt),
         .ls => |conn| runListSessions(gpa, io, environ_map, conn),
-        .new_session => |opt| runNewSession(gpa, io, environ_map, opt.conn, opt.cwd, opt.system, opt.model, opt.quiet),
+        .new_session => |opt| runNewSession(gpa, io, environ_map, opt.conn, opt.cwd, opt.system, opt.persona, opt.model, opt.quiet),
         .tree => |opt| runTree(gpa, io, environ_map, opt.conn, opt.session_id),
         .show => |opt| runShow(gpa, io, environ_map, opt.conn, opt.session_id, opt.node_id),
         .fork => |opt| runFork(gpa, io, environ_map, opt.conn, opt.session_id, opt.name),
@@ -55,6 +55,11 @@ pub fn run(
         .rollback => |opt| runRollback(gpa, io, environ_map, opt.conn, opt.session_id, opt.node_id),
         .rm => |opt| runDelete(gpa, io, environ_map, opt.conn, opt.session_id),
         .cancel => |opt| runCancel(gpa, io, environ_map, opt.conn, opt.session_id),
+        .heard => |opt| runHeard(gpa, io, environ_map, opt),
+        .tasks => |opt| runTasks(gpa, io, environ_map, opt.conn, opt.session_id),
+        .task => |opt| runTaskShow(gpa, io, environ_map, opt.conn, opt.task_id),
+        .task_cancel => |opt| runTaskCancel(gpa, io, environ_map, opt.conn, opt.task_id),
+        .events => |opt| runEvents(gpa, io, environ_map, opt),
         .send => |opt| runSend(gpa, io, environ_map, opt),
     };
 }
@@ -246,7 +251,7 @@ fn runVram(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.M
     return if (resp.status == 200) 0 else 1;
 }
 
-fn runNewSession(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, conn: ConnOpts, cwd_opt: ?[]const u8, system_opt: ?[]const u8, model_opt: ?[]const u8, quiet: bool) u8 {
+fn runNewSession(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, conn: ConnOpts, cwd_opt: ?[]const u8, system_opt: ?[]const u8, persona_opt: ?[]const u8, model_opt: ?[]const u8, quiet: bool) u8 {
     var ep = resolveEndpoint(gpa, io, environ_map, conn) orelse return 2;
     defer ep.deinit(gpa);
 
@@ -263,6 +268,7 @@ fn runNewSession(gpa: Allocator, io: std.Io, environ_map: *const std.process.Env
     const body = std.json.Stringify.valueAlloc(gpa, protocol.CreateSessionRequest{
         .cwd = cwd,
         .system = system_opt,
+        .persona = persona_opt,
         .model = model_opt,
     }, .{ .emit_null_optional_fields = false }) catch return 1;
     defer gpa.free(body);
@@ -482,6 +488,92 @@ fn runCancel(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ
     return if (resp.status == 200) 0 else 1;
 }
 
+fn runHeard(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, opt: anytype) u8 {
+    var ep = resolveEndpoint(gpa, io, environ_map, opt.conn) orelse return 2;
+    defer ep.deinit(gpa);
+    const path = gpa.print("/sessions/{s}/heard", .{opt.session_id}) catch return 1;
+    defer gpa.free(path);
+    const body = std.json.Stringify.valueAlloc(gpa, protocol.HeardRequest{
+        .heard_bytes = opt.heard_bytes,
+        .node_id = opt.node_id,
+        .branch = opt.branch,
+    }, .{ .emit_null_optional_fields = false }) catch return 1;
+    defer gpa.free(body);
+    var resp = http.requestJson(gpa, io, ep.endpoint, "PATCH", path, body) catch |err| return reportClientError(io, err);
+    defer resp.deinit(gpa);
+    render.writeStdout(io, resp.body);
+    render.writeStdout(io, "\n");
+    return if (resp.status == 200) 0 else 1;
+}
+
+fn runTasks(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, conn: ConnOpts, sid_opt: ?[]const u8) u8 {
+    var ep = resolveEndpoint(gpa, io, environ_map, conn) orelse return 2;
+    defer ep.deinit(gpa);
+    const path = if (sid_opt) |sid|
+        gpa.print("/tasks?session_id={s}", .{sid}) catch return 1
+    else
+        gpa.dupe(u8, "/tasks") catch return 1;
+    defer gpa.free(path);
+    var resp = http.requestJson(gpa, io, ep.endpoint, "GET", path, null) catch |err| return reportClientError(io, err);
+    defer resp.deinit(gpa);
+    if (conn.json or resp.status != 200) {
+        render.writeStdout(io, resp.body);
+        render.writeStdout(io, "\n");
+        return if (resp.status == 200) 0 else 1;
+    }
+    const parsed = std.json.parseFromSlice(protocol.TasksListResponse, gpa, resp.body, .{ .ignore_unknown_fields = true }) catch {
+        render.writeStdout(io, resp.body);
+        render.writeStdout(io, "\n");
+        return 0;
+    };
+    defer parsed.deinit();
+    var buf: [320]u8 = undefined;
+    for (parsed.value.tasks) |t| {
+        const line = std.mem.print(&buf, "{s}\t[{s}]\tsession={s}\treasoning={s}\tsteps={d}\t{s}\n", .{
+            t.id, @tagName(t.status), t.session_id, t.reasoning_effort, t.steps, t.goal[0..@min(t.goal.len, 60)],
+        }) catch continue;
+        render.writeStdout(io, line);
+    }
+    return 0;
+}
+
+fn runTaskShow(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, conn: ConnOpts, tid: []const u8) u8 {
+    var ep = resolveEndpoint(gpa, io, environ_map, conn) orelse return 2;
+    defer ep.deinit(gpa);
+    const path = gpa.print("/tasks/{s}", .{tid}) catch return 1;
+    defer gpa.free(path);
+    var resp = http.requestJson(gpa, io, ep.endpoint, "GET", path, null) catch |err| return reportClientError(io, err);
+    defer resp.deinit(gpa);
+    render.writeStdout(io, resp.body);
+    render.writeStdout(io, "\n");
+    return if (resp.status == 200) 0 else 1;
+}
+
+fn runTaskCancel(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, conn: ConnOpts, tid: []const u8) u8 {
+    var ep = resolveEndpoint(gpa, io, environ_map, conn) orelse return 2;
+    defer ep.deinit(gpa);
+    const path = gpa.print("/tasks/{s}/cancel", .{tid}) catch return 1;
+    defer gpa.free(path);
+    var resp = http.requestJson(gpa, io, ep.endpoint, "POST", path, "{}") catch |err| return reportClientError(io, err);
+    defer resp.deinit(gpa);
+    render.writeStdout(io, resp.body);
+    render.writeStdout(io, "\n");
+    return if (resp.status == 200) 0 else 1;
+}
+
+fn runEvents(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, opt: anytype) u8 {
+    var ep = resolveEndpoint(gpa, io, environ_map, opt.conn) orelse return 2;
+    defer ep.deinit(gpa);
+    const path = gpa.print("/sessions/{s}/events?after={d}&wait_ms={d}", .{ opt.session_id, opt.after, opt.wait_ms }) catch return 1;
+    defer gpa.free(path);
+    var renderer: render.SseRenderer = .{ .gpa = gpa, .io = io, .json = opt.conn.json };
+    http.getSse(gpa, io, ep.endpoint, path, .{
+        .ctx = &renderer,
+        .onJsonLineFn = render.SseRenderer.onLine,
+    }) catch |err| return reportClientError(io, err);
+    return if (renderer.had_error) 1 else 0;
+}
+
 fn runSend(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, opt: anytype) u8 {
     var ep = resolveEndpoint(gpa, io, environ_map, opt.conn) orelse return 2;
     defer ep.deinit(gpa);
@@ -566,9 +658,14 @@ const usage_text =
     \\  tau health   [--socket <path> | --host <host:port>] [--json]
     \\  tau tools    [--cwd <dir>] [--json]
     \\  tau vram     [--free <MiB> | --ceiling <MiB> | --auto | --no-auto] [--json]
-    \\  tau new      [--cwd <dir>] [--system <text>] [--model <id>] [--quiet] [--json]
+    \\  tau new      [--cwd <dir>] [--system <text>] [--persona <text>] [--model <id>] [--quiet] [--json]
     \\  tau ls       [--json]
     \\  tau send     -s <id> [-b <branch>] [--image <file>] [--tool-mode <m>] [--allowed-tools <a,b>] [--reasoning <lvl>] [--json] [<msg>]
+    \\  tau heard    -s <id> --bytes <N> [--node <id>] [--branch <name>] [--json]
+    \\  tau tasks    [-s <id>] [--json]
+    \\  tau task     <task_id> [--json]
+    \\  tau task-cancel <task_id> [--json]
+    \\  tau events   -s <id> [--after <seq>] [--wait-ms <ms>] [--json]
     \\  tau fork     -s <id> [--name <branch>] [--json]
     \\  tau distill  -s <id> [--image <file>] [--allowed-tools <a,b>] [--json] <task>
     \\  tau compact  -s <id> [--json] [<instructions>]

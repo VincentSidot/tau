@@ -147,19 +147,51 @@ pub fn postSse(
     body: []const u8,
     cb: LineCallback,
 ) ClientError!void {
+    return streamSse(gpa, io, endpoint, "POST", path, body, cb);
+}
+
+/// Executes a streaming SSE `GET` request (e.g. `GET /sessions/:id/events`).
+pub fn getSse(
+    gpa: Allocator,
+    io: std.Io,
+    endpoint: protocol.Endpoint,
+    path: []const u8,
+    cb: LineCallback,
+) ClientError!void {
+    return streamSse(gpa, io, endpoint, "GET", path, null, cb);
+}
+
+fn streamSse(
+    gpa: Allocator,
+    io: std.Io,
+    endpoint: protocol.Endpoint,
+    method: []const u8,
+    path: []const u8,
+    body_opt: ?[]const u8,
+    cb: LineCallback,
+) ClientError!void {
     const stream = try connectEndpoint(io, endpoint);
     defer stream.close(io);
 
     var wbuf: [4096]u8 = undefined;
     var sw = stream.writer(io, &wbuf);
     var hbuf: [512]u8 = undefined;
-    const head = std.mem.print(
-        &hbuf,
-        "POST {s} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
-        .{ path, body.len },
-    ) catch return error.IoFailed;
+    const head = if (body_opt) |body|
+        std.mem.print(
+            &hbuf,
+            "{s} {s} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
+            .{ method, path, body.len },
+        ) catch return error.IoFailed
+    else
+        std.mem.print(
+            &hbuf,
+            "{s} {s} HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
+            .{ method, path },
+        ) catch return error.IoFailed;
     sw.interface.writeAll(head) catch return error.IoFailed;
-    sw.interface.writeAll(body) catch return error.IoFailed;
+    if (body_opt) |body| {
+        if (body.len > 0) sw.interface.writeAll(body) catch return error.IoFailed;
+    }
     sw.interface.flush() catch return error.IoFailed;
 
     var rbuf: [8192]u8 = undefined;

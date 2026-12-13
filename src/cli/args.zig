@@ -37,6 +37,7 @@ pub const Command = union(enum) {
         conn: ConnOpts = .{},
         cwd: ?[]const u8 = null,
         system: ?[]const u8 = null,
+        persona: ?[]const u8 = null,
         model: ?[]const u8 = null,
         quiet: bool = false,
     },
@@ -80,6 +81,31 @@ pub const Command = union(enum) {
         conn: ConnOpts = .{},
         session_id: []const u8,
     },
+    heard: struct {
+        conn: ConnOpts = .{},
+        session_id: []const u8,
+        heard_bytes: usize,
+        node_id: ?[]const u8 = null,
+        branch: ?[]const u8 = null,
+    },
+    tasks: struct {
+        conn: ConnOpts = .{},
+        session_id: ?[]const u8 = null,
+    },
+    task: struct {
+        conn: ConnOpts = .{},
+        task_id: []const u8,
+    },
+    task_cancel: struct {
+        conn: ConnOpts = .{},
+        task_id: []const u8,
+    },
+    events: struct {
+        conn: ConnOpts = .{},
+        session_id: []const u8,
+        after: u64 = 0,
+        wait_ms: u64 = 5000,
+    },
     send: struct {
         conn: ConnOpts = .{},
         session_id: []const u8,
@@ -120,6 +146,11 @@ pub fn parseArgs(args: []const []const u8) ParseError!Command {
     if (std.mem.eql(u8, sub, "show")) return parseNodePairArgs(args[1..], .show);
     if (std.mem.eql(u8, sub, "rm")) return parseSessionOnlyArgs(args[1..], .rm);
     if (std.mem.eql(u8, sub, "cancel")) return parseSessionOnlyArgs(args[1..], .cancel);
+    if (std.mem.eql(u8, sub, "heard")) return parseHeardArgs(args[1..]);
+    if (std.mem.eql(u8, sub, "tasks")) return parseTasksArgs(args[1..]);
+    if (std.mem.eql(u8, sub, "task")) return parseTaskIdArgs(args[1..], false);
+    if (std.mem.eql(u8, sub, "task-cancel")) return parseTaskIdArgs(args[1..], true);
+    if (std.mem.eql(u8, sub, "events")) return parseEventsArgs(args[1..]);
     if (std.mem.eql(u8, sub, "fork")) return parseForkArgs(args[1..]);
     if (std.mem.eql(u8, sub, "distill")) return parseDistillArgs(args[1..]);
     if (std.mem.eql(u8, sub, "compact")) return parseCompactArgs(args[1..]);
@@ -208,6 +239,7 @@ fn parseNewArgs(rest: []const []const u8) ParseError!Command {
     var conn: ConnOpts = .{};
     var cwd: ?[]const u8 = null;
     var system: ?[]const u8 = null;
+    var persona: ?[]const u8 = null;
     var model: ?[]const u8 = null;
     var quiet = false;
     var i: usize = 0;
@@ -222,6 +254,10 @@ fn parseNewArgs(rest: []const []const u8) ParseError!Command {
             i += 1;
             if (i >= rest.len) return error.MissingValue;
             system = rest[i];
+        } else if (std.mem.eql(u8, f, "--persona")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            persona = rest[i];
         } else if (std.mem.eql(u8, f, "--model")) {
             i += 1;
             if (i >= rest.len) return error.MissingValue;
@@ -232,7 +268,7 @@ fn parseNewArgs(rest: []const []const u8) ParseError!Command {
             return error.UnknownFlag;
         }
     }
-    return .{ .new_session = .{ .conn = conn, .cwd = cwd, .system = system, .model = model, .quiet = quiet } };
+    return .{ .new_session = .{ .conn = conn, .cwd = cwd, .system = system, .persona = persona, .model = model, .quiet = quiet } };
 }
 
 fn parseSessionOnlyArgs(rest: []const []const u8, kind: enum { tree, rm, cancel }) ParseError!Command {
@@ -481,6 +517,116 @@ fn parseSendArgs(rest: []const []const u8) ParseError!Command {
     } };
 }
 
+fn parseHeardArgs(rest: []const []const u8) ParseError!Command {
+    var conn: ConnOpts = .{};
+    var sid: ?[]const u8 = null;
+    var heard_bytes: ?usize = null;
+    var node_id: ?[]const u8 = null;
+    var branch: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        if (try tryParseConnFlag(rest, &i, &conn)) continue;
+        const f = rest[i];
+        if (std.mem.eql(u8, f, "-s") or std.mem.eql(u8, f, "--session")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            sid = rest[i];
+        } else if (std.mem.eql(u8, f, "--bytes")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            heard_bytes = std.fmt.parseInt(usize, rest[i], 10) catch return error.InvalidNumber;
+        } else if (std.mem.eql(u8, f, "--node")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            node_id = rest[i];
+        } else if (std.mem.eql(u8, f, "--branch") or std.mem.eql(u8, f, "-b")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            branch = rest[i];
+        } else {
+            return error.UnknownFlag;
+        }
+    }
+    return .{ .heard = .{
+        .conn = conn,
+        .session_id = sid orelse return error.MissingSessionId,
+        .heard_bytes = heard_bytes orelse return error.MissingValue,
+        .node_id = node_id,
+        .branch = branch,
+    } };
+}
+
+fn parseTasksArgs(rest: []const []const u8) ParseError!Command {
+    var conn: ConnOpts = .{};
+    var sid: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        if (try tryParseConnFlag(rest, &i, &conn)) continue;
+        const f = rest[i];
+        if (std.mem.eql(u8, f, "-s") or std.mem.eql(u8, f, "--session")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            sid = rest[i];
+        } else {
+            return error.UnknownFlag;
+        }
+    }
+    return .{ .tasks = .{ .conn = conn, .session_id = sid } };
+}
+
+fn parseTaskIdArgs(rest: []const []const u8, is_cancel: bool) ParseError!Command {
+    var conn: ConnOpts = .{};
+    var tid: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        if (try tryParseConnFlag(rest, &i, &conn)) continue;
+        const f = rest[i];
+        if (f.len > 0 and f[0] != '-' and tid == null) {
+            tid = f;
+        } else {
+            return error.UnknownFlag;
+        }
+    }
+    const id = tid orelse return error.MissingValue;
+    return if (is_cancel)
+        .{ .task_cancel = .{ .conn = conn, .task_id = id } }
+    else
+        .{ .task = .{ .conn = conn, .task_id = id } };
+}
+
+fn parseEventsArgs(rest: []const []const u8) ParseError!Command {
+    var conn: ConnOpts = .{};
+    var sid: ?[]const u8 = null;
+    var after: u64 = 0;
+    var wait_ms: u64 = 5000;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        if (try tryParseConnFlag(rest, &i, &conn)) continue;
+        const f = rest[i];
+        if (std.mem.eql(u8, f, "-s") or std.mem.eql(u8, f, "--session")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            sid = rest[i];
+        } else if (std.mem.eql(u8, f, "--after")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            after = std.fmt.parseInt(u64, rest[i], 10) catch return error.InvalidNumber;
+        } else if (std.mem.eql(u8, f, "--wait-ms")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            wait_ms = std.fmt.parseInt(u64, rest[i], 10) catch return error.InvalidNumber;
+        } else {
+            return error.UnknownFlag;
+        }
+    }
+    return .{ .events = .{
+        .conn = conn,
+        .session_id = sid orelse return error.MissingSessionId,
+        .after = after,
+        .wait_ms = wait_ms,
+    } };
+}
+
 test "parseArgs covers fork, distill, compact, and --image" {
     const c1 = try parseArgs(&.{ "fork", "-s", "s-1", "--name", "alt" });
     try std.testing.expectEqualStrings("alt", c1.fork.name.?);
@@ -502,4 +648,17 @@ test "parseArgs covers fork, distill, compact, and --image" {
     const c6 = try parseArgs(&.{ "vram", "--free", "4096", "--no-auto" });
     try std.testing.expectEqual(@as(u64, 4096), c6.vram.free_mib.?);
     try std.testing.expectEqual(false, c6.vram.auto_vram.?);
+
+    const c7 = try parseArgs(&.{ "heard", "-s", "s-1", "--bytes", "42", "--node", "n3" });
+    try std.testing.expectEqual(@as(usize, 42), c7.heard.heard_bytes);
+    try std.testing.expectEqualStrings("n3", c7.heard.node_id.?);
+
+    const c8 = try parseArgs(&.{ "tasks", "-s", "s-1", "--json" });
+    try std.testing.expectEqualStrings("s-1", c8.tasks.session_id.?);
+
+    const c9 = try parseArgs(&.{ "task-cancel", "t-1" });
+    try std.testing.expectEqualStrings("t-1", c9.task_cancel.task_id);
+
+    const c10 = try parseArgs(&.{ "events", "-s", "s-1", "--wait-ms", "250" });
+    try std.testing.expectEqual(@as(u64, 250), c10.events.wait_ms);
 }
