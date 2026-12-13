@@ -3,6 +3,8 @@
 
 const std = @import("std");
 const protocol = @import("protocol");
+/// Global + project `.tau/` configuration loader (`.zon` tools, hooks, MCP).
+pub const config = @import("config.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -85,23 +87,91 @@ pub const builtin_defs = [_]ToolDef{
     },
 };
 
-/// Stateless tool executor for M1 (extended with `.zon` custom tools & hooks in M3).
+/// Stateless tool executor supporting core tools, `.zon` custom tools, and hooks.
 pub const Registry = struct {
     io: std.Io,
+    global_config_dir: ?[]const u8 = null,
 
-    /// Initializes the built-in tool registry.
-    pub fn init(io: std.Io) Registry {
-        return .{ .io = io };
+    /// Initializes the tool registry with optional `~/.config/tau` directory.
+    pub fn init(io: std.Io, global_config_dir: ?[]const u8) Registry {
+        return .{ .io = io, .global_config_dir = global_config_dir };
     }
 
-    /// Returns all active tool definitions advertised to the LLM.
+    /// Loads merged global + project `.tau/` config for `session_cwd`.
+    pub fn loadConfig(self: *const Registry, gpa: Allocator, session_cwd: []const u8) Allocator.Error!config.LoadedConfig {
+        return config.loadMerged(gpa, self.io, self.global_config_dir, session_cwd);
+    }
+
+    /// Returns all active built-in tool definitions.
     pub fn definitions(_: *const Registry) []const ToolDef {
         return &builtin_defs;
     }
 
-    /// Executes `name` with raw JSON `arguments_json` inside `session_cwd`.
-    /// Tool-level errors (missing file, ambiguous edit, non-zero exit) are returned
-    /// cleanly inside `ToolResult` (`exit_code != 0`) so the model can recover.
+    /// Executes `pre_tool` hooks. If any hook exits with code `2`, returns the
+    /// denial reason string (caller owns); returns `null` when allowed.
+    pub fn checkPreToolHooks(
+        self: *const Registry,
+        gpa: Allocator,
+        cfg: *const config.LoadedConfig,
+        session_id: []const u8,
+        session_cwd: []const u8,
+        tool_name: []const u8,
+        arguments_json: []const u8,
+    ) Allocator.Error!?[]u8 {
+        if (cfg.pre_tool_hooks.len == 0) return null;
+        const payload = try std.json.Stringify.valueAlloc(gpa, .{
+            .hook = "pre_tool",
+            .session_id = session_id,
+            .cwd = session_cwd,
+            .tool = tool_name,
+            .arguments = arguments_json,
+        }, .{});
+        defer gpa.free(payload);
+
+        for (cfg.pre_tool_hooks) |script| {
+            const r = try config.runWithStdin(gpa, self.io, &.{ "/bin/sh", "-c", script }, session_cwd, payload, 4096);
+            if (r.exit_code == 2) {
+                if (r.output.len > 0) return r.output;
+                gpa.free(r.output);
+                return try gpa.print("blocked by pre_tool hook: {s}", .{script});
+            }
+            gpa.free(r.output);
+        }
+        return null;
+    }
+
+    /// Runs `post_tool` or `on_compact` notification hooks (best-effort, non-blocking).
+    pub fn runNotifyHooks(
+        self: *const Registry,
+        gpa: Allocator,
+        hooks: []const []const u8,
+        session_cwd: []const u8,
+        payload_json: []const u8,
+    ) Allocator.Error!void {
+        for (hooks) |script| {
+            const r = try config.runWithStdin(gpa, self.io, &.{ "/bin/sh", "-c", script }, session_cwd, payload_json, 4096);
+            gpa.free(r.output);
+        }
+    }
+
+    /// Executes `name` with raw JSON `arguments_json` inside `session_cwd`,
+    /// checking custom `.zon` tools first (so projects can override built-ins if desired).
+    pub fn executeWithConfig(
+        self: *const Registry,
+        gpa: Allocator,
+        cfg: *const config.LoadedConfig,
+        session_cwd: []const u8,
+        name: []const u8,
+        arguments_json: []const u8,
+    ) Allocator.Error!ToolResult {
+        if (cfg.findTool(name)) |spec| {
+            const r = try config.runWithStdin(gpa, self.io, spec.exec, session_cwd, arguments_json, max_output_bytes);
+            return .{ .output = r.output, .exit_code = r.exit_code };
+        }
+        return self.execute(gpa, session_cwd, name, arguments_json);
+    }
+
+    /// Executes a built-in tool (`read`, `edit`, `bash`) inside `session_cwd`.
     pub fn execute(
         self: *const Registry,
         gpa: Allocator,
@@ -332,7 +402,7 @@ test "Registry executes edit, read, and bash deterministically" {
         std.log.warn("cleanup failed: {t}", .{err});
     };
 
-    const reg = Registry.init(io);
+    const reg = Registry.init(io, null);
 
     // 1. Create file with edit
     var r1 = try reg.execute(gpa, dir, "edit", "{\"path\":\"hello.txt\",\"old_text\":\"\",\"new_text\":\"alpha\\nbeta\\ngamma\\n\"}");
@@ -355,4 +425,8 @@ test "Registry executes edit, read, and bash deterministically" {
     defer r4.deinit(gpa);
     try std.testing.expectEqual(@as(i32, 0), r4.exit_code);
     try std.testing.expect(std.mem.find(u8, r4.output, "3") != null);
+}
+
+test {
+    _ = config;
 }

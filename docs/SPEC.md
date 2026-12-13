@@ -145,7 +145,7 @@ Un fichier `.zon` + n'importe quel exécutable/script (Zig, Python, Bash, binair
 .{
     .name = "blender_render",
     .description = "Render the active Blender scene and return the output PNG path.",
-    .exec = &.{ "python3", ".tau/scripts/blender_render.py" },
+    .exec = .{ "python3", ".tau/scripts/blender_render.py" },
     .timeout_ms = 60_000,
     .gpu_vram_mib = 4096, // taud baisse automatiquement neutrino via /v1/vram/budget !
     .parameters =
@@ -158,9 +158,9 @@ Un fichier `.zon` + n'importe quel exécutable/script (Zig, Python, Bash, binair
 #### Hooks légers (`.tau/hooks.zon` ou `~/.config/tau/hooks.zon`)
 ```zig
 .{
-    .pre_tool = &.{ ".tau/hooks/check_bash.sh" },   // exit 0=allow, exit 2=deny (stdout=raison renvoyée au modèle)
-    .post_tool = &.{},
-    .on_compact = &.{},
+    .pre_tool = .{ ".tau/hooks/check_bash.sh" },   // exit 0=allow, exit 2=deny (stdout=raison renvoyée au modèle)
+    .post_tool = .{},
+    .on_compact = .{},
 }
 ```
 

@@ -12,6 +12,7 @@ const Allocator = std.mem.Allocator;
 pub const Config = struct {
     endpoint: protocol.Endpoint,
     sessions_dir: []const u8,
+    global_config_dir: ?[]const u8 = null,
     neutrino_url: []const u8 = "http://127.0.0.1:8081",
     default_model: []const u8 = "qwen4-35b-a3b",
     /// Optional LLM override used by unit tests (`null` uses `HttpClient`).
@@ -43,7 +44,7 @@ pub const Daemon = struct {
 
     /// Binds the configured Unix socket or TCP address and opens the session store.
     pub fn bind(gpa: Allocator, io: std.Io, config: Config) Error!Daemon {
-        var eng = core.Engine.init(gpa, io, config.sessions_dir) catch return error.StoreInitFailed;
+        var eng = core.Engine.init(gpa, io, config.sessions_dir, config.global_config_dir) catch return error.StoreInitFailed;
         errdefer eng.deinit();
 
         var unix_path: ?[]u8 = null;

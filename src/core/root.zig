@@ -77,11 +77,11 @@ pub const Engine = struct {
     store: store.Store,
     tools_reg: tools.Registry,
 
-    /// Initializes the engine over a session store directory.
-    pub fn init(gpa: Allocator, io: std.Io, sessions_dir: []const u8) store.Error!Engine {
+    /// Initializes the engine over a session store directory and optional global config dir.
+    pub fn init(gpa: Allocator, io: std.Io, sessions_dir: []const u8, global_config_dir: ?[]const u8) store.Error!Engine {
         return .{
             .store = try store.Store.init(gpa, io, sessions_dir),
-            .tools_reg = tools.Registry.init(io),
+            .tools_reg = tools.Registry.init(io, global_config_dir),
         };
     }
 
@@ -124,7 +124,9 @@ pub const Engine = struct {
         });
         errdefer gpa.free(last_head);
 
-        const schemas = try self.buildToolSchemas(gpa);
+        var cfg = try self.tools_reg.loadConfig(gpa, owned_refs.refs.cwd);
+        defer cfg.deinit();
+        const schemas = try self.buildToolSchemas(gpa, &cfg);
         defer gpa.free(schemas);
 
         const max_steps: u32 = @min(req.max_steps orelse 16, 64);
@@ -193,7 +195,7 @@ pub const Engine = struct {
                 var tr = if (std.mem.eql(u8, tc.name, "fork_distill"))
                     try self.execInlineForkDistill(gpa, session_id, owned_refs.refs, tc.arguments, client, cancel_flag)
                 else
-                    try self.tools_reg.execute(gpa, owned_refs.refs.cwd, tc.name, tc.arguments);
+                    try self.executeToolGuarded(gpa, &cfg, session_id, owned_refs.refs.cwd, tc.name, tc.arguments, client);
                 defer tr.deinit(gpa);
 
                 const tool_node_id = try self.store.appendNodeOnBranch(session_id, target_branch, null, .{
@@ -313,7 +315,9 @@ pub const Engine = struct {
             .content = prompt,
         });
 
-        const schemas = try self.buildToolSchemas(gpa);
+        var cfg = try self.tools_reg.loadConfig(gpa, owned_refs.refs.cwd);
+        defer cfg.deinit();
+        const schemas = try self.buildToolSchemas(gpa, &cfg);
         defer gpa.free(schemas);
 
         var completion = try client.completeStream(gpa, .{
@@ -337,6 +341,17 @@ pub const Engine = struct {
         }
 
         const evicted = client.evictNamespace(gpa, cmp.old_ns);
+        if (cfg.on_compact_hooks.len > 0) {
+            const hook_body = try std.json.Stringify.valueAlloc(gpa, .{
+                .hook = "on_compact",
+                .session_id = session_id,
+                .old_namespace = cmp.old_ns,
+                .new_namespace = cmp.new_ns,
+                .evicted_cache = evicted,
+            }, .{});
+            defer gpa.free(hook_body);
+            try self.tools_reg.runNotifyHooks(gpa, cfg.on_compact_hooks, owned_refs.refs.cwd, hook_body);
+        }
         return .{
             .head = cmp.node_id,
             .old_namespace = cmp.old_ns,
@@ -344,6 +359,45 @@ pub const Engine = struct {
             .evicted_cache = evicted,
             .summary = summary,
         };
+    }
+
+    fn executeToolGuarded(
+        self: *Engine,
+        gpa: Allocator,
+        cfg: *const tools.config.LoadedConfig,
+        session_id: []const u8,
+        session_cwd: []const u8,
+        name: []const u8,
+        arguments_json: []const u8,
+        client: llm.Client,
+    ) Allocator.Error!tools.ToolResult {
+        if (try self.tools_reg.checkPreToolHooks(gpa, cfg, session_id, session_cwd, name, arguments_json)) |reason| {
+            return .{ .output = reason, .exit_code = 2 };
+        }
+
+        const need_vram: u64 = if (cfg.findTool(name)) |spec| spec.gpu_vram_mib else 0;
+        var vram_handed_off = false;
+        if (need_vram > 0) {
+            vram_handed_off = client.setVramFreeMib(gpa, need_vram, false);
+        }
+        defer if (vram_handed_off) {
+            _ = client.setVramFreeMib(gpa, null, true);
+        };
+
+        const tr = try self.tools_reg.executeWithConfig(gpa, cfg, session_cwd, name, arguments_json);
+
+        if (cfg.post_tool_hooks.len > 0) {
+            const post_body = try std.json.Stringify.valueAlloc(gpa, .{
+                .hook = "post_tool",
+                .session_id = session_id,
+                .cwd = session_cwd,
+                .tool = name,
+                .exit_code = tr.exit_code,
+            }, .{});
+            defer gpa.free(post_body);
+            try self.tools_reg.runNotifyHooks(gpa, cfg.post_tool_hooks, session_cwd, post_body);
+        }
+        return tr;
     }
 
     fn execInlineForkDistill(
@@ -413,7 +467,9 @@ pub const Engine = struct {
             .images = images,
         });
 
-        const schemas = try self.buildToolSchemas(gpa);
+        var cfg = try self.tools_reg.loadConfig(gpa, refs.cwd);
+        defer cfg.deinit();
+        const schemas = try self.buildToolSchemas(gpa, &cfg);
         defer gpa.free(schemas);
 
         // Default sub-exploration tools exclude recursive `fork_distill`.
@@ -486,17 +542,26 @@ pub const Engine = struct {
         return .{ .summary = try gpa.dupe(u8, final_text), .steps = steps };
     }
 
-    fn buildToolSchemas(self: *const Engine, gpa: Allocator) Allocator.Error![]llm.ToolSchema {
+    fn buildToolSchemas(self: *const Engine, gpa: Allocator, cfg: *const tools.config.LoadedConfig) Allocator.Error![]llm.ToolSchema {
         const defs = self.tools_reg.definitions();
-        const schemas = try gpa.alloc(llm.ToolSchema, defs.len);
-        for (defs, 0..) |d, i| {
-            schemas[i] = .{
+        var list: std.ArrayList(llm.ToolSchema) = .empty;
+        errdefer list.deinit(gpa);
+        for (defs) |d| {
+            if (cfg.findTool(d.name) != null) continue;
+            try list.append(gpa, .{
                 .name = d.name,
                 .description = d.description,
                 .parameters_json = d.parameters_json,
-            };
+            });
         }
-        return schemas;
+        for (cfg.tools) |ct| {
+            try list.append(gpa, .{
+                .name = ct.name,
+                .description = ct.description,
+                .parameters_json = ct.parameters,
+            });
+        }
+        return list.toOwnedSlice(gpa);
     }
 };
 
@@ -531,7 +596,7 @@ test "Engine.runTurn, runDistill (zero parent pollution), and runCompact (namesp
         }
     }
 
-    var eng = try Engine.init(gpa, io, store_dir);
+    var eng = try Engine.init(gpa, io, store_dir, null);
     defer eng.deinit();
 
     const sid = try eng.store.createSession(work_dir, "qwen4-35b-a3b", protocol.default_system_prompt);
@@ -585,4 +650,73 @@ test "Engine.runTurn, runDistill (zero parent pollution), and runCompact (namesp
     defer after_cmp.deinit();
     try std.testing.expectEqual(@as(usize, 3), after_cmp.nodes.len);
     try std.testing.expectEqual(protocol.NodeKind.compact, after_cmp.nodes[2].kind);
+}
+
+test "Engine executes custom .zon GPU tool with VRAM handoff and enforces pre_tool deny hook" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const work_dir = "/tmp/tau-m3-core-work";
+    const store_dir = "/tmp/tau-m3-core-store";
+    for ([_][]const u8{ work_dir, store_dir }) |d| try std.Io.Dir.cwd().deleteTree(io, d);
+    try std.Io.Dir.cwd().createDirPath(io, work_dir ++ "/.tau/tools");
+    defer {
+        for ([_][]const u8{ work_dir, store_dir }) |d| {
+            std.Io.Dir.cwd().deleteTree(io, d) catch |err| {
+                std.log.warn("cleanup {s} failed: {t}", .{ d, err });
+            };
+        }
+    }
+
+    const write_file = struct {
+        fn w(io_: std.Io, path: []const u8, body: []const u8) !void {
+            var f = try std.Io.Dir.cwd().createFile(io_, path, .{ .truncate = true });
+            defer f.close(io_);
+            var buf: [1024]u8 = undefined;
+            var wr = f.writer(io_, &buf);
+            try wr.interface.writeAll(body);
+            try wr.interface.flush();
+        }
+    }.w;
+
+    try write_file(io, work_dir ++ "/.tau/tools/gpu_echo.zon",
+        \\.{
+        \\    .name = "gpu_echo",
+        \\    .description = "GPU test tool",
+        \\    .exec = .{ "/bin/cat" },
+        \\    .gpu_vram_mib = 3072,
+        \\}
+    );
+    try write_file(io, work_dir ++ "/.tau/hooks.zon",
+        \\.{
+        \\    .pre_tool = .{ "grep -q '\"tool\":\"bash\"' && { echo 'bash forbidden by policy'; exit 2; } || exit 0" },
+        \\}
+    );
+
+    var eng = try Engine.init(gpa, io, store_dir, null);
+    defer eng.deinit();
+    const sid = try eng.store.createSession(work_dir, "qwen4-35b-a3b", protocol.default_system_prompt);
+    defer gpa.free(sid);
+
+    const calls1 = [_]protocol.ToolCall{
+        .{ .id = "c1", .name = "gpu_echo", .arguments = "{\"ok\":true}" },
+        .{ .id = "c2", .name = "bash", .arguments = "{\"cmd\":\"rm -rf /\"}" },
+    };
+    const replies = [_]llm.MockReply{
+        .{ .tool_calls = &calls1 },
+        .{ .content = "Done." },
+    };
+    var mock: llm.MockClient = .{ .replies = &replies };
+    var cancel = std.atomic.Value(bool).init(false);
+
+    var out = try eng.runTurn(gpa, sid, .{ .content = "Run tools" }, mock.client(), null, &cancel);
+    defer out.deinit(gpa);
+
+    try std.testing.expectEqual(@as(u32, 2), mock.vram_calls_seen);
+
+    var lin = try eng.store.linearizeHead(sid);
+    defer lin.deinit();
+    try std.testing.expectEqual(@as(usize, 7), lin.nodes.len);
+    try std.testing.expectEqualStrings("{\"ok\":true}", lin.nodes[4].content.?);
+    try std.testing.expectEqual(@as(i32, 2), lin.nodes[5].exit_code.?);
+    try std.testing.expect(std.mem.find(u8, lin.nodes[5].content.?, "bash forbidden by policy") != null);
 }

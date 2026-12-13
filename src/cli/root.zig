@@ -160,9 +160,16 @@ fn runDaemon(
         break :blk p;
     };
 
+    const cfg_dir = protocol.defaultConfigDir(gpa, environ_map) catch {
+        writeStderr(io, "tau: out of memory\n");
+        return 1;
+    };
+    defer gpa.free(cfg_dir);
+
     var d = daemon.Daemon.bind(gpa, io, .{
         .endpoint = endpoint,
         .sessions_dir = sessions_dir,
+        .global_config_dir = cfg_dir,
         .neutrino_url = neutrino_url,
         .default_model = default_model,
     }) catch |err| {
