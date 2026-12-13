@@ -34,6 +34,11 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "protocol", .module = protocol_mod }},
     });
+    const mcp_mod = b.createModule(.{
+        .root_source_file = b.path("src/mcp/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const core_mod = b.createModule(.{
         .root_source_file = b.path("src/core/root.zig"),
         .target = target,
@@ -43,6 +48,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "store", .module = store_mod },
             .{ .name = "llm", .module = llm_mod },
             .{ .name = "tools", .module = tools_mod },
+            .{ .name = "mcp", .module = mcp_mod },
         },
     });
     const daemon_mod = b.createModule(.{
@@ -97,6 +103,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "store", .mod = store_mod },
         .{ .name = "llm", .mod = llm_mod },
         .{ .name = "tools", .mod = tools_mod },
+        .{ .name = "mcp", .mod = mcp_mod },
         .{ .name = "core", .mod = core_mod },
         .{ .name = "daemon", .mod = daemon_mod },
         .{ .name = "cli", .mod = cli_mod },

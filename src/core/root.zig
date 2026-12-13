@@ -8,6 +8,7 @@ const protocol = @import("protocol");
 const store = @import("store");
 const llm = @import("llm");
 const tools = @import("tools");
+const mcp = @import("mcp");
 
 const Allocator = std.mem.Allocator;
 
@@ -126,7 +127,11 @@ pub const Engine = struct {
 
         var cfg = try self.tools_reg.loadConfig(gpa, owned_refs.refs.cwd);
         defer cfg.deinit();
-        const schemas = try self.buildToolSchemas(gpa, &cfg);
+
+        var mcp_bridge = try McpBridge.init(gpa, self.tools_reg.io, cfg.mcp_servers, owned_refs.refs.cwd);
+        defer mcp_bridge.deinit(gpa);
+
+        const schemas = try self.buildToolSchemas(gpa, &cfg, &mcp_bridge);
         defer gpa.free(schemas);
 
         const max_steps: u32 = @min(req.max_steps orelse 16, 64);
@@ -194,6 +199,8 @@ pub const Engine = struct {
 
                 var tr = if (std.mem.eql(u8, tc.name, "fork_distill"))
                     try self.execInlineForkDistill(gpa, session_id, owned_refs.refs, tc.arguments, client, cancel_flag)
+                else if (mcp_bridge.hasTool(tc.name))
+                    try mcp_bridge.call(gpa, tc.name, tc.arguments)
                 else
                     try self.executeToolGuarded(gpa, &cfg, session_id, owned_refs.refs.cwd, tc.name, tc.arguments, client);
                 defer tr.deinit(gpa);
@@ -317,7 +324,8 @@ pub const Engine = struct {
 
         var cfg = try self.tools_reg.loadConfig(gpa, owned_refs.refs.cwd);
         defer cfg.deinit();
-        const schemas = try self.buildToolSchemas(gpa, &cfg);
+        var empty_mcp: McpBridge = .{};
+        const schemas = try self.buildToolSchemas(gpa, &cfg, &empty_mcp);
         defer gpa.free(schemas);
 
         var completion = try client.completeStream(gpa, .{
@@ -469,7 +477,8 @@ pub const Engine = struct {
 
         var cfg = try self.tools_reg.loadConfig(gpa, refs.cwd);
         defer cfg.deinit();
-        const schemas = try self.buildToolSchemas(gpa, &cfg);
+        var empty_mcp: McpBridge = .{};
+        const schemas = try self.buildToolSchemas(gpa, &cfg, &empty_mcp);
         defer gpa.free(schemas);
 
         // Default sub-exploration tools exclude recursive `fork_distill`.
@@ -542,7 +551,7 @@ pub const Engine = struct {
         return .{ .summary = try gpa.dupe(u8, final_text), .steps = steps };
     }
 
-    fn buildToolSchemas(self: *const Engine, gpa: Allocator, cfg: *const tools.config.LoadedConfig) Allocator.Error![]llm.ToolSchema {
+    fn buildToolSchemas(self: *const Engine, gpa: Allocator, cfg: *const tools.config.LoadedConfig, bridge: *const McpBridge) Allocator.Error![]llm.ToolSchema {
         const defs = self.tools_reg.definitions();
         var list: std.ArrayList(llm.ToolSchema) = .empty;
         errdefer list.deinit(gpa);
@@ -561,7 +570,98 @@ pub const Engine = struct {
                 .parameters_json = ct.parameters,
             });
         }
+        for (bridge.entries.items) |entry| {
+            try list.append(gpa, .{
+                .name = entry.exposed_name,
+                .description = entry.description,
+                .parameters_json = entry.schema_json,
+            });
+        }
         return list.toOwnedSlice(gpa);
+    }
+};
+
+const McpBridge = struct {
+    const Entry = struct {
+        exposed_name: []u8,
+        remote_name: []u8,
+        description: []u8,
+        schema_json: []u8,
+        client_idx: usize,
+    };
+
+    clients: std.ArrayList(mcp.Client) = .empty,
+    entries: std.ArrayList(Entry) = .empty,
+
+    fn init(gpa: Allocator, io: std.Io, servers: []const tools.config.McpServerSpec, cwd: []const u8) Allocator.Error!McpBridge {
+        var b: McpBridge = .{};
+        errdefer b.deinit(gpa);
+        for (servers) |srv| {
+            var client = mcp.Client.connect(gpa, io, srv.exec, cwd) catch |err| {
+                std.log.warn("mcp server '{s}' connect failed: {t}", .{ srv.name, err });
+                continue;
+            };
+            const list = client.listTools() catch |err| {
+                std.log.warn("mcp server '{s}' tools/list failed: {t}", .{ srv.name, err });
+                client.deinit();
+                continue;
+            };
+            defer {
+                for (list) |*t| t.deinit(gpa);
+                gpa.free(list);
+            }
+            const cidx = b.clients.items.len;
+            try b.clients.append(gpa, client);
+            for (list) |t| {
+                const exposed = try gpa.print("mcp_{s}_{s}", .{ srv.name, t.name });
+                errdefer gpa.free(exposed);
+                const remote = try gpa.dupe(u8, t.name);
+                errdefer gpa.free(remote);
+                const desc = try gpa.dupe(u8, t.description);
+                errdefer gpa.free(desc);
+                const schema = try gpa.dupe(u8, t.input_schema_json);
+                errdefer gpa.free(schema);
+                try b.entries.append(gpa, .{
+                    .exposed_name = exposed,
+                    .remote_name = remote,
+                    .description = desc,
+                    .schema_json = schema,
+                    .client_idx = cidx,
+                });
+            }
+        }
+        return b;
+    }
+
+    fn deinit(self: *McpBridge, gpa: Allocator) void {
+        for (self.entries.items) |e| {
+            gpa.free(e.exposed_name);
+            gpa.free(e.remote_name);
+            gpa.free(e.description);
+            gpa.free(e.schema_json);
+        }
+        self.entries.deinit(gpa);
+        for (self.clients.items) |*c| c.deinit();
+        self.clients.deinit(gpa);
+    }
+
+    fn hasTool(self: *const McpBridge, name: []const u8) bool {
+        for (self.entries.items) |e| {
+            if (std.mem.eql(u8, e.exposed_name, name)) return true;
+        }
+        return false;
+    }
+
+    fn call(self: *McpBridge, gpa: Allocator, name: []const u8, arguments_json: []const u8) Allocator.Error!tools.ToolResult {
+        for (self.entries.items) |e| {
+            if (std.mem.eql(u8, e.exposed_name, name)) {
+                const out = self.clients.items[e.client_idx].callTool(e.remote_name, arguments_json) catch |err| {
+                    return .{ .output = try gpa.print("error: mcp tool '{s}' failed: {t}", .{ name, err }), .exit_code = 1 };
+                };
+                return .{ .output = out, .exit_code = 0 };
+            }
+        }
+        return .{ .output = try gpa.print("error: unknown mcp tool '{s}'", .{name}), .exit_code = 1 };
     }
 };
 

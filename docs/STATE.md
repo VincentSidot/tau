@@ -1,16 +1,17 @@
 # State of `tau`
 
-Current milestone: **M1 — Boucle agent V0** (2026-12-13).
+All V0 milestones (**M0 → M4**) are implemented and verified (2026-12-13).
 
 ## Implemented
-- Single static pure-Zig (`0.17.1`, no libc) binary `tau` (`730 KiB` stripped ELF in `zig-out/bin/tau`).
-- `src/store/`: append-only JSONL session trees (`<id>.jsonl`) + atomic `<id>.refs.json` pointers (`createSession`, `appendNode`, `linearizeHead`, `rollback`, `listSessions`, `deleteSession`).
-- `src/tools/`: built-in `read`, `edit`, and `bash` tools (bounded 32 KiB output, binary guard, exact single-match edit, shell timeout) + OpenAI function schemas.
-- `src/llm/`: streaming HTTP/1.1 + SSE client (`src/llm/sse.zig` + `HttpClient`, supporting chunked transfer, `reasoning_content`, streamed `tool_calls`, `usage`, `timings.cached_tokens`, and `neutrino` `tool_mode`/`allowed_tools`/`cache_namespace`) + deterministic `MockClient`.
-- `src/core/`: pure multi-step agent loop (`Engine.runTurn`) emitting `TurnEvent`s, unit-tested end-to-end with `MockClient` (`edit` -> `read` -> reply).
-- `src/daemon/`: multi-threaded HTTP/1.1 + SSE server over Unix socket or TCP (`/health`, `/tools`, `/sessions`, `/sessions/:id`, `/sessions/:id/turns`, `/sessions/:id/rollback`, `/sessions/:id/cancel`).
-- `src/cli/`: scriptable stateless CLI (`daemon`, `health`, `tools`, `new`, `ls`, `send` with piped stdin & `--tool-mode`/`--allowed-tools`/`--reasoning`/`--json`, `tree`, `rollback`, `cancel`, `rm`).
-- `zlinter`: 0 errors, 0 warnings.
-
-## Next
-- **M2 — Arbre & zéro-invalidation**: `tau fork` / `tau distill` (plus `fork_distill` tool & `--image`) backed by `neutrino /v1/sessions` + live GPU end-to-end test against `neutrino-serve`.
+- **Single static pure-Zig (`0.17.1`, no libc) binary** `tau` (`1.1 MiB` stripped ELF in `zig-out/bin/tau`).
+- `src/protocol/`: shared wire types (`SessionNode`, `SessionRefs`, `BranchRef`, `TurnRequest`, `TurnEvent`, `ForkRequest`, `DistillRequest`, `CompactRequest`).
+- `src/store/`: append-only JSONL session trees (`<id>.jsonl`) + atomic `<id>.refs.json` pointers (`createSession`, `appendNodeOnBranch`, `forkBranch`, `linearizeBranch`, `rollback`, `commitCompact`, `listSessions`, `deleteSession`).
+- `src/tools/`:
+  - 4 core primitives (`read`, `edit`, `bash`, `fork_distill`).
+  - `src/tools/config.zig`: live per-turn merge of `~/.config/tau/` + `<cwd>/.tau/` (`.zon` custom tools with `gpu_vram_mib`, `hooks.zon` `pre_tool`/`post_tool`/`on_compact`, `mcp.zon`).
+- `src/mcp/`: minimal zero-dependency JSON-RPC 2.0 MCP stdio client (`initialize`, `tools/list`, `tools/call`, server `instructions` capture) ready for `kerr`.
+- `src/llm/`: streaming HTTP/1.1 + SSE client (`src/llm/sse.zig` + `HttpClient`, multimodal `image_url`, `tool_mode`, `allowed_tools`, `cache_namespace`, `cache_policy`, `DELETE /v1/cache/namespace/:ns`, `POST /v1/vram/budget`) + deterministic `MockClient`.
+- `src/core/`: pure multi-step agent loop (`runTurn`, `runDistill`, `runCompact`, `fork_distill`, `pre_tool` deny enforcement, automatic VRAM handoff, MCP bridge).
+- `src/daemon/`: multi-threaded HTTP/1.1 + SSE server over Unix socket or TCP (`/health`, `/tools`, `/sessions`, `/turns`, `/fork`, `/distill`, `/compact`, `/rollback`, `/cancel`).
+- `src/cli/`: thin stateless CLI (`args.zig`, `http.zig`, `root.zig`) with fail-fast (no auto-start), `--json`, `--image`, `--branch`, `--tool-mode`, `--allowed-tools`, piped `stdin`.
+- `zlinter`: **0 errors, 0 warnings** across all 8 modules.
