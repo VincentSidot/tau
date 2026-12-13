@@ -1,0 +1,396 @@
+//! HTTP/1.1 + SSE request handlers for `tau daemon`.
+
+const std = @import("std");
+const protocol = @import("protocol");
+const store = @import("store");
+const tools = @import("tools");
+const core = @import("core");
+const daemon_mod = @import("root.zig");
+
+const Allocator = std.mem.Allocator;
+
+const json_headers = [_]std.http.Header{
+    .{ .name = "content-type", .value = "application/json" },
+};
+
+const sse_headers = [_]std.http.Header{
+    .{ .name = "content-type", .value = "text/event-stream" },
+    .{ .name = "cache-control", .value = "no-cache" },
+};
+
+/// Dispatches one HTTP request received by `daemon_mod.Daemon`.
+pub fn dispatch(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    const raw_target = req.head.target;
+    const path = if (std.mem.findScalar(u8, raw_target, '?')) |q| raw_target[0..q] else raw_target;
+    const method = req.head.method;
+
+    if (method == .GET and std.mem.eql(u8, path, "/health")) {
+        d.mu.lockUncancelable(d.io);
+        const sc = d.engine.sessionCount();
+        d.mu.unlock(d.io);
+        const payload: protocol.HealthResponse = .{
+            .status = "ok",
+            .version = protocol.version,
+            .neutrino_url = d.config.neutrino_url,
+            .sessions = sc,
+            .tools = d.engine.toolCount(),
+        };
+        try respondJson(d.gpa, req, .ok, payload);
+        return;
+    }
+
+    if (method == .GET and std.mem.eql(u8, path, "/tools")) {
+        const payload: protocol.ToolsResponse = .{ .tools = &tools.core_tools };
+        try respondJson(d.gpa, req, .ok, payload);
+        return;
+    }
+
+    if (std.mem.eql(u8, path, "/sessions")) {
+        if (method == .GET) {
+            try handleListSessions(d, req);
+            return;
+        }
+        if (method == .POST) {
+            try handleCreateSession(d, req);
+            return;
+        }
+    }
+
+    if (std.mem.startsWith(u8, path, "/sessions/")) {
+        const rest = path["/sessions/".len..];
+        if (std.mem.findScalar(u8, rest, '/')) |slash| {
+            const sid = rest[0..slash];
+            const action = rest[slash + 1 ..];
+            if (method == .POST and std.mem.eql(u8, action, "turns")) {
+                try handleTurn(d, req, sid);
+                return;
+            }
+            if (method == .POST and std.mem.eql(u8, action, "rollback")) {
+                try handleRollback(d, req, sid);
+                return;
+            }
+            if (method == .POST and std.mem.eql(u8, action, "cancel")) {
+                try handleCancel(d, req, sid);
+                return;
+            }
+        } else if (rest.len > 0) {
+            if (method == .GET) {
+                try handleGetSession(d, req, rest);
+                return;
+            }
+            if (method == .DELETE) {
+                try handleDeleteSession(d, req, rest);
+                return;
+            }
+        }
+    }
+
+    try respondError(d.gpa, req, .not_found, "not found");
+}
+
+fn handleListSessions(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    d.mu.lockUncancelable(d.io);
+    var list = d.engine.store.listSessions() catch |err| {
+        d.mu.unlock(d.io);
+        try respondStoreError(d.gpa, req, err);
+        return;
+    };
+    d.mu.unlock(d.io);
+    defer list.deinit();
+
+    const payload: protocol.SessionsListResponse = .{ .sessions = list.items };
+    try respondJson(d.gpa, req, .ok, payload);
+}
+
+fn handleCreateSession(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    const body = (try readBody(d.gpa, req)) orelse {
+        try respondError(d.gpa, req, .payload_too_large, "request body too large");
+        return;
+    };
+    defer d.gpa.free(body);
+
+    const parsed = std.json.parseFromSlice(protocol.CreateSessionRequest, d.gpa, body, .{
+        .ignore_unknown_fields = true,
+    }) catch {
+        try respondError(d.gpa, req, .bad_request, "invalid JSON payload");
+        return;
+    };
+    defer parsed.deinit();
+
+    const model = parsed.value.model orelse d.config.default_model;
+    const system_prompt = parsed.value.system orelse protocol.default_system_prompt;
+
+    d.mu.lockUncancelable(d.io);
+    const sid = d.engine.store.createSession(parsed.value.cwd, model, system_prompt) catch |err| {
+        d.mu.unlock(d.io);
+        try respondStoreError(d.gpa, req, err);
+        return;
+    };
+    defer d.gpa.free(sid);
+    var refs = d.engine.store.loadRefs(sid) catch |err| {
+        d.mu.unlock(d.io);
+        try respondStoreError(d.gpa, req, err);
+        return;
+    };
+    d.mu.unlock(d.io);
+    defer refs.deinit();
+
+    const summary: protocol.SessionSummary = .{
+        .id = sid,
+        .cwd = refs.refs.cwd,
+        .model = refs.refs.model,
+        .head = refs.refs.head,
+        .node_count = refs.refs.next_seq,
+        .created_ts = refs.refs.created_ts,
+    };
+    try respondJson(d.gpa, req, .created, summary);
+}
+
+fn handleGetSession(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    d.mu.lockUncancelable(d.io);
+    var refs = d.engine.store.loadRefs(sid) catch |err| {
+        d.mu.unlock(d.io);
+        try respondStoreError(d.gpa, req, err);
+        return;
+    };
+    var nodes = d.engine.store.loadAllNodes(sid) catch |err| {
+        d.mu.unlock(d.io);
+        refs.deinit();
+        try respondStoreError(d.gpa, req, err);
+        return;
+    };
+    d.mu.unlock(d.io);
+    defer refs.deinit();
+    defer nodes.deinit();
+
+    const payload: protocol.SessionDetailResponse = .{
+        .summary = .{
+            .id = sid,
+            .cwd = refs.refs.cwd,
+            .model = refs.refs.model,
+            .head = refs.refs.head,
+            .node_count = refs.refs.next_seq,
+            .created_ts = refs.refs.created_ts,
+        },
+        .nodes = nodes.nodes,
+    };
+    try respondJson(d.gpa, req, .ok, payload);
+}
+
+fn handleDeleteSession(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    d.mu.lockUncancelable(d.io);
+    d.engine.store.deleteSession(sid) catch |err| {
+        d.mu.unlock(d.io);
+        try respondStoreError(d.gpa, req, err);
+        return;
+    };
+    d.mu.unlock(d.io);
+    try respondJson(d.gpa, req, .ok, protocol.OkResponse{});
+}
+
+fn handleRollback(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    const body = (try readBody(d.gpa, req)) orelse {
+        try respondError(d.gpa, req, .payload_too_large, "request body too large");
+        return;
+    };
+    defer d.gpa.free(body);
+
+    const parsed = std.json.parseFromSlice(protocol.RollbackRequest, d.gpa, body, .{
+        .ignore_unknown_fields = true,
+    }) catch {
+        try respondError(d.gpa, req, .bad_request, "invalid JSON payload");
+        return;
+    };
+    defer parsed.deinit();
+
+    d.mu.lockUncancelable(d.io);
+    d.engine.store.rollback(sid, parsed.value.node_id) catch |err| {
+        d.mu.unlock(d.io);
+        try respondStoreError(d.gpa, req, err);
+        return;
+    };
+    d.mu.unlock(d.io);
+
+    try respondJson(d.gpa, req, .ok, protocol.RollbackResponse{
+        .id = sid,
+        .head = parsed.value.node_id,
+    });
+}
+
+fn handleCancel(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    d.cancelSession(sid);
+    try respondJson(d.gpa, req, .ok, protocol.OkResponse{});
+}
+
+const SseEmitter = struct {
+    gpa: Allocator,
+    bw: *std.http.BodyWriter,
+    failed: bool = false,
+
+    fn emit(ctx: *anyopaque, ev: protocol.TurnEvent) void {
+        const self: *SseEmitter = @ptrCast(@alignCast(ctx));
+        if (self.failed) return;
+        const json = std.json.Stringify.valueAlloc(self.gpa, ev, .{ .emit_null_optional_fields = false }) catch {
+            self.failed = true;
+            return;
+        };
+        defer self.gpa.free(json);
+        self.bw.writer.writeAll("data: ") catch {
+            self.failed = true;
+            return;
+        };
+        self.bw.writer.writeAll(json) catch {
+            self.failed = true;
+            return;
+        };
+        self.bw.writer.writeAll("\n\n") catch {
+            self.failed = true;
+            return;
+        };
+        self.bw.flush() catch {
+            self.failed = true;
+            return;
+        };
+    }
+};
+
+fn handleTurn(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    const body = (try readBody(d.gpa, req)) orelse {
+        try respondError(d.gpa, req, .payload_too_large, "request body too large");
+        return;
+    };
+    defer d.gpa.free(body);
+
+    const parsed = std.json.parseFromSlice(protocol.TurnRequest, d.gpa, body, .{
+        .ignore_unknown_fields = true,
+    }) catch {
+        try respondError(d.gpa, req, .bad_request, "invalid JSON payload");
+        return;
+    };
+    defer parsed.deinit();
+
+    // Verify the session exists before committing to a 200 SSE response.
+    d.mu.lockUncancelable(d.io);
+    var check_refs = d.engine.store.loadRefs(sid) catch |err| {
+        d.mu.unlock(d.io);
+        try respondStoreError(d.gpa, req, err);
+        return;
+    };
+    check_refs.deinit();
+    d.mu.unlock(d.io);
+
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    try d.registerActiveTurn(sid, &cancel_flag);
+    defer d.unregisterActiveTurn(sid);
+
+    var stream_buf: [4096]u8 = undefined;
+    var bw = try req.respondStreaming(&stream_buf, .{
+        .respond_options = .{
+            .status = .ok,
+            .extra_headers = &sse_headers,
+        },
+    });
+    var emitter: SseEmitter = .{ .gpa = d.gpa, .bw = &bw };
+    const sink: core.EventSink = .{ .ctx = &emitter, .emitFn = SseEmitter.emit };
+
+    const client = d.activeLlmClient();
+    const res = d.engine.runTurn(d.gpa, sid, parsed.value, client, sink, &cancel_flag);
+    if (res) |*outcome_const| {
+        var outcome = outcome_const.*;
+        outcome.deinit(d.gpa);
+    } else |err| {
+        const msg = switch (err) {
+            error.Cancelled => "turn cancelled",
+            error.ConnectionFailed => "cannot connect to upstream neutrino-serve",
+            error.HttpError => "upstream LLM returned an HTTP error",
+            error.InvalidUrl => "invalid upstream neutrino URL",
+            error.SessionNotFound => "session not found",
+            else => "turn execution failed",
+        };
+        SseEmitter.emit(&emitter, .{ .type = .@"error", .message = msg });
+    }
+
+    if (!emitter.failed) {
+        bw.end() catch |err| {
+            std.log.warn("failed ending SSE response: {t}", .{err});
+        };
+    }
+}
+
+fn readBody(
+    gpa: Allocator,
+    req: *std.http.Server.Request,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!?[]u8 {
+    var transfer_buf: [4096]u8 = undefined;
+    const reader = try req.readerExpectContinue(&transfer_buf);
+    const data = reader.allocRemaining(gpa, .limited(4 << 20)) catch |err| switch (err) {
+        error.StreamTooLong => return null,
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ReadFailed => return error.ReadFailed,
+    };
+    return data;
+}
+
+fn respondJson(
+    gpa: Allocator,
+    req: *std.http.Server.Request,
+    status: std.http.Status,
+    payload: anytype,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    const body = try std.json.Stringify.valueAlloc(gpa, payload, .{ .emit_null_optional_fields = false });
+    defer gpa.free(body);
+    try req.respond(body, .{ .status = status, .extra_headers = &json_headers });
+}
+
+fn respondError(
+    gpa: Allocator,
+    req: *std.http.Server.Request,
+    status: std.http.Status,
+    message: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    try respondJson(gpa, req, status, protocol.ErrorResponse{ .@"error" = message });
+}
+
+fn respondStoreError(
+    gpa: Allocator,
+    req: *std.http.Server.Request,
+    err: store.Error,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    switch (err) {
+        error.SessionNotFound => try respondError(gpa, req, .not_found, "session not found"),
+        error.NodeNotFound => try respondError(gpa, req, .not_found, "node not found"),
+        error.InvalidSessionId => try respondError(gpa, req, .bad_request, "invalid session id"),
+        error.CorruptSession => try respondError(gpa, req, .internal_server_error, "corrupt session file"),
+        error.IoFailed => try respondError(gpa, req, .internal_server_error, "session store I/O error"),
+        error.OutOfMemory => return error.OutOfMemory,
+    }
+}

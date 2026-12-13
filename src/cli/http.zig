@@ -1,0 +1,243 @@
+//! Minimal HTTP/1.1 + SSE client used by the stateless `tau` CLI to talk to
+//! `tau daemon` over either a Unix domain socket or TCP.
+
+const std = @import("std");
+const protocol = @import("protocol");
+
+const Allocator = std.mem.Allocator;
+
+/// Owned HTTP response payload for non-streaming requests.
+pub const HttpResponse = struct {
+    status: u16,
+    body: []u8,
+
+    /// Releases the response body buffer.
+    pub fn deinit(self: *HttpResponse, gpa: Allocator) void {
+        gpa.free(self.body);
+    }
+};
+
+/// Errors returned while communicating with `tau daemon`.
+pub const ClientError = error{
+    OutOfMemory,
+    InvalidAddress,
+    SocketPathTooLong,
+    DaemonNotRunning,
+    HttpError,
+    IoFailed,
+    MalformedResponse,
+};
+
+/// Connects a `std.Io.net.Stream` to `endpoint` (Unix socket or TCP).
+fn connectEndpoint(io: std.Io, endpoint: protocol.Endpoint) ClientError!std.Io.net.Stream {
+    return switch (endpoint) {
+        .unix => |p| blk: {
+            const ua = std.Io.net.UnixAddress.init(p) catch return error.SocketPathTooLong;
+            break :blk ua.connect(io) catch |err| switch (err) {
+                error.FileNotFound, error.ConnectionRefused => return error.DaemonNotRunning,
+                else => return error.IoFailed,
+            };
+        },
+        .tcp => |hp| blk: {
+            const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch return error.InvalidAddress;
+            break :blk addr.connect(io, .{ .mode = .stream }) catch |err| switch (err) {
+                error.ConnectionRefused => return error.DaemonNotRunning,
+                else => return error.IoFailed,
+            };
+        },
+    };
+}
+
+/// Executes a non-streaming HTTP/1.1 request and returns status + body.
+pub fn requestJson(
+    gpa: Allocator,
+    io: std.Io,
+    endpoint: protocol.Endpoint,
+    method: []const u8,
+    path: []const u8,
+    body_opt: ?[]const u8,
+) ClientError!HttpResponse {
+    const stream = try connectEndpoint(io, endpoint);
+    defer stream.close(io);
+
+    const body = body_opt orelse "";
+    var wbuf: [4096]u8 = undefined;
+    var sw = stream.writer(io, &wbuf);
+    var hbuf: [512]u8 = undefined;
+    const head = if (body_opt != null)
+        std.mem.print(
+            &hbuf,
+            "{s} {s} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+            .{ method, path, body.len },
+        ) catch return error.IoFailed
+    else
+        std.mem.print(
+            &hbuf,
+            "{s} {s} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            .{ method, path },
+        ) catch return error.IoFailed;
+
+    sw.interface.writeAll(head) catch return error.IoFailed;
+    if (body.len > 0) sw.interface.writeAll(body) catch return error.IoFailed;
+    sw.interface.flush() catch return error.IoFailed;
+
+    var rbuf: [8192]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+    const raw = sr.interface.allocRemaining(gpa, .limited(8 << 20)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.IoFailed,
+    };
+    defer gpa.free(raw);
+
+    const sep = std.mem.find(u8, raw, "\r\n\r\n") orelse return error.MalformedResponse;
+    const status = parseStatus(raw[0..sep]) orelse return error.MalformedResponse;
+    const out_body = gpa.dupe(u8, raw[sep + 4 ..]) catch return error.OutOfMemory;
+    return .{ .status = status, .body = out_body };
+}
+
+/// Callback invoked for each raw JSON event line streamed over SSE.
+pub const LineCallback = struct {
+    ctx: *anyopaque,
+    onJsonLineFn: *const fn (ctx: *anyopaque, json_payload: []const u8) void,
+};
+
+/// Executes a streaming SSE `POST` request and delivers each `data:` payload live.
+pub fn postSse(
+    gpa: Allocator,
+    io: std.Io,
+    endpoint: protocol.Endpoint,
+    path: []const u8,
+    body: []const u8,
+    cb: LineCallback,
+) ClientError!void {
+    const stream = try connectEndpoint(io, endpoint);
+    defer stream.close(io);
+
+    var wbuf: [4096]u8 = undefined;
+    var sw = stream.writer(io, &wbuf);
+    var hbuf: [512]u8 = undefined;
+    const head = std.mem.print(
+        &hbuf,
+        "POST {s} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
+        .{ path, body.len },
+    ) catch return error.IoFailed;
+    sw.interface.writeAll(head) catch return error.IoFailed;
+    sw.interface.writeAll(body) catch return error.IoFailed;
+    sw.interface.flush() catch return error.IoFailed;
+
+    var rbuf: [8192]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+
+    const status_line = readLineAlloc(gpa, &sr.interface) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.IoFailed,
+    };
+    defer gpa.free(status_line);
+    const status = parseStatus(status_line) orelse return error.MalformedResponse;
+
+    var is_chunked = false;
+    while (true) {
+        const hline = readLineAlloc(gpa, &sr.interface) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.IoFailed,
+        };
+        defer gpa.free(hline);
+        if (hline.len == 0) break;
+        if (std.ascii.startsWithIgnoreCase(hline, "transfer-encoding:") and
+            std.ascii.findIgnoreCase(hline, "chunked") != null)
+        {
+            is_chunked = true;
+        }
+    }
+    if (status < 200 or status >= 300) return error.HttpError;
+
+    if (is_chunked) {
+        try readChunkedLines(gpa, &sr.interface, cb);
+    } else {
+        while (true) {
+            const line = readLineAlloc(gpa, &sr.interface) catch |err| switch (err) {
+                error.EndOfStream => break,
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.IoFailed,
+            };
+            defer gpa.free(line);
+            dispatchSseLine(line, cb);
+        }
+    }
+}
+
+fn dispatchSseLine(raw_line: []const u8, cb: LineCallback) void {
+    const line = std.mem.trim(u8, raw_line, " \t\r");
+    if (!std.mem.startsWith(u8, line, "data:")) return;
+    const payload = std.mem.trim(u8, line["data:".len..], " \t");
+    if (payload.len == 0 or std.mem.eql(u8, payload, "[DONE]")) return;
+    cb.onJsonLineFn(cb.ctx, payload);
+}
+
+fn readChunkedLines(gpa: Allocator, reader: *std.Io.Reader, cb: LineCallback) ClientError!void {
+    var line_buf: std.ArrayList(u8) = .empty;
+    defer line_buf.deinit(gpa);
+
+    while (true) {
+        const size_line = readLineAlloc(gpa, reader) catch |err| switch (err) {
+            error.EndOfStream => break,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.IoFailed,
+        };
+        defer gpa.free(size_line);
+        const semi = std.mem.findScalar(u8, size_line, ';') orelse size_line.len;
+        const hex = std.mem.trim(u8, size_line[0..semi], " \t\r");
+        if (hex.len == 0) continue;
+        const chunk_len = std.fmt.parseInt(usize, hex, 16) catch return error.MalformedResponse;
+        if (chunk_len == 0) break;
+
+        var rem = chunk_len;
+        var tmp: [4096]u8 = undefined;
+        while (rem > 0) {
+            const want = @min(rem, tmp.len);
+            reader.readSliceAll(tmp[0..want]) catch return error.IoFailed;
+            rem -= want;
+            var start: usize = 0;
+            for (tmp[0..want], 0..) |b, idx| {
+                if (b == '\n') {
+                    line_buf.appendSlice(gpa, tmp[start..idx]) catch return error.OutOfMemory;
+                    dispatchSseLine(line_buf.items, cb);
+                    line_buf.clearRetainingCapacity();
+                    start = idx + 1;
+                }
+            }
+            if (start < want) {
+                line_buf.appendSlice(gpa, tmp[start..want]) catch return error.OutOfMemory;
+            }
+        }
+        var crlf: [2]u8 = undefined;
+        reader.readSliceAll(&crlf) catch return error.IoFailed;
+    }
+    if (line_buf.items.len > 0) dispatchSseLine(line_buf.items, cb);
+}
+
+fn readLineAlloc(gpa: Allocator, reader: *std.Io.Reader) (Allocator.Error || error{ EndOfStream, ReadFailed })![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    while (true) {
+        const b = reader.takeByte() catch |err| switch (err) {
+            error.EndOfStream => {
+                if (out.items.len == 0) return error.EndOfStream;
+                break;
+            },
+            error.ReadFailed => return error.ReadFailed,
+        };
+        if (b == '\n') break;
+        if (b != '\r') try out.append(gpa, b);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+fn parseStatus(head: []const u8) ?u16 {
+    const line_end = std.mem.find(u8, head, "\r\n") orelse head.len;
+    const status_line = head[0..line_end];
+    const sp1 = std.mem.findScalar(u8, status_line, ' ') orelse return null;
+    const rest = status_line[sp1 + 1 ..];
+    const sp2 = std.mem.findScalar(u8, rest, ' ') orelse rest.len;
+    return std.fmt.parseInt(u16, rest[0..sp2], 10) catch null;
+}

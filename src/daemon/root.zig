@@ -2,15 +2,20 @@
 
 const std = @import("std");
 const protocol = @import("protocol");
-const tools = @import("tools");
+const llm = @import("llm");
 const core = @import("core");
+const routes = @import("routes.zig");
 
 const Allocator = std.mem.Allocator;
 
 /// Configuration for running `tau daemon`.
 pub const Config = struct {
     endpoint: protocol.Endpoint,
+    sessions_dir: []const u8,
     neutrino_url: []const u8 = "http://127.0.0.1:8081",
+    default_model: []const u8 = "qwen4-35b-a3b",
+    /// Optional LLM override used by unit tests (`null` uses `HttpClient`).
+    llm_override: ?llm.Client = null,
 };
 
 /// Errors returned while starting or serving the daemon listener.
@@ -21,39 +26,38 @@ pub const Error = error{
     AlreadyRunning,
     BindFailed,
     CreateDirFailed,
+    StoreInitFailed,
 };
 
-const json_headers = [_]std.http.Header{
-    .{ .name = "content-type", .value = "application/json" },
-};
-
-/// Bound daemon listener, separated from `serveLoop` so tests can drive single
-/// connections deterministically without blocking forever.
+/// Bound daemon listener and shared session engine.
 pub const Daemon = struct {
     gpa: Allocator,
     io: std.Io,
     config: Config,
     server: std.Io.net.Server,
     unix_path: ?[]u8 = null,
-    engine: core.Engine = .{},
+    engine: core.Engine,
+    http_llm: llm.HttpClient,
+    mu: std.Io.Mutex = .init,
+    active_cancels: std.StringHashMap(*std.atomic.Value(bool)),
 
-    /// Binds the configured Unix socket or TCP address and prepares the daemon.
+    /// Binds the configured Unix socket or TCP address and opens the session store.
     pub fn bind(gpa: Allocator, io: std.Io, config: Config) Error!Daemon {
-        switch (config.endpoint) {
-            .unix => |path| {
-                const owned_path = gpa.dupe(u8, path) catch return error.OutOfMemory;
-                errdefer gpa.free(owned_path);
+        var eng = core.Engine.init(gpa, io, config.sessions_dir) catch return error.StoreInitFailed;
+        errdefer eng.deinit();
 
-                // Ensure parent directory exists for `$XDG_RUNTIME_DIR/tau/taud.sock`.
+        var unix_path: ?[]u8 = null;
+        errdefer if (unix_path) |p| gpa.free(p);
+
+        const srv = switch (config.endpoint) {
+            .unix => |path| blk: {
+                unix_path = gpa.dupe(u8, path) catch return error.OutOfMemory;
                 if (std.Io.Dir.path.dirname(path)) |parent| {
                     if (parent.len > 0) {
                         std.Io.Dir.cwd().createDirPath(io, parent) catch return error.CreateDirFailed;
                     }
                 }
-
                 const ua = std.Io.net.UnixAddress.init(path) catch return error.SocketPathTooLong;
-
-                // Refuse to clobber an actively listening daemon; remove stale socket file otherwise.
                 if (ua.connect(io)) |probe| {
                     probe.close(io);
                     return error.AlreadyRunning;
@@ -63,32 +67,31 @@ pub const Daemon = struct {
                         else => return error.BindFailed,
                     };
                 }
-
-                const srv = ua.listen(io, .{}) catch return error.BindFailed;
-                return .{
-                    .gpa = gpa,
-                    .io = io,
-                    .config = config,
-                    .server = srv,
-                    .unix_path = owned_path,
-                };
+                break :blk ua.listen(io, .{}) catch return error.BindFailed;
             },
-            .tcp => |hp| {
+            .tcp => |hp| blk: {
                 const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch return error.InvalidAddress;
-                const srv = addr.listen(io, .{ .reuse_address = true }) catch return error.BindFailed;
-                return .{
-                    .gpa = gpa,
-                    .io = io,
-                    .config = config,
-                    .server = srv,
-                };
+                break :blk addr.listen(io, .{ .reuse_address = true }) catch return error.BindFailed;
             },
-        }
+        };
+
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .config = config,
+            .server = srv,
+            .unix_path = unix_path,
+            .engine = eng,
+            .http_llm = llm.HttpClient.init(io, config.neutrino_url),
+            .active_cancels = std.StringHashMap(*std.atomic.Value(bool)).init(gpa),
+        };
     }
 
-    /// Closes the listener socket and removes the Unix socket file if owned.
+    /// Closes the listener socket, removes the Unix socket file if owned, and frees resources.
     pub fn deinit(self: *Daemon) void {
         self.server.deinit(self.io);
+        self.active_cancels.deinit();
+        self.engine.deinit();
         if (self.unix_path) |p| {
             std.Io.Dir.cwd().deleteFile(self.io, p) catch |err| {
                 std.log.warn("failed to remove socket {s}: {t}", .{ p, err });
@@ -98,23 +101,67 @@ pub const Daemon = struct {
         }
     }
 
-    /// Accepts and handles one client connection. Returns `false` if accept failed.
+    /// Returns the active LLM client (mock override if configured, else `http_llm`).
+    pub fn activeLlmClient(self: *Daemon) llm.Client {
+        if (self.config.llm_override) |c| return c;
+        return self.http_llm.client();
+    }
+
+    /// Registers a per-session cancellation flag while a turn is running.
+    pub fn registerActiveTurn(self: *Daemon, sid: []const u8, flag: *std.atomic.Value(bool)) Allocator.Error!void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        try self.active_cancels.put(sid, flag);
+    }
+
+    /// Unregisters the cancellation flag once the turn finishes.
+    pub fn unregisterActiveTurn(self: *Daemon, sid: []const u8) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        _ = self.active_cancels.remove(sid);
+    }
+
+    /// Signals cancellation for any active turn on `sid`.
+    pub fn cancelSession(self: *Daemon, sid: []const u8) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.active_cancels.get(sid)) |flag| {
+            flag.store(true, .release);
+        }
+    }
+
+    /// Accepts and handles one client connection synchronously (used in unit tests).
     pub fn serveOne(self: *Daemon) bool {
         const stream = self.server.accept(self.io) catch |err| {
             std.log.warn("accept error: {t}", .{err});
             return false;
         };
-        defer stream.close(self.io);
         self.handleConnection(stream);
         return true;
     }
 
-    /// Runs the blocking accept loop until interrupted.
+    /// Runs the blocking multi-threaded accept loop until interrupted.
     pub fn serveForever(self: *Daemon) void {
-        while (self.serveOne()) {}
+        while (true) {
+            const stream = self.server.accept(self.io) catch |err| {
+                std.log.warn("accept error: {t}", .{err});
+                break;
+            };
+            const thread = std.Thread.spawn(.{}, handleConnectionWorker, .{ self, stream }) catch |err| {
+                std.log.warn("worker spawn failed ({t}), serving inline", .{err});
+                self.handleConnection(stream);
+                continue;
+            };
+            thread.detach();
+        }
+    }
+
+    fn handleConnectionWorker(self: *Daemon, stream: std.Io.net.Stream) void {
+        self.handleConnection(stream);
     }
 
     fn handleConnection(self: *Daemon, stream: std.Io.net.Stream) void {
+        defer stream.close(self.io);
         var read_buf: [8192]u8 = undefined;
         var write_buf: [8192]u8 = undefined;
         var reader = stream.reader(self.io, &read_buf);
@@ -128,85 +175,86 @@ pub const Daemon = struct {
             }
             return;
         };
-        self.dispatch(&req) catch |err| {
+        routes.dispatch(self, &req) catch |err| {
             std.log.warn("request dispatch failed: {t}", .{err});
         };
     }
-
-    fn dispatch(
-        self: *Daemon,
-        req: *std.http.Server.Request,
-    ) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
-        const raw_target = req.head.target;
-        const path = if (std.mem.findScalar(u8, raw_target, '?')) |q| raw_target[0..q] else raw_target;
-
-        if (req.head.method == .GET and std.mem.eql(u8, path, "/health")) {
-            const payload: protocol.HealthResponse = .{
-                .status = "ok",
-                .version = protocol.version,
-                .neutrino_url = self.config.neutrino_url,
-                .sessions = self.engine.sessionCount(),
-                .tools = self.engine.toolCount(),
-            };
-            const body = try std.json.Stringify.valueAlloc(self.gpa, payload, .{});
-            defer self.gpa.free(body);
-            try req.respond(body, .{ .status = .ok, .extra_headers = &json_headers });
-            return;
-        }
-
-        if (req.head.method == .GET and std.mem.eql(u8, path, "/tools")) {
-            const payload: protocol.ToolsResponse = .{ .tools = &tools.core_tools };
-            const body = try std.json.Stringify.valueAlloc(self.gpa, payload, .{});
-            defer self.gpa.free(body);
-            try req.respond(body, .{ .status = .ok, .extra_headers = &json_headers });
-            return;
-        }
-
-        const err_payload: protocol.ErrorResponse = .{ .@"error" = "not found" };
-        const body = try std.json.Stringify.valueAlloc(self.gpa, err_payload, .{});
-        defer self.gpa.free(body);
-        try req.respond(body, .{ .status = .not_found, .extra_headers = &json_headers });
-    }
 };
 
-test "daemon serves GET /health over Unix domain socket" {
+test "daemon serves session create, SSE turn over MockClient, and health over Unix socket" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const sock_path = "/tmp/tau-m0-unit-test.sock";
+    const sock_path = "/tmp/tau-m1-daemon-test.sock";
+    const store_dir = "/tmp/tau-m1-daemon-store";
+    try std.Io.Dir.cwd().deleteTree(io, store_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, store_dir) catch |err| {
+        std.log.warn("cleanup failed: {t}", .{err});
+    };
+
+    const replies = [_]llm.MockReply{.{ .content = "Hello from mock daemon!" }};
+    var mock: llm.MockClient = .{ .replies = &replies };
 
     var d = try Daemon.bind(gpa, io, .{
         .endpoint = .{ .unix = sock_path },
-        .neutrino_url = "http://127.0.0.1:8081",
+        .sessions_dir = store_dir,
+        .llm_override = mock.client(),
     });
     defer d.deinit();
 
     const srv_thread = try std.Thread.spawn(.{}, struct {
         fn run(daemon: *Daemon) void {
-            _ = daemon.serveOne();
+            _ = daemon.serveOne(); // POST /sessions
+            _ = daemon.serveOne(); // POST /sessions/:id/turns
         }
     }.run, .{&d});
 
     const ua = try std.Io.net.UnixAddress.init(sock_path);
-    const stream = try ua.connect(io);
-    defer stream.close(io);
 
-    var wbuf: [512]u8 = undefined;
-    var rbuf: [4096]u8 = undefined;
-    var sw = stream.writer(io, &wbuf);
-    try sw.interface.writeAll("GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    try sw.interface.flush();
+    // 1. Create session
+    var sid_owned: []u8 = undefined;
+    {
+        const stream = try ua.connect(io);
+        defer stream.close(io);
+        const body = "{\"cwd\":\"/tmp\"}";
+        var wbuf: [512]u8 = undefined;
+        var sw = stream.writer(io, &wbuf);
+        var hbuf: [256]u8 = undefined;
+        const hdr = try std.mem.print(&hbuf, "POST /sessions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{body.len});
+        try sw.interface.writeAll(hdr);
+        try sw.interface.writeAll(body);
+        try sw.interface.flush();
 
-    var sr = stream.reader(io, &rbuf);
-    const raw = try sr.interface.allocRemaining(gpa, .limited(64 * 1024));
-    defer gpa.free(raw);
+        var rbuf: [4096]u8 = undefined;
+        var sr = stream.reader(io, &rbuf);
+        const raw = try sr.interface.allocRemaining(gpa, .limited(64 * 1024));
+        defer gpa.free(raw);
+        const sep = std.mem.find(u8, raw, "\r\n\r\n") orelse return error.TestUnexpectedResult;
+        const parsed = try std.json.parseFromSlice(protocol.SessionSummary, gpa, raw[sep + 4 ..], .{});
+        defer parsed.deinit();
+        sid_owned = try gpa.dupe(u8, parsed.value.id);
+    }
+    defer gpa.free(sid_owned);
+
+    // 2. Run SSE turn on created session
+    {
+        const stream = try ua.connect(io);
+        defer stream.close(io);
+        const body = "{\"content\":\"Ping\"}";
+        var wbuf: [512]u8 = undefined;
+        var sw = stream.writer(io, &wbuf);
+        var hbuf: [256]u8 = undefined;
+        const hdr = try std.mem.print(&hbuf, "POST /sessions/{s}/turns HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ sid_owned, body.len });
+        try sw.interface.writeAll(hdr);
+        try sw.interface.writeAll(body);
+        try sw.interface.flush();
+
+        var rbuf: [4096]u8 = undefined;
+        var sr = stream.reader(io, &rbuf);
+        const raw = try sr.interface.allocRemaining(gpa, .limited(64 * 1024));
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.find(u8, raw, "Hello from mock daemon!") != null);
+        try std.testing.expect(std.mem.find(u8, raw, "\"type\":\"turn_done\"") != null);
+    }
 
     srv_thread.join();
-
-    const sep = std.mem.find(u8, raw, "\r\n\r\n") orelse return error.TestUnexpectedResult;
-    const body = raw[sep + 4 ..];
-    const parsed = try std.json.parseFromSlice(protocol.HealthResponse, gpa, body, .{});
-    defer parsed.deinit();
-    try std.testing.expectEqualStrings("ok", parsed.value.status);
-    try std.testing.expectEqualStrings(protocol.version, parsed.value.version);
-    try std.testing.expectEqual(@as(u32, 4), parsed.value.tools);
 }

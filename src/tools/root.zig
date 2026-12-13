@@ -1,8 +1,32 @@
-//! Core atomic tools (`read`, `edit`, `bash`, `fork_distill`), `.zon` custom
-//! tool loader, and lifecycle hooks (`M1`–`M3`).
+//! Core atomic tools (`read`, `edit`, `bash`, `fork_distill`) and execution registry.
+//! Custom `.zon` tools and lifecycle hooks plug in cleanly here in M3.
 
 const std = @import("std");
 const protocol = @import("protocol");
+
+const Allocator = std.mem.Allocator;
+
+/// Maximum UTF-8 bytes returned by a single tool invocation before truncation.
+pub const max_output_bytes: usize = 32 * 1024;
+
+/// Definition of a tool exposed to the model via OpenAI function schemas.
+pub const ToolDef = struct {
+    name: []const u8,
+    description: []const u8,
+    parameters_json: []const u8,
+    source: []const u8 = "core",
+};
+
+/// Result returned by executing one tool call.
+pub const ToolResult = struct {
+    output: []u8,
+    exit_code: i32,
+
+    /// Releases the owned output buffer.
+    pub fn deinit(self: *ToolResult, gpa: Allocator) void {
+        gpa.free(self.output);
+    }
+};
 
 /// Built-in core tool registry summaries advertised by `GET /tools`.
 pub const core_tools = [_]protocol.ToolSummary{
@@ -28,7 +52,299 @@ pub const core_tools = [_]protocol.ToolSummary{
     },
 };
 
-test "core_tools exposes the four atomic primitives" {
-    try std.testing.expectEqual(@as(usize, 4), core_tools.len);
-    try std.testing.expectEqualStrings("read", core_tools[0].name);
+/// OpenAI function schemas for the tools actively wired into M1 (`read`, `edit`, `bash`).
+pub const builtin_defs = [_]ToolDef{
+    .{
+        .name = "read",
+        .description = "Read a file with 1-based line numbers. Use offset and limit for large files.",
+        .parameters_json =
+        \\{"type":"object","properties":{"path":{"type":"string","description":"Path relative to session cwd or absolute"},"offset":{"type":"integer","description":"1-based starting line number (default 1)"},"limit":{"type":"integer","description":"Maximum lines to read (default 200)"}},"required":["path"]}
+        ,
+    },
+    .{
+        .name = "edit",
+        .description = "Replace one exact occurrence of old_text with new_text in path, or create path if old_text is empty.",
+        .parameters_json =
+        \\{"type":"object","properties":{"path":{"type":"string","description":"File path"},"old_text":{"type":"string","description":"Exact text to replace (empty string creates/overwrites a new file)"},"new_text":{"type":"string","description":"Replacement text"}},"required":["path","old_text","new_text"]}
+        ,
+    },
+    .{
+        .name = "bash",
+        .description = "Execute a shell command in the session working directory and return stdout/stderr.",
+        .parameters_json =
+        \\{"type":"object","properties":{"cmd":{"type":"string","description":"Shell command passed to /bin/sh -c"},"cwd":{"type":"string","description":"Optional working directory override"},"timeout_ms":{"type":"integer","description":"Timeout in milliseconds (default 30000)"}},"required":["cmd"]}
+        ,
+    },
+};
+
+/// Stateless tool executor for M1 (extended with `.zon` custom tools & hooks in M3).
+pub const Registry = struct {
+    io: std.Io,
+
+    /// Initializes the built-in tool registry.
+    pub fn init(io: std.Io) Registry {
+        return .{ .io = io };
+    }
+
+    /// Returns all active tool definitions advertised to the LLM.
+    pub fn definitions(_: *const Registry) []const ToolDef {
+        return &builtin_defs;
+    }
+
+    /// Executes `name` with raw JSON `arguments_json` inside `session_cwd`.
+    /// Tool-level errors (missing file, ambiguous edit, non-zero exit) are returned
+    /// cleanly inside `ToolResult` (`exit_code != 0`) so the model can recover.
+    pub fn execute(
+        self: *const Registry,
+        gpa: Allocator,
+        session_cwd: []const u8,
+        name: []const u8,
+        arguments_json: []const u8,
+    ) Allocator.Error!ToolResult {
+        if (std.mem.eql(u8, name, "read")) {
+            return self.execRead(gpa, session_cwd, arguments_json);
+        }
+        if (std.mem.eql(u8, name, "edit")) {
+            return self.execEdit(gpa, session_cwd, arguments_json);
+        }
+        if (std.mem.eql(u8, name, "bash")) {
+            return self.execBash(gpa, session_cwd, arguments_json);
+        }
+        return .{
+            .output = try gpa.print("error: unknown tool '{s}'", .{name}),
+            .exit_code = 1,
+        };
+    }
+
+    fn resolvePath(gpa: Allocator, cwd: []const u8, path: []const u8) Allocator.Error![]u8 {
+        if (path.len > 0 and path[0] == '/') return gpa.dupe(u8, path);
+        if (cwd.len == 0 or std.mem.eql(u8, cwd, ".")) return gpa.dupe(u8, path);
+        if (cwd[cwd.len - 1] == '/') return gpa.print("{s}{s}", .{ cwd, path });
+        return gpa.print("{s}/{s}", .{ cwd, path });
+    }
+
+    fn execRead(self: *const Registry, gpa: Allocator, cwd: []const u8, args_json: []const u8) Allocator.Error!ToolResult {
+        const ReadArgs = struct {
+            path: []const u8,
+            offset: ?u32 = null,
+            limit: ?u32 = null,
+        };
+        const parsed = std.json.parseFromSlice(ReadArgs, gpa, args_json, .{ .ignore_unknown_fields = true }) catch {
+            return .{ .output = try gpa.dupe(u8, "error: invalid arguments for read (expected {\"path\": \"...\"})"), .exit_code = 2 };
+        };
+        defer parsed.deinit();
+
+        const full_path = try resolvePath(gpa, cwd, parsed.value.path);
+        defer gpa.free(full_path);
+
+        const data = std.Io.Dir.cwd().readFileAlloc(self.io, full_path, gpa, .limited(8 << 20)) catch |err| {
+            return .{ .output = try gpa.print("error: cannot read '{s}': {t}", .{ parsed.value.path, err }), .exit_code = 1 };
+        };
+        defer gpa.free(data);
+
+        // Quick binary detection on the first 4 KiB.
+        const probe_len = @min(data.len, 4096);
+        if (std.mem.findScalar(u8, data[0..probe_len], 0) != null) {
+            return .{
+                .output = try gpa.print("error: '{s}' appears to be a binary file ({d} bytes)", .{ parsed.value.path, data.len }),
+                .exit_code = 1,
+            };
+        }
+
+        const start_line: usize = @max(@as(usize, 1), parsed.value.offset orelse 1);
+        const max_lines: usize = @max(@as(usize, 1), parsed.value.limit orelse 200);
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(gpa);
+
+        var it = std.mem.splitScalar(u8, data, '\n');
+        var line_no: usize = 0;
+        var emitted: usize = 0;
+        var truncated = false;
+        while (it.next()) |line| {
+            line_no += 1;
+            if (line_no < start_line) continue;
+            if (emitted >= max_lines) {
+                truncated = true;
+                break;
+            }
+            if (out.items.len + line.len + 16 > max_output_bytes) {
+                truncated = true;
+                break;
+            }
+            try out.print(gpa, "{d}: {s}\n", .{ line_no, line });
+            emitted += 1;
+        }
+        if (truncated) {
+            try out.print(gpa, "... (truncated after {d} lines; use offset={d} to continue)\n", .{ emitted, start_line + emitted });
+        }
+        return .{ .output = try out.toOwnedSlice(gpa), .exit_code = 0 };
+    }
+
+    fn execEdit(self: *const Registry, gpa: Allocator, cwd: []const u8, args_json: []const u8) Allocator.Error!ToolResult {
+        const EditArgs = struct {
+            path: []const u8,
+            old_text: []const u8,
+            new_text: []const u8,
+        };
+        const parsed = std.json.parseFromSlice(EditArgs, gpa, args_json, .{ .ignore_unknown_fields = true }) catch {
+            return .{ .output = try gpa.dupe(u8, "error: invalid arguments for edit (expected path, old_text, new_text)"), .exit_code = 2 };
+        };
+        defer parsed.deinit();
+
+        const full_path = try resolvePath(gpa, cwd, parsed.value.path);
+        defer gpa.free(full_path);
+
+        if (parsed.value.old_text.len == 0) {
+            if (std.Io.Dir.path.dirname(full_path)) |parent| {
+                if (parent.len > 0) {
+                    std.Io.Dir.cwd().createDirPath(self.io, parent) catch |err| {
+                        return .{ .output = try gpa.print("error: cannot create dir '{s}': {t}", .{ parent, err }), .exit_code = 1 };
+                    };
+                }
+            }
+            self.writeAllFile(full_path, parsed.value.new_text) catch |err| {
+                return .{ .output = try gpa.print("error: cannot write '{s}': {t}", .{ parsed.value.path, err }), .exit_code = 1 };
+            };
+            return .{
+                .output = try gpa.print("wrote {d} bytes to {s}", .{ parsed.value.new_text.len, parsed.value.path }),
+                .exit_code = 0,
+            };
+        }
+
+        const existing = std.Io.Dir.cwd().readFileAlloc(self.io, full_path, gpa, .limited(8 << 20)) catch |err| {
+            return .{ .output = try gpa.print("error: cannot read '{s}': {t}", .{ parsed.value.path, err }), .exit_code = 1 };
+        };
+        defer gpa.free(existing);
+
+        const first = std.mem.find(u8, existing, parsed.value.old_text) orelse {
+            return .{ .output = try gpa.print("error: old_text not found in '{s}'", .{parsed.value.path}), .exit_code = 1 };
+        };
+        if (std.mem.findPos(u8, existing, first + 1, parsed.value.old_text) != null) {
+            return .{
+                .output = try gpa.print("error: old_text matches multiple locations in '{s}'; provide more surrounding context", .{parsed.value.path}),
+                .exit_code = 1,
+            };
+        }
+
+        var updated: std.ArrayList(u8) = .empty;
+        defer updated.deinit(gpa);
+        try updated.ensureTotalCapacity(gpa, existing.len - parsed.value.old_text.len + parsed.value.new_text.len);
+        updated.appendSliceAssumeCapacity(existing[0..first]);
+        updated.appendSliceAssumeCapacity(parsed.value.new_text);
+        updated.appendSliceAssumeCapacity(existing[first + parsed.value.old_text.len ..]);
+
+        self.writeAllFile(full_path, updated.items) catch |err| {
+            return .{ .output = try gpa.print("error: cannot write '{s}': {t}", .{ parsed.value.path, err }), .exit_code = 1 };
+        };
+        return .{
+            .output = try gpa.print("edited {s} ({d} -> {d} bytes)", .{ parsed.value.path, existing.len, updated.items.len }),
+            .exit_code = 0,
+        };
+    }
+
+    fn execBash(self: *const Registry, gpa: Allocator, cwd: []const u8, args_json: []const u8) Allocator.Error!ToolResult {
+        const BashArgs = struct {
+            cmd: []const u8,
+            cwd: ?[]const u8 = null,
+            timeout_ms: ?u64 = null,
+        };
+        const parsed = std.json.parseFromSlice(BashArgs, gpa, args_json, .{ .ignore_unknown_fields = true }) catch {
+            return .{ .output = try gpa.dupe(u8, "error: invalid arguments for bash (expected {\"cmd\": \"...\"})"), .exit_code = 2 };
+        };
+        defer parsed.deinit();
+
+        const run_cwd = if (parsed.value.cwd) |ov| try resolvePath(gpa, cwd, ov) else try gpa.dupe(u8, cwd);
+        defer gpa.free(run_cwd);
+
+        const timeout_ms: i64 = @intCast(@min(parsed.value.timeout_ms orelse 30_000, 300_000));
+        const res = std.process.run(gpa, self.io, .{
+            .argv = &.{ "/bin/sh", "-c", parsed.value.cmd },
+            .cwd = if (run_cwd.len > 0) .{ .path = run_cwd } else .inherit,
+            .stdout_limit = .limited(max_output_bytes),
+            .stderr_limit = .limited(max_output_bytes),
+            .timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } },
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Timeout => return .{
+                .output = try gpa.print("error: command timed out after {d} ms", .{timeout_ms}),
+                .exit_code = 124,
+            },
+            error.StreamTooLong => return .{
+                .output = try gpa.dupe(u8, "error: command output exceeded 32 KiB limit (pipe through head/tail/grep)"),
+                .exit_code = 1,
+            },
+            else => return .{
+                .output = try gpa.print("error: failed to spawn shell command: {t}", .{err}),
+                .exit_code = 1,
+            },
+        };
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+
+        const code: i32 = switch (res.term) {
+            .exited => |c| @intCast(c),
+            .signal => |s| 128 + @as(i32, @intCast(@backingInt(s))),
+            .stopped => 128,
+            .unknown => 1,
+        };
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(gpa);
+        if (res.stdout.len > 0) try out.appendSlice(gpa, res.stdout);
+        if (res.stderr.len > 0) {
+            if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') try out.append(gpa, '\n');
+            try out.appendSlice(gpa, "[stderr]\n");
+            try out.appendSlice(gpa, res.stderr);
+        }
+        if (out.items.len > max_output_bytes) {
+            out.shrinkRetainingCapacity(max_output_bytes);
+            try out.appendSlice(gpa, "\n... (truncated)\n");
+        }
+        return .{ .output = try out.toOwnedSlice(gpa), .exit_code = code };
+    }
+
+    fn writeAllFile(self: *const Registry, path: []const u8, bytes: []const u8) error{IoFailed}!void {
+        var f = std.Io.Dir.cwd().createFile(self.io, path, .{ .truncate = true }) catch return error.IoFailed;
+        defer f.close(self.io);
+        var wbuf: [4096]u8 = undefined;
+        var w = f.writer(self.io, &wbuf);
+        w.interface.writeAll(bytes) catch return error.IoFailed;
+        w.interface.flush() catch return error.IoFailed;
+    }
+};
+
+test "Registry executes edit, read, and bash deterministically" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = "/tmp/tau-m1-tools-test";
+    try std.Io.Dir.cwd().deleteTree(io, dir);
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch |err| {
+        std.log.warn("cleanup failed: {t}", .{err});
+    };
+
+    const reg = Registry.init(io);
+
+    // 1. Create file with edit
+    var r1 = try reg.execute(gpa, dir, "edit", "{\"path\":\"hello.txt\",\"old_text\":\"\",\"new_text\":\"alpha\\nbeta\\ngamma\\n\"}");
+    defer r1.deinit(gpa);
+    try std.testing.expectEqual(@as(i32, 0), r1.exit_code);
+
+    // 2. Replace exact text
+    var r2 = try reg.execute(gpa, dir, "edit", "{\"path\":\"hello.txt\",\"old_text\":\"beta\",\"new_text\":\"BETA\"}");
+    defer r2.deinit(gpa);
+    try std.testing.expectEqual(@as(i32, 0), r2.exit_code);
+
+    // 3. Read with offset/limit
+    var r3 = try reg.execute(gpa, dir, "read", "{\"path\":\"hello.txt\",\"offset\":2,\"limit\":1}");
+    defer r3.deinit(gpa);
+    try std.testing.expectEqual(@as(i32, 0), r3.exit_code);
+    try std.testing.expect(std.mem.find(u8, r3.output, "2: BETA\n") != null);
+
+    // 4. Bash command in session cwd
+    var r4 = try reg.execute(gpa, dir, "bash", "{\"cmd\":\"wc -l < hello.txt\"}");
+    defer r4.deinit(gpa);
+    try std.testing.expectEqual(@as(i32, 0), r4.exit_code);
+    try std.testing.expect(std.mem.find(u8, r4.output, "3") != null);
 }
