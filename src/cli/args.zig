@@ -129,6 +129,19 @@ pub const Command = union(enum) {
         toggle: bool = false,
         once: bool = false,
     },
+    chat: struct {
+        conn: ConnOpts = .{},
+        session_id: ?[]const u8 = null,
+        cwd: ?[]const u8 = null,
+        branch: ?[]const u8 = null,
+        system: ?[]const u8 = null,
+        persona: ?[]const u8 = null,
+        model: ?[]const u8 = null,
+        reasoning: ?[]const u8 = null,
+        tool_mode: ?[]const u8 = null,
+        allowed_tools_csv: ?[]const u8 = null,
+        show_thoughts: bool = false,
+    },
 };
 
 /// Errors returned while parsing CLI arguments.
@@ -169,6 +182,7 @@ pub fn parseArgs(args: []const []const u8) ParseError!Command {
     if (std.mem.eql(u8, sub, "rollback")) return parseNodePairArgs(args[1..], .rollback);
     if (std.mem.eql(u8, sub, "send")) return parseSendArgs(args[1..]);
     if (std.mem.eql(u8, sub, "voice")) return parseVoiceArgs(args[1..]);
+    if (std.mem.eql(u8, sub, "chat")) return parseChatArgs(args[1..]);
 
     return error.UnknownCommand;
 }
@@ -708,6 +722,82 @@ fn parseVoiceArgs(rest: []const []const u8) ParseError!Command {
     } };
 }
 
+fn parseChatArgs(rest: []const []const u8) ParseError!Command {
+    var conn: ConnOpts = .{};
+    var sid: ?[]const u8 = null;
+    var cwd: ?[]const u8 = null;
+    var branch: ?[]const u8 = null;
+    var system: ?[]const u8 = null;
+    var persona: ?[]const u8 = null;
+    var model: ?[]const u8 = null;
+    var reasoning: ?[]const u8 = null;
+    var tool_mode: ?[]const u8 = null;
+    var allowed_tools_csv: ?[]const u8 = null;
+    var show_thoughts = false;
+
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        if (try tryParseConnFlag(rest, &i, &conn)) continue;
+        const f = rest[i];
+        if (std.mem.eql(u8, f, "-s") or std.mem.eql(u8, f, "--session")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            sid = rest[i];
+        } else if (std.mem.eql(u8, f, "--cwd")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            cwd = rest[i];
+        } else if (std.mem.eql(u8, f, "-b") or std.mem.eql(u8, f, "--branch")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            branch = rest[i];
+        } else if (std.mem.eql(u8, f, "--system")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            system = rest[i];
+        } else if (std.mem.eql(u8, f, "--persona")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            persona = rest[i];
+        } else if (std.mem.eql(u8, f, "--model")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            model = rest[i];
+        } else if (std.mem.eql(u8, f, "--reasoning") or std.mem.eql(u8, f, "--thinking")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            reasoning = rest[i];
+        } else if (std.mem.eql(u8, f, "--tool-mode")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            tool_mode = rest[i];
+        } else if (std.mem.eql(u8, f, "--allowed-tools")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            allowed_tools_csv = rest[i];
+        } else if (std.mem.eql(u8, f, "--thoughts")) {
+            show_thoughts = true;
+        } else if (std.mem.eql(u8, f, "--help") or std.mem.eql(u8, f, "-h")) {
+            return .help;
+        } else {
+            return error.UnknownFlag;
+        }
+    }
+    return .{ .chat = .{
+        .conn = conn,
+        .session_id = sid,
+        .cwd = cwd,
+        .branch = branch,
+        .system = system,
+        .persona = persona,
+        .model = model,
+        .reasoning = reasoning,
+        .tool_mode = tool_mode,
+        .allowed_tools_csv = allowed_tools_csv,
+        .show_thoughts = show_thoughts,
+    } };
+}
+
 test "parseArgs covers fork, distill, compact, and --image" {
     const c1 = try parseArgs(&.{ "fork", "-s", "s-1", "--name", "alt" });
     try std.testing.expectEqualStrings("alt", c1.fork.name.?);
@@ -748,4 +838,11 @@ test "parseArgs covers fork, distill, compact, and --image" {
     try std.testing.expectApproxEqAbs(@as(f32, 1.2), c11.voice.speed, 1.0e-5);
     try std.testing.expectEqualStrings("low", c11.voice.thinking);
     try std.testing.expect(c11.voice.once);
+
+    const c12 = try parseArgs(&.{ "chat", "-s", "s-9", "-b", "exp", "--reasoning", "off", "--allowed-tools", "read,edit", "--thoughts" });
+    try std.testing.expectEqualStrings("s-9", c12.chat.session_id.?);
+    try std.testing.expectEqualStrings("exp", c12.chat.branch.?);
+    try std.testing.expectEqualStrings("off", c12.chat.reasoning.?);
+    try std.testing.expectEqualStrings("read,edit", c12.chat.allowed_tools_csv.?);
+    try std.testing.expect(c12.chat.show_thoughts);
 }

@@ -7,6 +7,7 @@ const daemon = @import("daemon");
 const http = @import("http");
 const voice = @import("voice");
 const render = @import("render.zig");
+const chat = @import("chat.zig");
 /// Pure CLI argument parser and command definitions.
 pub const args_mod = @import("args.zig");
 
@@ -63,6 +64,7 @@ pub fn run(
         .events => |opt| runEvents(gpa, io, environ_map, opt),
         .send => |opt| runSend(gpa, io, environ_map, opt),
         .voice => |opt| runVoice(gpa, io, environ_map, opt),
+        .chat => |opt| runChat(gpa, io, environ_map, opt),
     };
 }
 
@@ -683,6 +685,38 @@ fn runVoice(
     });
 }
 
+fn runChat(
+    gpa: Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    opt: anytype,
+) u8 {
+    var ep = resolveEndpoint(gpa, io, environ_map, opt.conn) orelse return 2;
+    defer ep.deinit(gpa);
+
+    var owned_cwd: ?[]u8 = null;
+    defer if (owned_cwd) |c| gpa.free(c);
+    const cwd = opt.cwd orelse blk: {
+        const cur = std.process.currentPathAlloc(io, gpa) catch break :blk ".";
+        owned_cwd = cur;
+        break :blk cur;
+    };
+
+    return chat.run(gpa, io, .{
+        .endpoint = ep.endpoint,
+        .session_id = opt.session_id,
+        .cwd = cwd,
+        .branch = opt.branch,
+        .system = opt.system,
+        .persona = opt.persona,
+        .model = opt.model,
+        .reasoning = opt.reasoning,
+        .tool_mode = opt.tool_mode,
+        .allowed_tools_csv = opt.allowed_tools_csv,
+        .show_thoughts = opt.show_thoughts,
+    });
+}
+
 const usage_text =
     \\tau - minimal neutrino-first agent harness (single static binary)
     \\
@@ -694,6 +728,7 @@ const usage_text =
     \\  tau new      [--cwd <dir>] [--system <text>] [--persona <text>] [--model <id>] [--quiet] [--json]
     \\  tau ls       [--json]
     \\  tau send     -s <id> [-b <branch>] [--image <file>] [--tool-mode <m>] [--allowed-tools <a,b>] [--reasoning <lvl>] [--json] [<msg>]
+    \\  tau chat     [-s <id>] [--cwd <dir>] [-b <branch>] [--reasoning <lvl>] [--tool-mode <m>] [--allowed-tools <a,b>] [--thoughts]
     \\  tau voice    [-s <id>] [--voice <name>] [--lang <code>] [--speed <f>] [--thinking <lvl>] [--persona <text>] [--toggle] [--once]
     \\  tau heard    -s <id> --bytes <N> [--node <id>] [--branch <name>] [--json]
     \\  tau tasks    [-s <id>] [--json]
@@ -714,4 +749,5 @@ const usage_text =
 
 test {
     _ = args_mod;
+    _ = chat;
 }
