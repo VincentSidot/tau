@@ -225,7 +225,7 @@ pub const Daemon = struct {
             }
             return;
         };
-        routes.dispatch(self, &req) catch |err| {
+        routes.dispatch(self, &req, stream.socket.handle) catch |err| {
             std.log.warn("request dispatch failed: {t}", .{err});
         };
     }

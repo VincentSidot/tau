@@ -94,6 +94,8 @@ const VoiceApp = struct {
     tts_mu: std.Io.Mutex = .init,
     tts_cond: std.Io.Condition = .init,
     tts_queue: std.ArrayList(TtsJob) = .empty,
+    tts_stream_mu: std.Io.Mutex = .init,
+    active_tts_stream: ?*http.TtsStreamClient = null,
     player_mu: std.Io.Mutex = .init,
     active_player: ?audio.Player = null,
     active_player_epoch: u64 = 0,
@@ -143,6 +145,7 @@ const VoiceApp = struct {
         self.quit_flag.store(true, .release);
         _ = self.epoch.fetchAdd(1, .acq_rel);
         self.turn_cancel.store(true, .release);
+        self.abortActiveTtsStream();
         self.tts_mu.lockUncancelable(self.io);
         self.tts_cond.broadcast(self.io);
         self.tts_mu.unlock(self.io);
@@ -188,6 +191,45 @@ const VoiceApp = struct {
             self.active_player = null;
             self.active_player_epoch = 0;
         }
+    }
+
+    fn setActiveTtsStream(self: *VoiceApp, s: ?*http.TtsStreamClient) void {
+        self.tts_stream_mu.lockUncancelable(self.io);
+        self.active_tts_stream = s;
+        self.tts_stream_mu.unlock(self.io);
+    }
+
+    fn abortActiveTtsStream(self: *VoiceApp) void {
+        self.tts_stream_mu.lockUncancelable(self.io);
+        if (self.active_tts_stream) |s| s.abort();
+        self.tts_stream_mu.unlock(self.io);
+    }
+
+    fn ensurePlayerForEpoch(self: *VoiceApp, ep: u64, turn_idx: usize) bool {
+        if (self.no_play) return true;
+        self.player_mu.lockUncancelable(self.io);
+        defer self.player_mu.unlock(self.io);
+        if (self.active_player != null and self.active_player_epoch != ep) {
+            self.active_player.?.abort();
+            self.active_player = null;
+        }
+        if (self.active_player == null) {
+            const spawn_t0 = nowNs(self.io);
+            self.active_player = audio.Player.start(self.io) catch {
+                self.mu.lockUncancelable(self.io);
+                self.setNoticeLocked("playback failed (need pw-cat or pacat)");
+                self.mu.unlock(self.io);
+                return false;
+            };
+            const spawn_ms = elapsedMs(self.io, spawn_t0);
+            self.mu.lockUncancelable(self.io);
+            if (turn_idx < self.items.items.len and self.items.items[turn_idx].player_spawn_ms == null) {
+                self.items.items[turn_idx].player_spawn_ms = spawn_ms;
+            }
+            self.mu.unlock(self.io);
+            self.active_player_epoch = ep;
+        }
+        return true;
     }
 
     fn clearTtsQueue(self: *VoiceApp) void {
@@ -250,6 +292,7 @@ const VoiceApp = struct {
     fn interruptActive(self: *VoiceApp) void {
         _ = self.epoch.fetchAdd(1, .acq_rel);
         self.turn_cancel.store(true, .release);
+        self.abortActiveTtsStream();
         self.clearTtsQueue();
 
         // Measure played duration and cut PipeWire playback in < 5 ms.
@@ -556,14 +599,192 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
     const req_body = std.json.Stringify.valueAlloc(app.gpa, req_payload, .{ .emit_null_optional_fields = false }) catch return;
     defer app.gpa.free(req_body);
 
+    const LiveTtsSession = struct {
+        app: *VoiceApp,
+        epoch: u64,
+        assistant_idx: usize,
+        turn_start_ns: i96,
+        tts_req_ns: i96,
+        client: http.TtsStreamClient,
+        reader_thread: ?std.Thread = null,
+        finish_sent: bool = false,
+
+        fn start(
+            app_ptr: *VoiceApp,
+            ep_id: u64,
+            a_idx: usize,
+            t_start_ns: i96,
+        ) ?*@This() {
+            app_ptr.mu.lockUncancelable(app_ptr.io);
+            const v_name = app_ptr.currentVoiceLocked();
+            var v_buf: [32]u8 = @splat(0);
+            const v_len = @min(v_name.len, v_buf.len);
+            @memcpy(v_buf[0..v_len], v_name[0..v_len]);
+            const spd = app_ptr.speed;
+            app_ptr.mu.unlock(app_ptr.io);
+
+            const req_ns = nowNs(app_ptr.io);
+            const client = http.TtsStreamClient.open(app_ptr.io, app_ptr.endpoint, v_buf[0..v_len], app_ptr.lang, spd) catch return null;
+            const sess = app_ptr.gpa.create(@This()) catch {
+                var c = client;
+                c.close();
+                return null;
+            };
+            sess.* = .{
+                .app = app_ptr,
+                .epoch = ep_id,
+                .assistant_idx = a_idx,
+                .turn_start_ns = t_start_ns,
+                .tts_req_ns = req_ns,
+                .client = client,
+            };
+            app_ptr.setActiveTtsStream(&sess.client);
+            sess.reader_thread = std.Thread.spawn(.{}, readerMain, .{sess}) catch {
+                app_ptr.setActiveTtsStream(null);
+                sess.client.close();
+                app_ptr.gpa.destroy(sess);
+                return null;
+            };
+            return sess;
+        }
+
+        fn readerMain(self: *@This()) void {
+            const app_ptr = self.app;
+            if (!app_ptr.ensurePlayerForEpoch(self.epoch, self.assistant_idx)) {
+                self.client.abort();
+                return;
+            }
+            app_ptr.mu.lockUncancelable(app_ptr.io);
+            if (app_ptr.epoch.load(.acquire) == self.epoch) app_ptr.state = .speaking;
+            app_ptr.mu.unlock(app_ptr.io);
+
+            var scratch: std.ArrayList(u8) = .empty;
+            defer scratch.deinit(app_ptr.gpa);
+            var got_first_audio = false;
+            var prev_src_end: usize = 0;
+
+            while (app_ptr.epoch.load(.acquire) == self.epoch and !app_ptr.turn_cancel.load(.acquire)) {
+                const frame = self.client.readFrame(app_ptr.gpa, &scratch) orelse break;
+                if (frame.tag == 0x11 or frame.tag == 0x12) break;
+                if (frame.tag != 0x10 or frame.payload.len == 0) continue;
+
+                app_ptr.mu.lockUncancelable(app_ptr.io);
+                if (self.assistant_idx < app_ptr.items.items.len) {
+                    const it = &app_ptr.items.items[self.assistant_idx];
+                    it.pcm_bytes += frame.payload.len;
+                    if (!got_first_audio) {
+                        got_first_audio = true;
+                        const ttfa = elapsedMs(app_ptr.io, self.turn_start_ns);
+                        const http_fb = elapsedMs(app_ptr.io, self.tts_req_ns);
+                        if (it.ttfa_ms == null) it.ttfa_ms = ttfa;
+                        if (it.tts_http_first_byte_ms == null) it.tts_http_first_byte_ms = http_fb;
+                        if (it.tts_queue_wait_ms == null) it.tts_queue_wait_ms = 0;
+                    }
+                }
+                app_ptr.mu.unlock(app_ptr.io);
+
+                var start_ms: u64 = 0;
+                var end_ms: u64 = 0;
+                if (!app_ptr.no_play) {
+                    app_ptr.player_mu.lockUncancelable(app_ptr.io);
+                    if (app_ptr.active_player) |*p| {
+                        start_ms = p.writtenMs();
+                        p.writeBytes(frame.payload) catch {
+                            app_ptr.player_mu.unlock(app_ptr.io);
+                            break;
+                        };
+                        end_ms = p.writtenMs();
+                    }
+                    app_ptr.player_mu.unlock(app_ptr.io);
+                } else {
+                    const dur_ms: u64 = (frame.payload.len / 2) * 1000 / audio.playback_sample_rate;
+                    end_ms = start_ms + dur_ms;
+                }
+
+                // Exact frame-level spoken byte alignment from VoXtream3 `phone_emb_max_idx` (`#80`).
+                const spoken_end: usize = @intCast(frame.spoken_src_end);
+                if (spoken_end >= prev_src_end and end_ms > start_ms) {
+                    app_ptr.mu.lockUncancelable(app_ptr.io);
+                    app_ptr.heard_mapper.record(app_ptr.gpa, .{
+                        .src_start = prev_src_end,
+                        .src_end = spoken_end,
+                        .audio_start_ms = start_ms,
+                        .audio_end_ms = end_ms,
+                    }) catch |err| {
+                        std.log.warn("stream heard_mapper record failed: {t}", .{err});
+                    };
+                    app_ptr.mu.unlock(app_ptr.io);
+                    prev_src_end = spoken_end;
+                }
+            }
+        }
+
+        fn sendFinish(self: *@This()) void {
+            if (!self.finish_sent) {
+                self.finish_sent = true;
+                _ = self.client.sendFinish();
+            }
+        }
+
+        fn joinAndDestroy(self: *@This()) void {
+            self.sendFinish();
+            if (self.reader_thread) |t| t.join();
+            self.app.setActiveTtsStream(null);
+            self.client.close();
+            self.app.gpa.destroy(self);
+        }
+    };
+
     const TurnStreamState = struct {
         app: *VoiceApp,
         epoch: u64,
         assistant_idx: usize,
         turn_start_ns: i96,
         got_first_tok: bool = false,
-        sp: splitter.Splitter = .{},
+        wf: splitter.WordFeeder = .{},
         chunks: std.ArrayList(splitter.SpeechChunk) = .empty,
+        live_tts: ?*LiveTtsSession = null,
+        stream_unsupported: bool = false,
+
+        fn dispatchWordChunk(self: *@This(), ch: splitter.SpeechChunk) void {
+            self.app.mu.lockUncancelable(self.app.io);
+            if (self.assistant_idx < self.app.items.items.len) {
+                const it = &self.app.items.items[self.assistant_idx];
+                if (it.first_chunk_ms == null) {
+                    it.first_chunk_ms = elapsedMs(self.app.io, self.turn_start_ns);
+                    it.chunk0_bytes = ch.text.len;
+                }
+            }
+            self.app.mu.unlock(self.app.io);
+
+            // If previous segment finished (e.g. pre-tool announcement), wait for it cleanly
+            // before opening the next continuous stream segment.
+            if (self.live_tts) |lt| {
+                if (lt.finish_sent) {
+                    lt.joinAndDestroy();
+                    self.live_tts = null;
+                }
+            }
+            if (self.live_tts == null and !self.stream_unsupported) {
+                if (LiveTtsSession.start(self.app, self.epoch, self.assistant_idx, self.turn_start_ns)) |sess| {
+                    self.live_tts = sess;
+                } else {
+                    self.stream_unsupported = true;
+                }
+            }
+            if (self.live_tts) |lt| {
+                const ok = lt.client.sendText(ch.text, @intCast(ch.src_end));
+                var owned = ch;
+                owned.deinit(self.app.gpa);
+                if (!ok) {
+                    lt.joinAndDestroy();
+                    self.live_tts = null;
+                }
+                return;
+            }
+            // Fallback to chunked `POST /v1/audio/speech` if server does not support `#80` upgrade.
+            self.app.enqueueTts(self.epoch, self.assistant_idx, ch, self.turn_start_ns, true);
+        }
 
         fn onJsonLine(raw_ctx: *anyopaque, json_payload: []const u8) void {
             const self: *@This() = @ptrCast(@alignCast(raw_ctx));
@@ -608,43 +829,25 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
                         self.app.mu.unlock(self.app.io);
 
                         self.chunks.clearRetainingCapacity();
-                        self.sp.pushDelta(self.app.gpa, t, &self.chunks) catch return;
+                        self.wf.pushDelta(self.app.gpa, t, &self.chunks) catch return;
                         for (self.chunks.items) |ch| {
-                            self.app.mu.lockUncancelable(self.app.io);
-                            if (self.assistant_idx < self.app.items.items.len) {
-                                const it = &self.app.items.items[self.assistant_idx];
-                                if (it.first_chunk_ms == null) {
-                                    it.first_chunk_ms = elapsedMs(self.app.io, self.turn_start_ns);
-                                    it.chunk0_bytes = ch.text.len;
-                                }
-                            }
-                            self.app.mu.unlock(self.app.io);
-                            self.app.enqueueTts(self.epoch, self.assistant_idx, ch, self.turn_start_ns, true);
+                            self.dispatchWordChunk(ch);
                         }
                         self.chunks.clearRetainingCapacity();
                     }
                 },
                 .tool_start => {
-                    // Flush any pre-tool announcement sentence (e.g. "Je vais lire le README.")
-                    // immediately to TTS instead of holding it in the splitter buffer until
-                    // the whole tool-call loop finishes.
+                    // Flush any pre-tool announcement words and close the current TTS segment
+                    // immediately so the user hears it while the tool executes on CPU.
                     self.chunks.clearRetainingCapacity();
-                    self.sp.finish(self.app.gpa, &self.chunks) catch |err| {
-                        std.log.warn("voice pre-tool splitter finish failed: {t}", .{err});
+                    self.wf.finish(self.app.gpa, &self.chunks) catch |err| {
+                        std.log.warn("voice pre-tool word feeder finish failed: {t}", .{err});
                     };
                     for (self.chunks.items) |ch| {
-                        self.app.mu.lockUncancelable(self.app.io);
-                        if (self.assistant_idx < self.app.items.items.len) {
-                            const it = &self.app.items.items[self.assistant_idx];
-                            if (it.first_chunk_ms == null) {
-                                it.first_chunk_ms = elapsedMs(self.app.io, self.turn_start_ns);
-                                it.chunk0_bytes = ch.text.len;
-                            }
-                        }
-                        self.app.mu.unlock(self.app.io);
-                        self.app.enqueueTts(self.epoch, self.assistant_idx, ch, self.turn_start_ns, true);
+                        self.dispatchWordChunk(ch);
                     }
                     self.chunks.clearRetainingCapacity();
+                    if (self.live_tts) |lt| lt.sendFinish();
 
                     var added_sep = false;
                     self.app.mu.lockUncancelable(self.app.io);
@@ -674,12 +877,12 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
                         }
                     }
                     self.app.mu.unlock(self.app.io);
-                    // Keep splitter's `raw` byte offsets 1:1 aligned with `it.text` for barge-in `heard_bytes`.
+                    // Keep word feeder's `raw` byte offsets 1:1 aligned with `it.text`.
                     if (added_sep) {
-                        self.sp.raw.append(self.app.gpa, '\n') catch |err| {
-                            std.log.warn("voice splitter sep align failed: {t}", .{err});
+                        self.wf.raw.append(self.app.gpa, '\n') catch |err| {
+                            std.log.warn("voice feeder sep align failed: {t}", .{err});
                         };
-                        self.sp.cursor = self.sp.raw.items.len;
+                        self.wf.cursor = self.wf.raw.items.len;
                     }
                 },
                 .@"error" => {
@@ -708,9 +911,10 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
         .turn_start_ns = turn_start_ns,
     };
     defer {
+        if (st.live_tts) |lt| lt.joinAndDestroy();
         for (st.chunks.items) |*c| c.deinit(app.gpa);
         st.chunks.deinit(app.gpa);
-        st.sp.deinit(app.gpa);
+        st.wf.deinit(app.gpa);
     }
 
     http.postSseCancelable(
@@ -732,25 +936,20 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
         }
     };
 
-    // Flush trailing sentence fragment into TTS queue.
+    // Flush trailing words into the active continuous TTS stream (or fallback queue).
     if (app.epoch.load(.acquire) == ep and !app.turn_cancel.load(.acquire)) {
         st.chunks.clearRetainingCapacity();
-        st.sp.finish(app.gpa, &st.chunks) catch |err| {
-            std.log.warn("splitter finish failed: {t}", .{err});
+        st.wf.finish(app.gpa, &st.chunks) catch |err| {
+            std.log.warn("word feeder finish failed: {t}", .{err});
         };
         for (st.chunks.items) |ch| {
-            app.mu.lockUncancelable(app.io);
-            if (assistant_idx < app.items.items.len) {
-                const it = &app.items.items[assistant_idx];
-                if (it.first_chunk_ms == null) {
-                    it.first_chunk_ms = elapsedMs(app.io, turn_start_ns);
-                    it.chunk0_bytes = ch.text.len;
-                }
-            }
-            app.mu.unlock(app.io);
-            app.enqueueTts(ep, assistant_idx, ch, turn_start_ns, true);
+            st.dispatchWordChunk(ch);
         }
         st.chunks.clearRetainingCapacity();
+    }
+    if (st.live_tts) |lt| {
+        lt.joinAndDestroy();
+        st.live_tts = null;
     }
 
     app.mu.lockUncancelable(app.io);

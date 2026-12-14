@@ -1,6 +1,7 @@
 //! HTTP/1.1 + SSE request handlers for `tau daemon`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const protocol = @import("protocol");
 const store = @import("store");
 const core = @import("core");
@@ -29,6 +30,7 @@ const wav_headers = [_]std.http.Header{
 pub fn dispatch(
     d: *daemon_mod.Daemon,
     req: *std.http.Server.Request,
+    client_fd: std.posix.fd_t,
 ) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
     const raw_target = req.head.target;
     const q_idx = std.mem.findScalar(u8, raw_target, '?');
@@ -134,6 +136,11 @@ pub fn dispatch(
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/audio/speech")) {
         try handleAudioSpeech(d, req);
+        return;
+    }
+
+    if (method == .POST and std.mem.eql(u8, path, "/v1/audio/speech/stream")) {
+        try handleAudioSpeechStreamUpgrade(d, req, query, client_fd);
         return;
     }
 
@@ -896,6 +903,114 @@ fn handleAudioWarm(
     defer d.gpa.free(body);
     _ = d.http_llm.proxyAudioWarm(body);
     try respondJson(d.gpa, req, .ok, protocol.OkResponse{});
+}
+
+/// Transparent full-duplex TCP tunnel for upgraded `POST /v1/audio/speech/stream` (`#80`).
+fn handleAudioSpeechStreamUpgrade(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    query: []const u8,
+    client_fd: std.posix.fd_t,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    if (comptime builtin.os.tag != .linux) {
+        try respondError(d.gpa, req, .not_implemented, "speech stream upgrade requires Linux");
+        return;
+    }
+    const hp = protocol.parseHostPort(d.http_llm.base_url) catch {
+        try respondError(d.gpa, req, .bad_gateway, "invalid upstream neutrino URL");
+        return;
+    };
+    const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch {
+        try respondError(d.gpa, req, .bad_gateway, "invalid upstream neutrino address");
+        return;
+    };
+    const upstream = addr.connect(d.io, .{ .mode = .stream }) catch {
+        try respondError(d.gpa, req, .bad_gateway, "cannot connect to upstream neutrino-serve");
+        return;
+    };
+    defer upstream.close(d.io);
+    const up_fd = upstream.socket.handle;
+
+    var req_buf: [512]u8 = undefined;
+    const up_req = if (query.len > 0)
+        std.mem.print(
+            &req_buf,
+            "POST /v1/audio/speech/stream?{s} HTTP/1.1\r\nHost: {s}:{d}\r\nUpgrade: neutrino-tts-stream\r\nConnection: Upgrade\r\n\r\n",
+            .{ query, hp.host, hp.port },
+        ) catch return
+    else
+        std.mem.print(
+            &req_buf,
+            "POST /v1/audio/speech/stream HTTP/1.1\r\nHost: {s}:{d}\r\nUpgrade: neutrino-tts-stream\r\nConnection: Upgrade\r\n\r\n",
+            .{ hp.host, hp.port },
+        ) catch return;
+
+    if (!writeAllRawFd(up_fd, up_req)) {
+        try respondError(d.gpa, req, .bad_gateway, "failed writing upgrade request to neutrino-serve");
+        return;
+    }
+
+    // Read upstream HTTP response head byte-by-byte until `\r\n\r\n` so zero body bytes are consumed.
+    var resp_hdr: [1024]u8 = undefined;
+    var rlen: usize = 0;
+    while (rlen < resp_hdr.len) {
+        var b: [1]u8 = undefined;
+        const rc = std.os.linux.read(up_fd, &b, 1);
+        const err = std.os.linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) {
+            try respondError(d.gpa, req, .bad_gateway, "upstream closed during speech stream upgrade");
+            return;
+        }
+        resp_hdr[rlen] = b[0];
+        rlen += 1;
+        if (rlen >= 4 and std.mem.eql(u8, resp_hdr[rlen - 4 .. rlen], "\r\n\r\n")) break;
+    }
+    const hdr_slice = resp_hdr[0..rlen];
+    if (std.mem.find(u8, hdr_slice, " 101 ") == null) {
+        try respondError(d.gpa, req, .bad_gateway, "upstream rejected speech stream upgrade");
+        return;
+    }
+
+    req.head.keep_alive = false;
+    if (!writeAllRawFd(client_fd, hdr_slice)) return;
+
+    const PumpCtx = struct {
+        src_fd: std.posix.fd_t,
+        dst_fd: std.posix.fd_t,
+
+        fn run(ctx: @This()) void {
+            var buf: [4096]u8 = undefined;
+            while (true) {
+                const rc = std.os.linux.read(ctx.src_fd, &buf, buf.len);
+                const err = std.os.linux.errno(rc);
+                if (err == .INTR) continue;
+                if (err != .SUCCESS or rc == 0) break;
+                if (!writeAllRawFd(ctx.dst_fd, buf[0..rc])) break;
+            }
+            _ = std.os.linux.shutdown(ctx.dst_fd, std.posix.SHUT.WR);
+        }
+    };
+
+    const up_thread = std.Thread.spawn(.{}, PumpCtx.run, .{PumpCtx{ .src_fd = client_fd, .dst_fd = up_fd }}) catch return;
+    defer {
+        _ = std.os.linux.shutdown(client_fd, std.posix.SHUT.RD);
+        _ = std.os.linux.shutdown(up_fd, std.posix.SHUT.RDWR);
+        up_thread.join();
+    }
+    PumpCtx.run(.{ .src_fd = up_fd, .dst_fd = client_fd });
+}
+
+fn writeAllRawFd(fd: std.posix.fd_t, src: []const u8) bool {
+    var off: usize = 0;
+    while (off < src.len) {
+        const rc = std.os.linux.write(fd, src[off..].ptr, src.len - off);
+        const err = std.os.linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) return false;
+        off += rc;
+    }
+    return true;
 }
 
 fn respondAudioError(

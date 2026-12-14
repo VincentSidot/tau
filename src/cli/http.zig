@@ -2,6 +2,7 @@
 //! `tau daemon` over either a Unix domain socket or TCP.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const protocol = @import("protocol");
 
 const Allocator = std.mem.Allocator;
@@ -16,6 +17,142 @@ pub const HttpResponse = struct {
         gpa.free(self.body);
     }
 };
+
+/// One frame received from upgraded full-duplex `POST /v1/audio/speech/stream` (`#80`).
+pub const TtsStreamFrame = struct {
+    tag: u8, // 0x10 = PCM, 0x11 = DONE, 0x12 = ERR
+    spoken_src_end: u32,
+    payload: []u8,
+};
+
+/// Full-duplex binary client for upgraded `POST /v1/audio/speech/stream` (`#80`).
+pub const TtsStreamClient = struct {
+    io: std.Io,
+    stream: std.Io.net.Stream,
+    closed: std.atomic.Value(bool) = .init(false),
+
+    /// Connects to `tau daemon` and upgrades to the binary word-in / PCM-out TTS stream.
+    pub fn open(
+        io: std.Io,
+        endpoint: protocol.Endpoint,
+        voice: []const u8,
+        lang: []const u8,
+        speed: f32,
+    ) ClientError!TtsStreamClient {
+        if (comptime builtin.os.tag != .linux) return error.IoFailed;
+        const stream = try connectEndpoint(io, endpoint);
+        errdefer stream.close(io);
+        const fd = stream.socket.handle;
+
+        var req_buf: [512]u8 = undefined;
+        const req_head = std.mem.print(
+            &req_buf,
+            "POST /v1/audio/speech/stream?voice={s}&lang={s}&speed={d:.2} HTTP/1.1\r\nHost: localhost\r\nUpgrade: neutrino-tts-stream\r\nConnection: Upgrade\r\n\r\n",
+            .{ voice, lang, speed },
+        ) catch return error.IoFailed;
+        if (!writeAllRawFd(fd, req_head)) return error.IoFailed;
+
+        // Read response head byte-by-byte until `\r\n\r\n` so zero binary frame bytes are consumed.
+        var hdr_buf: [1024]u8 = undefined;
+        var hlen: usize = 0;
+        while (hlen < hdr_buf.len) {
+            var b: [1]u8 = undefined;
+            const rc = std.os.linux.read(fd, &b, 1);
+            const err = std.os.linux.errno(rc);
+            if (err == .INTR) continue;
+            if (err != .SUCCESS or rc == 0) return error.IoFailed;
+            hdr_buf[hlen] = b[0];
+            hlen += 1;
+            if (hlen >= 4 and std.mem.eql(u8, hdr_buf[hlen - 4 .. hlen], "\r\n\r\n")) break;
+        }
+        const status = parseStatus(hdr_buf[0..hlen]) orelse return error.MalformedResponse;
+        if (status != 101) return error.HttpError;
+
+        return .{ .io = io, .stream = stream };
+    }
+
+    /// Sends one incremental word delta (`0x01`) with its exclusive source UTF-8 end offset.
+    pub fn sendText(self: *const TtsStreamClient, text: []const u8, src_end: u32) bool {
+        if (self.closed.load(.acquire) or text.len == 0) return false;
+        var hdr: [9]u8 = undefined;
+        hdr[0] = 0x01;
+        std.mem.writeInt(u32, hdr[1..5], @intCast(text.len), .little);
+        std.mem.writeInt(u32, hdr[5..9], src_end, .little);
+        const fd = self.stream.socket.handle;
+        return writeAllRawFd(fd, &hdr) and writeAllRawFd(fd, text);
+    }
+
+    /// Signals end-of-text (`0x02`) so VoXtream3 finishes speaking cleanly to EOS.
+    pub fn sendFinish(self: *const TtsStreamClient) bool {
+        if (self.closed.load(.acquire)) return false;
+        var hdr: [9]u8 = undefined;
+        hdr[0] = 0x02;
+        std.mem.writeInt(u32, hdr[1..5], 0, .little);
+        std.mem.writeInt(u32, hdr[5..9], 0, .little);
+        return writeAllRawFd(self.stream.socket.handle, &hdr);
+    }
+
+    /// Reads the next server frame (`0x10 PCM`, `0x11 DONE`, `0x12 ERR`) into `scratch`.
+    pub fn readFrame(self: *const TtsStreamClient, gpa: Allocator, scratch: *std.ArrayList(u8)) ?TtsStreamFrame {
+        if (self.closed.load(.acquire)) return null;
+        const fd = self.stream.socket.handle;
+        var hdr: [9]u8 = undefined;
+        if (!readExactRawFd(fd, &hdr)) return null;
+        const tag = hdr[0];
+        const len = std.mem.readInt(u32, hdr[1..5], .little);
+        const spoken_src_end = std.mem.readInt(u32, hdr[5..9], .little);
+        if (len > (4 << 20)) return null;
+        scratch.clearRetainingCapacity();
+        if (len > 0) {
+            scratch.resize(gpa, len) catch return null;
+            if (!readExactRawFd(fd, scratch.items)) return null;
+        }
+        return .{
+            .tag = tag,
+            .spoken_src_end = spoken_src_end,
+            .payload = scratch.items,
+        };
+    }
+
+    /// Immediately shuts down the socket (`< 5 ms` barge-in abort on GPU).
+    pub fn abort(self: *TtsStreamClient) void {
+        if (!self.closed.swap(true, .acq_rel)) {
+            if (comptime builtin.os.tag == .linux) {
+                _ = std.os.linux.shutdown(self.stream.socket.handle, std.posix.SHUT.RDWR);
+            }
+        }
+    }
+
+    /// Closes the underlying socket cleanly.
+    pub fn close(self: *TtsStreamClient) void {
+        self.abort();
+        self.stream.close(self.io);
+    }
+};
+
+fn readExactRawFd(fd: std.posix.fd_t, dst: []u8) bool {
+    var off: usize = 0;
+    while (off < dst.len) {
+        const rc = std.os.linux.read(fd, dst[off..].ptr, dst.len - off);
+        const err = std.os.linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) return false;
+        off += rc;
+    }
+    return true;
+}
+
+fn writeAllRawFd(fd: std.posix.fd_t, src: []const u8) bool {
+    var off: usize = 0;
+    while (off < src.len) {
+        const rc = std.os.linux.write(fd, src[off..].ptr, src.len - off);
+        const err = std.os.linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) return false;
+        off += rc;
+    }
+    return true;
+}
 
 /// Errors returned while communicating with `tau daemon`.
 pub const ClientError = error{

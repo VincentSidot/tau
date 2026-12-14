@@ -28,6 +28,118 @@ pub const SpeechChunk = struct {
     }
 };
 
+/// Incremental token-stream word batcher for `#80` continuous VoXtream3 streaming.
+///
+/// Emits cleaned word batches after just 2 complete words (or punctuation) so
+/// GPU synthesis begins within `~15-25 ms` of TTFT without waiting for a clause
+/// or sentence terminator, while keeping `raw` byte offsets 1:1 aligned with
+/// the original assistant text.
+pub const WordFeeder = struct {
+    raw: std.ArrayList(u8) = .empty,
+    cursor: usize = 0,
+    emitted_count: usize = 0,
+
+    /// Releases internal accumulation buffer.
+    pub fn deinit(self: *WordFeeder, gpa: Allocator) void {
+        self.raw.deinit(gpa);
+    }
+
+    /// Resets state for a new stream segment.
+    pub fn reset(self: *WordFeeder) void {
+        self.raw.clearRetainingCapacity();
+        self.cursor = 0;
+        self.emitted_count = 0;
+    }
+
+    /// Feeds one LLM delta and appends any ready word batches to `out`.
+    pub fn pushDelta(
+        self: *WordFeeder,
+        gpa: Allocator,
+        delta: []const u8,
+        out: *std.ArrayList(SpeechChunk),
+    ) Allocator.Error!void {
+        if (delta.len == 0) return;
+        try self.raw.appendSlice(gpa, delta);
+
+        while (true) {
+            const pending = self.raw.items[self.cursor..];
+            const split_rel = findWordBatchBoundary(pending, self.emitted_count == 0) orelse break;
+            const end = self.cursor + split_rel;
+            try self.emitSpan(gpa, self.cursor, end, out);
+            self.cursor = end;
+        }
+    }
+
+    /// Flushes any trailing unspoken words at end of turn or before a tool call.
+    pub fn finish(
+        self: *WordFeeder,
+        gpa: Allocator,
+        out: *std.ArrayList(SpeechChunk),
+    ) Allocator.Error!void {
+        if (self.cursor < self.raw.items.len) {
+            try self.emitSpan(gpa, self.cursor, self.raw.items.len, out);
+            self.cursor = self.raw.items.len;
+        }
+    }
+
+    fn emitSpan(
+        self: *WordFeeder,
+        gpa: Allocator,
+        start: usize,
+        end: usize,
+        out: *std.ArrayList(SpeechChunk),
+    ) Allocator.Error!void {
+        const cleaned = try cleanForSpeech(gpa, self.raw.items[start..end]);
+        if (cleaned.len == 0) {
+            gpa.free(cleaned);
+            return;
+        }
+        try out.append(gpa, .{
+            .text = cleaned,
+            .src_start = start,
+            .src_end = end,
+        });
+        self.emitted_count += 1;
+    }
+};
+
+fn findWordBatchBoundary(pending: []const u8, is_first: bool) ?usize {
+    // Emit as soon as 2 complete words (>= 8 bytes) arrive for the first batch
+    // (or 3 words for subsequent batches) or immediately on punctuation + space / newline.
+    const target_words: usize = if (is_first) 2 else 3;
+    const min_bytes: usize = if (is_first) 8 else 12;
+
+    // Avoid flushing while inside an incomplete `[mood: ...]` tag.
+    if (std.mem.find(u8, pending, "[mood:")) |m_start| {
+        if (std.mem.findScalarPos(u8, pending, m_start, ']') == null) return null;
+    }
+
+    var words: usize = 0;
+    var in_word = false;
+    var i: usize = 0;
+    while (i < pending.len) : (i += 1) {
+        const c = pending[i];
+        const is_sp = isAsciiSpace(c);
+        if (!is_sp and !in_word) {
+            in_word = true;
+            words += 1;
+        } else if (is_sp and in_word) {
+            in_word = false;
+            if (words >= target_words and i >= min_bytes) {
+                return i + 1;
+            }
+        }
+        if (c == '\n' and i >= 2) return i + 1;
+        if ((c == '.' or c == '!' or c == '?' or c == ',' or c == ';' or c == ':') and
+            i + 1 < pending.len and isAsciiSpace(pending[i + 1]) and i >= 3)
+        {
+            if (c == '.' and i > 0 and std.ascii.isDigit(pending[i - 1]) and i <= 2) continue;
+            return i + 1;
+        }
+    }
+    return null;
+}
+
 /// Incremental token-stream splitter producing ordered `SpeechChunk`s.
 pub const Splitter = struct {
     raw: std.ArrayList(u8) = .empty,
@@ -305,6 +417,23 @@ test "Splitter flushes long comma-less first sentence after 6 words" {
     try std.testing.expectEqual(@as(usize, 2), chunks.items.len);
     try std.testing.expectEqualStrings("Le noyau Linux est le cœur", chunks.items[0].text);
     try std.testing.expectEqualStrings("du système d'exploitation.", chunks.items[1].text);
+}
+
+test "WordFeeder flushes first 2 words early for continuous word-in TTS" {
+    const gpa = std.testing.allocator;
+    var wf: WordFeeder = .{};
+    defer wf.deinit(gpa);
+    var chunks: std.ArrayList(SpeechChunk) = .empty;
+    defer {
+        for (chunks.items) |*c| c.deinit(gpa);
+        chunks.deinit(gpa);
+    }
+
+    try wf.pushDelta(gpa, "Le noyau Linux est le cœur du système.", &chunks);
+    try std.testing.expect(chunks.items.len >= 2);
+    try std.testing.expectEqualStrings("Le noyau", chunks.items[0].text);
+    try wf.finish(gpa, &chunks);
+    try std.testing.expect(chunks.items[chunks.items.len - 1].src_end == "Le noyau Linux est le cœur du système.".len);
 }
 
 test "cleanForSpeech strips markdown and mood tags" {
