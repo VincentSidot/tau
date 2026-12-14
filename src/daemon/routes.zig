@@ -130,7 +130,12 @@ pub fn dispatch(
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/audio/transcriptions")) {
-        try handleAudioTranscriptions(d, req);
+        try handleAudioTranscriptions(d, req, query);
+        return;
+    }
+
+    if (method == .POST and std.mem.eql(u8, path, "/v1/audio/decide")) {
+        try handleAudioDecide(d, req, query);
         return;
     }
 
@@ -937,10 +942,13 @@ fn respondVramError(
 fn handleAudioTranscriptions(
     d: *daemon_mod.Daemon,
     req: *std.http.Server.Request,
+    query: []const u8,
 ) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
     const raw_ct = req.head.content_type orelse "audio/wav";
     const ct = try d.gpa.dupe(u8, raw_ct);
     defer d.gpa.free(ct);
+    const q_copy = try d.gpa.dupe(u8, query);
+    defer d.gpa.free(q_copy);
 
     const body = (try readBody(d.gpa, req)) orelse {
         try respondError(d.gpa, req, .payload_too_large, "audio upload exceeds 32 MiB limit");
@@ -948,7 +956,32 @@ fn handleAudioTranscriptions(
     };
     defer d.gpa.free(body);
 
-    const raw_json = d.http_llm.proxyAudioTranscriptions(d.gpa, body, ct) catch |err| {
+    const raw_json = d.http_llm.proxyAudioTranscriptions(d.gpa, body, ct, q_copy) catch |err| {
+        try respondAudioError(d.gpa, req, err);
+        return;
+    };
+    defer d.gpa.free(raw_json);
+    try req.respond(raw_json, .{ .status = .ok, .extra_headers = &json_headers });
+}
+
+fn handleAudioDecide(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    query: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    const raw_ct = req.head.content_type orelse "audio/wav";
+    const ct = try d.gpa.dupe(u8, raw_ct);
+    defer d.gpa.free(ct);
+    const q_copy = try d.gpa.dupe(u8, query);
+    defer d.gpa.free(q_copy);
+
+    const body = (try readBody(d.gpa, req)) orelse {
+        try respondError(d.gpa, req, .payload_too_large, "audio decide upload exceeds 32 MiB limit");
+        return;
+    };
+    defer d.gpa.free(body);
+
+    const raw_json = d.http_llm.proxyAudioDecide(d.gpa, body, ct, q_copy) catch |err| {
         try respondAudioError(d.gpa, req, err);
         return;
     };

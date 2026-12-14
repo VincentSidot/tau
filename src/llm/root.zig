@@ -191,11 +191,36 @@ pub const HttpClient = struct {
         onChunkFn: *const fn (ctx: *anyopaque, bytes: []const u8) bool,
     };
 
-    /// Proxies `POST /v1/audio/transcriptions` (raw `audio/wav` or `multipart/form-data`)
-    /// to `neutrino-serve` and returns the raw JSON transcription body (caller frees).
+    /// Proxies `POST /v1/audio/transcriptions` (raw `audio/wav` or `multipart/form-data`,
+    /// with optional query string such as `mood=true`) to `neutrino-serve` and returns the
+    /// raw JSON transcription body (caller frees).
     pub fn proxyAudioTranscriptions(
         self: *HttpClient,
         gpa: Allocator,
+        body: []const u8,
+        content_type: []const u8,
+        query: []const u8,
+    ) Error![]u8 {
+        return self.proxyAudioPost(gpa, "/v1/audio/transcriptions", query, body, content_type);
+    }
+
+    /// Proxies `POST /v1/audio/decide` (raw `audio/wav` or JSON, with optional query string
+    /// such as `preset=eou|barge_in|mood`) to `neutrino-serve` and returns the raw JSON body.
+    pub fn proxyAudioDecide(
+        self: *HttpClient,
+        gpa: Allocator,
+        body: []const u8,
+        content_type: []const u8,
+        query: []const u8,
+    ) Error![]u8 {
+        return self.proxyAudioPost(gpa, "/v1/audio/decide", query, body, content_type);
+    }
+
+    fn proxyAudioPost(
+        self: *HttpClient,
+        gpa: Allocator,
+        path: []const u8,
+        query: []const u8,
         body: []const u8,
         content_type: []const u8,
     ) Error![]u8 {
@@ -208,11 +233,18 @@ pub const HttpClient = struct {
         var wbuf: [4096]u8 = undefined;
         var sw = stream.writer(self.io, &wbuf);
         var hbuf: [512]u8 = undefined;
-        const hdr = std.mem.print(
-            &hbuf,
-            "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
-            .{ hp.host, hp.port, ct, body.len },
-        ) catch return error.IoFailed;
+        const hdr = if (query.len > 0)
+            std.mem.print(
+                &hbuf,
+                "POST {s}?{s} HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+                .{ path, query, hp.host, hp.port, ct, body.len },
+            ) catch return error.IoFailed
+        else
+            std.mem.print(
+                &hbuf,
+                "POST {s} HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+                .{ path, hp.host, hp.port, ct, body.len },
+            ) catch return error.IoFailed;
         sw.interface.writeAll(hdr) catch return error.IoFailed;
         if (body.len > 0) sw.interface.writeAll(body) catch return error.IoFailed;
         sw.interface.flush() catch return error.IoFailed;

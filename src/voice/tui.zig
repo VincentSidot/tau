@@ -24,6 +24,8 @@ pub const KeyEvent = union(enum) {
     cycle_voice,
     /// `[s]` toggle live desktop screen vision (`screen:on` / `screen:off`).
     toggle_screen,
+    /// `[m]` toggle hands-free full-duplex mode (`EOU` + smart barge-in via Jev).
+    toggle_hands_free,
     /// `[h]` toggle dimmed reasoning trace visibility.
     toggle_thoughts,
     /// `[p]` replay last assistant response via TTS.
@@ -72,6 +74,9 @@ pub const TranscriptItem = struct {
     stt_ms: ?u64 = null,
     /// True when a live desktop screenshot was attached to this user turn.
     has_screen: bool = false,
+    /// Optional inline coarse vocal mood badge (e.g. `"frustrated"`, `"positive"`, `"worried_down"`).
+    mood_buf: [24]u8 = @splat(0),
+    mood_len: usize = 0,
     /// LLM time-to-first-token (ms) for assistant turns.
     ttft_ms: ?u64 = null,
     /// End-to-end time-to-first-audio (ms) for assistant turns.
@@ -119,6 +124,7 @@ pub const ViewSnapshot = struct {
     thinking: []const u8,
     show_thoughts: bool,
     screen_vision: bool,
+    hands_free: bool,
     vu_milli: u32,
     rec_ms: u64,
     active_tasks: u32,
@@ -214,6 +220,7 @@ pub fn decodeInput(bytes: []const u8) DecodedKey {
         '-', '_' => .{ .event = .speed_down },
         'v', 'V' => .{ .event = .cycle_voice },
         's', 'S' => .{ .event = .toggle_screen },
+        'm', 'M' => .{ .event = .toggle_hands_free },
         'h', 'H' => .{ .event = .toggle_thoughts },
         'p', 'P' => .{ .event = .replay },
         'x', 'X' => .{ .event = .clear_session },
@@ -264,6 +271,7 @@ fn decodeKittyCsiU(params: []const u8) DecodedKey {
         '-', '_' => .speed_down,
         'v', 'V' => .cycle_voice,
         's', 'S' => .toggle_screen,
+        'm', 'M' => .toggle_hands_free,
         'h', 'H' => .toggle_thoughts,
         'p', 'P' => .replay,
         'x', 'X' => .clear_session,
@@ -315,9 +323,15 @@ pub fn renderFrame(gpa: Allocator, snap: ViewSnapshot) Allocator.Error!void {
     const ptt_hint = if (snap.ptt_hold_mode) "HOLD [SPACE] talk" else "TAP [SPACE] talk";
     switch (snap.state) {
         .idle => {
-            try out.appendSlice(gpa, "\x1b[32m● idle\x1b[0m  \x1b[2m");
-            try out.appendSlice(gpa, ptt_hint);
-            try out.appendSlice(gpa, "\x1b[0m");
+            if (snap.hands_free) {
+                try out.appendSlice(gpa, "\x1b[1;32m● listening\x1b[0m ");
+                try appendVuBar(gpa, &out, snap.vu_milli);
+                try out.appendSlice(gpa, " \x1b[2mhands-free (EOU)\x1b[0m");
+            } else {
+                try out.appendSlice(gpa, "\x1b[32m● idle\x1b[0m  \x1b[2m");
+                try out.appendSlice(gpa, ptt_hint);
+                try out.appendSlice(gpa, "\x1b[0m");
+            }
         },
         .recording => {
             var rbuf: [64]u8 = undefined;
@@ -328,7 +342,13 @@ pub fn renderFrame(gpa: Allocator, snap: ViewSnapshot) Allocator.Error!void {
         },
         .transcribing => try out.appendSlice(gpa, "\x1b[1;33m◌ transcribing...\x1b[0m"),
         .thinking => try out.appendSlice(gpa, "\x1b[1;35m◌ thinking / streaming...\x1b[0m"),
-        .speaking => try out.appendSlice(gpa, "\x1b[1;36m▶ speaking\x1b[0m  \x1b[2m[SPACE] interrupt\x1b[0m"),
+        .speaking => {
+            if (snap.hands_free) {
+                try out.appendSlice(gpa, "\x1b[1;36m▶ speaking\x1b[0m  \x1b[2mfull-duplex barge-in · [SPACE] cut\x1b[0m");
+            } else {
+                try out.appendSlice(gpa, "\x1b[1;36m▶ speaking\x1b[0m  \x1b[2m[SPACE] interrupt\x1b[0m");
+            }
+        },
     }
     if (snap.active_tasks > 0) {
         var tbuf: [48]u8 = undefined;
@@ -350,6 +370,11 @@ pub fn renderFrame(gpa: Allocator, snap: ViewSnapshot) Allocator.Error!void {
         try out.appendSlice(gpa, " · \x1b[1;36m👁 screen:on\x1b[0m");
     } else {
         try out.appendSlice(gpa, " · \x1b[2mscreen:off\x1b[0m");
+    }
+    if (snap.hands_free) {
+        try out.appendSlice(gpa, " · \x1b[1;32m🎙 auto:on\x1b[0m");
+    } else {
+        try out.appendSlice(gpa, " · \x1b[2mauto:off\x1b[0m");
     }
     if (snap.notice.len > 0) {
         try out.appendSlice(gpa, "  \x1b[33m");
@@ -382,7 +407,11 @@ pub fn renderFrame(gpa: Allocator, snap: ViewSnapshot) Allocator.Error!void {
                 if (item.voice_ms > 0) {
                     const sec = @as(f64, @floatFromInt(item.voice_ms)) / 1000.0;
                     const eye = if (item.has_screen) " 👁" else "";
-                    try hline.print(gpa, "\x1b[1;34myou\x1b[0m \x1b[2m(voice {d:.1}s{s})\x1b[0m", .{ sec, eye });
+                    if (item.mood_len > 0) {
+                        try hline.print(gpa, "\x1b[1;34myou\x1b[0m \x1b[2m(voice {d:.1}s{s} · \x1b[0;33m{s}\x1b[2m)\x1b[0m", .{ sec, eye, item.mood_buf[0..item.mood_len] });
+                    } else {
+                        try hline.print(gpa, "\x1b[1;34myou\x1b[0m \x1b[2m(voice {d:.1}s{s})\x1b[0m", .{ sec, eye });
+                    }
                 } else if (item.has_screen) {
                     try hline.appendSlice(gpa, "\x1b[1;34myou\x1b[0m \x1b[2m(👁)\x1b[0m");
                 } else {
@@ -461,7 +490,7 @@ pub fn renderFrame(gpa: Allocator, snap: ViewSnapshot) Allocator.Error!void {
     try out.appendSlice(gpa, "\x1b[0m\x1b[K\r\n");
     try out.appendSlice(
         gpa,
-        "\x1b[2m[SPACE] talk  [s] screen  [r] think  [-/+] speed  [v] voice  [h] thoughts  [p] replay  [x] clear  [q] quit\x1b[0m\x1b[K",
+        "\x1b[2m[SPACE] talk  [m] hands-free  [s] screen  [r] think  [-/+] speed  [v] voice  [h] thoughts  [p] replay  [x] clear  [q] quit\x1b[0m\x1b[K",
     );
 
     writeStdoutAll(out.items);

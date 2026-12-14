@@ -23,6 +23,7 @@ pub const default_voice_persona: []const u8 =
     \\Réponds en français parlé clair et bref (1 à 3 phrases), sans markdown ni listes à puces sauf si demandé.
     \\Pour toute recherche lourde, lecture de code ou tâche multi-étapes, appelle delegate_async en arrière-plan et préviens l'utilisateur en une courte phrase.
     \\Si une capture d'écran est jointe, elle montre l'écran actuel de l'utilisateur en direct (avec son curseur).
+    \\Si un préfixe [ton vocal: ...] précède la phrase de l'utilisateur, adapte naturellement ton empathie et ton rythme sans jamais mentionner ce tag explicitement.
 ;
 
 const available_voices = [_][]const u8{ "amy", "gaspard", "jm", "larafale" };
@@ -44,6 +45,7 @@ pub const VoiceOptions = struct {
     bench_wav: ?[]const u8 = null,
     no_play: bool = false,
     screen_vision: bool = false,
+    hands_free: bool = false,
 };
 
 const TtsJob = struct {
@@ -83,6 +85,7 @@ const VoiceApp = struct {
     speed: f32 = 1.0,
     show_thoughts: bool = false,
     screen_vision: bool = false,
+    hf_recording: bool = false,
     scroll_offset: usize = 0,
     active_tasks: u32 = 0,
     notice_buf: [128]u8 = @splat(0),
@@ -95,6 +98,8 @@ const VoiceApp = struct {
     pending_task_notes: std.ArrayList(u8) = .empty,
 
     quit_flag: std.atomic.Value(bool) = .init(false),
+    hands_free: std.atomic.Value(bool) = .init(false),
+    ptt_active: std.atomic.Value(bool) = .init(false),
     epoch: std.atomic.Value(u64) = .init(1),
     turn_cancel: std.atomic.Value(bool) = .init(false),
 
@@ -108,12 +113,15 @@ const VoiceApp = struct {
     active_player: ?audio.Player = null,
     active_player_epoch: u64 = 0,
 
-    // Active recording & worker threads.
+    // Active recording, hands-free continuous mic, & worker threads.
     recorder: ?*audio.Recorder = null,
+    mic_mu: std.Io.Mutex = .init,
+    continuous_mic: ?*audio.ContinuousMic = null,
     turn_spawn_mu: std.Io.Mutex = .init,
     turn_thread: ?std.Thread = null,
     tts_thread: ?std.Thread = null,
     events_thread: ?std.Thread = null,
+    hands_free_thread: ?std.Thread = null,
     warm_thread: ?std.Thread = null,
 
     fn init(gpa: Allocator, io: std.Io, opts: VoiceOptions, sid: []u8) VoiceApp {
@@ -148,11 +156,13 @@ const VoiceApp = struct {
             .thinking_idx = t_idx,
             .speed = std.math.clamp(opts.speed, 0.5, 1.5),
             .screen_vision = opts.screen_vision,
+            .hands_free = .init(opts.hands_free),
         };
     }
 
     fn deinit(self: *VoiceApp) void {
         self.quit_flag.store(true, .release);
+        self.hands_free.store(false, .release);
         _ = self.epoch.fetchAdd(1, .acq_rel);
         self.turn_cancel.store(true, .release);
         self.abortActiveTtsStream();
@@ -166,6 +176,8 @@ const VoiceApp = struct {
         }
         self.abortPlayer();
 
+        if (self.hands_free_thread) |t| t.join();
+        self.stopContinuousMic();
         if (self.warm_thread) |t| t.join();
         if (self.turn_thread) |t| t.join();
         if (self.tts_thread) |t| t.join();
@@ -345,14 +357,32 @@ const VoiceApp = struct {
         }
     }
 
+    fn stopContinuousMic(self: *VoiceApp) void {
+        self.mic_mu.lockUncancelable(self.io);
+        const mic_opt = self.continuous_mic;
+        self.continuous_mic = null;
+        self.mic_mu.unlock(self.io);
+        if (mic_opt) |m| m.stop();
+    }
+
     fn startRecording(self: *VoiceApp) void {
         if (self.recorder != null) return;
+        self.ptt_active.store(true, .release);
+        self.mic_mu.lockUncancelable(self.io);
+        if (self.continuous_mic) |m| m.setPaused(true);
+        self.mic_mu.unlock(self.io);
+
         self.mu.lockUncancelable(self.io);
         const busy = self.state == .speaking or self.state == .thinking or self.state == .transcribing;
+        self.hf_recording = false;
         self.mu.unlock(self.io);
         if (busy) self.interruptActive();
 
         const rec = audio.Recorder.start(self.gpa, self.io) catch {
+            self.ptt_active.store(false, .release);
+            self.mic_mu.lockUncancelable(self.io);
+            if (self.continuous_mic) |m| m.setPaused(false);
+            self.mic_mu.unlock(self.io);
             self.mu.lockUncancelable(self.io);
             self.setNoticeLocked(if (comptime builtin.os.tag == .macos)
                 "mic failed (brew install sox)"
@@ -371,6 +401,12 @@ const VoiceApp = struct {
     fn stopRecordingAndSubmit(self: *VoiceApp) void {
         const rec = self.recorder orelse return;
         self.recorder = null;
+        defer {
+            self.ptt_active.store(false, .release);
+            self.mic_mu.lockUncancelable(self.io);
+            if (self.continuous_mic) |m| m.setPaused(false);
+            self.mic_mu.unlock(self.io);
+        }
 
         var clip = rec.stopAndFinish() catch {
             self.mu.lockUncancelable(self.io);
@@ -611,8 +647,20 @@ const VoiceApp = struct {
     }
 
     fn render(self: *VoiceApp, kitty_seen: bool) void {
-        const vu = if (self.recorder) |r| r.vuMilli() else 0;
-        const rec_ms = if (self.recorder) |r| r.durationMs() else 0;
+        var vu: u32 = 0;
+        var rec_ms: u64 = 0;
+        if (self.recorder) |r| {
+            vu = r.vuMilli();
+            rec_ms = r.durationMs();
+        } else if (self.hands_free.load(.acquire)) {
+            self.mic_mu.lockUncancelable(self.io);
+            if (self.continuous_mic) |m| {
+                const vs = m.snapshot();
+                vu = vs.vu_milli;
+                rec_ms = vs.speech_ms;
+            }
+            self.mic_mu.unlock(self.io);
+        }
 
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
@@ -627,6 +675,7 @@ const VoiceApp = struct {
             .thinking = self.currentThinkingLocked(),
             .show_thoughts = self.show_thoughts,
             .screen_vision = self.screen_vision,
+            .hands_free = self.hands_free.load(.acquire),
             .vu_milli = vu,
             .rec_ms = rec_ms,
             .active_tasks = self.active_tasks,
@@ -688,8 +737,16 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
         if (cap_job.uri) |u| app.gpa.free(u);
     }
 
-    // 1. Transcribe recorded WAV via `tau daemon` -> `neutrino-serve` STT (or use preset bench text).
-    const SttJson = struct { text: []const u8 = "" };
+    // 1. Transcribe recorded WAV via `tau daemon` -> `neutrino-serve` STT + optional Jev vocal mood.
+    const MoodJson = struct {
+        label: []const u8 = "",
+        coarse: []const u8 = "",
+        confidence: f32 = 0.0,
+    };
+    const SttJson = struct {
+        text: []const u8 = "",
+        mood: ?MoodJson = null,
+    };
     var stt_ms: ?u64 = null;
     var stt_parsed_opt: ?std.json.Parsed(SttJson) = null;
     defer if (stt_parsed_opt) |p| p.deinit();
@@ -701,7 +758,7 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
             break :blk std.mem.trim(u8, pt, " \t\r\n");
         }
         const stt_t0 = nowNs(app.io);
-        stt_resp_opt = http.postAudioWav(app.gpa, app.io, app.endpoint, "/v1/audio/transcriptions", ctx.clip.wav, app.lang) catch {
+        stt_resp_opt = http.postAudioWav(app.gpa, app.io, app.endpoint, "/v1/audio/transcriptions?mood=true", ctx.clip.wav, app.lang) catch {
             app.mu.lockUncancelable(app.io);
             if (app.epoch.load(.acquire) == ep) {
                 app.state = .idle;
@@ -748,11 +805,27 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
     }
 
     const is_task_wakeup = if (ctx.source) |s| std.mem.eql(u8, s, "task") else false;
+    const mood_coarse: ?[]const u8 = if (!is_task_wakeup and stt_parsed_opt != null) blk: {
+        if (stt_parsed_opt.?.value.mood) |m| {
+            if (m.confidence >= 0.72 and m.coarse.len > 0 and !std.mem.eql(u8, m.coarse, "neutral")) {
+                break :blk m.coarse;
+            }
+        }
+        break :blk null;
+    } else null;
+
+    var mood_prefixed: ?[]u8 = null;
+    defer if (mood_prefixed) |mp| app.gpa.free(mp);
+    const user_for_llm: []const u8 = if (mood_coarse) |mc| blk: {
+        mood_prefixed = app.gpa.print("[ton vocal: {s}]\n{s}", .{ mc, transcript }) catch break :blk transcript;
+        break :blk mood_prefixed.?;
+    } else transcript;
+
     var bundled_content: ?[]u8 = null;
     defer if (bundled_content) |bc| app.gpa.free(bc);
     const effective_content: []const u8 = if (!is_task_wakeup) blk: {
-        bundled_content = app.drainAndBundlePendingTasks(transcript);
-        break :blk bundled_content orelse transcript;
+        bundled_content = app.drainAndBundlePendingTasks(user_for_llm);
+        break :blk bundled_content orelse user_for_llm;
     } else transcript;
 
     // Collect parallel desktop capture before posting turn.
@@ -778,6 +851,11 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
                 .stt_ms = stt_ms,
                 .has_screen = has_screen_img,
             };
+            if (mood_coarse) |mc| {
+                const mn = @min(mc.len, u_item.mood_buf.len);
+                @memcpy(u_item.mood_buf[0..mn], mc[0..mn]);
+                u_item.mood_len = mn;
+            }
             u_item.text.appendSlice(app.gpa, transcript) catch return;
             app.items.append(app.gpa, u_item) catch {
                 u_item.deinit(app.gpa);
@@ -1450,6 +1528,182 @@ fn eventsWorkerMain(app: *VoiceApp) void {
     }
 }
 
+/// Background full-duplex hands-free controller (headset target):
+/// - Tier 2: Semantic EOU (`POST /v1/audio/decide?preset=eou`, ~10 ms) on pauses >= 360 ms so
+///   mid-thought hesitations ("euh...") stay open while completed turns trigger STT immediately.
+/// - Tier 3: Smart barge-in (`POST /v1/audio/decide?preset=barge_in`, ~10 ms) while `tau` is
+///   `.speaking` / `.thinking`: ignores brief backchannels ("ouais", "ok", "mmh") and cuts TTS
+///   immediately on real interruptions while preserving the opening words for STT.
+fn handsFreeWorkerMain(app: *VoiceApp) void {
+    var eou_checked_voice: u64 = 0;
+    var eou_rechecked: bool = false;
+    var barge_checked_start: u64 = 0;
+
+    while (!app.quit_flag.load(.acquire)) {
+        const enabled = app.hands_free.load(.acquire);
+        if (!enabled) {
+            app.stopContinuousMic();
+            eou_checked_voice = 0;
+            eou_rechecked = false;
+            barge_checked_start = 0;
+            app.io.sleep(.fromMilliseconds(50), .awake) catch break;
+            continue;
+        }
+
+        // Lazily start continuous mic once hands-free is active.
+        var mic: *audio.ContinuousMic = undefined;
+        {
+            app.mic_mu.lockUncancelable(app.io);
+            if (app.continuous_mic == null) {
+                if (audio.ContinuousMic.start(app.gpa, app.io)) |m| {
+                    app.continuous_mic = m;
+                } else |_| {
+                    app.mic_mu.unlock(app.io);
+                    app.hands_free.store(false, .release);
+                    app.mu.lockUncancelable(app.io);
+                    app.setNoticeLocked("hands-free mic failed");
+                    app.mu.unlock(app.io);
+                    continue;
+                }
+            }
+            mic = app.continuous_mic.?;
+            app.mic_mu.unlock(app.io);
+        }
+
+        if (app.ptt_active.load(.acquire)) {
+            app.io.sleep(.fromMilliseconds(25), .awake) catch break;
+            continue;
+        }
+
+        const vad = mic.snapshot();
+        app.mu.lockUncancelable(app.io);
+        const cur_state = app.state;
+        const is_hf_rec = app.hf_recording;
+        app.mu.unlock(app.io);
+
+        switch (cur_state) {
+            .idle => {
+                if (vad.in_speech) {
+                    app.mu.lockUncancelable(app.io);
+                    if (app.state == .idle and !app.ptt_active.load(.acquire)) {
+                        app.state = .recording;
+                        app.hf_recording = true;
+                        app.notice_len = 0;
+                    }
+                    app.mu.unlock(app.io);
+                    eou_checked_voice = 0;
+                    eou_rechecked = false;
+                }
+            },
+            .recording => {
+                if (is_hf_rec and vad.in_speech) {
+                    var should_commit = false;
+                    if (vad.speech_ms >= 26_000 or vad.silence_ms >= 1800) {
+                        should_commit = true;
+                    } else if (vad.silence_ms >= 360 and vad.speech_ms >= 220) {
+                        const first_check = (vad.last_voice_sample != eou_checked_voice);
+                        const second_check = (!eou_rechecked and vad.silence_ms >= 1200);
+                        if (first_check or second_check) {
+                            if (mic.extractTailDecisionWav(app.gpa, 8000) catch null) |wav| {
+                                defer app.gpa.free(wav);
+                                if (http.postAudioDecide(app.gpa, app.io, app.endpoint, "eou", wav)) |dec| {
+                                    const thresh: f32 = if (second_check) 0.40 else 0.50;
+                                    if (dec.probability >= thresh) {
+                                        should_commit = true;
+                                    } else {
+                                        app.mu.lockUncancelable(app.io);
+                                        if (app.state == .recording and app.hf_recording) {
+                                            app.setNoticeLocked("listening... (EOU hold)");
+                                        }
+                                        app.mu.unlock(app.io);
+                                    }
+                                    eou_checked_voice = vad.last_voice_sample;
+                                    if (second_check) eou_rechecked = true;
+                                } else |_| {
+                                    // Jev unavailable on server -> clean silence-based fallback (850 ms).
+                                    if (vad.silence_ms >= 850) should_commit = true;
+                                }
+                            }
+                        }
+                    }
+
+                    if (should_commit) {
+                        var clip_opt = mic.takeUtteranceClip(app.gpa) catch null;
+                        app.mu.lockUncancelable(app.io);
+                        app.hf_recording = false;
+                        app.mu.unlock(app.io);
+                        eou_checked_voice = 0;
+                        eou_rechecked = false;
+
+                        if (clip_opt) |*clip| {
+                            if (clip.has_speech and clip.duration_ms >= 150) {
+                                app.launchTurnWorker(clip.*, null, null, null);
+                            } else {
+                                clip.deinit(app.gpa);
+                                app.mu.lockUncancelable(app.io);
+                                if (app.state == .recording) app.state = .idle;
+                                app.mu.unlock(app.io);
+                            }
+                        } else {
+                            app.mu.lockUncancelable(app.io);
+                            if (app.state == .recording) app.state = .idle;
+                            app.mu.unlock(app.io);
+                        }
+                    }
+                }
+            },
+            .speaking, .thinking => {
+                // Tier 3: Full-duplex smart barge-in vs backchannel (`preset=barge_in`).
+                if (vad.in_speech and vad.speech_ms >= 260 and vad.utt_start_sample != barge_checked_start) {
+                    const brief_done = vad.silence_ms >= 160;
+                    const sustained = vad.speech_ms >= 700;
+                    if (brief_done or sustained) {
+                        barge_checked_start = vad.utt_start_sample;
+                        var is_backchannel = false;
+                        if (vad.speech_ms < 1200) {
+                            if (mic.extractTailDecisionWav(app.gpa, 4000) catch null) |wav| {
+                                defer app.gpa.free(wav);
+                                if (http.postAudioDecide(app.gpa, app.io, app.endpoint, "barge_in", wav)) |dec| {
+                                    if (dec.probability >= 0.60) {
+                                        is_backchannel = true;
+                                    }
+                                } else |_| {
+                                    // Jev unavailable -> treat sustained speech as normal barge-in.
+                                }
+                            }
+                        }
+
+                        if (is_backchannel) {
+                            mic.resetUtterance();
+                            app.mu.lockUncancelable(app.io);
+                            app.setNoticeLocked("backchannel ignored");
+                            app.mu.unlock(app.io);
+                        } else {
+                            // Real interruption: cut TTS (<5 ms, exact heard_bytes) and keep
+                            // capturing the user's ongoing utterance seamlessly!
+                            app.interruptActive();
+                            app.mu.lockUncancelable(app.io);
+                            app.state = .recording;
+                            app.hf_recording = true;
+                            app.setNoticeLocked("barge-in!");
+                            app.mu.unlock(app.io);
+                            eou_checked_voice = 0;
+                            eou_rechecked = false;
+                        }
+                    }
+                }
+            },
+            .transcribing => {
+                // Avoid double-triggering while previous clip is transcribing (~150 ms).
+            },
+        }
+
+        app.io.sleep(.fromMilliseconds(25), .awake) catch break;
+    }
+
+    app.stopContinuousMic();
+}
+
 /// Runs the interactive `tau voice` TUI (or `--once` headless one-shot mode) and
 /// returns a POSIX exit code (`0` OK, `1` runtime error).
 pub fn run(gpa: Allocator, io: std.Io, opts: VoiceOptions) u8 {
@@ -1496,6 +1750,7 @@ pub fn run(gpa: Allocator, io: std.Io, opts: VoiceOptions) u8 {
         return 1;
     };
     app.events_thread = std.Thread.spawn(.{}, eventsWorkerMain, .{&app}) catch null;
+    app.hands_free_thread = std.Thread.spawn(.{}, handsFreeWorkerMain, .{&app}) catch null;
     app.triggerTtsWarmAsync();
 
     app.render(term.kitty_seen);
@@ -1564,6 +1819,17 @@ pub fn run(gpa: Allocator, io: std.Io, opts: VoiceOptions) u8 {
                     app.mu.lockUncancelable(io);
                     app.screen_vision = !app.screen_vision;
                     app.setNoticeLocked(if (app.screen_vision) "live desktop vision: ON" else "live desktop vision: OFF");
+                    app.mu.unlock(io);
+                },
+                .toggle_hands_free => {
+                    const next = !app.hands_free.load(.acquire);
+                    app.hands_free.store(next, .release);
+                    app.mu.lockUncancelable(io);
+                    if (!next and app.hf_recording) {
+                        app.hf_recording = false;
+                        if (app.state == .recording) app.state = .idle;
+                    }
+                    app.setNoticeLocked(if (next) "hands-free: ON (EOU + barge-in)" else "hands-free: OFF (PTT)");
                     app.mu.unlock(io);
                 },
                 .toggle_thoughts => {

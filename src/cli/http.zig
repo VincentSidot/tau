@@ -352,6 +352,42 @@ pub fn postAudioWav(
     return .{ .status = status, .body = out_body };
 }
 
+/// Parsed result from `POST /v1/audio/decide?preset=<eou|barge_in|mood>`.
+pub const AudioDecideResult = struct {
+    probability: f32 = 0.0,
+    noul_logit: f32 = 0.0,
+    elapsed_ms: f64 = 0.0,
+};
+
+/// Sends raw `audio/wav` bytes to `POST /v1/audio/decide?preset=<preset>` (`~10 ms` on GPU)
+/// and parses the resulting probability & logit without heap retention.
+pub fn postAudioDecide(
+    gpa: Allocator,
+    io: std.Io,
+    endpoint: protocol.Endpoint,
+    preset: []const u8,
+    wav_bytes: []const u8,
+) ClientError!AudioDecideResult {
+    var pbuf: [64]u8 = undefined;
+    const path = std.mem.print(&pbuf, "/v1/audio/decide?preset={s}", .{preset}) catch return error.IoFailed;
+    var resp = try postAudioWav(gpa, io, endpoint, path, wav_bytes, null);
+    defer resp.deinit(gpa);
+    if (resp.status != 200) return error.MalformedResponse;
+
+    const JsonShape = struct {
+        probability: f32 = 0.0,
+        noul_logit: f32 = 0.0,
+        elapsed_ms: f64 = 0.0,
+    };
+    var parsed = std.json.parseFromSlice(JsonShape, gpa, resp.body, .{ .ignore_unknown_fields = true }) catch return error.MalformedResponse;
+    defer parsed.deinit();
+    return .{
+        .probability = parsed.value.probability,
+        .noul_logit = parsed.value.noul_logit,
+        .elapsed_ms = parsed.value.elapsed_ms,
+    };
+}
+
 /// Streams raw `s16le` PCM audio from `POST /v1/audio/speech`, delivering chunks
 /// incrementally to `cb` and closing the socket immediately if `cancel_flag` trips
 /// or `cb` returns `false`.

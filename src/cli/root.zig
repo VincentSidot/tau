@@ -729,6 +729,7 @@ fn runVoice(
         .bench_wav = opt.bench_wav,
         .no_play = opt.no_play,
         .screen_vision = opt.vision,
+        .hands_free = opt.hands_free,
     });
 }
 

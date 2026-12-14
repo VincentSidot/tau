@@ -606,6 +606,27 @@ test "Daemon relays /v1/audio/transcriptions and streaming /v1/audio/speech to u
             } else |err| {
                 std.log.warn("mock upstream tts accept failed: {t}", .{err});
             }
+
+            // Request 3: /v1/audio/decide?preset=eou
+            if (srv.accept(io_inst)) |s| {
+                defer s.close(io_inst);
+                var rbuf: [2048]u8 = undefined;
+                var sr = s.reader(io_inst, &rbuf);
+                drainReqHead(&sr.interface);
+                const body_dec = "{\"preset\":\"eou\",\"probability\":0.91,\"noul_logit\":2.3,\"elapsed_ms\":9.7}";
+                var resp_buf: [256]u8 = undefined;
+                const resp = std.mem.print(
+                    &resp_buf,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ body_dec.len, body_dec },
+                ) catch return;
+                var wbuf: [512]u8 = undefined;
+                var sw = s.writer(io_inst, &wbuf);
+                sw.interface.writeAll(resp) catch return;
+                sw.interface.flush() catch return;
+            } else |err| {
+                std.log.warn("mock upstream decide accept failed: {t}", .{err});
+            }
         }
     }.run, .{ &up_srv, io });
 
@@ -627,8 +648,9 @@ test "Daemon relays /v1/audio/transcriptions and streaming /v1/audio/speech to u
 
     const d_thread = try std.Thread.spawn(.{}, struct {
         fn run(daemon: *Daemon) void {
-            _ = daemon.serveOne(); // /v1/audio/transcriptions
+            _ = daemon.serveOne(); // /v1/audio/transcriptions?mood=true
             _ = daemon.serveOne(); // /v1/audio/speech
+            _ = daemon.serveOne(); // /v1/audio/decide?preset=eou
         }
     }.run, .{&d});
 
@@ -647,11 +669,11 @@ test "Daemon relays /v1/audio/transcriptions and streaming /v1/audio/speech to u
         }
     }.call;
 
-    // 1. POST /v1/audio/transcriptions
+    // 1. POST /v1/audio/transcriptions?mood=true
     {
         const wav_stub = "RIFF\x00\x00\x00\x00WAVE";
         const req = try gpa.print(
-            "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: localhost\r\nContent-Type: audio/wav\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            "POST /v1/audio/transcriptions?mood=true HTTP/1.1\r\nHost: localhost\r\nContent-Type: audio/wav\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
             .{ wav_stub.len, wav_stub },
         );
         defer gpa.free(req);
@@ -673,6 +695,20 @@ test "Daemon relays /v1/audio/transcriptions and streaming /v1/audio/speech to u
         try std.testing.expect(std.mem.find(u8, raw, "audio/pcm") != null);
         try std.testing.expect(std.mem.find(u8, raw, "ABCD") != null);
         try std.testing.expect(std.mem.find(u8, raw, "EFGH") != null);
+    }
+
+    // 3. POST /v1/audio/decide?preset=eou
+    {
+        const wav_stub = "RIFF\x00\x00\x00\x00WAVE";
+        const req = try gpa.print(
+            "POST /v1/audio/decide?preset=eou HTTP/1.1\r\nHost: localhost\r\nContent-Type: audio/wav\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ wav_stub.len, wav_stub },
+        );
+        defer gpa.free(req);
+        const raw = try send_req(gpa, io, ua, req);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.find(u8, raw, "\"preset\":\"eou\"") != null);
+        try std.testing.expect(std.mem.find(u8, raw, "\"probability\":0.91") != null);
     }
 
     d_thread.join();
