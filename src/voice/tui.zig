@@ -74,9 +74,13 @@ pub const TranscriptItem = struct {
     stt_ms: ?u64 = null,
     /// True when a live desktop screenshot was attached to this user turn.
     has_screen: bool = false,
-    /// Optional inline coarse vocal mood badge (e.g. `"frustrated"`, `"positive"`, `"worried_down"`).
+    /// Optional inline vocal mood label (e.g. `"neutral"`, `"frustrated"`, `"positive"`, `"worried_down"`).
     mood_buf: [24]u8 = @splat(0),
     mood_len: usize = 0,
+    /// Confidence in `[0..100]` for `mood_buf` (0 = unavailable).
+    mood_pct: u8 = 0,
+    /// True when `mood_buf` is a non-neutral cue injected into the LLM prompt.
+    mood_active: bool = false,
     /// LLM time-to-first-token (ms) for assistant turns.
     ttft_ms: ?u64 = null,
     /// End-to-end time-to-first-audio (ms) for assistant turns.
@@ -125,6 +129,9 @@ pub const ViewSnapshot = struct {
     show_thoughts: bool,
     screen_vision: bool,
     hands_free: bool,
+    mic_muted: bool,
+    eou_holding: bool,
+    jev_status: []const u8,
     vu_milli: u32,
     rec_ms: u64,
     active_tasks: u32,
@@ -324,9 +331,13 @@ pub fn renderFrame(gpa: Allocator, snap: ViewSnapshot) Allocator.Error!void {
     switch (snap.state) {
         .idle => {
             if (snap.hands_free) {
-                try out.appendSlice(gpa, "\x1b[1;32m● listening\x1b[0m ");
-                try appendVuBar(gpa, &out, snap.vu_milli);
-                try out.appendSlice(gpa, " \x1b[2mhands-free (EOU)\x1b[0m");
+                if (snap.mic_muted) {
+                    try out.appendSlice(gpa, "\x1b[1;31m🔇 MUTED\x1b[0m  \x1b[2m[SPACE] unmute\x1b[0m");
+                } else {
+                    try out.appendSlice(gpa, "\x1b[1;32m● listening\x1b[0m ");
+                    try appendVuBar(gpa, &out, snap.vu_milli);
+                    try out.appendSlice(gpa, " \x1b[2m[SPACE] mute\x1b[0m");
+                }
             } else {
                 try out.appendSlice(gpa, "\x1b[32m● idle\x1b[0m  \x1b[2m");
                 try out.appendSlice(gpa, ptt_hint);
@@ -339,12 +350,23 @@ pub fn renderFrame(gpa: Allocator, snap: ViewSnapshot) Allocator.Error!void {
             const lbl = std.mem.print(&rbuf, "\x1b[1;31m● REC {d:.1}s\x1b[0m ", .{sec}) catch "● REC ";
             try out.appendSlice(gpa, lbl);
             try appendVuBar(gpa, &out, snap.vu_milli);
+            if (snap.eou_holding) {
+                try out.appendSlice(gpa, " \x1b[1;33m⏳ EOU hold\x1b[0m");
+            } else if (snap.hands_free) {
+                try out.appendSlice(gpa, " \x1b[2m[SPACE] mute\x1b[0m");
+            }
         },
         .transcribing => try out.appendSlice(gpa, "\x1b[1;33m◌ transcribing...\x1b[0m"),
         .thinking => try out.appendSlice(gpa, "\x1b[1;35m◌ thinking / streaming...\x1b[0m"),
         .speaking => {
             if (snap.hands_free) {
-                try out.appendSlice(gpa, "\x1b[1;36m▶ speaking\x1b[0m  \x1b[2mfull-duplex barge-in · [SPACE] cut\x1b[0m");
+                if (snap.mic_muted) {
+                    try out.appendSlice(gpa, "\x1b[1;36m▶ speaking\x1b[0m  \x1b[1;31m🔇 MUTED\x1b[0m \x1b[2m[SPACE] unmute\x1b[0m");
+                } else {
+                    try out.appendSlice(gpa, "\x1b[1;36m▶ speaking\x1b[0m ");
+                    try appendVuBar(gpa, &out, snap.vu_milli);
+                    try out.appendSlice(gpa, " \x1b[2mfull-duplex · [SPACE] mute\x1b[0m");
+                }
             } else {
                 try out.appendSlice(gpa, "\x1b[1;36m▶ speaking\x1b[0m  \x1b[2m[SPACE] interrupt\x1b[0m");
             }
@@ -372,9 +394,17 @@ pub fn renderFrame(gpa: Allocator, snap: ViewSnapshot) Allocator.Error!void {
         try out.appendSlice(gpa, " · \x1b[2mscreen:off\x1b[0m");
     }
     if (snap.hands_free) {
-        try out.appendSlice(gpa, " · \x1b[1;32m🎙 auto:on\x1b[0m");
+        if (snap.mic_muted) {
+            try out.appendSlice(gpa, " · \x1b[1;31m🔇 muted\x1b[0m");
+        } else {
+            try out.appendSlice(gpa, " · \x1b[1;32m🎙 auto:on\x1b[0m");
+        }
     } else {
         try out.appendSlice(gpa, " · \x1b[2mauto:off\x1b[0m");
+    }
+    if (snap.jev_status.len > 0) {
+        try out.appendSlice(gpa, " · \x1b[36mjev:\x1b[0m ");
+        try out.appendSlice(gpa, snap.jev_status);
     }
     if (snap.notice.len > 0) {
         try out.appendSlice(gpa, "  \x1b[33m");
@@ -407,8 +437,8 @@ pub fn renderFrame(gpa: Allocator, snap: ViewSnapshot) Allocator.Error!void {
                 if (item.voice_ms > 0) {
                     const sec = @as(f64, @floatFromInt(item.voice_ms)) / 1000.0;
                     const eye = if (item.has_screen) " 👁" else "";
-                    if (item.mood_len > 0) {
-                        try hline.print(gpa, "\x1b[1;34myou\x1b[0m \x1b[2m(voice {d:.1}s{s} · \x1b[0;33m{s}\x1b[2m)\x1b[0m", .{ sec, eye, item.mood_buf[0..item.mood_len] });
+                    if (item.mood_len > 0 and item.mood_active) {
+                        try hline.print(gpa, "\x1b[1;34myou\x1b[0m \x1b[2m(voice {d:.1}s{s} · \x1b[1;33m{s} {d}%\x1b[0;2m)\x1b[0m", .{ sec, eye, item.mood_buf[0..item.mood_len], item.mood_pct });
                     } else {
                         try hline.print(gpa, "\x1b[1;34myou\x1b[0m \x1b[2m(voice {d:.1}s{s})\x1b[0m", .{ sec, eye });
                     }
@@ -421,7 +451,11 @@ pub fn renderFrame(gpa: Allocator, snap: ViewSnapshot) Allocator.Error!void {
 
                 try appendWrappedStyled(gpa, &lines, item.text.items, inner_w, "  ", "", "");
                 if (item.stt_ms) |ms| {
-                    try lines.append(gpa, try gpa.print("  \x1b[2mstt {d} ms\x1b[0m", .{ms}));
+                    if (item.mood_len > 0) {
+                        try lines.append(gpa, try gpa.print("  \x1b[2mstt {d} ms · mood:{s} ({d}%)\x1b[0m", .{ ms, item.mood_buf[0..item.mood_len], item.mood_pct }));
+                    } else {
+                        try lines.append(gpa, try gpa.print("  \x1b[2mstt {d} ms\x1b[0m", .{ms}));
+                    }
                 }
                 try lines.append(gpa, try gpa.dupe(u8, ""));
             },
@@ -488,10 +522,17 @@ pub fn renderFrame(gpa: Allocator, snap: ViewSnapshot) Allocator.Error!void {
     try out.appendSlice(gpa, "\x1b[2m");
     for (0..@min(cols, 120)) |_| try out.appendSlice(gpa, "─");
     try out.appendSlice(gpa, "\x1b[0m\x1b[K\r\n");
-    try out.appendSlice(
-        gpa,
-        "\x1b[2m[SPACE] talk  [m] hands-free  [s] screen  [r] think  [-/+] speed  [v] voice  [h] thoughts  [p] replay  [x] clear  [q] quit\x1b[0m\x1b[K",
-    );
+    if (snap.hands_free) {
+        try out.appendSlice(
+            gpa,
+            "\x1b[2m[SPACE] mute/unmute  [m] ptt  [s] screen  [r] think  [-/+] speed  [v] voice  [h] thoughts  [p] replay  [x] clear  [q] quit\x1b[0m\x1b[K",
+        );
+    } else {
+        try out.appendSlice(
+            gpa,
+            "\x1b[2m[SPACE] talk  [m] hands-free  [s] screen  [r] think  [-/+] speed  [v] voice  [h] thoughts  [p] replay  [x] clear  [q] quit\x1b[0m\x1b[K",
+        );
+    }
 
     writeStdoutAll(out.items);
 }
