@@ -582,11 +582,36 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
                     }
                 },
                 .tool_start => {
+                    // Flush any pre-tool announcement sentence (e.g. "Je vais lire le README.")
+                    // immediately to TTS instead of holding it in the splitter buffer until
+                    // the whole tool-call loop finishes.
+                    self.chunks.clearRetainingCapacity();
+                    self.sp.finish(self.app.gpa, &self.chunks) catch |err| {
+                        std.log.warn("voice pre-tool splitter finish failed: {t}", .{err});
+                    };
+                    for (self.chunks.items) |ch| {
+                        self.app.enqueueTts(self.epoch, self.assistant_idx, ch, self.turn_start_ns, true);
+                    }
+                    self.chunks.clearRetainingCapacity();
+
+                    var added_sep = false;
+                    self.app.mu.lockUncancelable(self.app.io);
                     if (ev.name) |n| {
-                        self.app.mu.lockUncancelable(self.app.io);
                         if (std.mem.eql(u8, n, "delegate_async")) self.app.active_tasks += 1;
-                        if (self.assistant_idx < self.app.items.items.len) {
-                            const it = &self.app.items.items[self.assistant_idx];
+                    }
+                    if (self.assistant_idx < self.app.items.items.len) {
+                        const it = &self.app.items.items[self.assistant_idx];
+                        if (it.text.items.len > 0) {
+                            const last = it.text.items[it.text.items.len - 1];
+                            if (last != '\n' and last != ' ') {
+                                if (it.text.append(self.app.gpa, '\n')) |_| {
+                                    added_sep = true;
+                                } else |err| {
+                                    std.log.warn("voice pre-tool newline append failed: {t}", .{err});
+                                }
+                            }
+                        }
+                        if (ev.name) |n| {
                             if (it.tools_note.items.len > 0) it.tools_note.appendSlice(self.app.gpa, " · ") catch |err| {
                                 std.log.warn("tools_note sep failed: {t}", .{err});
                             };
@@ -595,7 +620,14 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
                                 std.log.warn("tools_note append failed: {t}", .{err});
                             };
                         }
-                        self.app.mu.unlock(self.app.io);
+                    }
+                    self.app.mu.unlock(self.app.io);
+                    // Keep splitter's `raw` byte offsets 1:1 aligned with `it.text` for barge-in `heard_bytes`.
+                    if (added_sep) {
+                        self.sp.raw.append(self.app.gpa, '\n') catch |err| {
+                            std.log.warn("voice splitter sep align failed: {t}", .{err});
+                        };
+                        self.sp.cursor = self.sp.raw.items.len;
                     }
                 },
                 .@"error" => {
