@@ -836,8 +836,14 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
 
     const is_task_wakeup = if (ctx.source) |s| std.mem.eql(u8, s, "task") else false;
     const mood_info: ?MoodJson = if (!is_task_wakeup and stt_parsed_opt != null) stt_parsed_opt.?.value.mood else null;
+    const mood_words: usize = blk: {
+        var wc: usize = 0;
+        var it = std.mem.tokenizeAny(u8, transcript, " \t\r\n");
+        while (it.next() != null) wc += 1;
+        break :blk wc;
+    };
     const mood_active: bool = if (mood_info) |m|
-        (m.confidence >= 0.72 and m.coarse.len > 0 and !std.mem.eql(u8, m.coarse, "neutral"))
+        (ctx.clip.duration_ms >= 1000 and mood_words >= 3 and m.confidence >= 0.85 and m.coarse.len > 0 and !std.mem.eql(u8, m.coarse, "neutral"))
     else
         false;
 

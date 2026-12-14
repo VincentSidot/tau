@@ -185,7 +185,7 @@ pub const ContinuousRing = struct {
     total_samples: u64 = 0,
     hpf_prev_x: f32 = 0.0,
     hpf_prev_y: f32 = 0.0,
-    noise_floor: f32 = 0.006,
+    noise_floor: f32 = 0.0025,
     voiced_run_samples: u64 = 0,
     in_speech: bool = false,
     utt_start_sample: u64 = 0,
@@ -227,8 +227,8 @@ pub const ContinuousRing = struct {
         const boosted = @min(1.0, @sqrt(@as(f64, rms) * 3.0));
         self.last_vu_milli = @intFromFloat(@round(boosted * 1000.0));
 
-        const enter_thresh: f32 = @max(0.014, self.noise_floor * 2.8);
-        const stay_thresh: f32 = enter_thresh * 0.65;
+        const enter_thresh: f32 = @max(0.0045, self.noise_floor * 2.6);
+        const stay_thresh: f32 = enter_thresh * 0.60;
 
         if (!self.in_speech) {
             if (rms >= enter_thresh) {
@@ -242,7 +242,7 @@ pub const ContinuousRing = struct {
                 }
             } else {
                 self.voiced_run_samples = 0;
-                self.noise_floor = std.math.clamp(self.noise_floor * 0.97 + rms * 0.03, 0.005, 0.035);
+                self.noise_floor = std.math.clamp(self.noise_floor * 0.96 + rms * 0.04, 0.0015, 0.025);
             }
         } else {
             if (rms >= stay_thresh) {
@@ -713,8 +713,8 @@ pub fn processVoicePcm(gpa: Allocator, raw: []const i16) Allocator.Error!Process
         global_peak = @max(global_peak, @abs(v));
     }
 
-    // Noise floor gate: anything below -44 dBFS peak (~0.006) is pure silence.
-    const speech_thresh: f32 = 0.008;
+    // Noise floor gate: anything below -46 dBFS peak (~0.005) is pure silence.
+    const speech_thresh: f32 = 0.0035;
     const frame_len: usize = 320; // 20 ms
     const pad_samples: usize = 1920; // 120 ms margin
     var first_active: ?usize = null;
@@ -732,7 +732,7 @@ pub fn processVoicePcm(gpa: Allocator, raw: []const i16) Allocator.Error!Process
         }
     }
 
-    if (first_active == null or global_peak < 0.01) {
+    if (first_active == null or global_peak < 0.005) {
         return .{ .samples = try gpa.alloc(i16, 0), .has_speech = false };
     }
 
