@@ -105,7 +105,7 @@ const sigint_guard = struct {
 
     fn install() void {
         tripped.store(false, .release);
-        if (comptime builtin.os.tag == .linux) {
+        if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
             const act = std.posix.Sigaction{
                 .handler = .{ .handler = handleSigint },
                 .mask = std.posix.sigemptyset(),
@@ -436,9 +436,9 @@ fn readSingleLine(gpa: Allocator, out: *std.ArrayList(u8)) ReadStatus {
     var ch: [1]u8 = undefined;
     while (true) {
         if (sigint_guard.consume()) return .interrupted;
-        if (comptime builtin.os.tag == .linux) {
-            const rc = std.os.linux.read(0, &ch, 1);
-            switch (std.os.linux.errno(rc)) {
+        if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
+            const rc = std.posix.system.read(0, &ch, 1);
+            switch (std.posix.errno(rc)) {
                 .SUCCESS => {
                     if (rc == 0) return if (out.items.len > 0) .ok else .eof;
                     if (ch[0] == '\n') return .ok;

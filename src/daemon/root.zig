@@ -17,7 +17,7 @@ const signal_stop = struct {
     fn install(fd: std.posix.fd_t) void {
         stop_flag.store(false, .release);
         listen_fd.store(@intCast(fd), .release);
-        if (comptime builtin.os.tag == .linux) {
+        if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
             const act = std.posix.Sigaction{
                 .handler = .{ .handler = handleSignal },
                 .mask = std.posix.sigemptyset(),
@@ -35,8 +35,8 @@ const signal_stop = struct {
     fn handleSignal(_: std.posix.SIG) callconv(.c) void {
         stop_flag.store(true, .release);
         const fd = listen_fd.swap(-1, .acq_rel);
-        if (fd >= 0 and comptime builtin.os.tag == .linux) {
-            _ = std.os.linux.shutdown(fd, std.posix.SHUT.RDWR);
+        if (fd >= 0 and comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
+            _ = std.posix.system.shutdown(fd, std.posix.SHUT.RDWR);
         }
     }
 };

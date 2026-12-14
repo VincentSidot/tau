@@ -912,8 +912,8 @@ fn handleAudioSpeechStreamUpgrade(
     query: []const u8,
     client_fd: std.posix.fd_t,
 ) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
-    if (comptime builtin.os.tag != .linux) {
-        try respondError(d.gpa, req, .not_implemented, "speech stream upgrade requires Linux");
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) {
+        try respondError(d.gpa, req, .not_implemented, "speech stream upgrade requires POSIX");
         return;
     }
     const hp = protocol.parseHostPort(d.http_llm.base_url) catch {
@@ -955,8 +955,8 @@ fn handleAudioSpeechStreamUpgrade(
     var rlen: usize = 0;
     while (rlen < resp_hdr.len) {
         var b: [1]u8 = undefined;
-        const rc = std.os.linux.read(up_fd, &b, 1);
-        const err = std.os.linux.errno(rc);
+        const rc = std.posix.system.read(up_fd, &b, 1);
+        const err = std.posix.errno(rc);
         if (err == .INTR) continue;
         if (err != .SUCCESS or rc == 0) {
             try respondError(d.gpa, req, .bad_gateway, "upstream closed during speech stream upgrade");
@@ -982,20 +982,21 @@ fn handleAudioSpeechStreamUpgrade(
         fn run(ctx: @This()) void {
             var buf: [4096]u8 = undefined;
             while (true) {
-                const rc = std.os.linux.read(ctx.src_fd, &buf, buf.len);
-                const err = std.os.linux.errno(rc);
+                const rc = std.posix.system.read(ctx.src_fd, &buf, buf.len);
+                const err = std.posix.errno(rc);
                 if (err == .INTR) continue;
                 if (err != .SUCCESS or rc == 0) break;
-                if (!writeAllRawFd(ctx.dst_fd, buf[0..rc])) break;
+                const n: usize = @intCast(rc);
+                if (!writeAllRawFd(ctx.dst_fd, buf[0..n])) break;
             }
-            _ = std.os.linux.shutdown(ctx.dst_fd, std.posix.SHUT.WR);
+            _ = std.posix.system.shutdown(ctx.dst_fd, std.posix.SHUT.WR);
         }
     };
 
     const up_thread = std.Thread.spawn(.{}, PumpCtx.run, .{PumpCtx{ .src_fd = client_fd, .dst_fd = up_fd }}) catch return;
     defer {
-        _ = std.os.linux.shutdown(client_fd, std.posix.SHUT.RD);
-        _ = std.os.linux.shutdown(up_fd, std.posix.SHUT.RDWR);
+        _ = std.posix.system.shutdown(client_fd, std.posix.SHUT.RD);
+        _ = std.posix.system.shutdown(up_fd, std.posix.SHUT.RDWR);
         up_thread.join();
     }
     PumpCtx.run(.{ .src_fd = up_fd, .dst_fd = client_fd });
@@ -1004,11 +1005,11 @@ fn handleAudioSpeechStreamUpgrade(
 fn writeAllRawFd(fd: std.posix.fd_t, src: []const u8) bool {
     var off: usize = 0;
     while (off < src.len) {
-        const rc = std.os.linux.write(fd, src[off..].ptr, src.len - off);
-        const err = std.os.linux.errno(rc);
+        const rc = std.posix.system.write(fd, src[off..].ptr, src.len - off);
+        const err = std.posix.errno(rc);
         if (err == .INTR) continue;
         if (err != .SUCCESS or rc == 0) return false;
-        off += rc;
+        off += @intCast(rc);
     }
     return true;
 }

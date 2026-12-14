@@ -3,6 +3,7 @@
 //! and `/v1/audio/*` streaming relay).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const protocol = @import("protocol");
 const http = @import("http");
 /// Zero-libc PipeWire/PulseAudio streaming capture, playback, and WAV DSP.
@@ -221,7 +222,10 @@ const VoiceApp = struct {
             const spawn_t0 = nowNs(self.io);
             self.active_player = audio.Player.start(self.io) catch {
                 self.mu.lockUncancelable(self.io);
-                self.setNoticeLocked("playback failed (need pw-cat or pacat)");
+                self.setNoticeLocked(if (comptime builtin.os.tag == .macos)
+                    "playback failed (brew install sox)"
+                else
+                    "playback failed (need pw-cat or pacat)");
                 self.mu.unlock(self.io);
                 return false;
             };
@@ -344,7 +348,10 @@ const VoiceApp = struct {
 
         const rec = audio.Recorder.start(self.gpa, self.io) catch {
             self.mu.lockUncancelable(self.io);
-            self.setNoticeLocked("mic failed (need pw-cat or parec)");
+            self.setNoticeLocked(if (comptime builtin.os.tag == .macos)
+                "mic failed (brew install sox)"
+            else
+                "mic failed (need pw-cat or parec)");
             self.mu.unlock(self.io);
             return;
         };
@@ -1208,7 +1215,10 @@ fn ttsWorkerMain(app: *VoiceApp) void {
                 const spawn_t0 = nowNs(app.io);
                 app.active_player = audio.Player.start(app.io) catch {
                     app.mu.lockUncancelable(app.io);
-                    app.setNoticeLocked("playback failed (need pw-cat or pacat)");
+                    app.setNoticeLocked(if (comptime builtin.os.tag == .macos)
+                        "playback failed (brew install sox)"
+                    else
+                        "playback failed (need pw-cat or pacat)");
                     app.mu.unlock(app.io);
                     continue;
                 };
@@ -1526,7 +1536,7 @@ fn runOnce(gpa: Allocator, io: std.Io, opts: VoiceOptions, sid: []u8) u8 {
     if (app.recorder == null) return 1;
 
     var buf: [16]u8 = undefined;
-    _ = std.os.linux.read(0, &buf, buf.len);
+    readStdinOnce(&buf);
     app.stopRecordingAndSubmit();
 
     if (app.turn_thread) |t| {
@@ -1549,8 +1559,8 @@ fn runOnce(gpa: Allocator, io: std.Io, opts: VoiceOptions, sid: []u8) u8 {
     defer app.mu.unlock(io);
     for (app.items.items) |it| {
         if (it.role == .assistant and it.text.items.len > 0) {
-            _ = std.os.linux.write(1, it.text.items.ptr, it.text.items.len);
-            _ = std.os.linux.write(1, "\n", 1);
+            writeOut(it.text.items);
+            writeOut("\n");
         }
     }
     return 0;
@@ -1664,7 +1674,7 @@ fn runBench(gpa: Allocator, io: std.Io, opts: VoiceOptions, sid: []u8) u8 {
                 },
             ) catch return 1;
             defer gpa.free(line);
-            _ = std.os.linux.write(1, line.ptr, line.len);
+            writeOut(line);
         }
     }
     return 0;
@@ -1734,8 +1744,22 @@ fn elapsedMs(io: std.Io, start_ns: i96) u64 {
     return if (now > start_ns) @intCast(@divTrunc(now - start_ns, std.time.ns_per_ms)) else 0;
 }
 
+fn readStdinOnce(buf: []u8) void {
+    if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
+        _ = std.posix.system.read(0, buf.ptr, buf.len);
+    }
+}
+
+fn writeOut(msg: []const u8) void {
+    if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
+        _ = std.posix.system.write(1, msg.ptr, msg.len);
+    }
+}
+
 fn writeErr(msg: []const u8) void {
-    _ = std.os.linux.write(2, msg.ptr, msg.len);
+    if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
+        _ = std.posix.system.write(2, msg.ptr, msg.len);
+    }
 }
 
 test "VoiceApp recording deferral buffers task_done and bundles onto user utterance (#76)" {

@@ -159,20 +159,21 @@ pub const Terminal = struct {
 
     /// Polls `stdin` for up to `timeout_ms` and decodes the next `KeyEvent` if any.
     pub fn pollKey(self: *Terminal, timeout_ms: i32) ?KeyEvent {
-        if (comptime builtin.os.tag != .linux) return null;
-        var pfd = [_]std.os.linux.pollfd{.{
+        if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return null;
+        var pfd = [_]std.posix.pollfd{.{
             .fd = 0,
-            .events = std.os.linux.POLL.IN,
+            .events = std.posix.POLL.IN,
             .revents = 0,
         }};
-        const rc = std.os.linux.poll(&pfd, 1, timeout_ms);
-        if (std.os.linux.errno(rc) != .SUCCESS or rc == 0) return null;
-        if ((pfd[0].revents & std.os.linux.POLL.IN) == 0) return null;
+        const ready = std.posix.poll(&pfd, timeout_ms) catch return null;
+        if (ready == 0) return null;
+        if ((pfd[0].revents & std.posix.POLL.IN) == 0) return null;
 
         var buf: [64]u8 = undefined;
-        const n_rc = std.os.linux.read(0, &buf, buf.len);
-        if (std.os.linux.errno(n_rc) != .SUCCESS or n_rc == 0) return null;
-        const parsed = decodeInput(buf[0..n_rc]);
+        const n_rc = std.posix.system.read(0, &buf, buf.len);
+        if (std.posix.errno(n_rc) != .SUCCESS or n_rc == 0) return null;
+        const n: usize = @intCast(n_rc);
+        const parsed = decodeInput(buf[0..n]);
         if (parsed.is_kitty) self.kitty_seen = true;
         return parsed.event;
     }
@@ -269,10 +270,13 @@ fn decodeKittyCsiU(params: []const u8) DecodedKey {
 
 /// Queries current terminal dimensions (`cols`, `rows`), falling back to `80x24`.
 pub fn terminalSize() struct { cols: u16, rows: u16 } {
-    if (comptime builtin.os.tag == .linux) {
+    if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
         var ws: std.posix.winsize = .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
-        const rc = std.os.linux.ioctl(1, std.os.linux.T.IOCGWINSZ, @intFromPtr(&ws));
-        if (std.os.linux.errno(rc) == .SUCCESS and ws.col >= 20 and ws.row >= 8) {
+        const rc = if (comptime builtin.os.tag == .macos)
+            std.c.ioctl(1, std.posix.T.IOCGWINSZ, &ws)
+        else
+            std.posix.system.ioctl(1, std.posix.T.IOCGWINSZ, @intFromPtr(&ws));
+        if (std.posix.errno(rc) == .SUCCESS and ws.col >= 20 and ws.row >= 8) {
             return .{ .cols = ws.col, .rows = ws.row };
         }
     }
@@ -522,14 +526,14 @@ fn visibleByteEstimate(s: []const u8) usize {
 }
 
 fn writeStdoutAll(bytes: []const u8) void {
-    if (comptime builtin.os.tag == .linux) {
+    if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
         var off: usize = 0;
         while (off < bytes.len) {
-            const rc = std.os.linux.write(1, bytes.ptr + off, bytes.len - off);
-            const err = std.os.linux.errno(rc);
+            const rc = std.posix.system.write(1, bytes.ptr + off, bytes.len - off);
+            const err = std.posix.errno(rc);
             if (err == .INTR) continue;
             if (err != .SUCCESS or rc == 0) break;
-            off += rc;
+            off += @intCast(rc);
         }
     }
 }

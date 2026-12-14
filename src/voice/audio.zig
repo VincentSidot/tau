@@ -237,6 +237,41 @@ pub const Player = struct {
 };
 
 fn spawnCapture(io: std.Io) std.process.SpawnError!std.process.Child {
+    if (comptime builtin.os.tag == .macos) {
+        return std.process.spawn(io, .{
+            .argv = &.{
+                "rec", "-q",             "--buffer", "1024",
+                "-t",  "raw",            "-r",       "16000",
+                "-c",  "1",              "-b",       "16",
+                "-e",  "signed-integer", "-L",       "-",
+            },
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        }) catch std.process.spawn(io, .{
+            .argv = &.{
+                "sox",   "-q", "--buffer",       "1024",
+                "-d",    "-t", "raw",            "-r",
+                "16000", "-c", "1",              "-b",
+                "16",    "-e", "signed-integer", "-L",
+                "-",
+            },
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        }) catch std.process.spawn(io, .{
+            .argv = &.{
+                "ffmpeg",   "-loglevel",    "quiet",
+                "-f",       "avfoundation", "-i",
+                ":default", "-ar",          "16000",
+                "-ac",      "1",            "-f",
+                "s16le",    "-",
+            },
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        });
+    }
     return std.process.spawn(io, .{
         .argv = &.{
             "pw-cat",    "--record", "--raw",
@@ -260,6 +295,30 @@ fn spawnCapture(io: std.Io) std.process.SpawnError!std.process.Child {
 }
 
 fn spawnPlayback(io: std.Io) std.process.SpawnError!std.process.Child {
+    if (comptime builtin.os.tag == .macos) {
+        return std.process.spawn(io, .{
+            .argv = &.{
+                "play", "-q",             "--buffer", "1024",
+                "-t",   "raw",            "-r",       "24000",
+                "-c",   "1",              "-b",       "16",
+                "-e",   "signed-integer", "-L",       "-",
+            },
+            .stdin = .pipe,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        }) catch std.process.spawn(io, .{
+            .argv = &.{
+                "sox", "-q",             "--buffer", "1024",
+                "-t",  "raw",            "-r",       "24000",
+                "-c",  "1",              "-b",       "16",
+                "-e",  "signed-integer", "-L",       "-",
+                "-d",
+            },
+            .stdin = .pipe,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+    }
     return std.process.spawn(io, .{
         .argv = &.{
             "pw-cat",    "--playback", "--raw",
@@ -288,26 +347,26 @@ fn terminateChild(io: std.Io, child: *std.process.Child) void {
 }
 
 fn readFd(fd: std.posix.fd_t, buf: []u8) ?usize {
-    if (comptime builtin.os.tag == .linux) {
+    if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
         while (true) {
-            const rc = std.os.linux.read(fd, buf.ptr, buf.len);
-            const err = std.os.linux.errno(rc);
+            const rc = std.posix.system.read(fd, buf.ptr, buf.len);
+            const err = std.posix.errno(rc);
             if (err == .INTR) continue;
             if (err != .SUCCESS) return null;
-            return rc;
+            return @intCast(rc);
         }
     }
     return null;
 }
 
 fn writeFd(fd: std.posix.fd_t, buf: []const u8) ?usize {
-    if (comptime builtin.os.tag == .linux) {
+    if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
         while (true) {
-            const rc = std.os.linux.write(fd, buf.ptr, buf.len);
-            const err = std.os.linux.errno(rc);
+            const rc = std.posix.system.write(fd, buf.ptr, buf.len);
+            const err = std.posix.errno(rc);
             if (err == .INTR) continue;
             if (err != .SUCCESS) return null;
-            return rc;
+            return @intCast(rc);
         }
     }
     return null;

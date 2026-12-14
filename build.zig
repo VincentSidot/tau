@@ -8,8 +8,9 @@ pub fn build(b: *std.Build) void {
         // Default to pure static ELF (no libc dependency) on Linux.
         .default_target = .{ .abi = .none },
     });
+    const is_macos = target.result.os.tag == .macos;
     const optimize = b.standardOptimizeOption(.{});
-    const strip = b.option(bool, "strip", "Strip debug info from the static tau binary") orelse (optimize != .debug);
+    const strip = b.option(bool, "strip", "Strip debug info from the tau binary") orelse (optimize != .debug);
 
     const protocol_mod = b.createModule(.{
         .root_source_file = b.path("src/protocol/root.zig"),
@@ -95,6 +96,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .strip = strip,
+        .link_libc = if (is_macos) true else null,
         .imports = &.{
             .{ .name = "cli", .module = cli_mod },
             .{ .name = "daemon", .module = daemon_mod },
@@ -104,7 +106,7 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{
         .name = "tau",
         .root_module = exe_mod,
-        .linkage = .static,
+        .linkage = if (is_macos) .dynamic else .static,
     });
     b.installArtifact(exe);
 

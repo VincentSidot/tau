@@ -39,7 +39,7 @@ pub const TtsStreamClient = struct {
         lang: []const u8,
         speed: f32,
     ) ClientError!TtsStreamClient {
-        if (comptime builtin.os.tag != .linux) return error.IoFailed;
+        if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.IoFailed;
         const stream = try connectEndpoint(io, endpoint);
         errdefer stream.close(io);
         const fd = stream.socket.handle;
@@ -57,8 +57,8 @@ pub const TtsStreamClient = struct {
         var hlen: usize = 0;
         while (hlen < hdr_buf.len) {
             var b: [1]u8 = undefined;
-            const rc = std.os.linux.read(fd, &b, 1);
-            const err = std.os.linux.errno(rc);
+            const rc = std.posix.system.read(fd, &b, 1);
+            const err = std.posix.errno(rc);
             if (err == .INTR) continue;
             if (err != .SUCCESS or rc == 0) return error.IoFailed;
             hdr_buf[hlen] = b[0];
@@ -117,8 +117,8 @@ pub const TtsStreamClient = struct {
     /// Immediately shuts down the socket (`< 5 ms` barge-in abort on GPU).
     pub fn abort(self: *TtsStreamClient) void {
         if (!self.closed.swap(true, .acq_rel)) {
-            if (comptime builtin.os.tag == .linux) {
-                _ = std.os.linux.shutdown(self.stream.socket.handle, std.posix.SHUT.RDWR);
+            if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
+                _ = std.posix.system.shutdown(self.stream.socket.handle, std.posix.SHUT.RDWR);
             }
         }
     }
@@ -133,11 +133,11 @@ pub const TtsStreamClient = struct {
 fn readExactRawFd(fd: std.posix.fd_t, dst: []u8) bool {
     var off: usize = 0;
     while (off < dst.len) {
-        const rc = std.os.linux.read(fd, dst[off..].ptr, dst.len - off);
-        const err = std.os.linux.errno(rc);
+        const rc = std.posix.system.read(fd, dst[off..].ptr, dst.len - off);
+        const err = std.posix.errno(rc);
         if (err == .INTR) continue;
         if (err != .SUCCESS or rc == 0) return false;
-        off += rc;
+        off += @intCast(rc);
     }
     return true;
 }
@@ -145,11 +145,11 @@ fn readExactRawFd(fd: std.posix.fd_t, dst: []u8) bool {
 fn writeAllRawFd(fd: std.posix.fd_t, src: []const u8) bool {
     var off: usize = 0;
     while (off < src.len) {
-        const rc = std.os.linux.write(fd, src[off..].ptr, src.len - off);
-        const err = std.os.linux.errno(rc);
+        const rc = std.posix.system.write(fd, src[off..].ptr, src.len - off);
+        const err = std.posix.errno(rc);
         if (err == .INTR) continue;
         if (err != .SUCCESS or rc == 0) return false;
-        off += rc;
+        off += @intCast(rc);
     }
     return true;
 }
