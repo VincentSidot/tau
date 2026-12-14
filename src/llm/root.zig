@@ -40,6 +40,7 @@ pub const ChatRequest = struct {
     cache_policy: ?[]const u8 = null,
     temperature: f32 = 1.0,
     max_tokens: u32 = 4096,
+    max_context_images: ?u32 = null,
 };
 
 /// Errors returned by an LLM client implementation.
@@ -625,6 +626,18 @@ pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: ChatR
     }
 
     try out.appendSlice(gpa, ",\"messages\":[");
+    var total_images: usize = 0;
+    if (req.max_context_images != null) {
+        for (req.nodes) |node| {
+            if (node.kind == .user or node.kind == .tool) total_images += node.images.len;
+        }
+    }
+    const skip_images: usize = if (req.max_context_images) |cap|
+        (if (total_images > cap) total_images - cap else 0)
+    else
+        0;
+    var seen_images: usize = 0;
+
     var first_msg = true;
     for (req.nodes) |node| {
         if (node.kind == .meta or node.kind == .heard) continue;
@@ -639,25 +652,7 @@ pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: ChatR
             },
             .user => {
                 try out.appendSlice(gpa, "{\"role\":\"user\",\"content\":");
-                if (node.images.len > 0) {
-                    try out.append(gpa, '[');
-                    for (node.images, 0..) |uri, ii| {
-                        if (ii > 0) try out.append(gpa, ',');
-                        try out.appendSlice(gpa, "{\"type\":\"image_url\",\"image_url\":{\"url\":");
-                        try sse.appendJsonString(gpa, out, uri);
-                        try out.appendSlice(gpa, "}}");
-                    }
-                    if (node.content) |txt| {
-                        if (txt.len > 0) {
-                            try out.appendSlice(gpa, ",{\"type\":\"text\",\"text\":");
-                            try sse.appendJsonString(gpa, out, txt);
-                            try out.append(gpa, '}');
-                        }
-                    }
-                    try out.append(gpa, ']');
-                } else {
-                    try sse.appendJsonString(gpa, out, node.content orelse "");
-                }
+                try appendMultimodalContent(gpa, out, node.content, node.images, skip_images, &seen_images);
                 try out.append(gpa, '}');
             },
             .compact => {
@@ -714,30 +709,63 @@ pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: ChatR
                 try out.appendSlice(gpa, "{\"role\":\"tool\",\"tool_call_id\":");
                 try sse.appendJsonString(gpa, out, node.call_id orelse "");
                 try out.appendSlice(gpa, ",\"content\":");
-                if (node.images.len > 0) {
-                    try out.append(gpa, '[');
-                    for (node.images, 0..) |uri, ii| {
-                        if (ii > 0) try out.append(gpa, ',');
-                        try out.appendSlice(gpa, "{\"type\":\"image_url\",\"image_url\":{\"url\":");
-                        try sse.appendJsonString(gpa, out, uri);
-                        try out.appendSlice(gpa, "}}");
-                    }
-                    if (node.content) |txt| {
-                        if (txt.len > 0) {
-                            try out.appendSlice(gpa, ",{\"type\":\"text\",\"text\":");
-                            try sse.appendJsonString(gpa, out, txt);
-                            try out.append(gpa, '}');
-                        }
-                    }
-                    try out.append(gpa, ']');
-                } else {
-                    try sse.appendJsonString(gpa, out, node.content orelse "");
-                }
+                try appendMultimodalContent(gpa, out, node.content, node.images, skip_images, &seen_images);
                 try out.append(gpa, '}');
             },
         }
     }
     try out.appendSlice(gpa, "]}");
+}
+
+fn appendMultimodalContent(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    content_opt: ?[]const u8,
+    images: []const []const u8,
+    skip_images: usize,
+    seen_images: *usize,
+) Allocator.Error!void {
+    if (images.len == 0) {
+        try sse.appendJsonString(gpa, out, content_opt orelse "");
+        return;
+    }
+    const base_idx = seen_images.*;
+    seen_images.* += images.len;
+
+    var kept_count: usize = 0;
+    for (0..images.len) |i| {
+        if (base_idx + i >= skip_images) kept_count += 1;
+    }
+    if (kept_count == 0) {
+        const txt = content_opt orelse "";
+        if (txt.len > 0) {
+            const combined = try gpa.print("{s}\n[previous image omitted]", .{txt});
+            defer gpa.free(combined);
+            try sse.appendJsonString(gpa, out, combined);
+        } else {
+            try sse.appendJsonString(gpa, out, "[previous image omitted]");
+        }
+        return;
+    }
+
+    try out.append(gpa, '[');
+    var emitted: usize = 0;
+    for (images, 0..) |uri, i| {
+        if (base_idx + i < skip_images) continue;
+        if (emitted > 0) try out.append(gpa, ',');
+        try out.appendSlice(gpa, "{\"type\":\"image_url\",\"image_url\":{\"url\":");
+        try sse.appendJsonString(gpa, out, uri);
+        try out.appendSlice(gpa, "}}");
+        emitted += 1;
+    }
+    if (content_opt) |txt| {
+        if (txt.len > 0) {
+            try out.appendSlice(gpa, ",{\"type\":\"text\",\"text\":");
+            try sse.appendJsonString(gpa, out, txt);
+            try out.append(gpa, '}');
+        }
+    }
+    try out.append(gpa, ']');
 }
 
 /// Scripted reply returned by `MockClient` in unit tests.
@@ -973,4 +1001,36 @@ test "encodeChatRequestBody serializes multimodal tool results with image_url pa
     try std.testing.expectEqualStrings("data:image/png;base64,iVBORw0KGgo=", parts[0].object.get("image_url").?.object.get("url").?.string);
     try std.testing.expectEqualStrings("Route 101", parts[1].object.get("text").?.string);
     try std.testing.expectEqualStrings("plain text", msgs[2].object.get("content").?.string);
+}
+
+test "encodeChatRequestBody honors max_context_images sliding window" {
+    const gpa = std.testing.allocator;
+    const img1 = [_][]const u8{"data:image/png;base64,OLD1"};
+    const img2 = [_][]const u8{"data:image/png;base64,OLD2"};
+    const img3 = [_][]const u8{"data:image/png;base64,NEW3"};
+    const nodes = [_]protocol.SessionNode{
+        .{ .id = "n1", .kind = .system, .content = "Sys" },
+        .{ .id = "n2", .kind = .user, .content = "Turn 1", .images = &img1 },
+        .{ .id = "n3", .kind = .tool, .call_id = "c1", .tool_name = "emu", .content = "Step 1", .images = &img2 },
+        .{ .id = "n4", .kind = .user, .content = "Turn 2", .images = &img3 },
+    };
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try encodeChatRequestBody(gpa, &out, .{
+        .model = "qwen4-35b-a3b",
+        .nodes = &nodes,
+        .max_context_images = 1,
+    });
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
+    defer parsed.deinit();
+    const msgs = parsed.value.object.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), msgs.len);
+    // Older user & tool images degraded to plain text markers.
+    try std.testing.expect(std.mem.find(u8, msgs[1].object.get("content").?.string, "[previous image omitted]") != null);
+    try std.testing.expect(std.mem.find(u8, msgs[2].object.get("content").?.string, "[previous image omitted]") != null);
+    // Newest image preserved as multimodal array.
+    const latest = msgs[3].object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), latest.len);
+    try std.testing.expectEqualStrings("data:image/png;base64,NEW3", latest[0].object.get("image_url").?.object.get("url").?.string);
 }

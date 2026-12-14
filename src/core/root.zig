@@ -319,6 +319,7 @@ pub const Engine = struct {
                 .allowed_tools = req.allowed_tools,
                 .reasoning_effort = req.reasoning_effort,
                 .temperature = req.temperature orelse defaultTemperatureForEffort(req.reasoning_effort),
+                .max_context_images = req.max_context_images,
                 .cache_namespace = owned_refs.refs.neutrino_ns,
             }, delta_sink, cancel_flag);
             defer completion.deinit(gpa);

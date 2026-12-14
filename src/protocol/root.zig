@@ -187,6 +187,10 @@ pub const TurnRequest = struct {
     reasoning_effort: ?[]const u8 = null,
     temperature: ?f32 = null,
     max_steps: ?u32 = null,
+    /// Optional sliding window capping how many recent images are serialized to the LLM
+    /// (`null` = keep all; `K` = keep only the `K` newest images, replacing older ones
+    /// with a short text placeholder while keeping `.jsonl` lossless on disk).
+    max_context_images: ?u32 = null,
     /// Optional turn originator (`"user"` default, or `"task"` for `#76` async task wakeups).
     source: ?[]const u8 = null,
     /// Optional completed async task ID when `source == "task"` (`#76`).
