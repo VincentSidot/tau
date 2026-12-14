@@ -137,6 +137,11 @@ pub fn dispatch(
         return;
     }
 
+    if (method == .POST and std.mem.eql(u8, path, "/v1/audio/warm")) {
+        try handleAudioWarm(d, req);
+        return;
+    }
+
     if (std.mem.eql(u8, path, "/sessions")) {
         if (method == .GET) {
             try handleListSessions(d, req);
@@ -878,6 +883,19 @@ fn handleAudioSpeech(
             std.log.warn("failed ending audio speech relay: {t}", .{err});
         };
     }
+}
+
+fn handleAudioWarm(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    const body = (try readBody(d.gpa, req)) orelse {
+        try respondError(d.gpa, req, .payload_too_large, "warm request body too large");
+        return;
+    };
+    defer d.gpa.free(body);
+    _ = d.http_llm.proxyAudioWarm(body);
+    try respondJson(d.gpa, req, .ok, protocol.OkResponse{});
 }
 
 fn respondAudioError(

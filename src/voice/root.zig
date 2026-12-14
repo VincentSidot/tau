@@ -36,6 +36,9 @@ pub const VoiceOptions = struct {
     thinking: []const u8 = "off",
     force_toggle: bool = false,
     once: bool = false,
+    bench_text: ?[]const u8 = null,
+    bench_wav: ?[]const u8 = null,
+    no_play: bool = false,
 };
 
 const TtsJob = struct {
@@ -48,6 +51,7 @@ const TtsJob = struct {
     lang_len: usize,
     speed: f32,
     turn_start_ns: i96,
+    enqueue_ns: i96,
     track_heard: bool,
 
     fn deinit(self: *TtsJob, gpa: Allocator) void {
@@ -63,6 +67,7 @@ const VoiceApp = struct {
     persona: []const u8,
     lang: []const u8,
     force_toggle: bool,
+    no_play: bool = false,
 
     mu: std.Io.Mutex = .init,
     session_id: []u8,
@@ -87,6 +92,7 @@ const VoiceApp = struct {
 
     // Active playback & TTS queue.
     tts_mu: std.Io.Mutex = .init,
+    tts_cond: std.Io.Condition = .init,
     tts_queue: std.ArrayList(TtsJob) = .empty,
     player_mu: std.Io.Mutex = .init,
     active_player: ?audio.Player = null,
@@ -97,6 +103,7 @@ const VoiceApp = struct {
     turn_thread: ?std.Thread = null,
     tts_thread: ?std.Thread = null,
     events_thread: ?std.Thread = null,
+    warm_thread: ?std.Thread = null,
 
     fn init(gpa: Allocator, io: std.Io, opts: VoiceOptions, sid: []u8) VoiceApp {
         var v_idx: usize = 0;
@@ -123,6 +130,7 @@ const VoiceApp = struct {
             .persona = opts.persona orelse default_voice_persona,
             .lang = opts.lang,
             .force_toggle = opts.force_toggle,
+            .no_play = opts.no_play,
             .session_id = sid,
             .voice_idx = v_idx,
             .custom_voice = custom_v,
@@ -135,6 +143,9 @@ const VoiceApp = struct {
         self.quit_flag.store(true, .release);
         _ = self.epoch.fetchAdd(1, .acq_rel);
         self.turn_cancel.store(true, .release);
+        self.tts_mu.lockUncancelable(self.io);
+        self.tts_cond.broadcast(self.io);
+        self.tts_mu.unlock(self.io);
 
         if (self.recorder) |rec| {
             rec.abort();
@@ -142,6 +153,7 @@ const VoiceApp = struct {
         }
         self.abortPlayer();
 
+        if (self.warm_thread) |t| t.join();
         if (self.turn_thread) |t| t.join();
         if (self.tts_thread) |t| t.join();
         if (self.events_thread) |t| t.join();
@@ -208,6 +220,7 @@ const VoiceApp = struct {
             .lang_len = @min(self.lang.len, 16),
             .speed = spd,
             .turn_start_ns = turn_start_ns,
+            .enqueue_ns = nowNs(self.io),
             .track_heard = track_heard,
         };
         @memcpy(job.voice[0..job.voice_len], v_name[0..job.voice_len]);
@@ -218,7 +231,18 @@ const VoiceApp = struct {
             std.log.warn("voice tts queue append failed: {t}", .{err});
             job.deinit(self.gpa);
         };
+        self.tts_cond.signal(self.io);
         self.tts_mu.unlock(self.io);
+    }
+
+    /// Launches a non-blocking `POST /v1/audio/warm` request so VoXtream3 GPU
+    /// weights & voice prefix caches warm in parallel with startup or LLM prefill (`#79`).
+    fn triggerTtsWarmAsync(self: *VoiceApp) void {
+        if (self.warm_thread) |t| {
+            t.join();
+            self.warm_thread = null;
+        }
+        self.warm_thread = std.Thread.spawn(.{}, warmWorkerMain, .{self}) catch null;
     }
 
     /// Interrupts active TTS playback + LLM turn, computes exact `heard_bytes`,
@@ -431,6 +455,7 @@ const VoiceApp = struct {
 const TurnCtx = struct {
     app: *VoiceApp,
     clip: audio.RecordedClip,
+    preset_text: ?[]u8 = null,
     epoch: u64,
 };
 
@@ -439,38 +464,47 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
     const ep = ctx.epoch;
     defer {
         ctx.clip.deinit(app.gpa);
+        if (ctx.preset_text) |pt| app.gpa.free(pt);
         app.gpa.destroy(ctx);
     }
 
-    // 1. Transcribe recorded WAV via `tau daemon` -> `neutrino-serve` STT.
-    const stt_t0 = nowNs(app.io);
-    var stt_resp = http.postAudioWav(app.gpa, app.io, app.endpoint, "/v1/audio/transcriptions", ctx.clip.wav) catch {
-        app.mu.lockUncancelable(app.io);
-        if (app.epoch.load(.acquire) == ep) {
-            app.state = .idle;
-            app.setNoticeLocked("STT request failed");
-        }
-        app.mu.unlock(app.io);
-        return;
-    };
-    defer stt_resp.deinit(app.gpa);
-    const stt_ms = elapsedMs(app.io, stt_t0);
-
-    if (app.epoch.load(.acquire) != ep or app.quit_flag.load(.acquire)) return;
-
+    // 1. Transcribe recorded WAV via `tau daemon` -> `neutrino-serve` STT (or use preset bench text).
     const SttJson = struct { text: []const u8 = "" };
-    const stt_parsed = std.json.parseFromSlice(SttJson, app.gpa, stt_resp.body, .{ .ignore_unknown_fields = true }) catch {
-        app.mu.lockUncancelable(app.io);
-        if (app.epoch.load(.acquire) == ep) {
-            app.state = .idle;
-            app.setNoticeLocked("bad STT JSON");
-        }
-        app.mu.unlock(app.io);
-        return;
-    };
-    defer stt_parsed.deinit();
+    var stt_ms: ?u64 = null;
+    var stt_parsed_opt: ?std.json.Parsed(SttJson) = null;
+    defer if (stt_parsed_opt) |p| p.deinit();
+    var stt_resp_opt: ?http.HttpResponse = null;
+    defer if (stt_resp_opt) |*r| r.deinit(app.gpa);
 
-    const transcript = std.mem.trim(u8, stt_parsed.value.text, " \t\r\n");
+    const transcript: []const u8 = blk: {
+        if (ctx.preset_text) |pt| {
+            break :blk std.mem.trim(u8, pt, " \t\r\n");
+        }
+        const stt_t0 = nowNs(app.io);
+        stt_resp_opt = http.postAudioWav(app.gpa, app.io, app.endpoint, "/v1/audio/transcriptions", ctx.clip.wav) catch {
+            app.mu.lockUncancelable(app.io);
+            if (app.epoch.load(.acquire) == ep) {
+                app.state = .idle;
+                app.setNoticeLocked("STT request failed");
+            }
+            app.mu.unlock(app.io);
+            return;
+        };
+        stt_ms = elapsedMs(app.io, stt_t0);
+
+        if (app.epoch.load(.acquire) != ep or app.quit_flag.load(.acquire)) return;
+
+        stt_parsed_opt = std.json.parseFromSlice(SttJson, app.gpa, stt_resp_opt.?.body, .{ .ignore_unknown_fields = true }) catch {
+            app.mu.lockUncancelable(app.io);
+            if (app.epoch.load(.acquire) == ep) {
+                app.state = .idle;
+                app.setNoticeLocked("bad STT JSON");
+            }
+            app.mu.unlock(app.io);
+            return;
+        };
+        break :blk std.mem.trim(u8, stt_parsed_opt.?.value.text, " \t\r\n");
+    };
     if (transcript.len == 0) {
         app.mu.lockUncancelable(app.io);
         if (app.epoch.load(.acquire) == ep) {
@@ -576,6 +610,15 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
                         self.chunks.clearRetainingCapacity();
                         self.sp.pushDelta(self.app.gpa, t, &self.chunks) catch return;
                         for (self.chunks.items) |ch| {
+                            self.app.mu.lockUncancelable(self.app.io);
+                            if (self.assistant_idx < self.app.items.items.len) {
+                                const it = &self.app.items.items[self.assistant_idx];
+                                if (it.first_chunk_ms == null) {
+                                    it.first_chunk_ms = elapsedMs(self.app.io, self.turn_start_ns);
+                                    it.chunk0_bytes = ch.text.len;
+                                }
+                            }
+                            self.app.mu.unlock(self.app.io);
                             self.app.enqueueTts(self.epoch, self.assistant_idx, ch, self.turn_start_ns, true);
                         }
                         self.chunks.clearRetainingCapacity();
@@ -590,6 +633,15 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
                         std.log.warn("voice pre-tool splitter finish failed: {t}", .{err});
                     };
                     for (self.chunks.items) |ch| {
+                        self.app.mu.lockUncancelable(self.app.io);
+                        if (self.assistant_idx < self.app.items.items.len) {
+                            const it = &self.app.items.items[self.assistant_idx];
+                            if (it.first_chunk_ms == null) {
+                                it.first_chunk_ms = elapsedMs(self.app.io, self.turn_start_ns);
+                                it.chunk0_bytes = ch.text.len;
+                            }
+                        }
+                        self.app.mu.unlock(self.app.io);
                         self.app.enqueueTts(self.epoch, self.assistant_idx, ch, self.turn_start_ns, true);
                     }
                     self.chunks.clearRetainingCapacity();
@@ -635,7 +687,16 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
                     self.app.setNoticeLocked(ev.message orelse "turn error");
                     self.app.mu.unlock(self.app.io);
                 },
-                .tool_end, .turn_done, .task_done => {},
+                .turn_done => {
+                    self.app.mu.lockUncancelable(self.app.io);
+                    if (self.assistant_idx < self.app.items.items.len) {
+                        const it = &self.app.items.items[self.assistant_idx];
+                        if (ev.prompt_tokens) |pt| it.prompt_tokens = pt;
+                        if (ev.cached_tokens) |ct| it.cached_tokens = ct;
+                    }
+                    self.app.mu.unlock(self.app.io);
+                },
+                .tool_end, .task_done => {},
             }
         }
     };
@@ -678,6 +739,15 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
             std.log.warn("splitter finish failed: {t}", .{err});
         };
         for (st.chunks.items) |ch| {
+            app.mu.lockUncancelable(app.io);
+            if (assistant_idx < app.items.items.len) {
+                const it = &app.items.items[assistant_idx];
+                if (it.first_chunk_ms == null) {
+                    it.first_chunk_ms = elapsedMs(app.io, turn_start_ns);
+                    it.chunk0_bytes = ch.text.len;
+                }
+            }
+            app.mu.unlock(app.io);
             app.enqueueTts(ep, assistant_idx, ch, turn_start_ns, true);
         }
         st.chunks.clearRetainingCapacity();
@@ -688,6 +758,32 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
         app.turn_stream_done = true;
     }
     app.mu.unlock(app.io);
+    app.tts_mu.lockUncancelable(app.io);
+    app.tts_cond.signal(app.io);
+    app.tts_mu.unlock(app.io);
+}
+
+fn warmWorkerMain(app: *VoiceApp) void {
+    app.mu.lockUncancelable(app.io);
+    const v_name = app.currentVoiceLocked();
+    var v_buf: [32]u8 = @splat(0);
+    const v_len = @min(v_name.len, v_buf.len);
+    @memcpy(v_buf[0..v_len], v_name[0..v_len]);
+    app.mu.unlock(app.io);
+
+    const WarmPayload = struct { voice: []const u8, language: []const u8 };
+    const body = std.json.Stringify.valueAlloc(app.gpa, WarmPayload{
+        .voice = v_buf[0..v_len],
+        .language = app.lang,
+    }, .{}) catch return;
+    defer app.gpa.free(body);
+
+    if (http.requestJson(app.gpa, app.io, app.endpoint, "POST", "/v1/audio/warm", body)) |*r_const| {
+        var r = r_const.*;
+        r.deinit(app.gpa);
+    } else |err| {
+        std.log.warn("voice tts warm failed: {t}", .{err});
+    }
 }
 
 fn ttsWorkerMain(app: *VoiceApp) void {
@@ -725,9 +821,17 @@ fn ttsWorkerMain(app: *VoiceApp) void {
                     app.mu.unlock(app.io);
                 }
             }
-            app.io.sleep(.fromMilliseconds(15), .awake) catch |err| {
-                std.log.warn("tts worker sleep interrupted: {t}", .{err});
-            };
+            // Instant wakeup via condition variable (`#79`, 0 ms queue wait instead of 15 ms poll).
+            // Re-check `turn_stream_done` after acquiring `tts_mu` so a signal from `turnWorkerMain`
+            // setting `turn_stream_done = true` can never be missed.
+            app.tts_mu.lockUncancelable(app.io);
+            app.mu.lockUncancelable(app.io);
+            const done_now = app.turn_stream_done;
+            app.mu.unlock(app.io);
+            if (app.tts_queue.items.len == 0 and !app.quit_flag.load(.acquire) and (done_streaming or !done_now)) {
+                app.tts_cond.waitUncancelable(app.io, &app.tts_mu);
+            }
+            app.tts_mu.unlock(app.io);
             continue;
         }
 
@@ -738,9 +842,16 @@ fn ttsWorkerMain(app: *VoiceApp) void {
             continue;
         }
 
-        // Ensure a live gapless `audio.Player` exists for `job.epoch`.
+        const q_wait_ms = elapsedMs(app.io, job.enqueue_ns);
+        app.mu.lockUncancelable(app.io);
+        if (job.turn_idx < app.items.items.len and app.items.items[job.turn_idx].tts_queue_wait_ms == null) {
+            app.items.items[job.turn_idx].tts_queue_wait_ms = q_wait_ms;
+        }
+        app.mu.unlock(app.io);
+
+        // Ensure a live gapless `audio.Player` exists for `job.epoch` (skipped in `--no-play` bench).
         var chunk_audio_start_ms: u64 = 0;
-        {
+        if (!app.no_play) {
             app.player_mu.lockUncancelable(app.io);
             defer app.player_mu.unlock(app.io);
             if (app.active_player != null and app.active_player_epoch != job.epoch) {
@@ -748,12 +859,19 @@ fn ttsWorkerMain(app: *VoiceApp) void {
                 app.active_player = null;
             }
             if (app.active_player == null) {
+                const spawn_t0 = nowNs(app.io);
                 app.active_player = audio.Player.start(app.io) catch {
                     app.mu.lockUncancelable(app.io);
                     app.setNoticeLocked("playback failed (need pw-cat or pacat)");
                     app.mu.unlock(app.io);
                     continue;
                 };
+                const spawn_ms = elapsedMs(app.io, spawn_t0);
+                app.mu.lockUncancelable(app.io);
+                if (job.turn_idx < app.items.items.len and app.items.items[job.turn_idx].player_spawn_ms == null) {
+                    app.items.items[job.turn_idx].player_spawn_ms = spawn_ms;
+                }
+                app.mu.unlock(app.io);
                 app.active_player_epoch = job.epoch;
             }
             chunk_audio_start_ms = app.active_player.?.writtenMs();
@@ -785,6 +903,7 @@ fn ttsWorkerMain(app: *VoiceApp) void {
             epoch: u64,
             turn_idx: usize,
             turn_start_ns: i96,
+            tts_req_ns: i96,
             got_first_audio: bool = false,
 
             fn onBytes(raw_ctx: *anyopaque, bytes: []const u8) bool {
@@ -792,15 +911,22 @@ fn ttsWorkerMain(app: *VoiceApp) void {
                 if (self.app.epoch.load(.acquire) != self.epoch or self.app.turn_cancel.load(.acquire)) {
                     return false;
                 }
-                if (!self.got_first_audio and bytes.len > 0) {
-                    self.got_first_audio = true;
-                    const ttfa = elapsedMs(self.app.io, self.turn_start_ns);
+                if (bytes.len > 0) {
                     self.app.mu.lockUncancelable(self.app.io);
-                    if (self.turn_idx < self.app.items.items.len and self.app.items.items[self.turn_idx].ttfa_ms == null) {
-                        self.app.items.items[self.turn_idx].ttfa_ms = ttfa;
+                    if (self.turn_idx < self.app.items.items.len) {
+                        const it = &self.app.items.items[self.turn_idx];
+                        it.pcm_bytes += bytes.len;
+                        if (!self.got_first_audio) {
+                            self.got_first_audio = true;
+                            const ttfa = elapsedMs(self.app.io, self.turn_start_ns);
+                            const http_fb = elapsedMs(self.app.io, self.tts_req_ns);
+                            if (it.ttfa_ms == null) it.ttfa_ms = ttfa;
+                            if (it.tts_http_first_byte_ms == null) it.tts_http_first_byte_ms = http_fb;
+                        }
                     }
                     self.app.mu.unlock(self.app.io);
                 }
+                if (self.app.no_play) return true;
                 self.app.player_mu.lockUncancelable(self.app.io);
                 defer self.app.player_mu.unlock(self.app.io);
                 if (self.app.active_player) |*p| {
@@ -816,6 +942,7 @@ fn ttsWorkerMain(app: *VoiceApp) void {
             .epoch = job.epoch,
             .turn_idx = job.turn_idx,
             .turn_start_ns = job.turn_start_ns,
+            .tts_req_ns = nowNs(app.io),
         };
         http.streamAudioPcm(
             app.gpa,
@@ -959,6 +1086,10 @@ pub fn run(gpa: Allocator, io: std.Io, opts: VoiceOptions) u8 {
             return 1;
         };
 
+    if (opts.bench_text != null or opts.bench_wav != null) {
+        return runBench(gpa, io, opts, sid);
+    }
+
     if (opts.once) {
         return runOnce(gpa, io, opts, sid);
     }
@@ -978,6 +1109,7 @@ pub fn run(gpa: Allocator, io: std.Io, opts: VoiceOptions) u8 {
         return 1;
     };
     app.events_thread = std.Thread.spawn(.{}, eventsWorkerMain, .{&app}) catch null;
+    app.triggerTtsWarmAsync();
 
     app.render(term.kitty_seen);
 
@@ -1104,6 +1236,120 @@ fn runOnce(gpa: Allocator, io: std.Io, opts: VoiceOptions, sid: []u8) u8 {
         if (it.role == .assistant and it.text.items.len > 0) {
             _ = std.os.linux.write(1, it.text.items.ptr, it.text.items.len);
             _ = std.os.linux.write(1, "\n", 1);
+        }
+    }
+    return 0;
+}
+
+/// Reproducible headless TTFA benchmark (`--bench-text` / `--bench-wav`, `#78`):
+/// executes the exact `VoiceApp` pipeline and prints a structured hop-by-hop latency
+/// breakdown to stdout.
+fn runBench(gpa: Allocator, io: std.Io, opts: VoiceOptions, sid: []u8) u8 {
+    var app = VoiceApp.init(gpa, io, opts, sid);
+    defer app.deinit();
+
+    app.tts_thread = std.Thread.spawn(.{}, ttsWorkerMain, .{&app}) catch return 1;
+    app.triggerTtsWarmAsync();
+
+    var clip: audio.RecordedClip = .{
+        .wav = gpa.alloc(u8, 0) catch return 1,
+        .duration_ms = 0,
+        .has_speech = true,
+    };
+    var preset_text: ?[]u8 = null;
+
+    if (opts.bench_wav) |wav_path| {
+        gpa.free(clip.wav);
+        clip.wav = std.Io.Dir.cwd().readFileAlloc(io, wav_path, gpa, .limited(32 << 20)) catch {
+            writeErr("tau voice --bench-wav: failed reading WAV file\n");
+            return 1;
+        };
+    } else if (opts.bench_text) |txt| {
+        preset_text = gpa.dupe(u8, txt) catch {
+            clip.deinit(gpa);
+            return 1;
+        };
+    }
+
+    const new_epoch = app.epoch.fetchAdd(1, .acq_rel) + 1;
+    app.turn_cancel.store(false, .release);
+    app.mu.lockUncancelable(io);
+    app.state = if (preset_text != null) .thinking else .transcribing;
+    app.turn_stream_done = false;
+    app.heard_mapper.reset();
+    app.mu.unlock(io);
+
+    const ctx = gpa.create(TurnCtx) catch {
+        clip.deinit(gpa);
+        if (preset_text) |pt| gpa.free(pt);
+        return 1;
+    };
+    ctx.* = .{
+        .app = &app,
+        .clip = clip,
+        .preset_text = preset_text,
+        .epoch = new_epoch,
+    };
+    app.turn_thread = std.Thread.spawn(.{}, turnWorkerMain, .{ctx}) catch {
+        ctx.clip.deinit(gpa);
+        if (ctx.preset_text) |pt| gpa.free(pt);
+        gpa.destroy(ctx);
+        return 1;
+    };
+
+    if (app.turn_thread) |t| {
+        t.join();
+        app.turn_thread = null;
+    }
+    while (true) {
+        app.tts_mu.lockUncancelable(io);
+        const q_empty = app.tts_queue.items.len == 0;
+        app.tts_mu.unlock(io);
+        app.mu.lockUncancelable(io);
+        const idle = (app.state == .idle);
+        app.mu.unlock(io);
+        if (q_empty and idle) break;
+        io.sleep(.fromMilliseconds(10), .awake) catch break;
+    }
+
+    app.mu.lockUncancelable(io);
+    defer app.mu.unlock(io);
+    var stt_ms: u64 = 0;
+    for (app.items.items) |it| {
+        if (it.role == .user) {
+            if (it.stt_ms) |ms| stt_ms = ms;
+        } else if (it.role == .assistant) {
+            const ttft = it.ttft_ms orelse 0;
+            const first_chunk = it.first_chunk_ms orelse 0;
+            const split_wait = if (first_chunk > ttft) first_chunk - ttft else 0;
+            const q_wait = it.tts_queue_wait_ms orelse 0;
+            const p_spawn = it.player_spawn_ms orelse 0;
+            const tts_http = it.tts_http_first_byte_ms orelse 0;
+            const ttfa = it.ttfa_ms orelse 0;
+            const pct: u64 = if (it.prompt_tokens > 0) @as(u64, it.cached_tokens) * 100 / it.prompt_tokens else 0;
+            const audio_ms = (it.pcm_bytes / 2) * 1000 / audio.playback_sample_rate;
+            const line = gpa.print(
+                "session={s} stt={d}ms ttft={d}ms (kv={d}/{d} {d}%) split_wait={d}ms (chunk0={d}B) q_wait={d}ms player_spawn={d}ms tts_http_fb={d}ms ttfa={d}ms e2e={d}ms audio={d}ms\nreply: {s}\n",
+                .{
+                    app.session_id,
+                    stt_ms,
+                    ttft,
+                    it.cached_tokens,
+                    it.prompt_tokens,
+                    pct,
+                    split_wait,
+                    it.chunk0_bytes,
+                    q_wait,
+                    p_spawn,
+                    tts_http,
+                    ttfa,
+                    stt_ms + ttfa,
+                    audio_ms,
+                    it.text.items,
+                },
+            ) catch return 1;
+            defer gpa.free(line);
+            _ = std.os.linux.write(1, line.ptr, line.len);
         }
     }
     return 0;

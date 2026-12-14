@@ -100,12 +100,28 @@ pub const Splitter = struct {
 
 /// Finds the earliest speakable boundary inside `pending` (returns relative end offset).
 fn findBoundary(pending: []const u8, allow_clause: bool) ?usize {
-    const min_clause_bytes: usize = 22;
+    const min_clause_bytes: usize = 10;
     const min_sentence_bytes: usize = 4;
+    const first_chunk_max_words: usize = 6;
+    const first_chunk_min_word_bytes: usize = 24;
 
+    var words_seen: usize = 0;
+    var in_word = false;
     var i: usize = 0;
     while (i < pending.len) : (i += 1) {
         const c = pending[i];
+        const is_sp = isAsciiSpace(c);
+        if (!is_sp and !in_word) {
+            in_word = true;
+            words_seen += 1;
+        } else if (is_sp and in_word) {
+            in_word = false;
+            // Fallback for comma-less first sentences (`#79`): flush after 6 words
+            // once at least 24 bytes are buffered so TTFA never stalls on a long clause.
+            if (allow_clause and words_seen >= first_chunk_max_words and i >= first_chunk_min_word_bytes) {
+                return i;
+            }
+        }
         // Hard newline boundary.
         if (c == '\n') {
             if (i >= min_sentence_bytes) return i + 1;
@@ -264,15 +280,31 @@ test "Splitter flushes first clause early then full sentences without splitting 
         chunks.deinit(gpa);
     }
 
-    try sp.pushDelta(gpa, "Eh bien, je suis surtout là, pour répondre à 3.14 questions. Et ensuite ? Voilà", &chunks);
+    try sp.pushDelta(gpa, "Eh bien oui, je suis surtout là, pour répondre à 3.14 questions. Et ensuite ? Voilà", &chunks);
     try std.testing.expectEqual(@as(usize, 3), chunks.items.len);
-    try std.testing.expectEqualStrings("Eh bien, je suis surtout là,", chunks.items[0].text);
-    try std.testing.expectEqualStrings("pour répondre à 3.14 questions.", chunks.items[1].text);
+    try std.testing.expectEqualStrings("Eh bien oui,", chunks.items[0].text);
+    try std.testing.expectEqualStrings("je suis surtout là, pour répondre à 3.14 questions.", chunks.items[1].text);
     try std.testing.expectEqualStrings("Et ensuite ?", chunks.items[2].text);
 
     try sp.finish(gpa, &chunks);
     try std.testing.expectEqual(@as(usize, 4), chunks.items.len);
     try std.testing.expectEqualStrings("Voilà", chunks.items[3].text);
+}
+
+test "Splitter flushes long comma-less first sentence after 6 words" {
+    const gpa = std.testing.allocator;
+    var sp: Splitter = .{};
+    defer sp.deinit(gpa);
+    var chunks: std.ArrayList(SpeechChunk) = .empty;
+    defer {
+        for (chunks.items) |*c| c.deinit(gpa);
+        chunks.deinit(gpa);
+    }
+
+    try sp.pushDelta(gpa, "Le noyau Linux est le cœur du système d'exploitation. Il gère tout.", &chunks);
+    try std.testing.expectEqual(@as(usize, 2), chunks.items.len);
+    try std.testing.expectEqualStrings("Le noyau Linux est le cœur", chunks.items[0].text);
+    try std.testing.expectEqualStrings("du système d'exploitation.", chunks.items[1].text);
 }
 
 test "cleanForSpeech strips markdown and mood tags" {

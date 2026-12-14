@@ -14,8 +14,8 @@ const Allocator = std.mem.Allocator;
 pub const capture_sample_rate: u32 = 16_000;
 /// Playback sample rate emitted by VoXtream3 + Mimi TTS (`24 kHz` mono s16le).
 pub const playback_sample_rate: u32 = 24_000;
-/// Configured PipeWire playback buffer latency in milliseconds.
-pub const playback_latency_ms: u64 = 40;
+/// Configured PipeWire playback buffer latency in milliseconds (`#79`: 20 ms).
+pub const playback_latency_ms: u64 = 20;
 
 /// Errors returned while capturing or playing audio.
 pub const AudioError = error{
@@ -265,7 +265,7 @@ fn spawnPlayback(io: std.Io) std.process.SpawnError!std.process.Child {
             "pw-cat",    "--playback", "--raw",
             "--rate",    "24000",      "--channels",
             "1",         "--format",   "s16",
-            "--latency", "40ms",       "-",
+            "--latency", "20ms",       "-",
         },
         .stdin = .pipe,
         .stdout = .ignore,
@@ -275,7 +275,7 @@ fn spawnPlayback(io: std.Io) std.process.SpawnError!std.process.Child {
             "pacat",             "--playback",
             "--raw",             "--rate=24000",
             "--channels=1",      "--format=s16le",
-            "--latency-msec=40",
+            "--latency-msec=20",
         },
         .stdin = .pipe,
         .stdout = .ignore,

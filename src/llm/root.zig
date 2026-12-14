@@ -298,6 +298,11 @@ pub const HttpClient = struct {
         }
     }
 
+    /// Best-effort pre-warm proxy for `POST /v1/audio/warm` (`#79`).
+    pub fn proxyAudioWarm(self: *HttpClient, json_body: []const u8) bool {
+        return self.simpleControlRequest("POST", "/v1/audio/warm", if (json_body.len > 0) json_body else "{}");
+    }
+
     fn readHttpBodyAlloc(gpa: Allocator, reader: *std.Io.Reader, max_bytes: usize) Error![]u8 {
         var line_buf: [1024]u8 = undefined;
         const status_line = readHttpLine(reader, &line_buf) catch return error.IoFailed;

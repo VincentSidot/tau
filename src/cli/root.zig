@@ -681,6 +681,9 @@ fn runVoice(
         .thinking = opt.thinking,
         .force_toggle = opt.toggle,
         .once = opt.once,
+        .bench_text = opt.bench_text,
+        .bench_wav = opt.bench_wav,
+        .no_play = opt.no_play,
     });
 }
 

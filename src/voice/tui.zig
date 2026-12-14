@@ -72,6 +72,22 @@ pub const TranscriptItem = struct {
     ttft_ms: ?u64 = null,
     /// End-to-end time-to-first-audio (ms) for assistant turns.
     ttfa_ms: ?u64 = null,
+    /// Time from LLM request start to first speakable chunk emitted by splitter (ms).
+    first_chunk_ms: ?u64 = null,
+    /// Byte length of chunk #0 sent to TTS.
+    chunk0_bytes: usize = 0,
+    /// Time chunk #0 waited in `tts_queue` before `ttsWorkerMain` dequeued it (ms).
+    tts_queue_wait_ms: ?u64 = null,
+    /// Time spent spawning `pw-cat --playback` on the critical path (ms).
+    player_spawn_ms: ?u64 = null,
+    /// Time from `POST /v1/audio/speech` send to first PCM byte received (ms).
+    tts_http_first_byte_ms: ?u64 = null,
+    /// Prompt tokens reported by `.turn_done`.
+    prompt_tokens: u32 = 0,
+    /// KV prefix cache hit tokens reported by `.turn_done`.
+    cached_tokens: u32 = 0,
+    /// Total PCM bytes streamed for this assistant turn.
+    pcm_bytes: u64 = 0,
 
     /// Sender role of a transcript entry.
     pub const Role = enum {
