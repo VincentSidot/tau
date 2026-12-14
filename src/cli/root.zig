@@ -728,6 +728,7 @@ fn runVoice(
         .bench_text = opt.bench_text,
         .bench_wav = opt.bench_wav,
         .no_play = opt.no_play,
+        .screen_vision = opt.vision,
     });
 }
 
@@ -774,7 +775,7 @@ const usage_text =
     \\  tau ls       [--json]
     \\  tau send     -s <id> [-b <branch>] [--image <file>] [--tool-mode <m>] [--allowed-tools <a,b>] [--reasoning <lvl>] [--json] [<msg>]
     \\  tau chat     [-s <id>] [--cwd <dir>] [-b <branch>] [--reasoning <lvl>] [--tool-mode <m>] [--allowed-tools <a,b>] [--thoughts]
-    \\  tau voice    [-s <id>] [--voice <name>] [--lang <code>] [--speed <f>] [--thinking <lvl>] [--persona <text>] [--toggle] [--once]
+    \\  tau voice    [-s <id>] [--voice <name>] [--lang <code>] [--speed <f>] [--thinking <lvl>] [--persona <text>] [--vision] [--toggle] [--once]
     \\
     \\Standalone (in-process, no external daemon):
     \\  Add --no-daemon (or --standalone) [--neutrino <url>] [--data-dir <dir>] to any client command.

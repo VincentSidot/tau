@@ -12,6 +12,8 @@ pub const audio = @import("audio.zig");
 pub const splitter = @import("splitter.zig");
 /// Minimalist full-screen ANSI TUI and Kitty keyboard protocol decoder.
 pub const tui = @import("tui.zig");
+/// Zero-C-dep desktop screen capture (`grim` on Hyprland/Wayland, `screencapture` on macOS).
+pub const screen = @import("screen.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -20,9 +22,10 @@ pub const default_voice_persona: []const u8 =
     \\Tu es tau, un assistant vocal concis, naturel et direct.
     \\Réponds en français parlé clair et bref (1 à 3 phrases), sans markdown ni listes à puces sauf si demandé.
     \\Pour toute recherche lourde, lecture de code ou tâche multi-étapes, appelle delegate_async en arrière-plan et préviens l'utilisateur en une courte phrase.
+    \\Si une capture d'écran est jointe, elle montre l'écran actuel de l'utilisateur en direct (avec son curseur).
 ;
 
-const available_voices = [_][]const u8{ "amy", "gaspard", "jm" };
+const available_voices = [_][]const u8{ "amy", "gaspard", "jm", "larafale" };
 const thinking_levels = [_][]const u8{ "off", "low", "high" };
 
 /// Startup options for `tau voice`.
@@ -40,6 +43,7 @@ pub const VoiceOptions = struct {
     bench_text: ?[]const u8 = null,
     bench_wav: ?[]const u8 = null,
     no_play: bool = false,
+    screen_vision: bool = false,
 };
 
 const TtsJob = struct {
@@ -78,6 +82,7 @@ const VoiceApp = struct {
     thinking_idx: usize = 0,
     speed: f32 = 1.0,
     show_thoughts: bool = false,
+    screen_vision: bool = false,
     scroll_offset: usize = 0,
     active_tasks: u32 = 0,
     notice_buf: [128]u8 = @splat(0),
@@ -142,6 +147,7 @@ const VoiceApp = struct {
             .custom_voice = custom_v,
             .thinking_idx = t_idx,
             .speed = std.math.clamp(opts.speed, 0.5, 1.5),
+            .screen_vision = opts.screen_vision,
         };
     }
 
@@ -620,6 +626,7 @@ const VoiceApp = struct {
             .speed = self.speed,
             .thinking = self.currentThinkingLocked(),
             .show_thoughts = self.show_thoughts,
+            .screen_vision = self.screen_vision,
             .vu_milli = vu,
             .rec_ms = rec_ms,
             .active_tasks = self.active_tasks,
@@ -651,6 +658,34 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
         if (ctx.source) |s| app.gpa.free(s);
         if (ctx.task_id) |t| app.gpa.free(t);
         app.gpa.destroy(ctx);
+    }
+
+    // 0. If live desktop vision is enabled (and this is a user utterance, not an async wakeup),
+    // capture a fresh desktop screenshot in parallel with STT so it adds ~0 ms to TTFA.
+    const ScreenCapJob = struct {
+        gpa: Allocator,
+        io: std.Io,
+        uri: ?[]u8 = null,
+
+        fn run(job: *@This()) void {
+            job.uri = screen.captureDesktopDataUri(job.gpa, job.io) catch null;
+        }
+    };
+    const is_wakeup_pre = ctx.source != null and std.mem.eql(u8, ctx.source.?, "task");
+    var want_screen = false;
+    if (!is_wakeup_pre) {
+        app.mu.lockUncancelable(app.io);
+        want_screen = app.screen_vision;
+        app.mu.unlock(app.io);
+    }
+    var cap_job: ScreenCapJob = .{ .gpa = app.gpa, .io = app.io };
+    var cap_thread: ?std.Thread = if (want_screen)
+        std.Thread.spawn(.{}, ScreenCapJob.run, .{&cap_job}) catch null
+    else
+        null;
+    defer {
+        if (cap_thread) |t| t.join();
+        if (cap_job.uri) |u| app.gpa.free(u);
     }
 
     // 1. Transcribe recorded WAV via `tau daemon` -> `neutrino-serve` STT (or use preset bench text).
@@ -708,6 +743,13 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
         break :blk bundled_content orelse transcript;
     } else transcript;
 
+    // Collect parallel desktop capture before posting turn.
+    if (cap_thread) |t| {
+        t.join();
+        cap_thread = null;
+    }
+    const has_screen_img = cap_job.uri != null;
+
     // Append user turn (skipped on internal `source="task"` wakeups) + placeholder assistant turn.
     var sid_copy: []u8 = undefined;
     var effort_str: []const u8 = undefined;
@@ -722,6 +764,7 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
                 .role = .user,
                 .voice_ms = ctx.clip.duration_ms,
                 .stt_ms = stt_ms,
+                .has_screen = has_screen_img,
             };
             u_item.text.appendSlice(app.gpa, transcript) catch return;
             app.items.append(app.gpa, u_item) catch {
@@ -744,9 +787,17 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
     const turn_start_ns = nowNs(app.io);
     const turn_path = app.gpa.print("/sessions/{s}/turns", .{sid_copy}) catch return;
     defer app.gpa.free(turn_path);
+    var img_arr: [1][]const u8 = undefined;
+    var imgs_slice: []const []const u8 = &.{};
+    if (cap_job.uri) |u| {
+        img_arr[0] = u;
+        imgs_slice = &img_arr;
+    }
     const req_payload: protocol.TurnRequest = .{
         .content = effective_content,
+        .images = imgs_slice,
         .reasoning_effort = effort_str,
+        .max_context_images = if (has_screen_img) @as(u32, 2) else null,
         .source = ctx.source,
         .task_id = ctx.task_id,
     };
@@ -1498,6 +1549,12 @@ pub fn run(gpa: Allocator, io: std.Io, opts: VoiceOptions) u8 {
                     app.setNoticeLocked(msg);
                     app.mu.unlock(io);
                 },
+                .toggle_screen => {
+                    app.mu.lockUncancelable(io);
+                    app.screen_vision = !app.screen_vision;
+                    app.setNoticeLocked(if (app.screen_vision) "live desktop vision: ON" else "live desktop vision: OFF");
+                    app.mu.unlock(io);
+                },
                 .toggle_thoughts => {
                     app.mu.lockUncancelable(io);
                     app.show_thoughts = !app.show_thoughts;
@@ -1831,4 +1888,5 @@ test {
     _ = audio;
     _ = splitter;
     _ = tui;
+    _ = screen;
 }

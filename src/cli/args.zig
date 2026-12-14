@@ -134,6 +134,7 @@ pub const Command = union(enum) {
         bench_text: ?[]const u8 = null,
         bench_wav: ?[]const u8 = null,
         no_play: bool = false,
+        vision: bool = false,
     },
     chat: struct {
         conn: ConnOpts = .{},
@@ -690,6 +691,7 @@ fn parseVoiceArgs(rest: []const []const u8) ParseError!Command {
     var bench_text: ?[]const u8 = null;
     var bench_wav: ?[]const u8 = null;
     var no_play = false;
+    var vision = false;
 
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
@@ -737,6 +739,8 @@ fn parseVoiceArgs(rest: []const []const u8) ParseError!Command {
             bench_wav = rest[i];
         } else if (std.mem.eql(u8, f, "--no-play")) {
             no_play = true;
+        } else if (std.mem.eql(u8, f, "--vision") or std.mem.eql(u8, f, "--screen")) {
+            vision = true;
         } else if (std.mem.eql(u8, f, "--help") or std.mem.eql(u8, f, "-h")) {
             return .help;
         } else {
@@ -757,6 +761,7 @@ fn parseVoiceArgs(rest: []const []const u8) ParseError!Command {
         .bench_text = bench_text,
         .bench_wav = bench_wav,
         .no_play = no_play,
+        .vision = vision,
     } };
 }
 
