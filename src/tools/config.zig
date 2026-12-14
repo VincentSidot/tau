@@ -236,6 +236,16 @@ pub fn runWithStdin(
     max_bytes: usize,
     timeout_ms: u64,
 ) Allocator.Error!struct { output: []u8, exit_code: i32 } {
+    if (cwd.len > 0) {
+        if (std.Io.Dir.cwd().openDir(io, cwd, .{})) |dir_handle| {
+            dir_handle.close(io);
+        } else |err| {
+            return .{
+                .output = try gpa.print("error: working directory does not exist: '{s}' ({t})", .{ cwd, err }),
+                .exit_code = 1,
+            };
+        }
+    }
     var child = std.process.spawn(io, .{
         .argv = argv,
         .cwd = if (cwd.len > 0) .{ .path = cwd } else .inherit,

@@ -368,6 +368,11 @@ pub const TaskManager = struct {
             }
             return;
         };
+        if (std.mem.trim(u8, sub.summary, " \t\r\n").len == 0) {
+            self.gpa.free(sub.summary);
+            self.finishEntry(entry, .failed, sub.steps, null, "sub-agent completed without producing a summary");
+            return;
+        }
         self.finishEntry(entry, .done, sub.steps, sub.summary, null);
     }
 

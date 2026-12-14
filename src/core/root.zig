@@ -850,6 +850,7 @@ pub const Engine = struct {
 
         var steps: u32 = 0;
         var final_text: []const u8 = "";
+        var last_nonempty_text: []const u8 = "";
         while (steps < max_steps) : (steps += 1) {
             if (cancel_flag.load(.acquire)) return error.Cancelled;
 
@@ -865,6 +866,9 @@ pub const Engine = struct {
             defer comp.deinit(gpa);
 
             const content_copy = if (comp.content.len > 0) try a.dupe(u8, comp.content) else null;
+            if (content_copy) |c| {
+                if (std.mem.trim(u8, c, " \t\r\n").len > 0) last_nonempty_text = c;
+            }
             const calls_copy = try a.alloc(protocol.ToolCall, comp.tool_calls.len);
             for (comp.tool_calls, 0..) |tc, i| {
                 calls_copy[i] = .{
@@ -911,6 +915,34 @@ pub const Engine = struct {
                 });
             }
         }
+
+        // If the sub-agent exhausted `max_steps` while still issuing tool calls (or emitted
+        // an empty final reply), force one tool-free synthesis turn so we never return `""`.
+        if (std.mem.trim(u8, final_text, " \t\r\n").len == 0 and !cancel_flag.load(.acquire)) {
+            try scratch_nodes.append(a, .{
+                .id = "distill-synth",
+                .kind = .user,
+                .content = "[step budget reached — summarize what you found so far concisely and factually without calling any more tools]",
+            });
+            var synth = try client.completeStream(gpa, .{
+                .model = refs.model,
+                .nodes = scratch_nodes.items,
+                .tools = schemas,
+                .tool_mode = "none",
+                .allowed_tools = &.{},
+                .reasoning_effort = reasoning_effort,
+                .cache_namespace = refs.neutrino_ns,
+                .cache_policy = "ephemeral",
+            }, null, cancel_flag);
+            defer synth.deinit(gpa);
+            steps += 1;
+            if (std.mem.trim(u8, synth.content, " \t\r\n").len > 0) {
+                final_text = try a.dupe(u8, synth.content);
+            } else if (last_nonempty_text.len > 0) {
+                final_text = last_nonempty_text;
+            }
+        }
+
         return .{ .summary = try gpa.dupe(u8, final_text), .steps = steps };
     }
 
@@ -1379,6 +1411,53 @@ test "Engine validates client_tools collisions and dispatches parallel multimoda
         }
     }
     try std.testing.expect(saw_img);
+}
+
+test "runBackgroundExploration forces tool-free synthesis when max_steps is exhausted" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const store_dir = "/tmp/tau-subagent-synth-store";
+    try std.Io.Dir.cwd().deleteTree(io, store_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, store_dir) catch |err| {
+        std.log.warn("cleanup failed: {t}", .{err});
+    };
+
+    var eng = try Engine.init(gpa, io, store_dir, null);
+    defer eng.deinit();
+
+    const sid = try eng.store.createSession("/tmp", "mock-model", "You are tau.");
+    defer gpa.free(sid);
+    var refs = try eng.store.loadRefs(sid);
+    defer refs.deinit();
+
+    const tc1 = [_]protocol.ToolCall{.{ .id = "c1", .name = "bash", .arguments = "{\"cmd\":\"echo step1\"}" }};
+    const tc2 = [_]protocol.ToolCall{.{ .id = "c2", .name = "bash", .arguments = "{\"cmd\":\"echo step2\"}" }};
+    const replies = [_]llm.MockReply{
+        .{ .tool_calls = &tc1 },
+        .{ .tool_calls = &tc2 },
+        .{ .content = "Forced synthesis: observed step1 and step2." },
+    };
+    var mock: llm.MockClient = .{ .replies = &replies };
+    var cancel = std.atomic.Value(bool).init(false);
+
+    const res = try eng.runBackgroundExploration(gpa, sid, refs.refs, "check steps", null, "high", 2, mock.client(), &cancel);
+    defer gpa.free(res.summary);
+    try std.testing.expectEqual(@as(u32, 3), res.steps);
+    try std.testing.expectEqualStrings("Forced synthesis: observed step1 and step2.", res.summary);
+
+    // Also verify TaskManager marks a genuinely empty summary as `.failed` instead of `.done`.
+    const empty_replies = [_]llm.MockReply{
+        .{ .content = "" },
+        .{ .content = "   " },
+    };
+    var empty_mock: llm.MockClient = .{ .replies = &empty_replies };
+    const tid = try eng.tasks.spawn(&eng, sid, "empty task", null, "high", 1, empty_mock.client());
+    defer gpa.free(tid);
+    try std.testing.expect(eng.tasks.waitUntilDone(tid, 5000));
+    var info = (try eng.tasks.get(tid)).?;
+    defer info.deinit();
+    try std.testing.expectEqual(protocol.TaskStatus.failed, info.info.status);
+    try std.testing.expect(info.info.@"error" != null);
 }
 
 test {

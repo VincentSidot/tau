@@ -371,6 +371,23 @@ pub const Registry = struct {
         const run_cwd = if (parsed.value.cwd) |ov| try resolvePath(gpa, cwd, ov) else try gpa.dupe(u8, cwd);
         defer gpa.free(run_cwd);
 
+        // Pre-validate `run_cwd` before `std.process.run`: in Zig 0.17, a post-fork
+        // `chdir` failure on a nonexistent directory leaves a `[tau] <defunct>` zombie
+        // and reports an unhelpful `FileNotFound`.
+        if (run_cwd.len > 0) {
+            if (std.Io.Dir.cwd().openDir(self.io, run_cwd, .{})) |dir_handle| {
+                dir_handle.close(self.io);
+            } else |err| {
+                return .{
+                    .output = try gpa.print(
+                        "error: working directory does not exist or is inaccessible: '{s}' ({t}); pass an explicit valid \"cwd\"",
+                        .{ run_cwd, err },
+                    ),
+                    .exit_code = 1,
+                };
+            }
+        }
+
         const timeout_ms: i64 = @intCast(@min(parsed.value.timeout_ms orelse 30_000, 300_000));
         const res = std.process.run(gpa, self.io, .{
             .argv = &.{ "/bin/sh", "-c", parsed.value.cmd },
@@ -461,6 +478,12 @@ test "Registry executes edit, read, and bash deterministically" {
     defer r4.deinit(gpa);
     try std.testing.expectEqual(@as(i32, 0), r4.exit_code);
     try std.testing.expect(std.mem.find(u8, r4.output, "3") != null);
+
+    // 5. Missing cwd returns clear error without spawning a doomed fork (zero zombies)
+    var r5 = try reg.execute(gpa, "/nonexistent/tau-missing-dir-xyz", "bash", "{\"cmd\":\"echo hi\"}");
+    defer r5.deinit(gpa);
+    try std.testing.expectEqual(@as(i32, 1), r5.exit_code);
+    try std.testing.expect(std.mem.find(u8, r5.output, "working directory does not exist") != null);
 }
 
 test {
