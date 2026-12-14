@@ -71,13 +71,57 @@ pub fn run(
 const ResolvedEndpoint = struct {
     endpoint: protocol.Endpoint,
     owned_sock: ?[]u8 = null,
+    owned_sessions_dir: ?[]u8 = null,
+    owned_cfg_dir: ?[]u8 = null,
+    embedded: ?daemon.Embedded = null,
 
     fn deinit(self: *ResolvedEndpoint, gpa: Allocator) void {
+        if (self.embedded) |*emb| emb.deinit();
         if (self.owned_sock) |p| gpa.free(p);
+        if (self.owned_sessions_dir) |p| gpa.free(p);
+        if (self.owned_cfg_dir) |p| gpa.free(p);
     }
 };
 
 fn resolveEndpoint(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, conn: ConnOpts) ?ResolvedEndpoint {
+    if (conn.no_daemon) {
+        if (conn.host != null or conn.socket != null) {
+            render.writeStderr(io, "tau: --no-daemon cannot be combined with --host or --socket\n");
+            return null;
+        }
+        var owned_sessions: ?[]u8 = null;
+        errdefer if (owned_sessions) |p| gpa.free(p);
+        const sessions_dir = conn.data_dir orelse blk: {
+            const p = protocol.defaultSessionsDir(gpa, environ_map) catch {
+                render.writeStderr(io, "tau: out of memory\n");
+                return null;
+            };
+            owned_sessions = p;
+            break :blk p;
+        };
+        const cfg_dir = protocol.defaultConfigDir(gpa, environ_map) catch {
+            if (owned_sessions) |p| gpa.free(p);
+            render.writeStderr(io, "tau: out of memory\n");
+            return null;
+        };
+        const neutrino_url = conn.neutrino_url orelse environ_map.get("TAU_NEUTRINO") orelse "http://127.0.0.1:8081";
+        const emb = daemon.Embedded.start(gpa, io, sessions_dir, cfg_dir, neutrino_url, null) catch |err| {
+            gpa.free(cfg_dir);
+            if (owned_sessions) |p| gpa.free(p);
+            render.writeStderr(io, switch (err) {
+                error.StoreInitFailed => "tau: failed to open sessions directory\n",
+                error.OutOfMemory => "tau: out of memory\n",
+                else => "tau: failed to start in-process standalone engine\n",
+            });
+            return null;
+        };
+        return .{
+            .endpoint = .{ .unix = emb.socketPath() },
+            .owned_sessions_dir = owned_sessions,
+            .owned_cfg_dir = cfg_dir,
+            .embedded = emb,
+        };
+    }
     const effective_host = conn.host orelse environ_map.get("TAU_HOST");
     if (conn.socket) |s| return .{ .endpoint = .{ .unix = s } };
     if (effective_host) |raw_h| {
@@ -731,6 +775,11 @@ const usage_text =
     \\  tau send     -s <id> [-b <branch>] [--image <file>] [--tool-mode <m>] [--allowed-tools <a,b>] [--reasoning <lvl>] [--json] [<msg>]
     \\  tau chat     [-s <id>] [--cwd <dir>] [-b <branch>] [--reasoning <lvl>] [--tool-mode <m>] [--allowed-tools <a,b>] [--thoughts]
     \\  tau voice    [-s <id>] [--voice <name>] [--lang <code>] [--speed <f>] [--thinking <lvl>] [--persona <text>] [--toggle] [--once]
+    \\
+    \\Standalone (in-process, no external daemon):
+    \\  Add --no-daemon (or --standalone) [--neutrino <url>] [--data-dir <dir>] to any client command.
+    \\  Environment: TAU_HOST=<host:port>, TAU_NEUTRINO=<url>.
+    \\
     \\  tau heard    -s <id> --bytes <N> [--node <id>] [--branch <name>] [--json]
     \\  tau tasks    [-s <id>] [--json]
     \\  tau task     <task_id> [--json]

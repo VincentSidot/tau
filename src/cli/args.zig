@@ -7,6 +7,9 @@ const std = @import("std");
 pub const ConnOpts = struct {
     socket: ?[]const u8 = null,
     host: ?[]const u8 = null,
+    no_daemon: bool = false,
+    neutrino_url: ?[]const u8 = null,
+    data_dir: ?[]const u8 = null,
     json: bool = false,
 };
 
@@ -246,6 +249,22 @@ fn tryParseConnFlag(args: []const []const u8, idx: *usize, conn: *ConnOpts) Pars
         idx.* += 1;
         if (idx.* >= args.len) return error.MissingValue;
         conn.host = args[idx.*];
+        return true;
+    }
+    if (std.mem.eql(u8, f, "--no-daemon") or std.mem.eql(u8, f, "--standalone")) {
+        conn.no_daemon = true;
+        return true;
+    }
+    if (std.mem.eql(u8, f, "--neutrino")) {
+        idx.* += 1;
+        if (idx.* >= args.len) return error.MissingValue;
+        conn.neutrino_url = args[idx.*];
+        return true;
+    }
+    if (std.mem.eql(u8, f, "--data-dir")) {
+        idx.* += 1;
+        if (idx.* >= args.len) return error.MissingValue;
+        conn.data_dir = args[idx.*];
         return true;
     }
     if (std.mem.eql(u8, f, "--json")) {
@@ -864,4 +883,12 @@ test "parseArgs covers fork, distill, compact, and --image" {
     try std.testing.expectEqualStrings("off", c12.chat.reasoning.?);
     try std.testing.expectEqualStrings("read,edit", c12.chat.allowed_tools_csv.?);
     try std.testing.expect(c12.chat.show_thoughts);
+
+    const c13 = try parseArgs(&.{ "chat", "--no-daemon", "--neutrino", "http://100.64.0.3:8081" });
+    try std.testing.expect(c13.chat.conn.no_daemon);
+    try std.testing.expectEqualStrings("http://100.64.0.3:8081", c13.chat.conn.neutrino_url.?);
+
+    const c14 = try parseArgs(&.{ "voice", "--standalone", "--voice", "amy" });
+    try std.testing.expect(c14.voice.conn.no_daemon);
+    try std.testing.expectEqualStrings("amy", c14.voice.voice);
 }

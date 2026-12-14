@@ -74,6 +74,8 @@ pub const Daemon = struct {
     http_llm: llm.HttpClient,
     mu: std.Io.Mutex = .init,
     active_cancels: std.StringHashMap(*std.atomic.Value(bool)),
+    stop_flag: std.atomic.Value(bool) = .init(false),
+    active_workers: std.atomic.Value(u32) = .init(0),
 
     /// Binds the configured Unix socket or TCP address and opens the session store.
     pub fn bind(gpa: Allocator, io: std.Io, config: Config) Error!Daemon {
@@ -191,22 +193,71 @@ pub const Daemon = struct {
     pub fn serveForever(self: *Daemon) void {
         signal_stop.install(self.server.socket.handle);
         defer signal_stop.clear();
-        while (!signal_stop.stop_flag.load(.acquire)) {
+        while (!signal_stop.stop_flag.load(.acquire) and !self.stop_flag.load(.acquire)) {
             const stream = self.server.accept(self.io) catch |err| {
-                if (signal_stop.stop_flag.load(.acquire)) break;
+                if (signal_stop.stop_flag.load(.acquire) or self.stop_flag.load(.acquire)) break;
                 std.log.warn("accept error: {t}", .{err});
                 break;
             };
-            const thread = std.Thread.spawn(.{}, handleConnectionWorker, .{ self, stream }) catch |err| {
-                std.log.warn("worker spawn failed ({t}), serving inline", .{err});
-                self.handleConnection(stream);
-                continue;
-            };
-            thread.detach();
+            if (signal_stop.stop_flag.load(.acquire) or self.stop_flag.load(.acquire)) {
+                stream.close(self.io);
+                break;
+            }
+            self.spawnWorker(stream);
         }
     }
 
+    /// Runs the multi-threaded accept loop without installing process signal handlers
+    /// (for in-process `--no-daemon` mode where the caller owns `SIGINT` / terminal state).
+    pub fn serveUntilStopped(self: *Daemon) void {
+        while (!self.stop_flag.load(.acquire)) {
+            const stream = self.server.accept(self.io) catch |err| {
+                if (self.stop_flag.load(.acquire)) break;
+                std.log.warn("embedded accept error: {t}", .{err});
+                break;
+            };
+            if (self.stop_flag.load(.acquire)) {
+                stream.close(self.io);
+                break;
+            }
+            self.spawnWorker(stream);
+        }
+    }
+
+    /// Signals `serveUntilStopped` / `serveForever` to stop and wakes a blocked `accept()`.
+    pub fn requestStop(self: *Daemon) void {
+        if (self.stop_flag.swap(true, .acq_rel)) return;
+        // Portable wakeup across Linux and macOS: self-connect unblocks `accept()`
+        // even on BSD/Darwin where `shutdown()` on a listening socket may return ENOTCONN.
+        if (self.unix_path) |p| {
+            if (std.Io.net.UnixAddress.init(p)) |ua| {
+                if (ua.connect(self.io)) |s| {
+                    s.close(self.io);
+                } else |err| {
+                    std.log.debug("wakeup self-connect ignored: {t}", .{err});
+                }
+            } else |err| {
+                std.log.debug("wakeup socket address ignored: {t}", .{err});
+            }
+        }
+        if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
+            _ = std.posix.system.shutdown(self.server.socket.handle, std.posix.SHUT.RDWR);
+        }
+    }
+
+    fn spawnWorker(self: *Daemon, stream: std.Io.net.Stream) void {
+        _ = self.active_workers.fetchAdd(1, .acq_rel);
+        const thread = std.Thread.spawn(.{}, handleConnectionWorker, .{ self, stream }) catch |err| {
+            _ = self.active_workers.fetchSub(1, .acq_rel);
+            std.log.warn("worker spawn failed ({t}), serving inline", .{err});
+            self.handleConnection(stream);
+            return;
+        };
+        thread.detach();
+    }
+
     fn handleConnectionWorker(self: *Daemon, stream: std.Io.net.Stream) void {
+        defer _ = self.active_workers.fetchSub(1, .acq_rel);
         self.handleConnection(stream);
     }
 
@@ -228,6 +279,75 @@ pub const Daemon = struct {
         routes.dispatch(self, &req, stream.socket.handle) catch |err| {
             std.log.warn("request dispatch failed: {t}", .{err});
         };
+    }
+};
+
+var embedded_seq = std.atomic.Value(u32).init(0);
+
+/// Ephemeral in-process daemon handle for explicit `--no-daemon` / `--standalone` runs.
+/// Binds a private Unix socket in `/tmp`, serves on a background thread without touching
+/// process signal handlers, and tears down cleanly (deleting the socket) on `deinit`.
+pub const Embedded = struct {
+    gpa: Allocator,
+    io: std.Io,
+    daemon: *Daemon,
+    thread: std.Thread,
+    sock_path: []u8,
+
+    /// Starts an ephemeral in-process daemon and returns its handle.
+    pub fn start(
+        gpa: Allocator,
+        io: std.Io,
+        sessions_dir: []const u8,
+        global_config_dir: ?[]const u8,
+        neutrino_url: []const u8,
+        llm_override: ?llm.Client,
+    ) (Error || error{ThreadSpawnFailed})!Embedded {
+        const seq = embedded_seq.fetchAdd(1, .acq_rel);
+        const now_u64: u64 = @truncate(@as(u128, @bitCast(@as(i128, std.Io.Clock.awake.now(io).nanoseconds))));
+        const tag: u32 = @truncate((now_u64 >> 8) ^ (@as(u64, seq) *% 2654435761));
+        const sock_path = gpa.print("/tmp/tau-s-{x:0>8}-{d}.sock", .{ tag, seq }) catch return error.OutOfMemory;
+        errdefer gpa.free(sock_path);
+
+        const d = gpa.create(Daemon) catch return error.OutOfMemory;
+        errdefer gpa.destroy(d);
+
+        d.* = try Daemon.bind(gpa, io, .{
+            .endpoint = .{ .unix = sock_path },
+            .sessions_dir = sessions_dir,
+            .global_config_dir = global_config_dir,
+            .neutrino_url = neutrino_url,
+            .llm_override = llm_override,
+        });
+        errdefer d.deinit();
+
+        const thread = std.Thread.spawn(.{}, Daemon.serveUntilStopped, .{d}) catch return error.ThreadSpawnFailed;
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .daemon = d,
+            .thread = thread,
+            .sock_path = sock_path,
+        };
+    }
+
+    /// Returns the ephemeral Unix socket path for clients to connect to.
+    pub fn socketPath(self: *const Embedded) []const u8 {
+        return self.sock_path;
+    }
+
+    /// Stops the accept loop, waits for active request workers, and cleans up the socket.
+    pub fn deinit(self: *Embedded) void {
+        self.daemon.requestStop();
+        self.thread.join();
+        var waited_ms: u32 = 0;
+        while (self.daemon.active_workers.load(.acquire) > 0 and waited_ms < 2000) {
+            self.io.sleep(.fromMilliseconds(5), .awake) catch break;
+            waited_ms += 5;
+        }
+        self.daemon.deinit();
+        self.gpa.destroy(self.daemon);
+        self.gpa.free(self.sock_path);
     }
 };
 
@@ -552,4 +672,41 @@ test "Daemon relays /v1/audio/transcriptions and streaming /v1/audio/speech to u
 
     d_thread.join();
     up_thread.join();
+}
+
+test "Embedded starts ephemeral in-process daemon, serves /health, and cleans up socket" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const store_dir = "/tmp/tau-embedded-test-store";
+    try std.Io.Dir.cwd().deleteTree(io, store_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, store_dir) catch {};
+
+    const replies = [_]llm.MockReply{.{ .content = "ok" }};
+    var mock: llm.MockClient = .{ .replies = &replies };
+
+    var emb = try Embedded.start(gpa, io, store_dir, null, "http://127.0.0.1:8081", mock.client());
+    const sock_copy = try gpa.dupe(u8, emb.socketPath());
+    defer gpa.free(sock_copy);
+
+    {
+        const ua = try std.Io.net.UnixAddress.init(emb.socketPath());
+        const stream = try ua.connect(io);
+        defer stream.close(io);
+        var wbuf: [512]u8 = undefined;
+        var sw = stream.writer(io, &wbuf);
+        try sw.interface.writeAll("GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        try sw.interface.flush();
+        var rbuf: [1024]u8 = undefined;
+        var sr = stream.reader(io, &rbuf);
+        const resp = try sr.interface.allocRemaining(gpa, .limited(16 * 1024));
+        defer gpa.free(resp);
+        try std.testing.expect(std.mem.find(u8, resp, "200 OK") != null);
+        try std.testing.expect(std.mem.find(u8, resp, "\"status\":\"ok\"") != null);
+    }
+
+    emb.deinit();
+
+    // Verify ephemeral socket file was deleted on shutdown.
+    const stat_res = std.Io.Dir.cwd().statFile(io, sock_copy, .{});
+    try std.testing.expectError(error.FileNotFound, stat_res);
 }
