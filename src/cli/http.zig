@@ -276,14 +276,16 @@ pub const PcmCallback = struct {
     onBytesFn: *const fn (ctx: *anyopaque, bytes: []const u8) bool,
 };
 
-/// Executes a `POST` with raw `audio/wav` bytes (e.g. `POST /v1/audio/transcriptions`)
-/// and returns the JSON response payload.
+/// Executes a `POST` with WAV audio bytes (e.g. `POST /v1/audio/transcriptions`),
+/// wrapping in `multipart/form-data` with a `language` part whenever `language` is
+/// provided (non-empty and not `"auto"`), and returns the JSON response payload.
 pub fn postAudioWav(
     gpa: Allocator,
     io: std.Io,
     endpoint: protocol.Endpoint,
     path: []const u8,
     wav_bytes: []const u8,
+    language: ?[]const u8,
 ) ClientError!HttpResponse {
     const stream = try connectEndpoint(io, endpoint);
     defer stream.close(io);
@@ -291,13 +293,44 @@ pub fn postAudioWav(
     var wbuf: [4096]u8 = undefined;
     var sw = stream.writer(io, &wbuf);
     var hbuf: [512]u8 = undefined;
-    const head = std.mem.print(
-        &hbuf,
-        "POST {s} HTTP/1.1\r\nHost: localhost\r\nContent-Type: audio/wav\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
-        .{ path, wav_bytes.len },
-    ) catch return error.IoFailed;
-    sw.interface.writeAll(head) catch return error.IoFailed;
-    if (wav_bytes.len > 0) sw.interface.writeAll(wav_bytes) catch return error.IoFailed;
+
+    const eff_lang: ?[]const u8 = if (language) |l| blk: {
+        const trimmed = std.mem.trim(u8, l, " \t\r\n");
+        if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "auto")) break :blk null;
+        break :blk trimmed;
+    } else null;
+
+    if (eff_lang) |lang| {
+        const boundary = "----TauAudioBoundary7f9a";
+        const part1_pre =
+            "--" ++ boundary ++ "\r\n" ++
+            "Content-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n" ++
+            "Content-Type: audio/wav\r\n\r\n";
+        var tbuf: [256]u8 = undefined;
+        const trailer = std.mem.print(
+            &tbuf,
+            "\r\n--" ++ boundary ++ "\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{s}\r\n--" ++ boundary ++ "--\r\n",
+            .{lang},
+        ) catch return error.IoFailed;
+        const total_len = part1_pre.len + wav_bytes.len + trailer.len;
+        const head = std.mem.print(
+            &hbuf,
+            "POST {s} HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=" ++ boundary ++ "\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+            .{ path, total_len },
+        ) catch return error.IoFailed;
+        sw.interface.writeAll(head) catch return error.IoFailed;
+        sw.interface.writeAll(part1_pre) catch return error.IoFailed;
+        if (wav_bytes.len > 0) sw.interface.writeAll(wav_bytes) catch return error.IoFailed;
+        sw.interface.writeAll(trailer) catch return error.IoFailed;
+    } else {
+        const head = std.mem.print(
+            &hbuf,
+            "POST {s} HTTP/1.1\r\nHost: localhost\r\nContent-Type: audio/wav\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+            .{ path, wav_bytes.len },
+        ) catch return error.IoFailed;
+        sw.interface.writeAll(head) catch return error.IoFailed;
+        if (wav_bytes.len > 0) sw.interface.writeAll(wav_bytes) catch return error.IoFailed;
+    }
     sw.interface.flush() catch return error.IoFailed;
 
     var rbuf: [8192]u8 = undefined;

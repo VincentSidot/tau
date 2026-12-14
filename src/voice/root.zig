@@ -666,7 +666,7 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
             break :blk std.mem.trim(u8, pt, " \t\r\n");
         }
         const stt_t0 = nowNs(app.io);
-        stt_resp_opt = http.postAudioWav(app.gpa, app.io, app.endpoint, "/v1/audio/transcriptions", ctx.clip.wav) catch {
+        stt_resp_opt = http.postAudioWav(app.gpa, app.io, app.endpoint, "/v1/audio/transcriptions", ctx.clip.wav, app.lang) catch {
             app.mu.lockUncancelable(app.io);
             if (app.epoch.load(.acquire) == ep) {
                 app.state = .idle;
