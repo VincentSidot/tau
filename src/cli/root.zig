@@ -663,12 +663,11 @@ fn runVoice(
     var ep = resolveEndpoint(gpa, io, environ_map, opt.conn) orelse return 2;
     defer ep.deinit(gpa);
 
-    var owned_cwd: ?[]u8 = null;
+    var owned_cwd: ?[:0]u8 = null;
     defer if (owned_cwd) |c| gpa.free(c);
     const cwd = opt.cwd orelse blk: {
-        const cur = std.process.currentPathAlloc(io, gpa) catch break :blk ".";
-        owned_cwd = cur;
-        break :blk cur;
+        owned_cwd = std.process.currentPathAlloc(io, gpa) catch break :blk ".";
+        break :blk owned_cwd.?;
     };
 
     return voice.run(gpa, io, .{
@@ -694,12 +693,11 @@ fn runChat(
     var ep = resolveEndpoint(gpa, io, environ_map, opt.conn) orelse return 2;
     defer ep.deinit(gpa);
 
-    var owned_cwd: ?[]u8 = null;
+    var owned_cwd: ?[:0]u8 = null;
     defer if (owned_cwd) |c| gpa.free(c);
     const cwd = opt.cwd orelse blk: {
-        const cur = std.process.currentPathAlloc(io, gpa) catch break :blk ".";
-        owned_cwd = cur;
-        break :blk cur;
+        owned_cwd = std.process.currentPathAlloc(io, gpa) catch break :blk ".";
+        break :blk owned_cwd.?;
     };
 
     return chat.run(gpa, io, .{
