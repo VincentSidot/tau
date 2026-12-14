@@ -9,32 +9,59 @@ current milestone status.
 
 ## Principles & Guardrails
 
-- **Simple-first, zero dependencies beyond `std`.** No TUI framework, no SQLite,
-  no embedded scripting VM. Custom tools are plain executables described by `.zon`.
-- **Strict module boundaries (target `<= 500` lines/file):**
-  - `src/protocol/` — shared JSON wire types (`tau <-> tau daemon`), zero business logic.
+- **Simple-first, zero dependencies beyond `std`.** No external TUI framework,
+  no SQLite, no embedded scripting VM. Custom tools are plain executables
+  described by `.zon`.
+- **Prove fast, then specialize — with cheap pass-1 guardrails.** Ship working
+  features quickly and defer deep optimisation to a follow-up ticket in
+  `.tickets/`, *but* keep pass-1 hygiene (shared helpers, right allocator
+  lifetime, bounded daemon state, reaped threads) so prototypes stay clean.
+- **Strict module boundaries (target `<= 800` lines/file; split past `~1,000` L
+  or 3+ responsibilities):**
+  - `src/protocol/` — shared JSON wire types (`tau <-> tau daemon`) + shared JSON helpers (`jsonEscape`), zero business logic.
   - `src/store/` — append-only JSONL session trees + atomic refs (pure I/O).
   - `src/llm/` — `neutrino-serve` HTTP/SSE client (+ OpenAI fallback) & `MockLlm`.
   - `src/tools/` — 4 core tools (`read`, `edit`, `bash`, `fork_distill`) + `.zon` loader + hooks.
-  - `src/core/` — pure agent loop (`Store` + `Llm` + `Tools` -> `Events`); knows neither HTTP nor terminal.
-  - `src/daemon/` — HTTP/1.1 + SSE server over Unix socket (or TCP).
-  - `src/cli/` — stateless CLI client; never auto-starts the daemon.
+  - `src/mcp/` — zero-dep JSON-RPC 2.0 MCP stdio client.
+  - `src/core/` — pure agent loop + background `TaskManager` (`Store` + `Llm` + `Tools` -> `Events`); knows neither HTTP nor terminal.
+  - `src/daemon/` — HTTP/1.1 + SSE server over Unix socket (or TCP) + `client_tools`.
+  - `src/tui/` — shared pure-Zig terminal/ANSI/input/transcript library used by both `chat` and `voice`.
+  - `src/voice/` — audio capture/playback, clause splitter, and full-duplex voice orchestrator.
+  - `src/cli/` — stateless CLI client + `tau chat`; never auto-starts the daemon.
 - **No silent KV invalidation.** Position-0 system prompt is immutable; tool
   restrictions use `neutrino` `allowed_tools` / `tool_mode`.
-- **Every `core/` feature ships with deterministic unit tests** using `MockLlm`.
+- **Match the Zig allocator to the lifetime:**
+  - HTTP requests & daemon RPCs (`daemon/routes.zig`): per-request / per-worker
+    `ArenaAllocator` (`.reset(.retain_capacity)`) + stack `FixedBufferAllocator`
+    for short JSON/headers/errors.
+  - Hot loops (`llm/sse.zig` per-token, `tui/` 40 FPS redraw, `voice/audio.zig`
+    frames): **zero steady-state heap allocations** — typed JSON structs (never
+    `std.json.Value` per SSE line) + reusable arena/scratch buffers
+    (`.reset(.retain_capacity)` / `.clearRetainingCapacity()`).
+  - Preserve sentinel types (`[:0]u8` from `currentPathAlloc`/`dupeZ`) until `free`.
+- **Long-lived daemon hygiene & data structures:**
+  - Every spawned worker thread must be joined or detached upon completion
+    (never leaked until `deinit()`).
+  - Bound all daemon-lifetime lists/caches (`TaskManager`, session caches) with
+    explicit caps/rings; use `std.Io.Condition` instead of `sleep` poll loops.
+  - Avoid `O(N²)` rescans (`store` merges, linear ID scans) and `orderedRemove(0)`
+    on hot queues.
+- **Deterministic unit tests (`std.testing.allocator`)** required for `core/`,
+  `daemon/`, `store/`, `llm/`, and `tui/` (including error/cancel paths) using
+  `MockLlm`.
 - **Explicit error sets & `///` doc comments on all public APIs.** Zero hidden
   allocations; pass allocators explicitly.
 
 ## Commands
 
-Run from repo root (`.zvm` pins Zig `0.17.1`):
+Run from repo root (`.zvm` pins Zig `0.17.1`; tickets live in `.tickets/`):
 
 ```sh
-zig build                # static binary zig-out/bin/tau
+zig build                          # static binary zig-out/bin/tau
 zig build -Doptimize=ReleaseSafe   # stripped static release binary
-zig build test           # all unit tests
-zig build lint           # zlinter (must pass with 0 errors)
-zig build fmt            # format in place
+zig build test                     # all unit tests
+zig build lint                     # zlinter (must pass with 0 errors and 0 warnings)
+zig build fmt                      # format in place
 ```
 
 Commit messages: `[TAG] scope: summary` (`[ADD]`, `[FIX]`, `[REFACTOR]`, `[DOC]`, `[CLEAN]`).
