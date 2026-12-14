@@ -644,6 +644,12 @@ const SseEmitter = struct {
             self.abort();
             return;
         };
+        // Zig 0.17 `BodyWriter.flush()` only flushes `http_protocol_output`, not
+        // `bw.writer`'s 4 KiB buffer; drain `bw.writer` first for live token streaming.
+        self.bw.writer.flush() catch {
+            self.abort();
+            return;
+        };
         self.bw.flush() catch {
             self.abort();
             return;
@@ -842,6 +848,10 @@ fn handleAudioSpeech(
             const self: *@This() = @ptrCast(@alignCast(ctx));
             if (self.failed) return false;
             self.bw.writer.writeAll(bytes) catch {
+                self.failed = true;
+                return false;
+            };
+            self.bw.writer.flush() catch {
                 self.failed = true;
                 return false;
             };
