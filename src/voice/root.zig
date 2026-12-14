@@ -714,6 +714,18 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
 
         if (app.epoch.load(.acquire) != ep or app.quit_flag.load(.acquire)) return;
 
+        if (stt_resp_opt.?.status != 200) {
+            app.mu.lockUncancelable(app.io);
+            if (app.epoch.load(.acquire) == ep) {
+                app.state = .idle;
+                var ebuf: [48]u8 = undefined;
+                const emsg = std.mem.print(&ebuf, "STT HTTP {d}", .{stt_resp_opt.?.status}) catch "STT HTTP error";
+                app.setNoticeLocked(emsg);
+            }
+            app.mu.unlock(app.io);
+            return;
+        }
+
         stt_parsed_opt = std.json.parseFromSlice(SttJson, app.gpa, stt_resp_opt.?.body, .{ .ignore_unknown_fields = true }) catch {
             app.mu.lockUncancelable(app.io);
             if (app.epoch.load(.acquire) == ep) {
@@ -797,7 +809,6 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
         .content = effective_content,
         .images = imgs_slice,
         .reasoning_effort = effort_str,
-        .max_context_images = if (has_screen_img) @as(u32, 2) else null,
         .source = ctx.source,
         .task_id = ctx.task_id,
     };

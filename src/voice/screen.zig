@@ -87,14 +87,14 @@ fn captureLinuxWayland(gpa: Allocator, io: std.Io) ScreenError![]u8 {
     }
 
     if (active_mon) |mon| {
-        if (runGrim(gpa, io, &.{ "grim", "-t", "jpeg", "-q", "80", "-s", "0.5", "-c", "-o", mon, "-" })) |jpg| {
+        if (runGrim(gpa, io, &.{ "grim", "-t", "jpeg", "-q", "80", "-s", "0.35", "-c", "-o", mon, "-" })) |jpg| {
             return jpg;
         } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {},
         }
     }
-    return runGrim(gpa, io, &.{ "grim", "-t", "jpeg", "-q", "80", "-s", "0.5", "-c", "-" });
+    return runGrim(gpa, io, &.{ "grim", "-t", "jpeg", "-q", "80", "-s", "0.35", "-c", "-" });
 }
 
 fn runGrim(gpa: Allocator, io: std.Io, argv: []const []const u8) ScreenError![]u8 {
@@ -136,9 +136,9 @@ fn captureMacos(gpa: Allocator, io: std.Io) ScreenError![]u8 {
     gpa.free(cap.stderr);
     if (cap.term != .exited or cap.term.exited != 0) return error.CaptureFailed;
 
-    // Best-effort resize to <= 1280 px wide using macOS built-in `sips`.
+    // Best-effort resize to <= 896 px wide using macOS built-in `sips`.
     if (std.process.run(gpa, io, .{
-        .argv = &.{ "sips", "-Z", "1280", "-s", "formatOptions", "80", tmp_path },
+        .argv = &.{ "sips", "-Z", "896", "-s", "formatOptions", "80", tmp_path },
         .stdout_limit = .limited(4 << 10),
         .stderr_limit = .limited(4 << 10),
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(3000), .clock = .awake } },
