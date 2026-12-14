@@ -49,6 +49,9 @@ current milestone status.
 - **Deterministic unit tests (`std.testing.allocator`)** required for `core/`,
   `daemon/`, `store/`, `llm/`, and `tui/` (including error/cancel paths) using
   `MockLlm`.
+- **Logging:** use `std.log.scoped(.<module>)` for all diagnostics (never
+  `std.debug.print` in production code; while full-screen TUI is active, route
+  logs away from `stderr` via the custom `std_options.logFn`).
 - **Explicit error sets & `///` doc comments on all public APIs.** Zero hidden
   allocations; pass allocators explicitly.
 
