@@ -104,10 +104,11 @@ pub const WordFeeder = struct {
 };
 
 fn findWordBatchBoundary(pending: []const u8, is_first: bool) ?usize {
-    // Emit as soon as 2 complete words (>= 8 bytes) arrive for the first batch
-    // (or 3 words for subsequent batches) or immediately on punctuation + space / newline.
-    const target_words: usize = if (is_first) 2 else 3;
-    const min_bytes: usize = if (is_first) 8 else 12;
+    // Emit micro-clauses (4-8 words, or punctuation after >= 2-3 words) so French
+    // liaisons and clause-level intonation in espeak-ng stay natural while keeping TTFA low.
+    const target_words: usize = if (is_first) 4 else 8;
+    const min_bytes: usize = if (is_first) 16 else 32;
+    const min_punct_words: usize = if (is_first) 2 else 3;
 
     // Avoid flushing while inside an incomplete `[mood: ...]` tag.
     if (std.mem.find(u8, pending, "[mood:")) |m_start| {
@@ -131,7 +132,7 @@ fn findWordBatchBoundary(pending: []const u8, is_first: bool) ?usize {
         }
         if (c == '\n' and i >= 2) return i + 1;
         if ((c == '.' or c == '!' or c == '?' or c == ',' or c == ';' or c == ':') and
-            i + 1 < pending.len and isAsciiSpace(pending[i + 1]) and i >= 3)
+            i + 1 < pending.len and isAsciiSpace(pending[i + 1]) and words >= min_punct_words)
         {
             if (c == '.' and i > 0 and std.ascii.isDigit(pending[i - 1]) and i <= 2) continue;
             return i + 1;
@@ -419,7 +420,7 @@ test "Splitter flushes long comma-less first sentence after 6 words" {
     try std.testing.expectEqualStrings("du système d'exploitation.", chunks.items[1].text);
 }
 
-test "WordFeeder flushes first 2 words early for continuous word-in TTS" {
+test "WordFeeder flushes micro-clauses (4-8 words or punctuation) for natural liaisons" {
     const gpa = std.testing.allocator;
     var wf: WordFeeder = .{};
     defer wf.deinit(gpa);
@@ -429,11 +430,11 @@ test "WordFeeder flushes first 2 words early for continuous word-in TTS" {
         chunks.deinit(gpa);
     }
 
-    try wf.pushDelta(gpa, "Le noyau Linux est le cœur du système.", &chunks);
-    try std.testing.expect(chunks.items.len >= 2);
-    try std.testing.expectEqualStrings("Le noyau", chunks.items[0].text);
+    try wf.pushDelta(gpa, "Le noyau Linux est le cœur du système d'exploitation moderne.", &chunks);
+    try std.testing.expect(chunks.items.len >= 1);
+    try std.testing.expectEqualStrings("Le noyau Linux est", chunks.items[0].text);
     try wf.finish(gpa, &chunks);
-    try std.testing.expect(chunks.items[chunks.items.len - 1].src_end == "Le noyau Linux est le cœur du système.".len);
+    try std.testing.expect(chunks.items[chunks.items.len - 1].src_end == "Le noyau Linux est le cœur du système d'exploitation moderne.".len);
 }
 
 test "cleanForSpeech strips markdown and mood tags" {
