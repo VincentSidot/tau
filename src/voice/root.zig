@@ -23,7 +23,7 @@ pub const default_voice_persona: []const u8 =
     \\Réponds en français parlé clair et bref (1 à 3 phrases), sans markdown ni listes à puces sauf si demandé.
     \\Pour toute recherche lourde, lecture de code ou tâche multi-étapes, appelle delegate_async en arrière-plan et préviens l'utilisateur en une courte phrase.
     \\Si une capture d'écran est jointe, elle montre l'écran actuel de l'utilisateur en direct (avec son curseur).
-    \\Si un préfixe [ton vocal: ...] précède la phrase de l'utilisateur, adapte naturellement ton empathie et ton rythme sans jamais mentionner ce tag explicitement.
+    \\Si un préfixe [ton vocal: ...] précède la phrase de l'utilisateur, adapte subtilement ton calme, ta concision ou ton urgence sans jamais le mentionner ni commenter son humeur sur une simple salutation.
 ;
 
 const available_voices = [_][]const u8{ "amy", "gaspard", "jm", "larafale" };
@@ -842,8 +842,10 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
         while (it.next() != null) wc += 1;
         break :blk wc;
     };
+    const is_short_utt = ctx.clip.duration_ms < 1000 or mood_words < 3;
+    const mood_min_conf: f32 = if (is_short_utt) 0.92 else 0.80;
     const mood_active: bool = if (mood_info) |m|
-        (ctx.clip.duration_ms >= 1000 and mood_words >= 3 and m.confidence >= 0.85 and m.coarse.len > 0 and !std.mem.eql(u8, m.coarse, "neutral"))
+        (m.confidence >= mood_min_conf and m.coarse.len > 0 and !std.mem.eql(u8, m.coarse, "neutral"))
     else
         false;
 
