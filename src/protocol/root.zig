@@ -325,6 +325,7 @@ pub const TurnEvent = struct {
 pub const EventKind = enum {
     reasoning,
     delta,
+    usage,
     tool_start,
     tool_call_request,
     tool_end,

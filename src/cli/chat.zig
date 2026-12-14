@@ -861,6 +861,7 @@ const ChatSseRenderer = struct {
                 }) catch "[tool]\n";
                 render.writeStdout(self.io, msg);
             },
+            .usage => {},
             .tool_end => {
                 const code = ev.exit_code orelse 0;
                 const col = if (code == 0) ansi_green else ansi_red;

@@ -1044,7 +1044,7 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
                     self.app.setNoticeLocked(ev.message orelse "turn error");
                     self.app.mu.unlock(self.app.io);
                 },
-                .turn_done => {
+                .usage, .turn_done => {
                     self.app.mu.lockUncancelable(self.app.io);
                     if (self.assistant_idx < self.app.items.items.len) {
                         const it = &self.app.items.items[self.assistant_idx];

@@ -328,6 +328,16 @@ pub const Engine = struct {
             total_completion_toks += completion.completion_tokens;
             last_cached_toks = completion.cached_tokens;
 
+            if (sink) |s| {
+                s.emit(.{
+                    .type = .usage,
+                    .steps = steps + 1,
+                    .prompt_tokens = completion.prompt_tokens,
+                    .completion_tokens = completion.completion_tokens,
+                    .cached_tokens = completion.cached_tokens,
+                });
+            }
+
             const proto_calls = try llm.sse.asProtocolCalls(gpa, completion.tool_calls);
             defer gpa.free(proto_calls);
 

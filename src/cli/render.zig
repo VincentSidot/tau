@@ -144,6 +144,7 @@ pub const SseRenderer = struct {
                 const msg = std.mem.print(&buf, "[tool:{s}] {s}\n", .{ ev.name orelse "?", ev.arguments orelse "" }) catch "[tool]\n";
                 writeStderr(self.io, msg);
             },
+            .usage => {},
             .tool_end => {
                 var buf: [128]u8 = undefined;
                 const msg = std.mem.print(&buf, "[tool:{s} exit={d}]\n", .{ ev.name orelse "?", ev.exit_code orelse 0 }) catch "[tool done]\n";
