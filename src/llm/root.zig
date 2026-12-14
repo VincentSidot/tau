@@ -180,17 +180,7 @@ pub const HttpClient = struct {
 
         var rbuf: [4096]u8 = undefined;
         var sr = stream.reader(self.io, &rbuf);
-        const raw = sr.interface.allocRemaining(gpa, .limited(256 * 1024)) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.IoFailed,
-        };
-        defer gpa.free(raw);
-
-        const sep = std.mem.find(u8, raw, "\r\n\r\n") orelse return error.HttpError;
-        const line_end = std.mem.find(u8, raw[0..sep], "\r\n") orelse sep;
-        const st = parseHttpStatus(raw[0..line_end]) orelse return error.HttpError;
-        if (st < 200 or st >= 300) return error.HttpError;
-        return gpa.dupe(u8, raw[sep + 4 ..]);
+        return readHttpBodyAlloc(gpa, &sr.interface, 256 * 1024);
     }
 
     /// Callback invoked for each raw audio chunk streamed by `proxyAudioSpeechStream`.
@@ -228,17 +218,7 @@ pub const HttpClient = struct {
 
         var rbuf: [8192]u8 = undefined;
         var sr = stream.reader(self.io, &rbuf);
-        const raw = sr.interface.allocRemaining(gpa, .limited(1 << 20)) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.IoFailed,
-        };
-        defer gpa.free(raw);
-
-        const sep = std.mem.find(u8, raw, "\r\n\r\n") orelse return error.HttpError;
-        const line_end = std.mem.find(u8, raw[0..sep], "\r\n") orelse sep;
-        const st = parseHttpStatus(raw[0..line_end]) orelse return error.HttpError;
-        if (st < 200 or st >= 300) return error.HttpError;
-        return gpa.dupe(u8, raw[sep + 4 ..]);
+        return readHttpBodyAlloc(gpa, &sr.interface, 1 << 20);
     }
 
     /// Proxies `POST /v1/audio/speech` to `neutrino-serve`, streaming raw audio chunks
@@ -316,6 +296,57 @@ pub const HttpClient = struct {
                 if (!cb.onChunkFn(cb.ctx, chunk_buf[0..n])) return error.Cancelled;
             }
         }
+    }
+
+    fn readHttpBodyAlloc(gpa: Allocator, reader: *std.Io.Reader, max_bytes: usize) Error![]u8 {
+        var line_buf: [1024]u8 = undefined;
+        const status_line = readHttpLine(reader, &line_buf) catch return error.IoFailed;
+        const st = parseHttpStatus(status_line) orelse return error.HttpError;
+        var content_length: ?usize = null;
+        var is_chunked = false;
+        while (true) {
+            const hline = readHttpLine(reader, &line_buf) catch return error.IoFailed;
+            if (hline.len == 0) break;
+            if (std.ascii.startsWithIgnoreCase(hline, "content-length:")) {
+                const val = std.mem.trim(u8, hline["content-length:".len..], " \t");
+                content_length = std.fmt.parseInt(usize, val, 10) catch null;
+            } else if (std.ascii.startsWithIgnoreCase(hline, "transfer-encoding:") and
+                std.ascii.findIgnoreCase(hline, "chunked") != null)
+            {
+                is_chunked = true;
+            }
+        }
+        if (st < 200 or st >= 300) return error.HttpError;
+
+        if (content_length) |len| {
+            if (len > max_bytes) return error.IoFailed;
+            const out = try gpa.alloc(u8, len);
+            errdefer gpa.free(out);
+            if (len > 0) reader.readSliceAll(out) catch return error.IoFailed;
+            return out;
+        }
+        if (is_chunked) {
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(gpa);
+            while (true) {
+                const sz_line = readHttpLine(reader, &line_buf) catch return error.IoFailed;
+                const semi = std.mem.findScalar(u8, sz_line, ';') orelse sz_line.len;
+                const hex = std.mem.trim(u8, sz_line[0..semi], " \t");
+                if (hex.len == 0) continue;
+                const chunk_len = std.fmt.parseInt(usize, hex, 16) catch return error.HttpError;
+                if (chunk_len == 0) break;
+                if (out.items.len + chunk_len > max_bytes) return error.IoFailed;
+                const start = out.items.len;
+                try out.resize(gpa, start + chunk_len);
+                reader.readSliceAll(out.items[start .. start + chunk_len]) catch return error.IoFailed;
+                _ = readHttpLine(reader, &line_buf) catch break;
+            }
+            return out.toOwnedSlice(gpa);
+        }
+        return reader.allocRemaining(gpa, .limited(max_bytes)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.IoFailed,
+        };
     }
 
     fn readHttpLine(reader: *std.Io.Reader, buf: []u8) error{ IoFailed, EndOfStream }![]const u8 {
