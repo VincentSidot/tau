@@ -990,7 +990,7 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
                         self.chunks.clearRetainingCapacity();
                     }
                 },
-                .tool_start => {
+                .tool_start, .tool_call_request => {
                     // Flush any pre-tool announcement words and close the current TTS segment
                     // immediately so the user hears it while the tool executes on CPU.
                     self.chunks.clearRetainingCapacity();

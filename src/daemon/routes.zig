@@ -166,7 +166,11 @@ pub fn dispatch(
             const sid = rest[0..slash];
             const action = rest[slash + 1 ..];
             if (method == .POST and std.mem.eql(u8, action, "turns")) {
-                try handleTurn(d, req, sid);
+                try handleTurn(d, req, sid, client_fd);
+                return;
+            }
+            if (method == .POST and std.mem.eql(u8, action, "tool_result")) {
+                try handleToolResult(d, req, sid);
                 return;
             }
             if (method == .POST and std.mem.eql(u8, action, "fork")) {
@@ -239,19 +243,26 @@ fn handleCreateSession(
     };
     defer d.gpa.free(body);
 
-    const parsed = std.json.parseFromSlice(protocol.CreateSessionRequest, d.gpa, body, .{
-        .ignore_unknown_fields = true,
-    }) catch {
-        try respondError(d.gpa, req, .bad_request, "invalid JSON payload");
-        return;
+    var parsed = daemon_mod.client_tools.parseCreateSessionPayload(d.gpa, body) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidJson => {
+            try respondError(d.gpa, req, .bad_request, "invalid JSON payload");
+            return;
+        },
     };
     defer parsed.deinit();
 
-    const model = parsed.value.model orelse d.config.default_model;
-    const system_prompt = parsed.value.system orelse parsed.value.persona orelse protocol.default_system_prompt;
+    if (try d.engine.validateClientTools(d.gpa, parsed.cwd, parsed.client_tools)) |reason| {
+        defer d.gpa.free(reason);
+        try respondError(d.gpa, req, .bad_request, reason);
+        return;
+    }
+
+    const model = parsed.model orelse d.config.default_model;
+    const system_prompt = parsed.system orelse parsed.persona orelse protocol.default_system_prompt;
 
     d.mu.lockUncancelable(d.io);
-    const sid = d.engine.store.createSession(parsed.value.cwd, model, system_prompt) catch |err| {
+    const sid = d.engine.store.createSessionWithClientTools(parsed.cwd, model, system_prompt, parsed.client_tools) catch |err| {
         d.mu.unlock(d.io);
         try respondStoreError(d.gpa, req, err);
         return;
@@ -634,6 +645,7 @@ const SseEmitter = struct {
     gpa: Allocator,
     bw: *std.http.BodyWriter,
     cancel_flag: *std.atomic.Value(bool),
+    client_fd: ?std.posix.fd_t = null,
     failed: bool = false,
 
     fn emit(ctx: *anyopaque, ev: protocol.TurnEvent) void {
@@ -668,6 +680,29 @@ const SseEmitter = struct {
         };
     }
 
+    fn sendPing(ctx: *anyopaque) void {
+        const self: *SseEmitter = @ptrCast(@alignCast(ctx));
+        if (self.failed) return;
+        if (self.client_fd) |fd| {
+            if (daemon_mod.client_tools.isPeerDisconnected(fd)) {
+                self.abort();
+                return;
+            }
+        }
+        self.bw.writer.writeAll(": ping\n\n") catch {
+            self.abort();
+            return;
+        };
+        self.bw.writer.flush() catch {
+            self.abort();
+            return;
+        };
+        self.bw.flush() catch {
+            self.abort();
+            return;
+        };
+    }
+
     fn abort(self: *SseEmitter) void {
         self.failed = true;
         // Propagate client disconnect immediately to cancel LLM streaming & tools.
@@ -675,10 +710,85 @@ const SseEmitter = struct {
     }
 };
 
+const DaemonClientBridge = struct {
+    daemon: *daemon_mod.Daemon,
+    session_id: []const u8,
+    emitter: *SseEmitter,
+
+    fn register(ctx: *anyopaque, call_id: []const u8, _: u32) Allocator.Error!void {
+        const self: *DaemonClientBridge = @ptrCast(@alignCast(ctx));
+        try self.daemon.pending_calls.register(self.daemon.gpa, self.daemon.io, self.session_id, call_id);
+    }
+
+    fn awaitCall(
+        ctx: *anyopaque,
+        gpa: Allocator,
+        call_id: []const u8,
+        timeout_ms: u32,
+        cancel_flag: *const std.atomic.Value(bool),
+    ) Allocator.Error!core.ClientToolOutput {
+        const self: *DaemonClientBridge = @ptrCast(@alignCast(ctx));
+        const hb: daemon_mod.client_tools.Heartbeat = .{
+            .ctx = self.emitter,
+            .pingFn = SseEmitter.sendPing,
+        };
+        return self.daemon.pending_calls.awaitResult(
+            gpa,
+            self.daemon.io,
+            self.session_id,
+            call_id,
+            timeout_ms,
+            cancel_flag,
+            hb,
+        );
+    }
+
+    fn asBridge(self: *DaemonClientBridge) core.ClientToolBridge {
+        return .{
+            .ctx = self,
+            .registerFn = register,
+            .awaitFn = awaitCall,
+        };
+    }
+};
+
+fn handleToolResult(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    const body = (try readBody(d.gpa, req)) orelse {
+        try respondError(d.gpa, req, .payload_too_large, "request body too large");
+        return;
+    };
+    defer d.gpa.free(body);
+
+    const parsed = std.json.parseFromSlice(protocol.ToolResultRequest, d.gpa, body, .{
+        .ignore_unknown_fields = true,
+    }) catch {
+        try respondError(d.gpa, req, .bad_request, "invalid JSON payload");
+        return;
+    };
+    defer parsed.deinit();
+
+    if (parsed.value.call_id.len == 0) {
+        try respondError(d.gpa, req, .bad_request, "missing call_id");
+        return;
+    }
+
+    switch (d.pending_calls.submit(d.gpa, d.io, sid, parsed.value)) {
+        .delivered => try respondJson(d.gpa, req, .ok, protocol.OkResponse{}),
+        .not_found => try respondError(d.gpa, req, .not_found, "pending client tool call not found"),
+        .already_resolved => try respondError(d.gpa, req, .conflict, "client tool call already resolved"),
+        .out_of_memory => return error.OutOfMemory,
+    }
+}
+
 fn handleTurn(
     d: *daemon_mod.Daemon,
     req: *std.http.Server.Request,
     sid: []const u8,
+    client_fd: std.posix.fd_t,
 ) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
     const body = (try readBody(d.gpa, req)) orelse {
         try respondError(d.gpa, req, .payload_too_large, "request body too large");
@@ -718,11 +828,26 @@ fn handleTurn(
             .extra_headers = &sse_headers,
         },
     });
-    var emitter: SseEmitter = .{ .gpa = d.gpa, .bw = &bw, .cancel_flag = &cancel_flag };
+    var emitter: SseEmitter = .{ .gpa = d.gpa, .bw = &bw, .cancel_flag = &cancel_flag, .client_fd = client_fd };
     const sink: core.EventSink = .{ .ctx = &emitter, .emitFn = SseEmitter.emit };
 
+    defer d.pending_calls.clearSession(d.gpa, d.io, sid);
+    var ct_bridge: DaemonClientBridge = .{
+        .daemon = d,
+        .session_id = sid,
+        .emitter = &emitter,
+    };
+
     const client = d.activeLlmClient();
-    const res = d.engine.runTurn(d.gpa, sid, parsed.value, client, sink, &cancel_flag);
+    const res = d.engine.runTurnWithClientBridge(
+        d.gpa,
+        sid,
+        parsed.value,
+        client,
+        sink,
+        &cancel_flag,
+        ct_bridge.asBridge(),
+    );
     if (res) |*outcome_const| {
         var outcome = outcome_const.*;
         outcome.deinit(d.gpa);

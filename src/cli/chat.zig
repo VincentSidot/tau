@@ -848,7 +848,7 @@ const ChatSseRenderer = struct {
                 render.writeStdout(self.io, t);
                 self.in_delta = true;
             },
-            .tool_start => {
+            .tool_start, .tool_call_request => {
                 self.endThoughtBlock();
                 if (self.in_delta) {
                     render.writeStdout(self.io, "\n");

@@ -107,6 +107,17 @@ pub const Store = struct {
         model: []const u8,
         system_prompt: []const u8,
     ) Error![]u8 {
+        return self.createSessionWithClientTools(cwd, model, system_prompt, &.{});
+    }
+
+    /// Creates a new session with optional frontend `client_tools` pinned in `.refs.json`.
+    pub fn createSessionWithClientTools(
+        self: *Store,
+        cwd: []const u8,
+        model: []const u8,
+        system_prompt: []const u8,
+        client_tools: []const protocol.ClientToolDef,
+    ) Error![]u8 {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         const now_s: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(self.io, .real).toNanoseconds(), std.time.ns_per_s));
@@ -145,6 +156,7 @@ pub const Store = struct {
             .model = model,
             .neutrino_ns = ns,
             .created_ts = now_s,
+            .client_tools = client_tools,
         });
         return sid;
     }

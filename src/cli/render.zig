@@ -135,7 +135,7 @@ pub const SseRenderer = struct {
                     self.in_delta = true;
                 }
             },
-            .tool_start => {
+            .tool_start, .tool_call_request => {
                 if (self.in_delta) {
                     writeStdout(self.io, "\n");
                     self.in_delta = false;

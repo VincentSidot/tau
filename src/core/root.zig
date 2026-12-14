@@ -28,6 +28,37 @@ pub const EventSink = struct {
     }
 };
 
+/// Result returned by a frontend `client_tool` execution (supports optional multimodal images).
+pub const ClientToolOutput = struct {
+    output: []u8,
+    images: [][]u8 = &.{},
+    exit_code: i32 = 0,
+
+    /// Releases owned `output` and any `images` slices.
+    pub fn deinit(self: *ClientToolOutput, gpa: Allocator) void {
+        gpa.free(self.output);
+        for (self.images) |img| gpa.free(img);
+        if (self.images.len > 0) gpa.free(self.images);
+    }
+};
+
+/// Transport-agnostic bridge allowing `Engine.runTurn` to dispatch frontend-owned
+/// `client_tools` without coupling `core/` to HTTP or SSE.
+pub const ClientToolBridge = struct {
+    ctx: *anyopaque,
+    /// Pre-registers a pending `call_id` before `tool_call_request` is emitted so fast
+    /// callbacks on `POST /sessions/:id/tool_result` never race with registration.
+    registerFn: *const fn (ctx: *anyopaque, call_id: []const u8, timeout_ms: u32) Allocator.Error!void,
+    /// Blocks until `call_id` resolves, times out, or `cancel_flag` trips.
+    awaitFn: *const fn (
+        ctx: *anyopaque,
+        gpa: Allocator,
+        call_id: []const u8,
+        timeout_ms: u32,
+        cancel_flag: *const std.atomic.Value(bool),
+    ) Allocator.Error!ClientToolOutput,
+};
+
 /// Errors returned while executing an agent turn, distill, or compact.
 pub const Error = error{
     OutOfMemory,
@@ -144,6 +175,51 @@ pub const Engine = struct {
         return .{ .arena = arena, .items = try list.toOwnedSlice(a) };
     }
 
+    /// Validates frontend `client_tools` definitions against reserved orchestration
+    /// builtins, built-in host tools, custom `.zon` tools, and duplicates.
+    /// Returns `null` when valid, or an allocated human-readable error message (caller frees).
+    pub fn validateClientTools(
+        self: *const Engine,
+        gpa: Allocator,
+        cwd: []const u8,
+        client_tools: []const protocol.ClientToolDef,
+    ) Allocator.Error!?[]u8 {
+        if (client_tools.len == 0) return null;
+        var cfg = self.tools_reg.loadConfig(gpa, cwd) catch return null;
+        defer cfg.deinit();
+        const host_defs = self.tools_reg.definitions();
+
+        for (client_tools, 0..) |ct, i| {
+            if (ct.name.len == 0 or ct.name.len > 64) {
+                return try gpa.dupe(u8, "client_tool name must be 1..64 characters");
+            }
+            for (ct.name) |c| {
+                const ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
+                    (c >= '0' and c <= '9') or c == '_' or c == '-';
+                if (!ok) {
+                    return try gpa.print("client_tool '{s}' contains invalid characters", .{ct.name});
+                }
+            }
+            if (protocol.isReservedOrchestrationTool(ct.name)) {
+                return try gpa.print("client_tool '{s}' cannot shadow reserved orchestration builtin", .{ct.name});
+            }
+            for (host_defs) |hd| {
+                if (std.mem.eql(u8, hd.name, ct.name)) {
+                    return try gpa.print("client_tool '{s}' collides with host tool", .{ct.name});
+                }
+            }
+            if (cfg.findTool(ct.name) != null) {
+                return try gpa.print("client_tool '{s}' collides with configured custom tool", .{ct.name});
+            }
+            for (client_tools[0..i]) |prev| {
+                if (std.mem.eql(u8, prev.name, ct.name)) {
+                    return try gpa.print("duplicate client_tool name '{s}'", .{ct.name});
+                }
+            }
+        }
+        return null;
+    }
+
     /// Runs one full user turn on `session_id`: appends the `user` node, loops
     /// LLM calls + tool executions up to `max_steps` (default 16), persists every
     /// `assistant` and `tool` node to JSONL, and emits `TurnEvent`s to `sink`.
@@ -155,6 +231,20 @@ pub const Engine = struct {
         client: llm.Client,
         sink: ?EventSink,
         cancel_flag: *const std.atomic.Value(bool),
+    ) Error!TurnOutcome {
+        return self.runTurnWithClientBridge(gpa, session_id, req, client, sink, cancel_flag, null);
+    }
+
+    /// Runs one full user turn with an optional frontend `ClientToolBridge`.
+    pub fn runTurnWithClientBridge(
+        self: *Engine,
+        gpa: Allocator,
+        session_id: []const u8,
+        req: protocol.TurnRequest,
+        client: llm.Client,
+        sink: ?EventSink,
+        cancel_flag: *const std.atomic.Value(bool),
+        client_bridge: ?ClientToolBridge,
     ) Error!TurnOutcome {
         var owned_refs = try self.store.loadRefs(session_id);
         defer owned_refs.deinit();
@@ -199,7 +289,7 @@ pub const Engine = struct {
         });
         errdefer gpa.free(last_head);
 
-        const schemas = try self.buildToolSchemas(gpa, &cfg, &mcp_bridge);
+        const schemas = try self.buildToolSchemas(gpa, &cfg, &mcp_bridge, owned_refs.refs.client_tools);
         defer gpa.free(schemas);
 
         const max_steps: u32 = @min(req.max_steps orelse 16, 64);
@@ -254,8 +344,78 @@ pub const Engine = struct {
                 break;
             }
 
+            // Pre-register and dispatch every client tool call in this batch up front
+            // so frontends can execute parallel client tool calls concurrently without
+            // racing `POST /sessions/:id/tool_result` against registration.
             for (completion.tool_calls) |tc| {
-                if (cancel_flag.load(.acquire)) return error.Cancelled;
+                if (findClientTool(owned_refs.refs.client_tools, tc.name)) |ct_def| {
+                    if (client_bridge) |cb| {
+                        try cb.registerFn(cb.ctx, tc.id, ct_def.timeout_ms);
+                    }
+                    if (sink) |s| {
+                        s.emit(.{
+                            .type = .tool_call_request,
+                            .call_id = tc.id,
+                            .name = tc.name,
+                            .arguments = tc.arguments,
+                            .timeout_ms = ct_def.timeout_ms,
+                        });
+                    }
+                }
+            }
+
+            var cancelled_mid_batch = false;
+            for (completion.tool_calls) |tc| {
+                if (findClientTool(owned_refs.refs.client_tools, tc.name)) |ct_def| {
+                    var ctr = if (client_bridge) |cb|
+                        try cb.awaitFn(cb.ctx, gpa, tc.id, ct_def.timeout_ms, cancel_flag)
+                    else
+                        ClientToolOutput{
+                            .output = try gpa.dupe(u8, "error: client tool unavailable (no frontend bridge attached)"),
+                            .exit_code = 1,
+                        };
+                    defer ctr.deinit(gpa);
+
+                    const imgs_const: []const []const u8 = @ptrCast(ctr.images);
+                    const tool_node_id = try self.store.appendNodeOnBranch(session_id, target_branch, null, .{
+                        .id = "",
+                        .kind = .tool,
+                        .call_id = tc.id,
+                        .tool_name = tc.name,
+                        .content = ctr.output,
+                        .images = imgs_const,
+                        .exit_code = ctr.exit_code,
+                    });
+                    gpa.free(last_head);
+                    last_head = tool_node_id;
+
+                    if (sink) |s| {
+                        s.emit(.{
+                            .type = .tool_end,
+                            .call_id = tc.id,
+                            .name = tc.name,
+                            .output = ctr.output,
+                            .exit_code = ctr.exit_code,
+                        });
+                    }
+                    if (cancel_flag.load(.acquire)) cancelled_mid_batch = true;
+                    continue;
+                }
+
+                if (cancel_flag.load(.acquire)) {
+                    const tool_node_id = try self.store.appendNodeOnBranch(session_id, target_branch, null, .{
+                        .id = "",
+                        .kind = .tool,
+                        .call_id = tc.id,
+                        .tool_name = tc.name,
+                        .content = "error: tool call cancelled",
+                        .exit_code = 130,
+                    });
+                    gpa.free(last_head);
+                    last_head = tool_node_id;
+                    cancelled_mid_batch = true;
+                    continue;
+                }
                 if (sink) |s| {
                     s.emit(.{
                         .type = .tool_start,
@@ -306,6 +466,7 @@ pub const Engine = struct {
                     });
                 }
             }
+            if (cancelled_mid_batch) return error.Cancelled;
         }
 
         if (sink) |s| {
@@ -405,7 +566,7 @@ pub const Engine = struct {
         var cfg = try self.tools_reg.loadConfig(gpa, owned_refs.refs.cwd);
         defer cfg.deinit();
         var empty_mcp: McpBridge = .{};
-        const schemas = try self.buildToolSchemas(gpa, &cfg, &empty_mcp);
+        const schemas = try self.buildToolSchemas(gpa, &cfg, &empty_mcp, &.{});
         defer gpa.free(schemas);
 
         var completion = try client.completeStream(gpa, .{
@@ -680,7 +841,7 @@ pub const Engine = struct {
         var cfg = try self.tools_reg.loadConfig(gpa, refs.cwd);
         defer cfg.deinit();
         var empty_mcp: McpBridge = .{};
-        const schemas = try self.buildToolSchemas(gpa, &cfg, &empty_mcp);
+        const schemas = try self.buildToolSchemas(gpa, &cfg, &empty_mcp, &.{});
         defer gpa.free(schemas);
 
         // Default sub-exploration tools exclude recursive `fork_distill`.
@@ -753,7 +914,13 @@ pub const Engine = struct {
         return .{ .summary = try gpa.dupe(u8, final_text), .steps = steps };
     }
 
-    fn buildToolSchemas(self: *const Engine, gpa: Allocator, cfg: *const tools.config.LoadedConfig, bridge: *const McpBridge) Allocator.Error![]llm.ToolSchema {
+    fn buildToolSchemas(
+        self: *const Engine,
+        gpa: Allocator,
+        cfg: *const tools.config.LoadedConfig,
+        bridge: *const McpBridge,
+        client_tools: []const protocol.ClientToolDef,
+    ) Allocator.Error![]llm.ToolSchema {
         const defs = self.tools_reg.definitions();
         var list: std.ArrayList(llm.ToolSchema) = .empty;
         errdefer list.deinit(gpa);
@@ -779,9 +946,23 @@ pub const Engine = struct {
                 .parameters_json = entry.schema_json,
             });
         }
+        for (client_tools) |ct| {
+            try list.append(gpa, .{
+                .name = ct.name,
+                .description = ct.description,
+                .parameters_json = ct.parameters_json,
+            });
+        }
         return list.toOwnedSlice(gpa);
     }
 };
+
+fn findClientTool(client_tools: []const protocol.ClientToolDef, name: []const u8) ?protocol.ClientToolDef {
+    for (client_tools) |ct| {
+        if (std.mem.eql(u8, ct.name, name)) return ct;
+    }
+    return null;
+}
 
 const SinkBridge = struct {
     sink: ?EventSink,
@@ -1085,6 +1266,119 @@ test "Engine source=task wakeup persists result, blocks re-delegation loop, and 
     }
     try std.testing.expect(found_task_node);
     try std.testing.expect(found_guard_tool);
+}
+
+test "Engine validates client_tools collisions and dispatches parallel multimodal client batch" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const store_dir = "/tmp/tau-client-tools-core-store";
+    try std.Io.Dir.cwd().deleteTree(io, store_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, store_dir) catch |err| {
+        std.log.warn("cleanup failed: {t}", .{err});
+    };
+
+    var eng = try Engine.init(gpa, io, store_dir, null);
+    defer eng.deinit();
+
+    // 1. Validation rejects reserved builtins, host collisions, and duplicates.
+    {
+        const bad_reserved = [_]protocol.ClientToolDef{.{ .name = "delegate_async", .description = "shadow" }};
+        const r1 = (try eng.validateClientTools(gpa, "/tmp", &bad_reserved)).?;
+        defer gpa.free(r1);
+        try std.testing.expect(std.mem.find(u8, r1, "reserved orchestration") != null);
+
+        const bad_host = [_]protocol.ClientToolDef{.{ .name = "bash", .description = "shadow" }};
+        const r2 = (try eng.validateClientTools(gpa, "/tmp", &bad_host)).?;
+        defer gpa.free(r2);
+        try std.testing.expect(std.mem.find(u8, r2, "collides with host") != null);
+
+        const bad_dup = [_]protocol.ClientToolDef{
+            .{ .name = "emu_step", .description = "a" },
+            .{ .name = "emu_step", .description = "b" },
+        };
+        const r3 = (try eng.validateClientTools(gpa, "/tmp", &bad_dup)).?;
+        defer gpa.free(r3);
+        try std.testing.expect(std.mem.find(u8, r3, "duplicate") != null);
+    }
+
+    // 2. Valid frontend tools persist on session and dispatch as a parallel batch before awaiting.
+    const ctools = [_]protocol.ClientToolDef{
+        .{ .name = "emu_step", .description = "Step emulator", .timeout_ms = 0 },
+        .{ .name = "ui_note", .description = "Show note", .timeout_ms = 5000 },
+    };
+    try std.testing.expect((try eng.validateClientTools(gpa, "/tmp", &ctools)) == null);
+
+    const sid = try eng.store.createSessionWithClientTools("/tmp", "mock-model", "You are tau.", &ctools);
+    defer gpa.free(sid);
+
+    const batch_calls = [_]protocol.ToolCall{
+        .{ .id = "c1", .name = "emu_step", .arguments = "{\"buttons\":[\"A\"]}" },
+        .{ .id = "c2", .name = "ui_note", .arguments = "{\"msg\":\"ok\"}" },
+    };
+    const replies = [_]llm.MockReply{
+        .{ .tool_calls = &batch_calls },
+        .{ .content = "Done stepping!" },
+    };
+    var mock: llm.MockClient = .{ .replies = &replies };
+
+    const MockBridge = struct {
+        registered: u32 = 0,
+        requests_seen: u32 = 0,
+        awaited_saw_both: bool = true,
+
+        fn onEvent(ctx: *anyopaque, ev: protocol.TurnEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (ev.type == .tool_call_request) self.requests_seen += 1;
+        }
+
+        fn reg(ctx: *anyopaque, _: []const u8, _: u32) Allocator.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.registered += 1;
+        }
+
+        fn awaitCall(
+            ctx: *anyopaque,
+            alloc: Allocator,
+            call_id: []const u8,
+            _: u32,
+            _: *const std.atomic.Value(bool),
+        ) Allocator.Error!ClientToolOutput {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.registered != 2 or self.requests_seen != 2) self.awaited_saw_both = false;
+            if (std.mem.eql(u8, call_id, "c1")) {
+                const imgs = try alloc.alloc([]u8, 1);
+                imgs[0] = try alloc.dupe(u8, "data:image/png;base64,AAAA");
+                return .{ .output = try alloc.dupe(u8, "Route 101"), .images = imgs, .exit_code = 0 };
+            }
+            return .{ .output = try alloc.dupe(u8, "noted"), .exit_code = 0 };
+        }
+    };
+    var mb: MockBridge = .{};
+    var cancel = std.atomic.Value(bool).init(false);
+    var outcome = try eng.runTurnWithClientBridge(
+        gpa,
+        sid,
+        .{ .content = "Press A and note it" },
+        mock.client(),
+        .{ .ctx = &mb, .emitFn = MockBridge.onEvent },
+        &cancel,
+        .{ .ctx = &mb, .registerFn = MockBridge.reg, .awaitFn = MockBridge.awaitCall },
+    );
+    defer outcome.deinit(gpa);
+
+    try std.testing.expectEqual(@as(u32, 2), mb.registered);
+    try std.testing.expectEqual(@as(u32, 2), mb.requests_seen);
+    try std.testing.expect(mb.awaited_saw_both);
+
+    var branch = try eng.store.linearizeBranch(sid, null);
+    defer branch.deinit();
+    var saw_img = false;
+    for (branch.nodes) |n| {
+        if (n.kind == .tool and n.images.len == 1 and std.mem.eql(u8, n.images[0], "data:image/png;base64,AAAA")) {
+            saw_img = true;
+        }
+    }
+    try std.testing.expect(saw_img);
 }
 
 test {

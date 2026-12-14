@@ -6,6 +6,8 @@ const protocol = @import("protocol");
 const llm = @import("llm");
 const core = @import("core");
 const routes = @import("routes.zig");
+/// Frontend `client_tools` pending registry and payload parser.
+pub const client_tools = @import("client_tools.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -74,6 +76,7 @@ pub const Daemon = struct {
     http_llm: llm.HttpClient,
     mu: std.Io.Mutex = .init,
     active_cancels: std.StringHashMap(*std.atomic.Value(bool)),
+    pending_calls: client_tools.PendingClientCalls = .{},
     stop_flag: std.atomic.Value(bool) = .init(false),
     active_workers: std.atomic.Value(u32) = .init(0),
 
@@ -126,6 +129,7 @@ pub const Daemon = struct {
     /// Closes the listener socket, removes the Unix socket file if owned, and frees resources.
     pub fn deinit(self: *Daemon) void {
         self.server.deinit(self.io);
+        self.pending_calls.deinit(self.gpa);
         self.active_cancels.deinit();
         self.engine.deinit();
         if (self.unix_path) |p| {
@@ -173,10 +177,11 @@ pub const Daemon = struct {
     /// Signals cancellation for any active turn on `sid`.
     pub fn cancelSession(self: *Daemon, sid: []const u8) void {
         self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
         if (self.active_cancels.get(sid)) |flag| {
             flag.store(true, .release);
         }
+        self.mu.unlock(self.io);
+        self.pending_calls.wakeAll(self.io);
     }
 
     /// Accepts and handles one client connection synchronously (used in unit tests).
@@ -709,4 +714,133 @@ test "Embedded starts ephemeral in-process daemon, serves /health, and cleans up
     // Verify ephemeral socket file was deleted on shutdown.
     const stat_res = std.Io.Dir.cwd().statFile(io, sock_copy, .{});
     try std.testing.expectError(error.FileNotFound, stat_res);
+}
+
+test "daemon client_tools HTTP+SSE: collision 400, live /tool_result + 409/404, and timeout 124" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const store_dir = "/tmp/tau-client-tools-daemon-store";
+    try std.Io.Dir.cwd().deleteTree(io, store_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, store_dir) catch |err| {
+        std.log.warn("cleanup failed: {t}", .{err});
+    };
+
+    const call_emu = [_]protocol.ToolCall{.{ .id = "call_emu_1", .name = "emu_step", .arguments = "{\"buttons\":[\"A\"]}" }};
+    const call_slow = [_]protocol.ToolCall{.{ .id = "call_slow_1", .name = "fast_timeout", .arguments = "{}" }};
+    const replies = [_]llm.MockReply{
+        .{ .tool_calls = &call_emu },
+        .{ .content = "Emulator stepped!" },
+        .{ .tool_calls = &call_slow },
+        .{ .content = "Handled timeout." },
+    };
+    var mock: llm.MockClient = .{ .replies = &replies };
+
+    var emb = try Embedded.start(gpa, io, store_dir, null, "http://127.0.0.1:8081", mock.client());
+    defer emb.deinit();
+
+    const ua = try std.Io.net.UnixAddress.init(emb.socketPath());
+    const http_call = struct {
+        fn post(alloc: Allocator, io_inst: std.Io, addr: std.Io.net.UnixAddress, path: []const u8, body: []const u8) ![]u8 {
+            const stream = try addr.connect(io_inst);
+            defer stream.close(io_inst);
+            var wbuf: [2048]u8 = undefined;
+            var sw = stream.writer(io_inst, &wbuf);
+            const head = try alloc.print(
+                "POST {s} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+                .{ path, body.len },
+            );
+            defer alloc.free(head);
+            try sw.interface.writeAll(head);
+            try sw.interface.writeAll(body);
+            try sw.interface.flush();
+            var rbuf: [4096]u8 = undefined;
+            var sr = stream.reader(io_inst, &rbuf);
+            return sr.interface.allocRemaining(alloc, .limited(128 * 1024));
+        }
+    }.post;
+
+    // 1. Collisions with host tool (`bash`) and reserved builtin (`delegate_async`) return 400.
+    {
+        const r1 = try http_call(gpa, io, ua, "/sessions", "{\"cwd\":\"/tmp\",\"client_tools\":[{\"name\":\"bash\",\"description\":\"x\"}]}");
+        defer gpa.free(r1);
+        try std.testing.expect(std.mem.find(u8, r1, "400 Bad Request") != null);
+
+        const r2 = try http_call(gpa, io, ua, "/sessions", "{\"cwd\":\"/tmp\",\"client_tools\":[{\"name\":\"delegate_async\",\"description\":\"x\"}]}");
+        defer gpa.free(r2);
+        try std.testing.expect(std.mem.find(u8, r2, "400 Bad Request") != null);
+    }
+
+    // 2. Create session with object `parameters`, `timeout_ms: 0`, and `timeout_ms: 60`.
+    const create_body =
+        \\{"cwd":"/tmp","client_tools":[
+        \\  {"name":"emu_step","description":"Step GBA","parameters":{"type":"object","properties":{"buttons":{"type":"array"}}},"timeout_ms":0},
+        \\  {"name":"fast_timeout","description":"Times out","timeout_ms":60}
+        \\]}
+    ;
+    const create_resp = try http_call(gpa, io, ua, "/sessions", create_body);
+    defer gpa.free(create_resp);
+    try std.testing.expect(std.mem.find(u8, create_resp, "201 Created") != null);
+    const sep = std.mem.find(u8, create_resp, "\r\n\r\n").?;
+    const parsed_sum = try std.json.parseFromSlice(protocol.SessionSummary, gpa, create_resp[sep + 4 ..], .{ .ignore_unknown_fields = true });
+    defer parsed_sum.deinit();
+    const sid = parsed_sum.value.id;
+
+    // 3. Unknown call_id on /tool_result returns 404.
+    const tr_path = try gpa.print("/sessions/{s}/tool_result", .{sid});
+    defer gpa.free(tr_path);
+    {
+        const r404 = try http_call(gpa, io, ua, tr_path, "{\"call_id\":\"nope\",\"output\":\"x\"}");
+        defer gpa.free(r404);
+        try std.testing.expect(std.mem.find(u8, r404, "404 Not Found") != null);
+    }
+
+    // 4. Live turn: frontend posts /tool_result while SSE turn waits on timeout_ms=0.
+    const turn_path = try gpa.print("/sessions/{s}/turns", .{sid});
+    defer gpa.free(turn_path);
+    const Responder = struct {
+        alloc: Allocator,
+        io_inst: std.Io,
+        addr: std.Io.net.UnixAddress,
+        path: []const u8,
+        got_200: bool = false,
+
+        fn run(self: *@This()) void {
+            // Poll briefly until call_emu_1 is registered, then submit multimodal result.
+            var attempts: u32 = 0;
+            while (attempts < 40) : (attempts += 1) {
+                self.io_inst.sleep(.fromMilliseconds(15), .awake) catch break;
+                const resp = http_call(
+                    self.alloc,
+                    self.io_inst,
+                    self.addr,
+                    self.path,
+                    "{\"call_id\":\"call_emu_1\",\"output\":\"Route 101\",\"images\":[\"data:image/png;base64,AAAA\"],\"exit_code\":0}",
+                ) catch continue;
+                defer self.alloc.free(resp);
+                if (std.mem.find(u8, resp, "200 OK") != null) {
+                    self.got_200 = true;
+                    break;
+                }
+            }
+        }
+    };
+    var responder: Responder = .{ .alloc = gpa, .io_inst = io, .addr = ua, .path = tr_path };
+    const r_thread = try std.Thread.spawn(.{}, Responder.run, .{&responder});
+    const turn1_sse = try http_call(gpa, io, ua, turn_path, "{\"content\":\"Press A\"}");
+    defer gpa.free(turn1_sse);
+    r_thread.join();
+
+    try std.testing.expect(responder.got_200);
+    try std.testing.expect(std.mem.find(u8, turn1_sse, "\"type\":\"tool_call_request\"") != null);
+    try std.testing.expect(std.mem.find(u8, turn1_sse, "\"call_id\":\"call_emu_1\"") != null);
+    try std.testing.expect(std.mem.find(u8, turn1_sse, "\"timeout_ms\":0") != null);
+    try std.testing.expect(std.mem.find(u8, turn1_sse, "\"type\":\"tool_end\"") != null);
+    try std.testing.expect(std.mem.find(u8, turn1_sse, "Emulator stepped!") != null);
+
+    // 5. Timeout test: fast_timeout (60 ms) resolves synthetically with exit_code 124.
+    const turn2_sse = try http_call(gpa, io, ua, turn_path, "{\"content\":\"Run slow tool\"}");
+    defer gpa.free(turn2_sse);
+    try std.testing.expect(std.mem.find(u8, turn2_sse, "\"call_id\":\"call_slow_1\"") != null);
+    try std.testing.expect(std.mem.find(u8, turn2_sse, "\"exit_code\":124") != null);
+    try std.testing.expect(std.mem.find(u8, turn2_sse, "Handled timeout.") != null);
 }

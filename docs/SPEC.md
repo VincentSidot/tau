@@ -164,6 +164,20 @@ Un fichier `.zon` + n'importe quel exécutable/script (Zig, Python, Bash, binair
 }
 ```
 
+#### Outils côté frontend (`client_tools` — HTTP/1.1 + SSE, zéro WebSocket)
+Permet à un frontend distant ou spécialisé (Web UI, app desktop, émulateur de jeu, frontend vocal) d'exposer ses propres outils au modèle sans toucher au daemon ni casser le KV cache :
+
+1. **Déclaration à la création de session (`POST /sessions`)** :
+   - Champ optionnel `client_tools: [{ name, description, parameters, timeout_ms? }]` persisté dans `<id>.refs.json` (schémas immuables en position 0 → **100 % KV prefix hit**).
+   - `timeout_ms` : optionnel, défaut `30000` ms ; `0` = sans timeout (attend réponse, `POST /cancel`, ou fermeture du SSE).
+   - **Collisions rejetées (`400 Bad Request`)** : un `client_tool` ne peut pas écraser un builtin d'orchestration intouchable (`fork_distill`, `delegate_async`, `task_status`, `cancel_task`), ni un outil host/MCP actif de la session, ni dupliquer un nom dans `client_tools`.
+   - **Sous-agents (`delegate_async`)** : n'héritent pas des `client_tools` (tâches de fond indépendantes du frontend).
+2. **Exécution via SSE + `POST /sessions/:id/tool_result`** :
+   - Quand le modèle émet un ou plusieurs `client_tools` dans un step, le daemon émet tous les événements SSE `tool_call_request` (`call_id`, `name`, `arguments`, `timeout_ms`) du batch d'un coup (parallélisable côté frontend) puis attend sur une `Condition` avec heartbeat SSE (`: ping\n\n` + détection `POLLHUP`) toutes les 2 s.
+   - Le frontend renvoie chaque résultat sur `POST /sessions/:id/tool_result` avec `{ call_id, output, images?, exit_code? }` (`200` OK, `404` inconnu/expiré, `409` déjà résolu).
+   - **Multimodal natif** : `images` (data URI base64 PNG/JPEG) est persisté dans `SessionNode.images` et sérialisé en `image_url` sur le message `role: "tool"` vers `neutrino-serve`.
+   - **Résilience** : timeout → `exit_code: 124`, annulation ou coupure SSE → `exit_code: 130` (toujours persisté en nœud `.tool` pour préserver la validité de l'arbre JSONL).
+
 ---
 
 ## 4. Super-pouvoirs `neutrino` câblés nativement

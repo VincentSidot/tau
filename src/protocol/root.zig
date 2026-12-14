@@ -103,6 +103,34 @@ pub const BranchRef = struct {
     neutrino_sid: ?u64 = null,
 };
 
+/// Default timeout (ms) for a frontend `client_tool` call when omitted.
+pub const default_client_tool_timeout_ms: u32 = 30_000;
+
+/// Frontend-registered tool definition persisted on a session (`POST /sessions`).
+pub const ClientToolDef = struct {
+    name: []const u8,
+    description: []const u8,
+    parameters_json: []const u8 = "{\"type\":\"object\",\"properties\":{}}",
+    /// Timeout in milliseconds (`0` disables timeout and waits until result, cancel, or SSE close).
+    timeout_ms: u32 = default_client_tool_timeout_ms,
+};
+
+/// Returns `true` for daemon-owned orchestration builtins that `client_tools` may never shadow.
+pub fn isReservedOrchestrationTool(name: []const u8) bool {
+    return std.mem.eql(u8, name, "fork_distill") or
+        std.mem.eql(u8, name, "delegate_async") or
+        std.mem.eql(u8, name, "task_status") or
+        std.mem.eql(u8, name, "cancel_task");
+}
+
+/// Request body for `POST /sessions/:id/tool_result` (frontend tool callback).
+pub const ToolResultRequest = struct {
+    call_id: []const u8,
+    output: []const u8 = "",
+    images: []const []const u8 = &.{},
+    exit_code: i32 = 0,
+};
+
 /// Mutable branch/head pointers stored atomically in `<id>.refs.json`.
 pub const SessionRefs = struct {
     head: []const u8,
@@ -114,6 +142,7 @@ pub const SessionRefs = struct {
     model: []const u8,
     neutrino_ns: []const u8,
     created_ts: i64,
+    client_tools: []const ClientToolDef = &.{},
 };
 
 /// Summary entry returned by `POST /sessions` and `GET /sessions`.
@@ -283,6 +312,7 @@ pub const TurnEvent = struct {
     task_id: ?[]const u8 = null,
     status: ?[]const u8 = null,
     message: ?[]const u8 = null,
+    timeout_ms: ?u32 = null,
 };
 
 /// Discriminator for `TurnEvent` SSE payloads.
@@ -290,6 +320,7 @@ pub const EventKind = enum {
     reasoning,
     delta,
     tool_start,
+    tool_call_request,
     tool_end,
     turn_done,
     task_done,

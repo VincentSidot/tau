@@ -714,7 +714,25 @@ pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: ChatR
                 try out.appendSlice(gpa, "{\"role\":\"tool\",\"tool_call_id\":");
                 try sse.appendJsonString(gpa, out, node.call_id orelse "");
                 try out.appendSlice(gpa, ",\"content\":");
-                try sse.appendJsonString(gpa, out, node.content orelse "");
+                if (node.images.len > 0) {
+                    try out.append(gpa, '[');
+                    for (node.images, 0..) |uri, ii| {
+                        if (ii > 0) try out.append(gpa, ',');
+                        try out.appendSlice(gpa, "{\"type\":\"image_url\",\"image_url\":{\"url\":");
+                        try sse.appendJsonString(gpa, out, uri);
+                        try out.appendSlice(gpa, "}}");
+                    }
+                    if (node.content) |txt| {
+                        if (txt.len > 0) {
+                            try out.appendSlice(gpa, ",{\"type\":\"text\",\"text\":");
+                            try sse.appendJsonString(gpa, out, txt);
+                            try out.append(gpa, '}');
+                        }
+                    }
+                    try out.append(gpa, ']');
+                } else {
+                    try sse.appendJsonString(gpa, out, node.content orelse "");
+                }
                 try out.append(gpa, '}');
             },
         }
@@ -931,4 +949,28 @@ test "encodeChatRequestBody renders heard-boundary interruption on UTF-8 boundar
     // Zero heard -> before hearing any annotation.
     const m3 = msgs[3].object.get("content").?.string;
     try std.testing.expect(std.mem.find(u8, m3, "before hearing any") != null);
+}
+
+test "encodeChatRequestBody serializes multimodal tool results with image_url parts" {
+    const gpa = std.testing.allocator;
+    const imgs = [_][]const u8{"data:image/png;base64,iVBORw0KGgo="};
+    const nodes = [_]protocol.SessionNode{
+        .{ .id = "n1", .kind = .system, .content = "Sys" },
+        .{ .id = "n2", .kind = .tool, .call_id = "c1", .tool_name = "emu_step", .content = "Route 101", .images = &imgs },
+        .{ .id = "n3", .kind = .tool, .call_id = "c2", .tool_name = "read", .content = "plain text" },
+    };
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try encodeChatRequestBody(gpa, &out, .{ .model = "qwen4-35b-a3b", .nodes = &nodes });
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
+    defer parsed.deinit();
+    const msgs = parsed.value.object.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), msgs.len);
+    const parts = msgs[1].object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), parts.len);
+    try std.testing.expectEqualStrings("image_url", parts[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("data:image/png;base64,iVBORw0KGgo=", parts[0].object.get("image_url").?.object.get("url").?.string);
+    try std.testing.expectEqualStrings("Route 101", parts[1].object.get("text").?.string);
+    try std.testing.expectEqualStrings("plain text", msgs[2].object.get("content").?.string);
 }
