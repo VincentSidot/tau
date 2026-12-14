@@ -950,6 +950,16 @@ fn turnWorkerMain(ctx: *TurnWorkerCtx) void {
 }
 
 fn sendTurn(st: *ChatState, content: []const u8, inline_image: ?[]const u8) void {
+    sendTurnWithSource(st, content, inline_image, null, null);
+}
+
+fn sendTurnWithSource(
+    st: *ChatState,
+    content: []const u8,
+    inline_image: ?[]const u8,
+    source: ?[]const u8,
+    task_id: ?[]const u8,
+) void {
     var owned_img: ?[]u8 = null;
     defer if (owned_img) |im| st.gpa.free(im);
     var imgs_slice: []const []const u8 = &.{};
@@ -989,6 +999,8 @@ fn sendTurn(st: *ChatState, content: []const u8, inline_image: ?[]const u8) void
         .tool_mode = st.tool_mode,
         .allowed_tools = if (st.allowed_tools_csv != null) allowed_list.items else null,
         .reasoning_effort = st.reasoning,
+        .source = source,
+        .task_id = task_id,
     }, .{ .emit_null_optional_fields = false }) catch return;
     defer st.gpa.free(body);
 
@@ -1056,8 +1068,19 @@ fn pollPendingEvents(st: *ChatState) void {
     const path = st.gpa.print("/sessions/{s}/events?after={d}&wait_ms=0", .{ st.session_id, st.event_cursor }) catch return;
     defer st.gpa.free(path);
 
+    const WakeupItem = struct {
+        task_id: []u8,
+        content: []u8,
+
+        fn deinit(self: *@This(), gpa: Allocator) void {
+            gpa.free(self.task_id);
+            gpa.free(self.content);
+        }
+    };
+
     const Collector = struct {
         st: *ChatState,
+        wakeups: std.ArrayList(WakeupItem) = .empty,
 
         fn onLine(ctx: *anyopaque, json_line: []const u8) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
@@ -1066,25 +1089,51 @@ fn pollPendingEvents(st: *ChatState) void {
             const ev = parsed.value;
             self.st.event_cursor += 1;
             if (ev.type == .task_done) {
+                const tid = ev.task_id orelse "task";
+                const status = ev.status orelse "done";
+                const summary = ev.text orelse ev.message orelse "tâche terminée";
                 var buf: [320]u8 = undefined;
-                const msg = std.mem.print(&buf, "{s}[async task:{s} {s}]{s} {s}\n", .{
+                const msg = std.mem.print(&buf, "{s}⚡ [async task:{s} {s}]{s} {s}\n", .{
                     ansi_magenta,
-                    ev.task_id orelse "?",
-                    ev.status orelse "done",
+                    tid,
+                    status,
                     ansi_reset,
-                    firstLineClip(ev.text orelse ev.message orelse "", 200),
+                    firstLineClip(summary, 200),
                 }) catch return;
                 render.writeStdout(self.st.io, msg);
+
+                const tid_dup = self.st.gpa.dupe(u8, tid) catch return;
+                const body = self.st.gpa.print(
+                    "[async task {s} ({s}) completed — terminal result; summarize for the user without re-delegating]\n{s}",
+                    .{ tid, status, summary },
+                ) catch {
+                    self.st.gpa.free(tid_dup);
+                    return;
+                };
+                self.wakeups.append(self.st.gpa, .{ .task_id = tid_dup, .content = body }) catch {
+                    self.st.gpa.free(tid_dup);
+                    self.st.gpa.free(body);
+                };
             }
         }
     };
     var col: Collector = .{ .st = st };
+    defer {
+        for (col.wakeups.items) |*w| w.deinit(st.gpa);
+        col.wakeups.deinit(st.gpa);
+    }
     http.getSse(st.gpa, st.io, st.endpoint, path, .{
         .ctx = &col,
         .onJsonLineFn = Collector.onLine,
     }) catch |err| {
         std.log.warn("chat event poll failed: {t}", .{err});
     };
+
+    // Route completed async tasks back to the main model (`#76`) so results persist
+    // into session history + KV cache and are synthesized cleanly.
+    for (col.wakeups.items) |w| {
+        sendTurnWithSource(st, w.content, null, "task", w.task_id);
+    }
 }
 
 fn firstLineClip(raw: []const u8, max_len: usize) []const u8 {

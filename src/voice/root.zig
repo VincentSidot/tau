@@ -85,6 +85,8 @@ const VoiceApp = struct {
     active_assistant_idx: ?usize = null,
     turn_stream_done: bool = true,
     heard_mapper: splitter.HeardMapper = .{},
+    /// Completed async task results buffered while the user is actively `.recording` (`#76`).
+    pending_task_notes: std.ArrayList(u8) = .empty,
 
     quit_flag: std.atomic.Value(bool) = .init(false),
     epoch: std.atomic.Value(u64) = .init(1),
@@ -102,6 +104,7 @@ const VoiceApp = struct {
 
     // Active recording & worker threads.
     recorder: ?*audio.Recorder = null,
+    turn_spawn_mu: std.Io.Mutex = .init,
     turn_thread: ?std.Thread = null,
     tts_thread: ?std.Thread = null,
     events_thread: ?std.Thread = null,
@@ -164,6 +167,7 @@ const VoiceApp = struct {
         for (self.tts_queue.items) |*j| j.deinit(self.gpa);
         self.tts_queue.deinit(self.gpa);
         self.heard_mapper.deinit(self.gpa);
+        self.pending_task_notes.deinit(self.gpa);
         for (self.items.items) |*it| it.deinit(self.gpa);
         self.items.deinit(self.gpa);
         self.gpa.free(self.session_id);
@@ -364,14 +368,85 @@ const VoiceApp = struct {
         };
         if (!clip.has_speech or clip.duration_ms < 150) {
             clip.deinit(self.gpa);
+            var deferred: ?[]u8 = null;
             self.mu.lockUncancelable(self.io);
             self.state = .idle;
-            self.setNoticeLocked("too quiet / short");
+            if (self.pending_task_notes.items.len > 0) {
+                deferred = self.pending_task_notes.toOwnedSlice(self.gpa) catch null;
+                self.pending_task_notes = .empty;
+            } else {
+                self.setNoticeLocked("too quiet / short");
+            }
             self.mu.unlock(self.io);
+            if (deferred) |note| {
+                self.launchTaskWakeupTurn("task", note);
+            }
             return;
         }
 
-        // Wait for any previous turn worker before launching a new one.
+        self.launchTurnWorker(clip, null, null, null);
+    }
+
+    /// Appends a completed async task note while `.recording` so it bundles onto the
+    /// user's upcoming utterance without ever interrupting mic capture (`#76`).
+    fn appendPendingTaskNoteLocked(self: *VoiceApp, tid: []const u8, status: []const u8, summary: []const u8) void {
+        if (self.pending_task_notes.items.len > 0) {
+            self.pending_task_notes.appendSlice(self.gpa, "\n\n") catch return;
+        }
+        self.pending_task_notes.print(
+            self.gpa,
+            "[async task {s} ({s}) completed — terminal result; integrate naturally without re-delegating]\n{s}",
+            .{ tid, status, summary },
+        ) catch |err| {
+            std.log.warn("voice pending_task_notes append failed: {t}", .{err});
+        };
+    }
+
+    /// Drains any deferred async task notes and bundles them ahead of `user_text` (`#76`).
+    fn drainAndBundlePendingTasks(self: *VoiceApp, user_text: []const u8) ?[]u8 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.pending_task_notes.items.len == 0) return null;
+        const bundled = self.gpa.print("{s}\n\n[user utterance]\n{s}", .{ self.pending_task_notes.items, user_text }) catch return null;
+        self.pending_task_notes.clearRetainingCapacity();
+        return bundled;
+    }
+
+    /// Spawns a main-model wakeup turn (`source="task"`) owning `note_owned` (`#76`).
+    fn launchTaskWakeupTurn(self: *VoiceApp, tid: []const u8, note_owned: []u8) void {
+        const empty_wav = self.gpa.alloc(u8, 0) catch {
+            self.gpa.free(note_owned);
+            return;
+        };
+        const src_dup = self.gpa.dupe(u8, "task") catch {
+            self.gpa.free(empty_wav);
+            self.gpa.free(note_owned);
+            return;
+        };
+        const tid_dup = self.gpa.dupe(u8, tid) catch {
+            self.gpa.free(src_dup);
+            self.gpa.free(empty_wav);
+            self.gpa.free(note_owned);
+            return;
+        };
+        self.launchTurnWorker(.{
+            .wav = empty_wav,
+            .duration_ms = 0,
+            .has_speech = true,
+        }, note_owned, src_dup, tid_dup);
+    }
+
+    /// Serialized helper that joins any previous `turn_thread` and spawns a fresh turn worker.
+    fn launchTurnWorker(
+        self: *VoiceApp,
+        clip: audio.RecordedClip,
+        preset_text: ?[]u8,
+        source_opt: ?[]u8,
+        task_id_opt: ?[]u8,
+    ) void {
+        self.turn_spawn_mu.lockUncancelable(self.io);
+        defer self.turn_spawn_mu.unlock(self.io);
+
         if (self.turn_thread) |t| {
             t.join();
             self.turn_thread = null;
@@ -380,25 +455,81 @@ const VoiceApp = struct {
         const new_epoch = self.epoch.fetchAdd(1, .acq_rel) + 1;
         self.turn_cancel.store(false, .release);
         self.mu.lockUncancelable(self.io);
-        self.state = .transcribing;
+        self.state = if (preset_text != null) .thinking else .transcribing;
         self.turn_stream_done = false;
         self.heard_mapper.reset();
         self.scroll_offset = 0;
         self.mu.unlock(self.io);
 
         const ctx = self.gpa.create(TurnCtx) catch {
-            clip.deinit(self.gpa);
+            var c = clip;
+            c.deinit(self.gpa);
+            if (preset_text) |pt| self.gpa.free(pt);
+            if (source_opt) |s| self.gpa.free(s);
+            if (task_id_opt) |t| self.gpa.free(t);
             return;
         };
-        ctx.* = .{ .app = self, .clip = clip, .epoch = new_epoch };
+        ctx.* = .{
+            .app = self,
+            .clip = clip,
+            .preset_text = preset_text,
+            .source = source_opt,
+            .task_id = task_id_opt,
+            .epoch = new_epoch,
+        };
         self.turn_thread = std.Thread.spawn(.{}, turnWorkerMain, .{ctx}) catch {
             ctx.clip.deinit(self.gpa);
+            if (ctx.preset_text) |pt| self.gpa.free(pt);
+            if (ctx.source) |s| self.gpa.free(s);
+            if (ctx.task_id) |t| self.gpa.free(t);
             self.gpa.destroy(ctx);
             self.mu.lockUncancelable(self.io);
             self.state = .idle;
             self.mu.unlock(self.io);
             return;
         };
+    }
+
+    /// 3-state voice policy for async `delegate_async` completion (`#76`):
+    /// - `.recording`: defer and bundle with user's upcoming utterance (never cut mic).
+    /// - `.speaking` / `.thinking`: self-interrupt cleanly (`heard_bytes` + `✂` + cancel)
+    ///   and re-trigger the main model so it pivots/rewrites in its own voice.
+    /// - `.idle`: immediately trigger a main-model wakeup turn (`source="task"`).
+    fn handleTaskDone(self: *VoiceApp, tid: []const u8, status: []const u8, summary: []const u8) void {
+        var cur_state: tui.VoiceState = .idle;
+        self.mu.lockUncancelable(self.io);
+        if (self.active_tasks > 0) self.active_tasks -= 1;
+        cur_state = self.state;
+        var item: tui.TranscriptItem = .{ .role = .system };
+        item.text.print(self.gpa, "⚡ [{s}·{s}] {s}", .{ tid, status, summary }) catch |err| {
+            std.log.warn("async event append failed: {t}", .{err});
+        };
+        self.items.append(self.gpa, item) catch {
+            item.deinit(self.gpa);
+            self.mu.unlock(self.io);
+            return;
+        };
+        if (cur_state == .recording) {
+            self.appendPendingTaskNoteLocked(tid, status, summary);
+            var nbuf: [64]u8 = undefined;
+            const nmsg = std.mem.print(&nbuf, "⚡ {s} done (queued)", .{tid}) catch "⚡ task done";
+            self.setNoticeLocked(nmsg);
+            self.mu.unlock(self.io);
+            return;
+        }
+        self.mu.unlock(self.io);
+
+        // Self-interrupt if assistant is mid-reply (`speaking`/`thinking`) so `heard_bytes`
+        // truncates the spoken boundary before the main model wakes up and rewrites/pivots.
+        if (cur_state == .speaking or cur_state == .thinking) {
+            self.interruptActive();
+        }
+
+        const wakeup_body = self.gpa.print(
+            "[async task {s} ({s}) completed — terminal result; announce naturally in your own voice and pivot/resume if you were interrupted, without re-delegating]\n{s}",
+            .{ tid, status, summary },
+        ) catch return;
+        self.launchTaskWakeupTurn(tid, wakeup_body);
     }
 
     fn replayLastAssistant(self: *VoiceApp) void {
@@ -499,6 +630,8 @@ const TurnCtx = struct {
     app: *VoiceApp,
     clip: audio.RecordedClip,
     preset_text: ?[]u8 = null,
+    source: ?[]u8 = null,
+    task_id: ?[]u8 = null,
     epoch: u64,
 };
 
@@ -508,6 +641,8 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
     defer {
         ctx.clip.deinit(app.gpa);
         if (ctx.preset_text) |pt| app.gpa.free(pt);
+        if (ctx.source) |s| app.gpa.free(s);
+        if (ctx.task_id) |t| app.gpa.free(t);
         app.gpa.destroy(ctx);
     }
 
@@ -558,7 +693,15 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
         return;
     }
 
-    // Append user turn + placeholder assistant turn.
+    const is_task_wakeup = if (ctx.source) |s| std.mem.eql(u8, s, "task") else false;
+    var bundled_content: ?[]u8 = null;
+    defer if (bundled_content) |bc| app.gpa.free(bc);
+    const effective_content: []const u8 = if (!is_task_wakeup) blk: {
+        bundled_content = app.drainAndBundlePendingTasks(transcript);
+        break :blk bundled_content orelse transcript;
+    } else transcript;
+
+    // Append user turn (skipped on internal `source="task"` wakeups) + placeholder assistant turn.
     var sid_copy: []u8 = undefined;
     var effort_str: []const u8 = undefined;
     var assistant_idx: usize = 0;
@@ -567,16 +710,18 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
         defer app.mu.unlock(app.io);
         if (app.epoch.load(.acquire) != ep) return;
 
-        var u_item: tui.TranscriptItem = .{
-            .role = .user,
-            .voice_ms = ctx.clip.duration_ms,
-            .stt_ms = stt_ms,
-        };
-        u_item.text.appendSlice(app.gpa, transcript) catch return;
-        app.items.append(app.gpa, u_item) catch {
-            u_item.deinit(app.gpa);
-            return;
-        };
+        if (!is_task_wakeup) {
+            var u_item: tui.TranscriptItem = .{
+                .role = .user,
+                .voice_ms = ctx.clip.duration_ms,
+                .stt_ms = stt_ms,
+            };
+            u_item.text.appendSlice(app.gpa, transcript) catch return;
+            app.items.append(app.gpa, u_item) catch {
+                u_item.deinit(app.gpa);
+                return;
+            };
+        }
 
         const a_item: tui.TranscriptItem = .{ .role = .assistant };
         app.items.append(app.gpa, a_item) catch return;
@@ -593,8 +738,10 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
     const turn_path = app.gpa.print("/sessions/{s}/turns", .{sid_copy}) catch return;
     defer app.gpa.free(turn_path);
     const req_payload: protocol.TurnRequest = .{
-        .content = transcript,
+        .content = effective_content,
         .reasoning_effort = effort_str,
+        .source = ctx.source,
+        .task_id = ctx.task_id,
     };
     const req_body = std.json.Stringify.valueAlloc(app.gpa, req_payload, .{ .emit_null_optional_fields = false }) catch return;
     defer app.gpa.free(req_body);
@@ -1209,39 +1356,8 @@ fn eventsWorkerMain(app: *VoiceApp) void {
                 if (ev.type == .task_done) {
                     const summary = ev.text orelse ev.message orelse "tâche terminée";
                     const tid = ev.task_id orelse "task";
-                    const is_ok = if (ev.status) |st| std.mem.eql(u8, st, "done") else true;
-                    var speak_copy: ?[]u8 = null;
-                    var item_idx: usize = 0;
-
-                    self.app.mu.lockUncancelable(self.app.io);
-                    if (self.app.active_tasks > 0) self.app.active_tasks -= 1;
-                    var item: tui.TranscriptItem = .{ .role = .system };
-                    item.text.print(self.app.gpa, "⚡ [{s}] {s}", .{ tid, summary }) catch |err| {
-                        std.log.warn("async event append failed: {t}", .{err});
-                    };
-                    self.app.items.append(self.app.gpa, item) catch {
-                        item.deinit(self.app.gpa);
-                        self.app.mu.unlock(self.app.io);
-                        return;
-                    };
-                    item_idx = self.app.items.items.len - 1;
-                    if (self.app.state == .idle and is_ok) {
-                        speak_copy = splitter.cleanForSpeech(self.app.gpa, summary) catch null;
-                    }
-                    self.app.mu.unlock(self.app.io);
-
-                    if (speak_copy) |sc| {
-                        if (sc.len > 0) {
-                            const ep = self.app.epoch.load(.acquire);
-                            self.app.enqueueTts(ep, item_idx, .{
-                                .text = sc,
-                                .src_start = 0,
-                                .src_end = sc.len,
-                            }, nowNs(self.app.io), false);
-                        } else {
-                            self.app.gpa.free(sc);
-                        }
-                    }
+                    const status = ev.status orelse "done";
+                    self.app.handleTaskDone(tid, status, summary);
                 }
             }
         };
@@ -1620,6 +1736,71 @@ fn elapsedMs(io: std.Io, start_ns: i96) u64 {
 
 fn writeErr(msg: []const u8) void {
     _ = std.os.linux.write(2, msg.ptr, msg.len);
+}
+
+test "VoiceApp recording deferral buffers task_done and bundles onto user utterance (#76)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const sid = try gpa.dupe(u8, "s-test-rec");
+    var app = VoiceApp.init(gpa, io, .{
+        .endpoint = .{ .unix = "/tmp/nonexistent-tau-test.sock" },
+        .no_play = true,
+    }, sid);
+    defer app.deinit();
+
+    // Simulate user actively holding [SPACE] (`state == .recording`).
+    app.state = .recording;
+    app.active_tasks = 1;
+    app.handleTaskDone("t-7", "done", "Le build passe enfin.");
+
+    // Recording must NOT be interrupted; task note is buffered for bundling.
+    try std.testing.expectEqual(tui.VoiceState.recording, app.state);
+    try std.testing.expectEqual(@as(u32, 0), app.active_tasks);
+    try std.testing.expect(app.pending_task_notes.items.len > 0);
+    try std.testing.expect(app.turn_thread == null);
+
+    // When user finishes speaking, pending task notes bundle ahead of the utterance and clear.
+    const bundled = app.drainAndBundlePendingTasks("Quoi de neuf sur le build ?").?;
+    defer gpa.free(bundled);
+    try std.testing.expect(std.mem.find(u8, bundled, "[async task t-7 (done) completed") != null);
+    try std.testing.expect(std.mem.find(u8, bundled, "Le build passe enfin.") != null);
+    try std.testing.expect(std.mem.find(u8, bundled, "[user utterance]\nQuoi de neuf sur le build ?") != null);
+    try std.testing.expectEqual(@as(usize, 0), app.pending_task_notes.items.len);
+}
+
+test "VoiceApp speaking self-interrupt records exact heard_bytes cut on active assistant item (#76)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const sid = try gpa.dupe(u8, "s-test-cut");
+    var app = VoiceApp.init(gpa, io, .{
+        .endpoint = .{ .unix = "/tmp/nonexistent-tau-test.sock" },
+        .no_play = true,
+    }, sid);
+    defer app.deinit();
+
+    var it: tui.TranscriptItem = .{ .role = .assistant };
+    const full = "Bonjour, je vérifie la configuration de ton serveur maintenant.";
+    try it.text.appendSlice(gpa, full);
+    try app.items.append(gpa, it);
+    app.active_assistant_idx = 0;
+    app.state = .speaking;
+
+    // Record two spoken spans (0..25 bytes = 0..1000ms, 25..full.len = 1000..2500ms).
+    try app.heard_mapper.record(gpa, .{ .src_start = 0, .src_end = 25, .audio_start_ms = 0, .audio_end_ms = 1000 });
+    try app.heard_mapper.record(gpa, .{ .src_start = 25, .src_end = full.len, .audio_start_ms = 1000, .audio_end_ms = 2500 });
+
+    // Verify HeardMapper lands on a valid UTF-8 boundary strictly before end when cut at 1000ms.
+    const hb = app.heard_mapper.heardBytesAt(full, 1000);
+    try std.testing.expect(hb > 0 and hb < full.len);
+    try std.testing.expect((full[hb] & 0xC0) != 0x80);
+
+    // Calling interruptActive increments epoch, sets turn_cancel, and marks cut_bytes cleanly.
+    const ep_before = app.epoch.load(.acquire);
+    app.interruptActive();
+    try std.testing.expectEqual(ep_before + 1, app.epoch.load(.acquire));
+    try std.testing.expect(app.turn_cancel.load(.acquire));
+    try std.testing.expect(app.items.items[0].cut_bytes != null);
+    try std.testing.expect(app.items.items[0].cut_bytes.? < full.len);
 }
 
 test {

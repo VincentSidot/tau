@@ -178,10 +178,23 @@ pub const Engine = struct {
             gpa.free(inst_id);
         }
 
+        const is_task_wakeup = if (req.source) |src| std.mem.eql(u8, src, "task") else false;
+        var owned_wakeup_content: ?[]u8 = null;
+        defer if (owned_wakeup_content) |wc| gpa.free(wc);
+        const turn_content: []const u8 = if (is_task_wakeup and !std.mem.startsWith(u8, req.content, "[async task ")) blk: {
+            const tid = req.task_id orelse "task";
+            const formatted = try gpa.print(
+                "[async task {s} completed — terminal result; respond directly to the user in your own voice without re-delegating this task]\n{s}",
+                .{ tid, req.content },
+            );
+            owned_wakeup_content = formatted;
+            break :blk formatted;
+        } else req.content;
+
         var last_head = try self.store.appendNodeOnBranch(session_id, target_branch, null, .{
             .id = "",
             .kind = .user,
-            .content = req.content,
+            .content = turn_content,
             .images = req.images,
         });
         errdefer gpa.free(last_head);
@@ -255,7 +268,13 @@ pub const Engine = struct {
                 var tr = if (std.mem.eql(u8, tc.name, "fork_distill"))
                     try self.execInlineForkDistill(gpa, session_id, owned_refs.refs, tc.arguments, client, cancel_flag)
                 else if (std.mem.eql(u8, tc.name, "delegate_async"))
-                    try self.execDelegateAsync(gpa, session_id, tc.arguments, client)
+                    if (is_task_wakeup)
+                        tools.ToolResult{
+                            .output = try gpa.dupe(u8, "delegate_async is disabled during an async task completion wakeup to prevent re-delegation loops; answer the user directly with the completed task result."),
+                            .exit_code = 1,
+                        }
+                    else
+                        try self.execDelegateAsync(gpa, session_id, tc.arguments, client)
                 else if (std.mem.eql(u8, tc.name, "task_status"))
                     try self.execTaskStatus(gpa, session_id, tc.arguments)
                 else if (std.mem.eql(u8, tc.name, "cancel_task"))
@@ -991,6 +1010,81 @@ test "Engine delegate_async offloads thinking=high task while voice turn returns
     try std.testing.expect(info2_opt != null);
     defer info2_opt.?.deinit();
     try std.testing.expectEqual(protocol.TaskStatus.cancelled, info2_opt.?.info.status);
+}
+
+test "Engine source=task wakeup persists result, blocks re-delegation loop, and is visible in follow-up turns (#76)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const work_dir = "/tmp/tau-wakeup-work";
+    const store_dir = "/tmp/tau-wakeup-store";
+    for ([_][]const u8{ work_dir, store_dir }) |d| try std.Io.Dir.cwd().deleteTree(io, d);
+    try std.Io.Dir.cwd().createDirPath(io, work_dir);
+    defer {
+        for ([_][]const u8{ work_dir, store_dir }) |d| {
+            std.Io.Dir.cwd().deleteTree(io, d) catch |err| {
+                std.log.warn("cleanup {s} failed: {t}", .{ d, err });
+            };
+        }
+    }
+
+    var eng = try Engine.init(gpa, io, store_dir, null);
+    defer eng.deinit();
+    const sid = try eng.store.createSession(work_dir, "qwen4-35b-a3b", "Tu es tau.");
+    defer gpa.free(sid);
+
+    // 1. Main model tries to re-call `delegate_async` during a `source="task"` wakeup turn -> must be blocked!
+    // 2. Main model then replies directly to the user with the completed result.
+    // 3. Follow-up user turn sees the persisted task result in session branch history without `task_status`.
+    const re_del_calls = [_]protocol.ToolCall{.{
+        .id = "c_loop",
+        .name = "delegate_async",
+        .arguments = "{\"goal\":\"Analyze build logs again\"}",
+    }};
+    const replies = [_]llm.MockReply{
+        .{ .tool_calls = &re_del_calls },
+        .{ .content = "L'analyse est terminee : erreur dans foo.zig ligne 42." },
+        .{ .content = "Oui, c'etait bien foo.zig ligne 42." },
+    };
+    var mock: llm.MockClient = .{ .replies = &replies, .io = io };
+    var cancel = std.atomic.Value(bool).init(false);
+
+    var wake = try eng.runTurn(gpa, sid, .{
+        .content = "Build failed in foo.zig:42.",
+        .reasoning_effort = "off",
+        .source = "task",
+        .task_id = "t-1",
+    }, mock.client(), null, &cancel);
+    defer wake.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 2), wake.steps);
+
+    // Verify no duplicate background task was spawned by the blocked re-delegation.
+    var task_list = try eng.tasks.list(sid);
+    defer task_list.deinit();
+    try std.testing.expectEqual(@as(usize, 0), task_list.items.len);
+
+    // Follow-up user turn checks that the wakeup event & assistant synthesis are in session history.
+    var follow = try eng.runTurn(gpa, sid, .{
+        .content = "C'etait quel fichier deja ?",
+        .reasoning_effort = "off",
+    }, mock.client(), null, &cancel);
+    defer follow.deinit(gpa);
+
+    var branch = try eng.store.linearizeBranch(sid, null);
+    defer branch.deinit();
+    var found_task_node = false;
+    var found_guard_tool = false;
+    for (branch.nodes) |n| {
+        if (n.content) |c| {
+            if (std.mem.find(u8, c, "[async task t-1 completed") != null and std.mem.find(u8, c, "foo.zig:42") != null) {
+                found_task_node = true;
+            }
+            if (n.kind == .tool and std.mem.find(u8, c, "delegate_async is disabled") != null) {
+                found_guard_tool = true;
+            }
+        }
+    }
+    try std.testing.expect(found_task_node);
+    try std.testing.expect(found_guard_tool);
 }
 
 test {

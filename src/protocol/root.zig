@@ -157,6 +157,10 @@ pub const TurnRequest = struct {
     allowed_tools: ?[]const []const u8 = null,
     reasoning_effort: ?[]const u8 = null,
     max_steps: ?u32 = null,
+    /// Optional turn originator (`"user"` default, or `"task"` for `#76` async task wakeups).
+    source: ?[]const u8 = null,
+    /// Optional completed async task ID when `source == "task"` (`#76`).
+    task_id: ?[]const u8 = null,
 };
 
 /// Request body for `POST /sessions/:id/fork`.
