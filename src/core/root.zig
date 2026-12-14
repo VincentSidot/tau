@@ -318,6 +318,7 @@ pub const Engine = struct {
                 .tool_mode = req.tool_mode,
                 .allowed_tools = req.allowed_tools,
                 .reasoning_effort = req.reasoning_effort,
+                .temperature = req.temperature orelse defaultTemperatureForEffort(req.reasoning_effort),
                 .cache_namespace = owned_refs.refs.neutrino_ns,
             }, delta_sink, cancel_flag);
             defer completion.deinit(gpa);
@@ -860,6 +861,7 @@ pub const Engine = struct {
                 .tools = schemas,
                 .allowed_tools = eff_allowed,
                 .reasoning_effort = reasoning_effort,
+                .temperature = defaultTemperatureForEffort(reasoning_effort),
                 .cache_namespace = refs.neutrino_ns,
                 .cache_policy = "ephemeral",
             }, null, cancel_flag);
@@ -931,6 +933,7 @@ pub const Engine = struct {
                 .tool_mode = "none",
                 .allowed_tools = &.{},
                 .reasoning_effort = reasoning_effort,
+                .temperature = defaultTemperatureForEffort(reasoning_effort),
                 .cache_namespace = refs.neutrino_ns,
                 .cache_policy = "ephemeral",
             }, null, cancel_flag);
@@ -994,6 +997,15 @@ fn findClientTool(client_tools: []const protocol.ClientToolDef, name: []const u8
         if (std.mem.eql(u8, ct.name, name)) return ct;
     }
     return null;
+}
+
+/// Recommended default sampling temperature: `1.0` for thinking turns (prevents
+/// Qwen3/Qwen4 greedy `<think>` repetition loops) and `0.7` for non-thinking turns.
+pub fn defaultTemperatureForEffort(reasoning_effort: ?[]const u8) f32 {
+    if (reasoning_effort) |re| {
+        if (std.mem.eql(u8, re, "off") or std.mem.eql(u8, re, "none")) return 0.7;
+    }
+    return 1.0;
 }
 
 const SinkBridge = struct {

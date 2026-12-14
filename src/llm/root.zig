@@ -38,7 +38,7 @@ pub const ChatRequest = struct {
     reasoning_effort: ?[]const u8 = null,
     cache_namespace: ?[]const u8 = null,
     cache_policy: ?[]const u8 = null,
-    temperature: f32 = 0.0,
+    temperature: f32 = 1.0,
     max_tokens: u32 = 4096,
 };
 

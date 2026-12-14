@@ -185,6 +185,7 @@ pub const TurnRequest = struct {
     tool_mode: ?[]const u8 = null,
     allowed_tools: ?[]const []const u8 = null,
     reasoning_effort: ?[]const u8 = null,
+    temperature: ?f32 = null,
     max_steps: ?u32 = null,
     /// Optional turn originator (`"user"` default, or `"task"` for `#76` async task wakeups).
     source: ?[]const u8 = null,
@@ -210,6 +211,7 @@ pub const DistillRequest = struct {
     images: []const []const u8 = &.{},
     allowed_tools: ?[]const []const u8 = null,
     reasoning_effort: ?[]const u8 = null,
+    temperature: ?f32 = null,
     max_steps: ?u32 = null,
 };
 
