@@ -67,9 +67,50 @@ pub const CompletionResult = struct {
     }
 };
 
+/// Minimal typed schema for OpenAI/neutrino SSE chunk payloads so `feedLine`
+/// parses directly on the stack with zero `std.json.Value` HashMap churn.
+const SseFunctionDelta = struct {
+    name: ?[]const u8 = null,
+    arguments: ?[]const u8 = null,
+};
+
+const SseToolCallDelta = struct {
+    index: ?i64 = null,
+    id: ?[]const u8 = null,
+    function: ?SseFunctionDelta = null,
+};
+
+const SseDelta = struct {
+    reasoning_content: ?[]const u8 = null,
+    content: ?[]const u8 = null,
+    tool_calls: ?[]const SseToolCallDelta = null,
+};
+
+const SseChoice = struct {
+    delta: ?SseDelta = null,
+};
+
+const SseUsage = struct {
+    prompt_tokens: ?i64 = null,
+    completion_tokens: ?i64 = null,
+};
+
+const SseTimings = struct {
+    cached_tokens: ?i64 = null,
+};
+
+const SseDeltaFrame = struct {
+    usage: ?SseUsage = null,
+    timings: ?SseTimings = null,
+    choices: ?[]const SseChoice = null,
+};
+
 /// Incremental OpenAI/neutrino SSE stream accumulator.
 pub const StreamAccumulator = struct {
     gpa: Allocator,
+    /// Fallback arena used only when a single SSE line exceeds the 4 KiB stack
+    /// parser buffer; reset with `.retain_capacity` after every line.
+    line_arena: std.heap.ArenaAllocator,
     content: std.ArrayList(u8) = .empty,
     reasoning: std.ArrayList(u8) = .empty,
     calls: std.ArrayList(PartialToolCall) = .empty,
@@ -80,11 +121,15 @@ pub const StreamAccumulator = struct {
 
     /// Creates an empty accumulator.
     pub fn init(gpa: Allocator) StreamAccumulator {
-        return .{ .gpa = gpa };
+        return .{
+            .gpa = gpa,
+            .line_arena = std.heap.ArenaAllocator.init(gpa),
+        };
     }
 
     /// Releases intermediate buffers on error/abort.
     pub fn deinit(self: *StreamAccumulator) void {
+        self.line_arena.deinit();
         self.content.deinit(self.gpa);
         self.reasoning.deinit(self.gpa);
         for (self.calls.items) |*c| c.deinit(self.gpa);
@@ -103,82 +148,69 @@ pub const StreamAccumulator = struct {
             return true;
         }
 
-        const parsed = std.json.parseFromSlice(std.json.Value, self.gpa, payload, .{}) catch |err| switch (err) {
+        // Fast path: parse into typed struct using a 4 KiB stack buffer (0 heap
+        // allocations for typical token deltas); oversized lines spill into
+        // `self.line_arena` which is reset immediately on return.
+        var stack_buf: [4096]u8 = undefined;
+        var bfa = std.heap.BufferFirstAllocator.init(&stack_buf, self.line_arena.allocator());
+        defer _ = self.line_arena.reset(.retain_capacity);
+
+        const frame = std.json.parseFromSliceLeaky(SseDeltaFrame, bfa.allocator(), payload, .{
+            .ignore_unknown_fields = true,
+            .allocate = .alloc_if_needed,
+        }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return false,
         };
-        defer parsed.deinit();
-        if (parsed.value != .object) return false;
-        const root = parsed.value.object;
 
-        if (root.get("usage")) |u| {
-            if (u == .object) {
-                if (u.object.get("prompt_tokens")) |v| {
-                    if (v == .integer and v.integer >= 0) self.prompt_tokens = @intCast(v.integer);
-                }
-                if (u.object.get("completion_tokens")) |v| {
-                    if (v == .integer and v.integer >= 0) self.completion_tokens = @intCast(v.integer);
-                }
+        if (frame.usage) |u| {
+            if (u.prompt_tokens) |v| {
+                if (v >= 0) self.prompt_tokens = @intCast(v);
+            }
+            if (u.completion_tokens) |v| {
+                if (v >= 0) self.completion_tokens = @intCast(v);
             }
         }
-        if (root.get("timings")) |t| {
-            if (t == .object) {
-                if (t.object.get("cached_tokens")) |v| {
-                    if (v == .integer and v.integer >= 0) self.cached_tokens = @intCast(v.integer);
-                }
+        if (frame.timings) |t| {
+            if (t.cached_tokens) |v| {
+                if (v >= 0) self.cached_tokens = @intCast(v);
             }
         }
 
-        const choices_val = root.get("choices") orelse return false;
-        if (choices_val != .array or choices_val.array.items.len == 0) return false;
-        const choice = choices_val.array.items[0];
-        if (choice != .object) return false;
-        const delta_val = choice.object.get("delta") orelse return false;
-        if (delta_val != .object) return false;
-        const delta = delta_val.object;
+        const choices = frame.choices orelse return false;
+        if (choices.len == 0) return false;
+        const delta = choices[0].delta orelse return false;
 
-        if (delta.get("reasoning_content")) |rc| {
-            if (rc == .string and rc.string.len > 0) {
-                try self.reasoning.appendSlice(self.gpa, rc.string);
-                if (sink) |s| s.onReasoning(rc.string);
+        if (delta.reasoning_content) |rc| {
+            if (rc.len > 0) {
+                try self.reasoning.appendSlice(self.gpa, rc);
+                if (sink) |s| s.onReasoning(rc);
             }
         }
-        if (delta.get("content")) |cv| {
-            if (cv == .string and cv.string.len > 0) {
-                try self.content.appendSlice(self.gpa, cv.string);
-                if (sink) |s| s.onContent(cv.string);
+        if (delta.content) |cv| {
+            if (cv.len > 0) {
+                try self.content.appendSlice(self.gpa, cv);
+                if (sink) |s| s.onContent(cv);
             }
         }
-        if (delta.get("tool_calls")) |tcs| {
-            if (tcs == .array) {
-                for (tcs.array.items) |item| {
-                    if (item != .object) continue;
-                    const idx: usize = if (item.object.get("index")) |iv|
-                        (if (iv == .integer and iv.integer >= 0) @intCast(iv.integer) else 0)
-                    else
-                        0;
-                    while (self.calls.items.len <= idx) {
-                        try self.calls.append(self.gpa, .{});
+        if (delta.tool_calls) |tcs| {
+            for (tcs) |item| {
+                const idx: usize = if (item.index) |iv| (if (iv >= 0) @intCast(iv) else 0) else 0;
+                while (self.calls.items.len <= idx) {
+                    try self.calls.append(self.gpa, .{});
+                }
+                const dst = &self.calls.items[idx];
+                if (item.id) |idv| {
+                    if (idv.len > 0 and dst.id.items.len == 0) {
+                        try dst.id.appendSlice(self.gpa, idv);
                     }
-                    const dst = &self.calls.items[idx];
-                    if (item.object.get("id")) |idv| {
-                        if (idv == .string and idv.string.len > 0 and dst.id.items.len == 0) {
-                            try dst.id.appendSlice(self.gpa, idv.string);
-                        }
+                }
+                if (item.function) |fv| {
+                    if (fv.name) |nv| {
+                        if (nv.len > 0) try dst.name.appendSlice(self.gpa, nv);
                     }
-                    if (item.object.get("function")) |fv| {
-                        if (fv == .object) {
-                            if (fv.object.get("name")) |nv| {
-                                if (nv == .string and nv.string.len > 0) {
-                                    try dst.name.appendSlice(self.gpa, nv.string);
-                                }
-                            }
-                            if (fv.object.get("arguments")) |av| {
-                                if (av == .string and av.string.len > 0) {
-                                    try dst.arguments.appendSlice(self.gpa, av.string);
-                                }
-                            }
-                        }
+                    if (fv.arguments) |av| {
+                        if (av.len > 0) try dst.arguments.appendSlice(self.gpa, av);
                     }
                 }
             }
@@ -280,4 +312,69 @@ test "StreamAccumulator parses reasoning, content, tool calls, usage, and timing
     try std.testing.expectEqual(@as(u32, 120), res.prompt_tokens);
     try std.testing.expectEqual(@as(u32, 18), res.completion_tokens);
     try std.testing.expectEqual(@as(u32, 64), res.cached_tokens);
+}
+
+test "StreamAccumulator.feedLine performs zero steady-state heap allocations" {
+    const Counting = struct {
+        backing: Allocator,
+        allocs: usize = 0,
+        resizes: usize = 0,
+        remaps: usize = 0,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.allocs += 1;
+            return self.backing.rawAlloc(len, alignment, ret_addr);
+        }
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.resizes += 1;
+            return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+        }
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.remaps += 1;
+            return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    var counter: Counting = .{ .backing = std.testing.allocator };
+    var acc = StreamAccumulator.init(counter.allocator());
+    defer acc.deinit();
+
+    // Warm up content & reasoning output buffers once.
+    try acc.content.ensureTotalCapacity(acc.gpa, 4096);
+    try acc.reasoning.ensureTotalCapacity(acc.gpa, 4096);
+    counter.allocs = 0;
+    counter.resizes = 0;
+    counter.remaps = 0;
+
+    for (0..100) |_| {
+        _ = try acc.feedLine("data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"step \",\"content\":\"tok \"}}]}", null);
+    }
+    _ = try acc.feedLine("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":42,\"completion_tokens\":100}}", null);
+    try std.testing.expect(try acc.feedLine("data: [DONE]", null));
+
+    try std.testing.expectEqual(@as(usize, 0), counter.allocs);
+    try std.testing.expectEqual(@as(usize, 0), counter.resizes);
+    try std.testing.expectEqual(@as(usize, 0), counter.remaps);
+    try std.testing.expectEqual(@as(usize, 400), acc.content.items.len);
+    try std.testing.expectEqual(@as(usize, 500), acc.reasoning.items.len);
+    try std.testing.expectEqual(@as(u32, 42), acc.prompt_tokens);
 }

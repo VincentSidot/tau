@@ -1,7 +1,7 @@
 ---
 id: 2
 title: Hot-path Zig allocators & data structures (zero-alloc TUI/SSE, per-request daemon Arena, Store O(1) heard-merge & session cache)
-status: OPEN
+status: CLOSED
 priority: medium
 area: runtime
 target: audit-memory
@@ -36,3 +36,4 @@ Companion ticket to `neutrino#77` covering concrete allocator and data-structure
 ## Log
 
 - 2026-12-15 created (OPEN)
+- 2026-12-15 closed (CLOSED): Delivered zero-steady-state-allocation `TuiRenderer` (in `#4`), replaced `std.json.Value` per-line SSE parsing in `src/llm/sse.zig` with typed `SseDeltaFrame` + `BufferFirstAllocator(4096)` + `line_arena` fallback (0 steady-state heap allocs verified by `CountingAllocator` test), added per-request `ArenaAllocator` + `BufferFirstAllocator(2048)` in `src/daemon/routes.zig`, and eliminated `O(H*N)` `.heard` scans + added an 8-entry bounded LRU cache of linearized sessions in `src/store/root.zig`.

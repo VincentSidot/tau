@@ -33,16 +33,20 @@ pub fn dispatch(
     req: *std.http.Server.Request,
     client_fd: std.posix.fd_t,
 ) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    var req_arena = std.heap.ArenaAllocator.init(d.gpa);
+    defer req_arena.deinit();
+    var req_stack: [2048]u8 = undefined;
+    var req_bfa = std.heap.BufferFirstAllocator.init(&req_stack, req_arena.allocator());
+    const ra = req_bfa.allocator();
+
     const raw_target = req.head.target;
     const q_idx = std.mem.findScalar(u8, raw_target, '?');
     const raw_path = if (q_idx) |q| raw_target[0..q] else raw_target;
     const raw_query = if (q_idx) |q| raw_target[q + 1 ..] else "";
-    // Duplicate path & query before any `readerExpectContinue` call, which reuses
-    // the HTTP server's read buffer and invalidates slices into `req.head.target`.
-    const path = try d.gpa.dupe(u8, raw_path);
-    defer d.gpa.free(path);
-    const query = try d.gpa.dupe(u8, raw_query);
-    defer d.gpa.free(query);
+    // Duplicate path & query into request-scoped stack/arena memory before any
+    // `readerExpectContinue` call, which reuses the HTTP server's read buffer.
+    const path = try ra.dupe(u8, raw_path);
+    const query = try ra.dupe(u8, raw_query);
     const method = req.head.method;
 
     if (method == .GET and std.mem.eql(u8, path, "/health")) {
@@ -56,18 +60,17 @@ pub fn dispatch(
             .sessions = sc,
             .tools = d.engine.toolCount(),
         };
-        try respondJson(d.gpa, req, .ok, payload);
+        try respondJson(ra, req, .ok, payload);
         return;
     }
 
     if (method == .GET and std.mem.eql(u8, path, "/tools")) {
         const raw_cwd = queryParam(query, "cwd") orelse "";
-        const cwd = try protocol.urlDecode(d.gpa, raw_cwd);
-        defer d.gpa.free(cwd);
+        const cwd = try protocol.urlDecode(ra, raw_cwd);
         var listed = try d.engine.listToolsForCwd(d.gpa, cwd);
         defer listed.arena.deinit();
         const payload: protocol.ToolsResponse = .{ .tools = listed.items };
-        try respondJson(d.gpa, req, .ok, payload);
+        try respondJson(ra, req, .ok, payload);
         return;
     }
 
@@ -896,8 +899,13 @@ fn respondJson(
     status: std.http.Status,
     payload: anytype,
 ) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
-    const body = try std.json.Stringify.valueAlloc(gpa, payload, .{ .emit_null_optional_fields = false });
-    defer gpa.free(body);
+    // Format small JSON responses (`/health`, errors, task snapshots) directly on the
+    // stack with zero heap allocations, spilling to `gpa` only past 2 KiB.
+    var stack_buf: [2048]u8 = undefined;
+    var bfa = std.heap.BufferFirstAllocator.init(&stack_buf, gpa);
+    const a = bfa.allocator();
+    const body = try std.json.Stringify.valueAlloc(a, payload, .{ .emit_null_optional_fields = false });
+    defer a.free(body);
     try req.respond(body, .{ .status = status, .extra_headers = &json_headers });
 }
 

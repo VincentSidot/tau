@@ -66,6 +66,22 @@ pub const HeardRecord = struct {
     }
 };
 
+/// Maximum number of active linearized sessions retained in `Store`'s LRU cache.
+pub const linear_cache_capacity: usize = 8;
+
+const LinearCacheEntry = struct {
+    session_id: []u8,
+    head_id: []u8,
+    owned: OwnedNodes,
+    last_used: u64,
+
+    fn deinit(self: *LinearCacheEntry, gpa: Allocator) void {
+        gpa.free(self.session_id);
+        gpa.free(self.head_id);
+        self.owned.deinit();
+    }
+};
+
 /// Persistent append-only session tree store backed by a directory of
 /// `<id>.jsonl` and `<id>.refs.json` files.
 pub const Store = struct {
@@ -74,6 +90,10 @@ pub const Store = struct {
     dir_path: []u8,
     id_counter: u64 = 0,
     mu: std.Io.Mutex = .init,
+    linear_cache: [linear_cache_capacity]?LinearCacheEntry = @splat(null),
+    cache_tick: u64 = 0,
+    cache_hits: u64 = 0,
+    cache_misses: u64 = 0,
 
     /// Initializes the store at `dir_path`, creating the directory tree if needed.
     pub fn init(gpa: Allocator, io: std.Io, dir_path: []const u8) Error!Store {
@@ -83,8 +103,16 @@ pub const Store = struct {
         return .{ .gpa = gpa, .io = io, .dir_path = owned };
     }
 
-    /// Releases store path memory.
+    /// Releases store path memory and all cached linearized sessions.
     pub fn deinit(self: *Store) void {
+        self.mu.lockUncancelable(self.io);
+        for (&self.linear_cache) |*slot| {
+            if (slot.*) |*entry| {
+                entry.deinit(self.gpa);
+                slot.* = null;
+            }
+        }
+        self.mu.unlock(self.io);
         self.gpa.free(self.dir_path);
     }
 
@@ -209,6 +237,7 @@ pub const Store = struct {
         next_refs.branches = updated_branches;
         next_refs.next_seq += 1;
         try self.writeRefsAtomic(session_id, next_refs);
+        self.invalidateCacheLocked(session_id);
         return node_id;
     }
 
@@ -236,6 +265,7 @@ pub const Store = struct {
         next_refs.active_branch = bname;
         next_refs.branches = updated;
         try self.writeRefsAtomic(session_id, next_refs);
+        self.invalidateCacheLocked(session_id);
         return bname;
     }
 
@@ -280,6 +310,7 @@ pub const Store = struct {
         next_refs.neutrino_ns = new_ns;
         next_refs.next_seq += 1;
         try self.writeRefsAtomic(session_id, next_refs);
+        self.invalidateCacheLocked(session_id);
         return .{ .node_id = node_id, .old_ns = old_ns, .new_ns = new_ns };
     }
 
@@ -371,14 +402,21 @@ pub const Store = struct {
         else
             owned_refs.refs.head;
 
+        // Fast path: return a cloned snapshot from the bounded LRU cache if
+        // `(session_id, start_head)` is already linearized in memory.
+        if (self.lookupCacheLocked(session_id, start_head)) |cached_nodes| {
+            self.cache_hits += 1;
+            return cloneOwnedNodes(self.gpa, cached_nodes) catch return error.OutOfMemory;
+        }
+        self.cache_misses += 1;
+
         var all = try self.loadAllNodesUnlocked(session_id);
         errdefer all.deinit();
 
         const a = all.arena.allocator();
-        var by_id = std.StringHashMap(usize).init(self.gpa);
-        defer by_id.deinit();
+        var by_id: std.StringHashMapUnmanaged(usize) = .empty;
         for (all.nodes, 0..) |node, idx| {
-            by_id.put(node.id, idx) catch return error.OutOfMemory;
+            by_id.put(a, node.id, idx) catch return error.OutOfMemory;
         }
 
         var rev: std.ArrayList(protocol.SessionNode) = .empty;
@@ -394,25 +432,29 @@ pub const Store = struct {
         std.mem.reverse(protocol.SessionNode, rev.items);
 
         // Apply append-only `.heard` annotations onto their target `.assistant` nodes
-        // in chronological order and exclude synthetic `.heard` records from the
-        // linearized conversation view.
+        // in O(N + H) using an arena-backed index map, excluding synthetic `.heard`
+        // records from the linearized conversation view.
         var clean: std.ArrayList(protocol.SessionNode) = .empty;
+        var clean_idx_by_id: std.StringHashMapUnmanaged(usize) = .empty;
         for (rev.items) |node| {
             if (node.kind == .heard) {
                 if (node.target_node_id) |tid| {
-                    for (clean.items) |*existing| {
-                        if (existing.kind == .assistant and std.mem.eql(u8, existing.id, tid)) {
-                            existing.heard_bytes = node.heard_bytes;
-                            break;
-                        }
+                    if (clean_idx_by_id.get(tid)) |idx| {
+                        clean.items[idx].heard_bytes = node.heard_bytes;
                     }
                 }
                 continue;
             }
+            const pos = clean.items.len;
             clean.append(a, node) catch return error.OutOfMemory;
+            if (node.kind == .assistant) {
+                clean_idx_by_id.put(a, node.id, pos) catch return error.OutOfMemory;
+            }
         }
 
         all.nodes = clean.toOwnedSlice(a) catch return error.OutOfMemory;
+        // Best-effort insert into the bounded LRU cache (skip on OOM so reads still succeed).
+        self.storeCacheLocked(session_id, start_head, all.nodes);
         return all;
     }
 
@@ -442,10 +484,10 @@ pub const Store = struct {
         var all = try self.loadAllNodesUnlocked(session_id);
         defer all.deinit();
 
-        var by_id = std.StringHashMap(usize).init(self.gpa);
-        defer by_id.deinit();
+        const a = all.arena.allocator();
+        var by_id: std.StringHashMapUnmanaged(usize) = .empty;
         for (all.nodes, 0..) |node, idx| {
-            by_id.put(node.id, idx) catch return error.OutOfMemory;
+            by_id.put(a, node.id, idx) catch return error.OutOfMemory;
         }
 
         var found_target: ?protocol.SessionNode = null;
@@ -493,6 +535,7 @@ pub const Store = struct {
         next_refs.branches = updated_branches;
         next_refs.next_seq += 1;
         try self.writeRefsAtomic(session_id, next_refs);
+        self.invalidateCacheLocked(session_id);
 
         return .{
             .node_id = self.gpa.dupe(u8, target.id) catch return error.OutOfMemory,
@@ -528,6 +571,7 @@ pub const Store = struct {
         next_refs.head = target_node_id;
         next_refs.branches = updated;
         try self.writeRefsAtomic(session_id, next_refs);
+        self.invalidateCacheLocked(session_id);
     }
 
     /// Lists summaries for all stored sessions sorted by `created_ts` descending.
@@ -586,6 +630,72 @@ pub const Store = struct {
         std.Io.Dir.cwd().deleteFile(self.io, jpath) catch |err| switch (err) {
             error.FileNotFound => {},
             else => return error.IoFailed,
+        };
+        self.invalidateCacheLocked(session_id);
+    }
+
+    fn invalidateCacheLocked(self: *Store, session_id: []const u8) void {
+        for (&self.linear_cache) |*slot| {
+            if (slot.*) |*entry| {
+                if (std.mem.eql(u8, entry.session_id, session_id)) {
+                    entry.deinit(self.gpa);
+                    slot.* = null;
+                }
+            }
+        }
+    }
+
+    fn lookupCacheLocked(self: *Store, session_id: []const u8, head_id: []const u8) ?[]const protocol.SessionNode {
+        for (&self.linear_cache) |*slot| {
+            if (slot.*) |*entry| {
+                if (std.mem.eql(u8, entry.session_id, session_id) and std.mem.eql(u8, entry.head_id, head_id)) {
+                    self.cache_tick += 1;
+                    entry.last_used = self.cache_tick;
+                    return entry.owned.nodes;
+                }
+            }
+        }
+        return null;
+    }
+
+    fn storeCacheLocked(self: *Store, session_id: []const u8, head_id: []const u8, nodes: []const protocol.SessionNode) void {
+        var cloned = cloneOwnedNodes(self.gpa, nodes) catch return;
+        const sid_copy = self.gpa.dupe(u8, session_id) catch {
+            cloned.deinit();
+            return;
+        };
+        const head_copy = self.gpa.dupe(u8, head_id) catch {
+            self.gpa.free(sid_copy);
+            cloned.deinit();
+            return;
+        };
+
+        var target_idx: usize = 0;
+        var oldest_tick: u64 = std.math.maxInt(u64);
+        for (self.linear_cache, 0..) |slot_opt, i| {
+            if (slot_opt == null) {
+                target_idx = i;
+                break;
+            }
+            const entry = slot_opt.?;
+            if (std.mem.eql(u8, entry.session_id, session_id)) {
+                target_idx = i;
+                break;
+            }
+            if (entry.last_used < oldest_tick) {
+                oldest_tick = entry.last_used;
+                target_idx = i;
+            }
+        }
+        if (self.linear_cache[target_idx]) |*old| {
+            old.deinit(self.gpa);
+        }
+        self.cache_tick += 1;
+        self.linear_cache[target_idx] = .{
+            .session_id = sid_copy,
+            .head_id = head_copy,
+            .owned = cloned,
+            .last_used = self.cache_tick,
         };
     }
 
@@ -770,4 +880,93 @@ test "Store.recordHeard appends heard-boundary annotations and merges on lineari
     try std.testing.expectEqual(@as(usize, 4), lin.nodes.len);
     try std.testing.expectEqualStrings("n3", lin.nodes[3].id);
     try std.testing.expectEqual(@as(?usize, 23), lin.nodes[3].heard_bytes);
+}
+
+fn cloneOwnedNodes(gpa: Allocator, src: []const protocol.SessionNode) Allocator.Error!OwnedNodes {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    const out = try a.alloc(protocol.SessionNode, src.len);
+    for (src, 0..) |n, i| {
+        const imgs = try a.alloc([]const u8, n.images.len);
+        for (n.images, 0..) |img, j| imgs[j] = try a.dupe(u8, img);
+
+        const calls = try a.alloc(protocol.ToolCall, n.tool_calls.len);
+        for (n.tool_calls, 0..) |tc, j| {
+            calls[j] = .{
+                .id = try a.dupe(u8, tc.id),
+                .name = try a.dupe(u8, tc.name),
+                .arguments = try a.dupe(u8, tc.arguments),
+            };
+        }
+
+        out[i] = .{
+            .id = try a.dupe(u8, n.id),
+            .parent = if (n.parent) |p| try a.dupe(u8, p) else null,
+            .ts = n.ts,
+            .kind = n.kind,
+            .content = if (n.content) |c| try a.dupe(u8, c) else null,
+            .reasoning = if (n.reasoning) |r| try a.dupe(u8, r) else null,
+            .images = imgs,
+            .tool_calls = calls,
+            .call_id = if (n.call_id) |c| try a.dupe(u8, c) else null,
+            .tool_name = if (n.tool_name) |t| try a.dupe(u8, t) else null,
+            .exit_code = n.exit_code,
+            .cwd = if (n.cwd) |c| try a.dupe(u8, c) else null,
+            .model = if (n.model) |m| try a.dupe(u8, m) else null,
+            .neutrino_ns = if (n.neutrino_ns) |ns| try a.dupe(u8, ns) else null,
+            .heard_bytes = n.heard_bytes,
+            .target_node_id = if (n.target_node_id) |t| try a.dupe(u8, t) else null,
+        };
+    }
+    return .{ .arena = arena, .nodes = out };
+}
+
+test "Store bounded LRU cache hits on repeat reads, invalidates on mutations & evicts cleanly" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try gpa.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(tmp_path);
+
+    var st = try Store.init(gpa, io, tmp_path);
+    defer st.deinit();
+
+    // Create 10 sessions (> linear_cache_capacity=8) to exercise LRU eviction.
+    var sids: [10][]u8 = undefined;
+    var created: usize = 0;
+    defer for (sids[0..created]) |s| gpa.free(s);
+    for (0..10) |i| {
+        sids[i] = try st.createSession(tmp_path, "mock-model", "sys");
+        created = i + 1;
+        var lin = try st.linearizeHead(sids[i]);
+        lin.deinit();
+    }
+    try std.testing.expectEqual(@as(u64, 10), st.cache_misses);
+    try std.testing.expectEqual(@as(u64, 0), st.cache_hits);
+
+    // Most recent session must hit cache.
+    var hit1 = try st.linearizeHead(sids[9]);
+    defer hit1.deinit();
+    try std.testing.expectEqual(@as(u64, 1), st.cache_hits);
+    try std.testing.expectEqual(@as(usize, 2), hit1.nodes.len);
+
+    // Appending a node invalidates cache -> next read is a miss with 3 nodes.
+    const user_node_id = try st.appendNode(sids[9], .{ .id = "", .kind = .user, .content = "hi" });
+    defer gpa.free(user_node_id);
+    var after_append = try st.linearizeHead(sids[9]);
+    defer after_append.deinit();
+    try std.testing.expectEqual(@as(u64, 11), st.cache_misses);
+    try std.testing.expectEqual(@as(usize, 3), after_append.nodes.len);
+
+    // Repeat read hits cache again.
+    var hit2 = try st.linearizeHead(sids[9]);
+    defer hit2.deinit();
+    try std.testing.expectEqual(@as(u64, 2), st.cache_hits);
+
+    // Deleting a cached session invalidates & frees its cache slot cleanly.
+    try st.deleteSession(sids[9]);
 }
