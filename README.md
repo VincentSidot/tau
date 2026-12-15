@@ -1,5 +1,7 @@
 # tau
 
+> **An opinionated, zero-dep agent harness** — one `~1.1 MiB` static Zig binary built first for `neutrino`.
+
 A minimal, pure-Zig (`0.17.1`), **single static binary** (`~1.1 MiB`, zero libc, zero external dependencies) agent harness built *first* for `neutrino`.
 
 One binary provides:
