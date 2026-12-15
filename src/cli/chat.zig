@@ -36,6 +36,7 @@ pub const ChatOptions = struct {
 
 /// Signal-safe `SIGINT` flag so `Ctrl+C` cancels an active turn without killing `tau chat`.
 const sigint_guard = struct {
+    // zlinter-disable-next-line no_global_vars - POSIX signal handler requires async-signal-safe static atomic
     var tripped = std.atomic.Value(bool).init(false);
 
     fn install() void {

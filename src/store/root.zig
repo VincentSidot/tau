@@ -369,6 +369,7 @@ pub const Store = struct {
         const a = arena.allocator();
 
         var list: std.ArrayList(protocol.SessionNode) = .empty;
+        errdefer list.deinit(a);
         var it = std.mem.splitScalar(u8, raw, '\n');
         while (it.next()) |line| {
             const trimmed = std.mem.trim(u8, line, " \t\r");
@@ -415,11 +416,13 @@ pub const Store = struct {
 
         const a = all.arena.allocator();
         var by_id: std.StringHashMapUnmanaged(usize) = .empty;
+        errdefer by_id.deinit(a);
         for (all.nodes, 0..) |node, idx| {
             by_id.put(a, node.id, idx) catch return error.OutOfMemory;
         }
 
         var rev: std.ArrayList(protocol.SessionNode) = .empty;
+        errdefer rev.deinit(a);
         var cur: ?[]const u8 = start_head;
         var guard: usize = 0;
         while (cur) |cid| : (guard += 1) {
@@ -435,7 +438,9 @@ pub const Store = struct {
         // in O(N + H) using an arena-backed index map, excluding synthetic `.heard`
         // records from the linearized conversation view.
         var clean: std.ArrayList(protocol.SessionNode) = .empty;
+        errdefer clean.deinit(a);
         var clean_idx_by_id: std.StringHashMapUnmanaged(usize) = .empty;
+        errdefer clean_idx_by_id.deinit(a);
         for (rev.items) |node| {
             if (node.kind == .heard) {
                 if (node.target_node_id) |tid| {
@@ -486,6 +491,7 @@ pub const Store = struct {
 
         const a = all.arena.allocator();
         var by_id: std.StringHashMapUnmanaged(usize) = .empty;
+        errdefer by_id.deinit(a);
         for (all.nodes, 0..) |node, idx| {
             by_id.put(a, node.id, idx) catch return error.OutOfMemory;
         }
@@ -586,6 +592,7 @@ pub const Store = struct {
         defer dir.close(self.io);
 
         var list: std.ArrayList(protocol.SessionSummary) = .empty;
+        errdefer list.deinit(a);
         var it = dir.iterate();
         while (it.next(self.io) catch return error.IoFailed) |entry| {
             if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".refs.json")) continue;
@@ -969,4 +976,8 @@ test "Store bounded LRU cache hits on repeat reads, invalidates on mutations & e
 
     // Deleting a cached session invalidates & frees its cache slot cleanly.
     try st.deleteSession(sids[9]);
+}
+
+test {
+    _ = @import("qa_test.zig");
 }

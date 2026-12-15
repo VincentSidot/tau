@@ -14,7 +14,9 @@ const Allocator = std.mem.Allocator;
 
 /// Signal-safe shutdown state for clean `SIGINT`/`SIGTERM` socket cleanup.
 const signal_stop = struct {
+    // zlinter-disable-next-line no_global_vars - POSIX signal handler requires async-signal-safe static atomic
     var stop_flag = std.atomic.Value(bool).init(false);
+    // zlinter-disable-next-line no_global_vars - POSIX signal handler requires static listen fd to unblock accept
     var listen_fd = std.atomic.Value(i32).init(-1);
 
     fn install(fd: std.posix.fd_t) void {
@@ -288,6 +290,7 @@ pub const Daemon = struct {
     }
 };
 
+// zlinter-disable-next-line no_global_vars - Monotonic unique socket name counter for embedded daemon instances
 var embedded_seq = std.atomic.Value(u32).init(0);
 
 /// Ephemeral in-process daemon handle for explicit `--no-daemon` / `--standalone` runs.
@@ -885,4 +888,5 @@ test "daemon client_tools HTTP+SSE: collision 400, live /tool_result + 409/404, 
 test {
     _ = routes;
     _ = client_tools;
+    _ = @import("qa_test.zig");
 }

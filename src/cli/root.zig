@@ -852,4 +852,5 @@ const usage_text =
 test {
     _ = args_mod;
     _ = chat;
+    _ = @import("qa_test.zig");
 }

@@ -1,21 +1,25 @@
 #!/bin/sh
-# pre-commit: lint + tests (blocking).
+# pre-commit: lint (blocking, 0 errors & 0 warnings) + unit tests (blocking).
 # Enabled per clone with: git config core.hooksPath .githooks
+# Uses `zig` from PATH; set ZIG to use another launcher or binary.
 set -u
 
 ZIG=${ZIG:-zig}
-command -v "$ZIG" >/dev/null 2>&1 || { echo "pre-commit: '$ZIG' not found" >&2; exit 1; }
+command -v "$ZIG" >/dev/null 2>&1 || { echo "pre-commit: '$ZIG' not found (set ZIG or fix PATH)" >&2; exit 1; }
 
 cd "$(git rev-parse --show-toplevel)" || exit 1
 
-echo "pre-commit: zig build lint"
-if ! "$ZIG" build lint; then
-    echo "pre-commit: lint failed -- commit aborted" >&2
+echo "pre-commit: zig build lint (blocking, 0 warnings)"
+lint_out=$("$ZIG" build lint 2>&1)
+lint_rc=$?
+printf '%s\n' "$lint_out"
+if [ "$lint_rc" -ne 0 ] || printf '%s\n' "$lint_out" | grep -qE '^warning |^x [0-9]+ warning'; then
+    echo "pre-commit: lint reported errors or warnings -- commit aborted (bypass: git commit --no-verify)" >&2
     exit 1
 fi
 
-echo "pre-commit: zig build test"
+echo "pre-commit: zig build test (blocking)"
 if ! "$ZIG" build test; then
-    echo "pre-commit: tests failed -- commit aborted" >&2
+    echo "pre-commit: tests failed -- commit aborted (bypass: git commit --no-verify)" >&2
     exit 1
 fi

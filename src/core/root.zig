@@ -164,6 +164,7 @@ pub const Engine = struct {
         defer cfg.deinit();
 
         var list: std.ArrayList(protocol.ToolSummary) = .empty;
+        errdefer list.deinit(a);
         for (tools.core_tools) |ct| {
             if (cfg.findTool(ct.name) != null) continue;
             try list.append(a, ct);

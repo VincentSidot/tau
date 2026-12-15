@@ -11,4 +11,5 @@ test {
     _ = term;
     _ = ansi;
     _ = transcript;
+    _ = @import("qa_test.zig");
 }

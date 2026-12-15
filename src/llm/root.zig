@@ -919,3 +919,7 @@ test "encodeChatRequestBody honors max_context_images sliding window" {
     try std.testing.expectEqual(@as(usize, 2), latest.len);
     try std.testing.expectEqualStrings("data:image/png;base64,NEW3", latest[0].object.get("image_url").?.object.get("url").?.string);
 }
+
+test {
+    _ = @import("qa_test.zig");
+}

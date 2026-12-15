@@ -33,6 +33,7 @@ pub fn runEphemeralExploration(
     const a = arena.allocator();
 
     var scratch_nodes: std.ArrayList(protocol.SessionNode) = .empty;
+    errdefer scratch_nodes.deinit(a);
     try scratch_nodes.appendSlice(a, base.nodes);
     // Drop any trailing unresolved `assistant(tool_calls)` (e.g. when `delegate_async`
     // or `fork_distill` runs before the parent appends its `.tool` result node) so the

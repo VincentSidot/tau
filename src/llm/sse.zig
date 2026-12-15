@@ -238,15 +238,22 @@ pub const StreamAccumulator = struct {
                 try c.arguments.toOwnedSlice(self.gpa)
             else
                 try self.gpa.dupe(u8, "{}");
+            errdefer self.gpa.free(args);
             try out_calls.append(self.gpa, .{ .id = id, .name = name, .arguments = args });
         }
+        const content = try self.content.toOwnedSlice(self.gpa);
+        errdefer self.gpa.free(content);
+        const reasoning = try self.reasoning.toOwnedSlice(self.gpa);
+        errdefer self.gpa.free(reasoning);
+        const tool_calls = try out_calls.toOwnedSlice(self.gpa);
+
         for (self.calls.items) |*c| c.deinit(self.gpa);
         self.calls.clearAndFree(self.gpa);
 
         return .{
-            .content = try self.content.toOwnedSlice(self.gpa),
-            .reasoning = try self.reasoning.toOwnedSlice(self.gpa),
-            .tool_calls = try out_calls.toOwnedSlice(self.gpa),
+            .content = content,
+            .reasoning = reasoning,
+            .tool_calls = tool_calls,
             .prompt_tokens = self.prompt_tokens,
             .completion_tokens = self.completion_tokens,
             .cached_tokens = self.cached_tokens,

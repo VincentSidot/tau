@@ -431,6 +431,7 @@ pub const TaskManager = struct {
         const a = arena.allocator();
 
         var out: std.ArrayList(protocol.TaskInfo) = .empty;
+        errdefer out.deinit(a);
         for (self.entry_order.items) |entry| {
             if (session_id_opt) |sid| {
                 if (!std.mem.eql(u8, entry.session_id, sid)) continue;
@@ -452,6 +453,7 @@ pub const TaskManager = struct {
         const a = arena.allocator();
 
         var out: std.ArrayList(protocol.TurnEvent) = .empty;
+        errdefer out.deinit(a);
         var max_seq = after_seq;
         for (0..self.events.len) |i| {
             const ev = self.events.at(i);

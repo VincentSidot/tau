@@ -168,6 +168,7 @@ const LogState = struct {
     }
 };
 
+// zlinter-disable-next-line no_global_vars - Process-wide std_options.logFn state required by std.log ABI
 var g_state: LogState = .{};
 
 /// Parses and activates a `TAU_LOG` / `--log-level` filter specification.

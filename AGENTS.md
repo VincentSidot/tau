@@ -62,9 +62,12 @@ Run from repo root (`.zvm` pins Zig `0.17.1`; tickets live in `.tickets/`):
 ```sh
 zig build                          # static binary zig-out/bin/tau
 zig build -Doptimize=ReleaseSafe   # stripped static release binary
-zig build test                     # all unit tests
+zig build test                     # all unit, fuzz corpus, OOM, FD & contract tests
 zig build lint                     # zlinter (must pass with 0 errors and 0 warnings)
 zig build fmt                      # format in place
+zig build check-targets            # verify x86_64-linux-none (static) + aarch64-macos builds
+zig build qa                       # fast QA suite (lint, tests, cross-compile, file-size budget)
+zig build qa-full                  # full QA suite (+ ReleaseSafe static build)
 ```
 
 Commit messages: `[TAG] scope: summary` (`[ADD]`, `[FIX]`, `[REFACTOR]`, `[DOC]`, `[CLEAN]`).

@@ -144,15 +144,108 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(t).step);
     }
 
+    // ---- Cross-platform compile check & QA steps ------------------------------
+    const check_targets_step = b.step(
+        "check-targets",
+        "Verify compilation for x86_64-linux-none (static) and aarch64-macos",
+    );
+    const target_queries = [_]struct { name: []const u8, query: std.Target.Query, macos: bool }{
+        .{ .name = "tau-linux", .query = .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .none }, .macos = false },
+        .{ .name = "tau-macos", .query = .{ .cpu_arch = .aarch64, .os_tag = .macos }, .macos = true },
+    };
+    for (target_queries) |tq| {
+        const rt = b.resolveTargetQuery(tq.query);
+        const p_mod = b.createModule(.{ .root_source_file = b.path("src/protocol/root.zig"), .target = rt, .optimize = optimize });
+        const s_mod = b.createModule(.{ .root_source_file = b.path("src/store/root.zig"), .target = rt, .optimize = optimize, .imports = &.{.{ .name = "protocol", .module = p_mod }} });
+        const l_mod = b.createModule(.{ .root_source_file = b.path("src/llm/root.zig"), .target = rt, .optimize = optimize, .imports = &.{.{ .name = "protocol", .module = p_mod }} });
+        const tl_mod = b.createModule(.{ .root_source_file = b.path("src/tools/root.zig"), .target = rt, .optimize = optimize, .imports = &.{.{ .name = "protocol", .module = p_mod }} });
+        const m_mod = b.createModule(.{ .root_source_file = b.path("src/mcp/root.zig"), .target = rt, .optimize = optimize });
+        const c_mod = b.createModule(.{
+            .root_source_file = b.path("src/core/root.zig"),
+            .target = rt,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "protocol", .module = p_mod },
+                .{ .name = "store", .module = s_mod },
+                .{ .name = "llm", .module = l_mod },
+                .{ .name = "tools", .module = tl_mod },
+                .{ .name = "mcp", .module = m_mod },
+            },
+        });
+        const d_mod = b.createModule(.{
+            .root_source_file = b.path("src/daemon/root.zig"),
+            .target = rt,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "protocol", .module = p_mod },
+                .{ .name = "store", .module = s_mod },
+                .{ .name = "llm", .module = l_mod },
+                .{ .name = "tools", .module = tl_mod },
+                .{ .name = "core", .module = c_mod },
+            },
+        });
+        const h_mod = b.createModule(.{ .root_source_file = b.path("src/cli/http.zig"), .target = rt, .optimize = optimize, .imports = &.{.{ .name = "protocol", .module = p_mod }} });
+        const tu_mod = b.createModule(.{ .root_source_file = b.path("src/tui/root.zig"), .target = rt, .optimize = optimize, .imports = &.{.{ .name = "protocol", .module = p_mod }} });
+        const v_mod = b.createModule(.{
+            .root_source_file = b.path("src/voice/root.zig"),
+            .target = rt,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "protocol", .module = p_mod },
+                .{ .name = "http", .module = h_mod },
+                .{ .name = "tui", .module = tu_mod },
+            },
+        });
+        const cl_mod = b.createModule(.{
+            .root_source_file = b.path("src/cli/root.zig"),
+            .target = rt,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "protocol", .module = p_mod },
+                .{ .name = "daemon", .module = d_mod },
+                .{ .name = "http", .module = h_mod },
+                .{ .name = "tui", .module = tu_mod },
+                .{ .name = "voice", .module = v_mod },
+            },
+        });
+        const chk_exe = b.addExecutable(.{
+            .name = tq.name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/main.zig"),
+                .target = rt,
+                .optimize = optimize,
+                .link_libc = if (tq.macos) true else null,
+                .imports = &.{
+                    .{ .name = "protocol", .module = p_mod },
+                    .{ .name = "cli", .module = cl_mod },
+                    .{ .name = "daemon", .module = d_mod },
+                },
+            }),
+            .linkage = if (tq.macos) .dynamic else .static,
+        });
+        check_targets_step.dependOn(&chk_exe.step);
+    }
+
+    const qa_fast = b.addSystemCommand(&.{ "python3", "tools/qa.py", "--fast" });
+    qa_fast.has_side_effects = true;
+    qa_fast.addPassthruArgs();
+    b.step("qa", "Run fast QA suite (lint, tests, Linux+macOS cross-compile, file-size budget)").dependOn(&qa_fast.step);
+
+    const qa_full = b.addSystemCommand(&.{ "python3", "tools/qa.py", "--full" });
+    qa_full.has_side_effects = true;
+    qa_full.addPassthruArgs();
+    b.step("qa-full", "Run full QA suite (fast checks + ReleaseSafe static build)").dependOn(&qa_full.step);
+
     // ---- Formatting and lint --------------------------------------------------
     const fmt_step = b.step("fmt", "Format sources in place");
     fmt_step.dependOn(&b.addFmt(.{
-        .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src") },
+        .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("build"), b.path("src") },
     }).step);
 
     const lint_step = b.step("lint", "Lint sources (zlinter)");
     lint_step.dependOn(lint: {
         var lint = zlinter.builder(b, .{});
+        lint.addPaths(.{ .exclude_dirs = &.{b.path(".worktrees")} });
         lint.addRule(.{ .builtin = .require_fmt }, .{});
         lint.addRule(.{ .builtin = .build_zig_zon }, .{});
         lint.addRule(.{ .builtin = .field_naming }, .{
@@ -174,6 +267,17 @@ pub fn build(b: *std.Build) void {
         lint.addRule(.{ .builtin = .require_exhaustive_enum_switch }, .{});
         lint.addRule(.{ .builtin = .no_inferred_error_unions }, .{});
         lint.addRule(.{ .builtin = .require_doc_comment }, .{});
+        lint.addRule(.{ .builtin = .no_hidden_allocations }, .{ .severity = .@"error" });
+        lint.addRule(.{ .builtin = .require_errdefer_dealloc }, .{ .severity = .@"error" });
+        lint.addRule(.{ .builtin = .no_panic }, .{
+            .severity = .@"error",
+            .exclude_panic_with_content = &.{"OOM"},
+        });
+        lint.addRule(.{ .builtin = .no_literal_only_bool_expression }, .{ .severity = .@"error" });
+        lint.addRule(.{ .builtin = .no_redundant_comptime }, .{ .severity = .@"error" });
+        lint.addRule(.{ .builtin = .no_global_vars }, .{ .severity = .@"error" });
+        lint.addCustomRule("no_debug_print", b.path("build/lint_rules/no_debug_print.zig"), .{});
+        lint.addCustomRule("no_sse_json_value", b.path("build/lint_rules/no_sse_json_value.zig"), .{});
         break :lint lint.build();
     });
 }

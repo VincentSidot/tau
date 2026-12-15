@@ -71,10 +71,15 @@ pub fn loadMerged(
     const a = arena.allocator();
 
     var tool_list: std.ArrayList(CustomToolSpec) = .empty;
+    errdefer tool_list.deinit(a);
     var pre_hooks: std.ArrayList([]const u8) = .empty;
+    errdefer pre_hooks.deinit(a);
     var post_hooks: std.ArrayList([]const u8) = .empty;
+    errdefer post_hooks.deinit(a);
     var compact_hooks: std.ArrayList([]const u8) = .empty;
+    errdefer compact_hooks.deinit(a);
     var mcp_list: std.ArrayList(McpServerSpec) = .empty;
+    errdefer mcp_list.deinit(a);
 
     const proj_dir = if (session_cwd.len > 0)
         try a.print("{s}/.tau", .{session_cwd})
