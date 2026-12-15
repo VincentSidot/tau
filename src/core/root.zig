@@ -15,6 +15,7 @@ const McpBridge = mcp_bridge_mod.McpBridge;
 pub const tasks_mod = @import("tasks.zig");
 const TaskManager = tasks_mod.TaskManager;
 
+const log = std.log.scoped(.core);
 const Allocator = std.mem.Allocator;
 
 /// Callback receiving structured `TurnEvent`s emitted during an agent turn.
@@ -1108,7 +1109,7 @@ test "Engine.runTurn, runDistill (zero parent pollution), and runCompact (namesp
     defer {
         for ([_][]const u8{ work_dir, store_dir }) |d| {
             std.Io.Dir.cwd().deleteTree(io, d) catch |err| {
-                std.log.warn("cleanup {s} failed: {t}", .{ d, err });
+                log.warn("cleanup {s} failed: {t}", .{ d, err });
             };
         }
     }
@@ -1179,7 +1180,7 @@ test "Engine executes custom .zon GPU tool with VRAM handoff and enforces pre_to
     defer {
         for ([_][]const u8{ work_dir, store_dir }) |d| {
             std.Io.Dir.cwd().deleteTree(io, d) catch |err| {
-                std.log.warn("cleanup {s} failed: {t}", .{ d, err });
+                log.warn("cleanup {s} failed: {t}", .{ d, err });
             };
         }
     }
@@ -1248,7 +1249,7 @@ test "Engine delegate_async offloads thinking=high task while voice turn returns
     defer {
         for ([_][]const u8{ work_dir, store_dir }) |d| {
             std.Io.Dir.cwd().deleteTree(io, d) catch |err| {
-                std.log.warn("cleanup {s} failed: {t}", .{ d, err });
+                log.warn("cleanup {s} failed: {t}", .{ d, err });
             };
         }
     }
@@ -1321,7 +1322,7 @@ test "Engine source=task wakeup persists result, blocks re-delegation loop, and 
     defer {
         for ([_][]const u8{ work_dir, store_dir }) |d| {
             std.Io.Dir.cwd().deleteTree(io, d) catch |err| {
-                std.log.warn("cleanup {s} failed: {t}", .{ d, err });
+                log.warn("cleanup {s} failed: {t}", .{ d, err });
             };
         }
     }
@@ -1392,7 +1393,7 @@ test "Engine validates client_tools collisions and dispatches parallel multimoda
     const store_dir = "/tmp/tau-client-tools-core-store";
     try std.Io.Dir.cwd().deleteTree(io, store_dir);
     defer std.Io.Dir.cwd().deleteTree(io, store_dir) catch |err| {
-        std.log.warn("cleanup failed: {t}", .{err});
+        log.warn("cleanup failed: {t}", .{err});
     };
 
     var eng = try Engine.init(gpa, io, store_dir, null);
@@ -1505,7 +1506,7 @@ test "runBackgroundExploration forces tool-free synthesis when max_steps is exha
     const store_dir = "/tmp/tau-subagent-synth-store";
     try std.Io.Dir.cwd().deleteTree(io, store_dir);
     defer std.Io.Dir.cwd().deleteTree(io, store_dir) catch |err| {
-        std.log.warn("cleanup failed: {t}", .{err});
+        log.warn("cleanup failed: {t}", .{err});
     };
 
     var eng = try Engine.init(gpa, io, store_dir, null);

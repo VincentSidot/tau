@@ -6,6 +6,7 @@ const protocol = @import("protocol");
 const llm = @import("llm");
 const core = @import("root.zig");
 
+const log = std.log.scoped(.tasks);
 const Allocator = std.mem.Allocator;
 
 /// Default maximum number of completed tasks retained in memory.
@@ -599,7 +600,7 @@ pub const TaskManager = struct {
             return;
         }
         if (sub.tool_calls_executed == 0) {
-            std.log.info("task {s} completed in {d} step(s) with 0 tool calls", .{ entry.id, sub.steps });
+            log.info("task {s} completed in {d} step(s) with 0 tool calls", .{ entry.id, sub.steps });
         }
         self.finishEntry(entry, .done, sub.steps, sub.tool_calls_executed, sub.summary, null);
     }
@@ -640,7 +641,7 @@ pub const TaskManager = struct {
             .seq = seq,
             .entry = entry,
         }) catch |err| {
-            std.log.warn("task event ring OOM for {s}: {t}", .{ entry.id, err });
+            log.warn("task event ring OOM for {s}: {t}", .{ entry.id, err });
             entry.ref_count -= 1;
         };
 
@@ -713,7 +714,7 @@ const StatelessTestLlm = struct {
                 while (!self.release_flag.load(.acquire)) {
                     if (cancel_flag.load(.acquire)) return error.Cancelled;
                     self.io.sleep(.fromMilliseconds(2), .awake) catch |err| {
-                        std.log.warn("test llm sleep error: {t}", .{err});
+                        log.warn("test llm sleep error: {t}", .{err});
                         break;
                     };
                 }

@@ -4,6 +4,7 @@
 
 const std = @import("std");
 
+const log = std.log.scoped(.mcp);
 const Allocator = std.mem.Allocator;
 
 /// One tool advertised by an MCP server via `tools/list`.
@@ -171,7 +172,7 @@ pub const Client = struct {
         if (parsed.value.object.get("error")) |ev| {
             if (ev == .object) {
                 if (ev.object.get("message")) |mv| {
-                    if (mv == .string) std.log.warn("mcp tools/call error: {s}", .{mv.string});
+                    if (mv == .string) log.warn("mcp tools/call error: {s}", .{mv.string});
                 }
             }
             return error.ServerError;

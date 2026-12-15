@@ -6,6 +6,7 @@ const protocol = @import("protocol");
 /// Global + project `.tau/` configuration loader (`.zon` tools, hooks, MCP).
 pub const config = @import("config.zig");
 
+const log = std.log.scoped(.tools);
 const Allocator = std.mem.Allocator;
 
 /// Maximum UTF-8 bytes returned by a single tool invocation before truncation.
@@ -452,7 +453,7 @@ test "Registry executes edit, read, and bash deterministically" {
     try std.Io.Dir.cwd().deleteTree(io, dir);
     try std.Io.Dir.cwd().createDirPath(io, dir);
     defer std.Io.Dir.cwd().deleteTree(io, dir) catch |err| {
-        std.log.warn("cleanup failed: {t}", .{err});
+        log.warn("cleanup failed: {t}", .{err});
     };
 
     const reg = Registry.init(io, null);

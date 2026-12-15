@@ -21,7 +21,12 @@ pub fn run(
     argv: []const []const u8,
     environ_map: *const std.process.Environ.Map,
 ) u8 {
-    const cmd = args_mod.parseArgs(argv) catch |err| {
+    var eff_argv = argv;
+    while (eff_argv.len >= 2 and std.mem.eql(u8, eff_argv[0], "--log-level")) {
+        protocol.logging.configure(eff_argv[1]);
+        eff_argv = eff_argv[2..];
+    }
+    const cmd = args_mod.parseArgs(eff_argv) catch |err| {
         render.writeStderr(io, switch (err) {
             error.UnknownCommand => "tau: unknown command (try: tau --help)\n",
             error.UnknownFlag => "tau: unknown flag (try: tau --help)\n",
@@ -31,6 +36,10 @@ pub fn run(
         });
         return 2;
     };
+
+    if (commandLogLevel(cmd)) |spec| {
+        protocol.logging.configure(spec);
+    }
 
     return switch (cmd) {
         .help => blk: {
@@ -714,6 +723,18 @@ fn runVoice(
         break :blk owned_cwd.?;
     };
 
+    var owned_log_path: ?[]u8 = null;
+    defer if (owned_log_path) |p| gpa.free(p);
+    if (environ_map.get("XDG_CACHE_HOME")) |cache| {
+        if (cache.len > 0) {
+            owned_log_path = gpa.print("{s}/tau/voice.log", .{cache}) catch null;
+        }
+    } else if (environ_map.get("HOME")) |home| {
+        if (home.len > 0) {
+            owned_log_path = gpa.print("{s}/.cache/tau/voice.log", .{home}) catch null;
+        }
+    }
+
     return voice.run(gpa, io, .{
         .endpoint = ep.endpoint,
         .session_id = opt.session_id,
@@ -730,7 +751,36 @@ fn runVoice(
         .no_play = opt.no_play,
         .screen_vision = opt.vision,
         .hands_free = opt.hands_free,
+        .log_path = owned_log_path,
     });
+}
+
+fn commandLogLevel(cmd: args_mod.Command) ?[]const u8 {
+    return switch (cmd) {
+        .help, .version => null,
+        .daemon => |d| d.log_level,
+        .health => |c| c.log_level,
+        .ls => |c| c.log_level,
+        .tools => |o| o.conn.log_level,
+        .vram => |o| o.conn.log_level,
+        .new_session => |o| o.conn.log_level,
+        .tree => |o| o.conn.log_level,
+        .show => |o| o.conn.log_level,
+        .fork => |o| o.conn.log_level,
+        .distill => |o| o.conn.log_level,
+        .compact => |o| o.conn.log_level,
+        .rollback => |o| o.conn.log_level,
+        .rm => |o| o.conn.log_level,
+        .cancel => |o| o.conn.log_level,
+        .heard => |o| o.conn.log_level,
+        .tasks => |o| o.conn.log_level,
+        .task => |o| o.conn.log_level,
+        .task_cancel => |o| o.conn.log_level,
+        .events => |o| o.conn.log_level,
+        .send => |o| o.conn.log_level,
+        .voice => |o| o.conn.log_level,
+        .chat => |o| o.conn.log_level,
+    };
 }
 
 fn runChat(

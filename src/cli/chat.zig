@@ -8,6 +8,7 @@ const protocol = @import("protocol");
 const http = @import("http");
 const render = @import("render.zig");
 
+const log = std.log.scoped(.chat);
 const Allocator = std.mem.Allocator;
 
 const ansi_reset = "\x1b[0m";
@@ -978,7 +979,7 @@ fn sendTurnWithSource(
         imgs_slice = &img_arr;
         if (inline_image == null) {
             st.setOwnedOpt(&st.staged_image, null) catch |err| {
-                std.log.warn("clear staged image failed: {t}", .{err});
+                log.warn("clear staged image failed: {t}", .{err});
             };
         }
     }
@@ -1061,7 +1062,7 @@ fn sendCancel(st: *const ChatState) void {
         var r = r_const.*;
         r.deinit(st.gpa);
     } else |err| {
-        std.log.warn("chat cancel notify failed: {t}", .{err});
+        log.warn("chat cancel notify failed: {t}", .{err});
     }
 }
 
@@ -1127,7 +1128,7 @@ fn pollPendingEvents(st: *ChatState) void {
         .ctx = &col,
         .onJsonLineFn = Collector.onLine,
     }) catch |err| {
-        std.log.warn("chat event poll failed: {t}", .{err});
+        log.warn("chat event poll failed: {t}", .{err});
     };
 
     // Route completed async tasks back to the main model (`#76`) so results persist

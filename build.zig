@@ -98,6 +98,7 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
         .link_libc = if (is_macos) true else null,
         .imports = &.{
+            .{ .name = "protocol", .module = protocol_mod },
             .{ .name = "cli", .module = cli_mod },
             .{ .name = "daemon", .module = daemon_mod },
         },

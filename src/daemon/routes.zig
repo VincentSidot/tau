@@ -7,6 +7,7 @@ const store = @import("store");
 const core = @import("core");
 const daemon_mod = @import("root.zig");
 
+const log = std.log.scoped(.routes);
 const Allocator = std.mem.Allocator;
 
 const json_headers = [_]std.http.Header{
@@ -402,13 +403,13 @@ fn handleCancel(
             if (std.json.parseFromSlice(protocol.HeardRequest, d.gpa, body, .{ .ignore_unknown_fields = true })) |parsed| {
                 defer parsed.deinit();
                 var rec = d.engine.store.recordHeard(sid, parsed.value.branch, parsed.value.node_id, parsed.value.heard_bytes) catch |err| {
-                    std.log.warn("cancel heard_bytes ignored for {s}: {t}", .{ sid, err });
+                    log.warn("cancel heard_bytes ignored for {s}: {t}", .{ sid, err });
                     try respondJson(d.gpa, req, .ok, protocol.OkResponse{});
                     return;
                 };
                 defer rec.deinit(d.gpa);
             } else |err| {
-                std.log.warn("cancel body ignored for {s}: {t}", .{ sid, err });
+                log.warn("cancel body ignored for {s}: {t}", .{ sid, err });
             }
         }
     }
@@ -496,7 +497,7 @@ fn handleSessionEvents(
 
     if (!emitter.failed) {
         bw.end() catch |err| {
-            std.log.warn("failed ending events SSE response: {t}", .{err});
+            log.warn("failed ending events SSE response: {t}", .{err});
         };
     }
 }
@@ -870,7 +871,7 @@ fn handleTurn(
 
     if (!emitter.failed) {
         bw.end() catch |err| {
-            std.log.warn("failed ending SSE response: {t}", .{err});
+            log.warn("failed ending SSE response: {t}", .{err});
         };
     }
 }
@@ -1045,7 +1046,7 @@ fn handleAudioSpeech(
     };
     if (!relay.failed) {
         bw.end() catch |err| {
-            std.log.warn("failed ending audio speech relay: {t}", .{err});
+            log.warn("failed ending audio speech relay: {t}", .{err});
         };
     }
 }

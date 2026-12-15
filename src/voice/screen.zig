@@ -9,6 +9,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+const log = std.log.scoped(.voice);
 const Allocator = std.mem.Allocator;
 
 /// Maximum captured JPEG size accepted into memory (8 MiB).
@@ -120,7 +121,7 @@ fn captureMacos(gpa: Allocator, io: std.Io) ScreenError![]u8 {
     var path_buf: [96]u8 = undefined;
     const tmp_path = std.mem.print(&path_buf, "/tmp/tau-screen-{d}.jpg", .{ts}) catch return error.CaptureFailed;
     defer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch |err| {
-        std.log.warn("failed cleaning temp screenshot {s}: {t}", .{ tmp_path, err });
+        log.warn("failed cleaning temp screenshot {s}: {t}", .{ tmp_path, err });
     };
 
     const cap = std.process.run(gpa, io, .{

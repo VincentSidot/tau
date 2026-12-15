@@ -6,6 +6,7 @@ const std = @import("std");
 const tools = @import("tools");
 const mcp = @import("mcp");
 
+const log = std.log.scoped(.mcp);
 const Allocator = std.mem.Allocator;
 
 /// One MCP tool mapped to its backing client connection.
@@ -37,11 +38,11 @@ pub const McpBridge = struct {
 
         for (servers) |srv| {
             var client = mcp.Client.connect(gpa, io, srv.exec, cwd) catch |err| {
-                std.log.warn("mcp server '{s}' connect failed: {t}", .{ srv.name, err });
+                log.warn("mcp server '{s}' connect failed: {t}", .{ srv.name, err });
                 continue;
             };
             const list = client.listTools() catch |err| {
-                std.log.warn("mcp server '{s}' tools/list failed: {t}", .{ srv.name, err });
+                log.warn("mcp server '{s}' tools/list failed: {t}", .{ srv.name, err });
                 client.deinit();
                 continue;
             };

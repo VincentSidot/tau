@@ -1,7 +1,7 @@
 ---
 id: 5
 title: Scoped std.log & custom zero-alloc std_options.logFn (TAU_LOG per-scope filtering + TUI-safe sink redirection)
-status: OPEN
+status: CLOSED
 priority: medium
 area: runtime
 target: maintainability
@@ -33,3 +33,4 @@ Audit of logging in `tau` (2026-12-15) confirmed `0` `std.debug.print` calls in 
 ## Log
 
 - 2026-12-15 created (OPEN)
+- 2026-12-15 closed (CLOSED): Migrated all 15 source files from raw `std.log.*` to `std.log.scoped(...)` (`.store`, `.llm`, `.tools`, `.core`, `.tasks`, `.mcp`, `.daemon`, `.routes`, `.voice`, `.audio`, `.tui`, `.chat`), added zero-allocation `src/protocol/log.zig` with `TAU_LOG`/`--log-level` per-scope filtering, `[1024]u8` stack formatting, and TUI-safe sink redirection (`~/.cache/tau/voice.log` + static ring buffer, 0 bytes to `stderr`), wired `std_options.logFn` in `src/main.zig`, and added unit tests.

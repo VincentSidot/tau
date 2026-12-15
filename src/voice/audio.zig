@@ -8,6 +8,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+const log = std.log.scoped(.audio);
 const Allocator = std.mem.Allocator;
 
 /// Capture sample rate expected by Cohere Transcribe 2.0 Nano STT (`16 kHz` mono s16le).
@@ -148,7 +149,7 @@ pub const Recorder = struct {
                 // Cap single recording at 120 seconds (3.84 MB) to bound memory.
                 if (self.samples.items.len + slice.len <= capture_sample_rate * 120) {
                     self.samples.appendSlice(self.gpa, slice) catch |err| {
-                        std.log.warn("voice capture append failed: {t}", .{err});
+                        log.warn("voice capture append failed: {t}", .{err});
                         self.mu.unlock(self.io);
                         break;
                     };
@@ -526,7 +527,7 @@ pub const Player = struct {
             self.closed_stdin = true;
         }
         _ = self.child.wait(self.io) catch |err| {
-            std.log.warn("voice player wait failed: {t}", .{err});
+            log.warn("voice player wait failed: {t}", .{err});
         };
     }
 };

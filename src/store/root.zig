@@ -4,6 +4,7 @@
 const std = @import("std");
 const protocol = @import("protocol");
 
+const log = std.log.scoped(.store);
 const Allocator = std.mem.Allocator;
 
 /// Errors returned by session store operations.
@@ -693,7 +694,7 @@ test "Store supports forkBranch, independent branches, rollback, and surgical co
     const test_dir = "/tmp/tau-m2-store-test";
     try std.Io.Dir.cwd().deleteTree(io, test_dir);
     defer std.Io.Dir.cwd().deleteTree(io, test_dir) catch |err| {
-        std.log.warn("cleanup failed: {t}", .{err});
+        log.warn("cleanup failed: {t}", .{err});
     };
 
     var st = try Store.init(gpa, io, test_dir);
@@ -741,7 +742,7 @@ test "Store.recordHeard appends heard-boundary annotations and merges on lineari
     const test_dir = "/tmp/tau-voice-heard-store-test";
     try std.Io.Dir.cwd().deleteTree(io, test_dir);
     defer std.Io.Dir.cwd().deleteTree(io, test_dir) catch |err| {
-        std.log.warn("cleanup failed: {t}", .{err});
+        log.warn("cleanup failed: {t}", .{err});
     };
 
     var st = try Store.init(gpa, io, test_dir);

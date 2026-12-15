@@ -3,7 +3,9 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const protocol = @import("protocol");
 
+const log = std.log.scoped(.tui);
 const Allocator = std.mem.Allocator;
 
 /// High-level input event decoded from `stdin`.
@@ -161,6 +163,7 @@ pub const Terminal = struct {
         std.posix.tcsetattr(0, .NOW, raw) catch return error.NotATty;
 
         // Alt-screen + hide cursor + Kitty keyboard protocol (disambiguate + event types + all keys).
+        protocol.logging.enterTuiMode(null);
         writeStdoutAll("\x1b[?1049h\x1b[?25l\x1b[>11u");
         return .{ .orig = orig, .active = true };
     }
@@ -171,8 +174,9 @@ pub const Terminal = struct {
         self.active = false;
         writeStdoutAll("\x1b[<u\x1b[?25h\x1b[?1049l");
         std.posix.tcsetattr(0, .NOW, self.orig) catch |err| {
-            std.log.warn("failed to restore terminal settings: {t}", .{err});
+            log.warn("failed to restore terminal settings: {t}", .{err});
         };
+        protocol.logging.leaveTuiMode();
     }
 
     /// Polls `stdin` for up to `timeout_ms` and decodes the next `KeyEvent` if any.

@@ -9,6 +9,7 @@ const routes = @import("routes.zig");
 /// Frontend `client_tools` pending registry and payload parser.
 pub const client_tools = @import("client_tools.zig");
 
+const log = std.log.scoped(.daemon);
 const Allocator = std.mem.Allocator;
 
 /// Signal-safe shutdown state for clean `SIGINT`/`SIGTERM` socket cleanup.
@@ -134,7 +135,7 @@ pub const Daemon = struct {
         self.engine.deinit();
         if (self.unix_path) |p| {
             std.Io.Dir.cwd().deleteFile(self.io, p) catch |err| {
-                std.log.warn("failed to remove socket {s}: {t}", .{ p, err });
+                log.warn("failed to remove socket {s}: {t}", .{ p, err });
             };
             self.gpa.free(p);
             self.unix_path = null;
@@ -187,7 +188,7 @@ pub const Daemon = struct {
     /// Accepts and handles one client connection synchronously (used in unit tests).
     pub fn serveOne(self: *Daemon) bool {
         const stream = self.server.accept(self.io) catch |err| {
-            std.log.warn("accept error: {t}", .{err});
+            log.warn("accept error: {t}", .{err});
             return false;
         };
         self.handleConnection(stream);
@@ -201,7 +202,7 @@ pub const Daemon = struct {
         while (!signal_stop.stop_flag.load(.acquire) and !self.stop_flag.load(.acquire)) {
             const stream = self.server.accept(self.io) catch |err| {
                 if (signal_stop.stop_flag.load(.acquire) or self.stop_flag.load(.acquire)) break;
-                std.log.warn("accept error: {t}", .{err});
+                log.warn("accept error: {t}", .{err});
                 break;
             };
             if (signal_stop.stop_flag.load(.acquire) or self.stop_flag.load(.acquire)) {
@@ -218,7 +219,7 @@ pub const Daemon = struct {
         while (!self.stop_flag.load(.acquire)) {
             const stream = self.server.accept(self.io) catch |err| {
                 if (self.stop_flag.load(.acquire)) break;
-                std.log.warn("embedded accept error: {t}", .{err});
+                log.warn("embedded accept error: {t}", .{err});
                 break;
             };
             if (self.stop_flag.load(.acquire)) {
@@ -239,10 +240,10 @@ pub const Daemon = struct {
                 if (ua.connect(self.io)) |s| {
                     s.close(self.io);
                 } else |err| {
-                    std.log.debug("wakeup self-connect ignored: {t}", .{err});
+                    log.debug("wakeup self-connect ignored: {t}", .{err});
                 }
             } else |err| {
-                std.log.debug("wakeup socket address ignored: {t}", .{err});
+                log.debug("wakeup socket address ignored: {t}", .{err});
             }
         }
         if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
@@ -254,7 +255,7 @@ pub const Daemon = struct {
         _ = self.active_workers.fetchAdd(1, .acq_rel);
         const thread = std.Thread.spawn(.{}, handleConnectionWorker, .{ self, stream }) catch |err| {
             _ = self.active_workers.fetchSub(1, .acq_rel);
-            std.log.warn("worker spawn failed ({t}), serving inline", .{err});
+            log.warn("worker spawn failed ({t}), serving inline", .{err});
             self.handleConnection(stream);
             return;
         };
@@ -277,12 +278,12 @@ pub const Daemon = struct {
         var req = http_server.receiveHead() catch |err| {
             switch (err) {
                 error.HttpConnectionClosing => {},
-                else => std.log.warn("invalid HTTP head: {t}", .{err}),
+                else => log.warn("invalid HTTP head: {t}", .{err}),
             }
             return;
         };
         routes.dispatch(self, &req, stream.socket.handle) catch |err| {
-            std.log.warn("request dispatch failed: {t}", .{err});
+            log.warn("request dispatch failed: {t}", .{err});
         };
     }
 };
@@ -363,7 +364,7 @@ test "daemon serves session create, SSE turn over MockClient, and health over Un
     const store_dir = "/tmp/tau-m1-daemon-store";
     try std.Io.Dir.cwd().deleteTree(io, store_dir);
     defer std.Io.Dir.cwd().deleteTree(io, store_dir) catch |err| {
-        std.log.warn("cleanup failed: {t}", .{err});
+        log.warn("cleanup failed: {t}", .{err});
     };
 
     const replies = [_]llm.MockReply{.{ .content = "Hello from mock daemon!" }};
@@ -441,7 +442,7 @@ test "daemon supports PATCH /sessions/:id/heard, GET /tasks, and GET /sessions/:
     const store_dir = "/tmp/tau-voice-daemon-store";
     try std.Io.Dir.cwd().deleteTree(io, store_dir);
     defer std.Io.Dir.cwd().deleteTree(io, store_dir) catch |err| {
-        std.log.warn("cleanup failed: {t}", .{err});
+        log.warn("cleanup failed: {t}", .{err});
     };
 
     const delegate_calls = [_]protocol.ToolCall{.{
@@ -589,7 +590,7 @@ test "Daemon relays /v1/audio/transcriptions and streaming /v1/audio/speech to u
                 sw.interface.writeAll(resp) catch return;
                 sw.interface.flush() catch return;
             } else |err| {
-                std.log.warn("mock upstream stt accept failed: {t}", .{err});
+                log.warn("mock upstream stt accept failed: {t}", .{err});
             }
 
             // Request 2: /v1/audio/speech (chunked raw PCM)
@@ -604,7 +605,7 @@ test "Daemon relays /v1/audio/transcriptions and streaming /v1/audio/speech to u
                 sw.interface.writeAll(resp) catch return;
                 sw.interface.flush() catch return;
             } else |err| {
-                std.log.warn("mock upstream tts accept failed: {t}", .{err});
+                log.warn("mock upstream tts accept failed: {t}", .{err});
             }
 
             // Request 3: /v1/audio/decide?preset=eou
@@ -625,7 +626,7 @@ test "Daemon relays /v1/audio/transcriptions and streaming /v1/audio/speech to u
                 sw.interface.writeAll(resp) catch return;
                 sw.interface.flush() catch return;
             } else |err| {
-                std.log.warn("mock upstream decide accept failed: {t}", .{err});
+                log.warn("mock upstream decide accept failed: {t}", .{err});
             }
         }
     }.run, .{ &up_srv, io });
@@ -758,7 +759,7 @@ test "daemon client_tools HTTP+SSE: collision 400, live /tool_result + 409/404, 
     const store_dir = "/tmp/tau-client-tools-daemon-store";
     try std.Io.Dir.cwd().deleteTree(io, store_dir);
     defer std.Io.Dir.cwd().deleteTree(io, store_dir) catch |err| {
-        std.log.warn("cleanup failed: {t}", .{err});
+        log.warn("cleanup failed: {t}", .{err});
     };
 
     const call_emu = [_]protocol.ToolCall{.{ .id = "call_emu_1", .name = "emu_step", .arguments = "{\"buttons\":[\"A\"]}" }};

@@ -4,6 +4,7 @@
 
 const std = @import("std");
 
+const log = std.log.scoped(.tools);
 const Allocator = std.mem.Allocator;
 
 /// Schema for a custom tool manifest in `tools/*.zon`.
@@ -129,7 +130,7 @@ fn loadToolsDir(
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.ParseZon => {
-                std.log.warn("ignoring invalid tool manifest {s}", .{full});
+                log.warn("ignoring invalid tool manifest {s}", .{full});
                 continue;
             },
         };
@@ -174,7 +175,7 @@ fn loadHooksFile(
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ParseZon => {
-            std.log.warn("ignoring invalid hooks file {s}", .{full});
+            log.warn("ignoring invalid hooks file {s}", .{full});
             return;
         },
     };
@@ -207,7 +208,7 @@ fn loadMcpFile(
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ParseZon => {
-            std.log.warn("ignoring invalid mcp file {s}", .{full});
+            log.warn("ignoring invalid mcp file {s}", .{full});
             return;
         },
     };
@@ -261,10 +262,10 @@ pub fn runWithStdin(
         var wbuf: [4096]u8 = undefined;
         var sw = stdin_f.writer(io, &wbuf);
         sw.interface.writeAll(stdin_payload) catch |err| {
-            std.log.warn("hook/tool stdin write failed: {t}", .{err});
+            log.warn("hook/tool stdin write failed: {t}", .{err});
         };
         sw.interface.flush() catch |err| {
-            std.log.warn("hook/tool stdin flush failed: {t}", .{err});
+            log.warn("hook/tool stdin flush failed: {t}", .{err});
         };
         stdin_f.close(io);
         child.stdin = null;
@@ -339,7 +340,7 @@ test "loadMerged merges global and project .zon tools (project overrides) and ho
     defer {
         for ([_][]const u8{ gdir, pdir }) |d| {
             std.Io.Dir.cwd().deleteTree(io, d) catch |err| {
-                std.log.warn("cleanup {s} failed: {t}", .{ d, err });
+                log.warn("cleanup {s} failed: {t}", .{ d, err });
             };
         }
     }

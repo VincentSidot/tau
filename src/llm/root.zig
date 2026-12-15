@@ -6,6 +6,7 @@ const protocol = @import("protocol");
 /// OpenAI/neutrino SSE line parser and chunk accumulator.
 pub const sse = @import("sse.zig");
 
+const log = std.log.scoped(.llm);
 const Allocator = std.mem.Allocator;
 
 /// Re-exported streaming callback type.
@@ -505,9 +506,9 @@ pub const HttpClient = struct {
             const snippet = sr.interface.allocRemaining(gpa, .limited(512)) catch null;
             if (snippet) |s| {
                 defer gpa.free(s);
-                std.log.warn("upstream LLM HTTP {d}: {s}", .{ status, std.mem.trim(u8, s, " \t\r\n") });
+                log.warn("upstream LLM HTTP {d}: {s}", .{ status, std.mem.trim(u8, s, " \t\r\n") });
             } else {
-                std.log.warn("upstream LLM HTTP {d}", .{status});
+                log.warn("upstream LLM HTTP {d}", .{status});
             }
             return error.HttpError;
         }
@@ -915,7 +916,7 @@ pub const MockClient = struct {
                     if (cancel_flag.load(.acquire)) return error.Cancelled;
                     const step = @min(@as(u64, 5), r.delay_ms - elapsed);
                     io_inst.sleep(.fromMilliseconds(@intCast(step)), .awake) catch |err| {
-                        std.log.warn("mock sleep interrupted: {t}", .{err});
+                        log.warn("mock sleep interrupted: {t}", .{err});
                         break;
                     };
                 }

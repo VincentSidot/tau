@@ -15,6 +15,7 @@ pub const tui = @import("tui.zig");
 /// Zero-C-dep desktop screen capture (`grim` on Hyprland/Wayland, `screencapture` on macOS).
 pub const screen = @import("screen.zig");
 
+const log = std.log.scoped(.voice);
 const Allocator = std.mem.Allocator;
 
 /// Default concise spoken voice persona when creating a new `tau voice` session.
@@ -46,6 +47,7 @@ pub const VoiceOptions = struct {
     no_play: bool = false,
     screen_vision: bool = false,
     hands_free: bool = false,
+    log_path: ?[]const u8 = null,
 };
 
 const TtsJob = struct {
@@ -323,7 +325,7 @@ const VoiceApp = struct {
 
         self.tts_mu.lockUncancelable(self.io);
         self.tts_queue.append(self.gpa, job) catch |err| {
-            std.log.warn("voice tts queue append failed: {t}", .{err});
+            log.warn("voice tts queue append failed: {t}", .{err});
             job.deinit(self.gpa);
         };
         self.tts_cond.signal(self.io);
@@ -474,7 +476,7 @@ const VoiceApp = struct {
             "[async task {s} ({s}) completed — terminal result; integrate naturally without re-delegating]\n{s}",
             .{ tid, status, summary },
         ) catch |err| {
-            std.log.warn("voice pending_task_notes append failed: {t}", .{err});
+            log.warn("voice pending_task_notes append failed: {t}", .{err});
         };
     }
 
@@ -578,7 +580,7 @@ const VoiceApp = struct {
         cur_state = self.state;
         var item: tui.TranscriptItem = .{ .role = .system };
         item.text.print(self.gpa, "⚡ [{s}·{s}] {s}", .{ tid, status, summary }) catch |err| {
-            std.log.warn("async event append failed: {t}", .{err});
+            log.warn("async event append failed: {t}", .{err});
         };
         self.items.append(self.gpa, item) catch {
             item.deinit(self.gpa);
@@ -714,7 +716,7 @@ const VoiceApp = struct {
             .items = self.items.items,
         };
         tui.renderFrame(self.gpa, snap) catch |err| {
-            std.log.warn("tui render failed: {t}", .{err});
+            log.warn("tui render failed: {t}", .{err});
         };
     }
 };
@@ -1050,7 +1052,7 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
                         .audio_start_ms = start_ms,
                         .audio_end_ms = end_ms,
                     }) catch |err| {
-                        std.log.warn("stream heard_mapper record failed: {t}", .{err});
+                        log.warn("stream heard_mapper record failed: {t}", .{err});
                     };
                     app_ptr.mu.unlock(app_ptr.io);
                     prev_src_end = spoken_end;
@@ -1146,7 +1148,7 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
                                 it.ttft_ms = elapsedMs(self.app.io, self.turn_start_ns);
                             }
                             it.thoughts.appendSlice(self.app.gpa, t) catch |err| {
-                                std.log.warn("voice thoughts append failed: {t}", .{err});
+                                log.warn("voice thoughts append failed: {t}", .{err});
                             };
                         }
                         self.app.mu.unlock(self.app.io);
@@ -1162,7 +1164,7 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
                                 it.ttft_ms = elapsedMs(self.app.io, self.turn_start_ns);
                             }
                             it.text.appendSlice(self.app.gpa, t) catch |err| {
-                                std.log.warn("voice delta append failed: {t}", .{err});
+                                log.warn("voice delta append failed: {t}", .{err});
                             };
                         }
                         self.app.mu.unlock(self.app.io);
@@ -1180,7 +1182,7 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
                     // immediately so the user hears it while the tool executes on CPU.
                     self.chunks.clearRetainingCapacity();
                     self.wf.finish(self.app.gpa, &self.chunks) catch |err| {
-                        std.log.warn("voice pre-tool word feeder finish failed: {t}", .{err});
+                        log.warn("voice pre-tool word feeder finish failed: {t}", .{err});
                     };
                     for (self.chunks.items) |ch| {
                         self.dispatchWordChunk(ch);
@@ -1201,17 +1203,17 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
                                 if (it.text.append(self.app.gpa, '\n')) |_| {
                                     added_sep = true;
                                 } else |err| {
-                                    std.log.warn("voice pre-tool newline append failed: {t}", .{err});
+                                    log.warn("voice pre-tool newline append failed: {t}", .{err});
                                 }
                             }
                         }
                         if (ev.name) |n| {
                             if (it.tools_note.items.len > 0) it.tools_note.appendSlice(self.app.gpa, " · ") catch |err| {
-                                std.log.warn("tools_note sep failed: {t}", .{err});
+                                log.warn("tools_note sep failed: {t}", .{err});
                             };
                             const icon: []const u8 = if (std.mem.eql(u8, n, "delegate_async")) "⚡" else "⚙";
                             it.tools_note.print(self.app.gpa, "{s} {s}", .{ icon, n }) catch |err| {
-                                std.log.warn("tools_note append failed: {t}", .{err});
+                                log.warn("tools_note append failed: {t}", .{err});
                             };
                         }
                     }
@@ -1219,7 +1221,7 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
                     // Keep word feeder's `raw` byte offsets 1:1 aligned with `it.text`.
                     if (added_sep) {
                         self.wf.raw.append(self.app.gpa, '\n') catch |err| {
-                            std.log.warn("voice feeder sep align failed: {t}", .{err});
+                            log.warn("voice feeder sep align failed: {t}", .{err});
                         };
                         self.wf.cursor = self.wf.raw.items.len;
                     }
@@ -1279,7 +1281,7 @@ fn turnWorkerMain(ctx: *TurnCtx) void {
     if (app.epoch.load(.acquire) == ep and !app.turn_cancel.load(.acquire)) {
         st.chunks.clearRetainingCapacity();
         st.wf.finish(app.gpa, &st.chunks) catch |err| {
-            std.log.warn("word feeder finish failed: {t}", .{err});
+            log.warn("word feeder finish failed: {t}", .{err});
         };
         for (st.chunks.items) |ch| {
             st.dispatchWordChunk(ch);
@@ -1320,7 +1322,7 @@ fn warmWorkerMain(app: *VoiceApp) void {
         var r = r_const.*;
         r.deinit(app.gpa);
     } else |err| {
-        std.log.warn("voice tts warm failed: {t}", .{err});
+        log.warn("voice tts warm failed: {t}", .{err});
     }
 }
 
@@ -1498,7 +1500,7 @@ fn ttsWorkerMain(app: *VoiceApp) void {
                 app.mu.lockUncancelable(app.io);
                 app.setNoticeLocked("TTS stream error");
                 app.mu.unlock(app.io);
-                std.log.warn("voice TTS stream error: {t}", .{err});
+                log.warn("voice TTS stream error: {t}", .{err});
             }
         };
 
@@ -1514,7 +1516,7 @@ fn ttsWorkerMain(app: *VoiceApp) void {
                 .audio_start_ms = chunk_audio_start_ms,
                 .audio_end_ms = @max(end_ms, chunk_audio_start_ms + 80),
             }) catch |err| {
-                std.log.warn("heard_mapper record failed: {t}", .{err});
+                log.warn("heard_mapper record failed: {t}", .{err});
             };
             app.mu.unlock(app.io);
         }
@@ -1567,7 +1569,7 @@ fn eventsWorkerMain(app: *VoiceApp) void {
             .{ .ctx = &ev_sink, .onJsonLineFn = EvSink.onJsonLine },
         ) catch {
             app.io.sleep(.fromMilliseconds(400), .awake) catch |err| {
-                std.log.warn("events worker backoff sleep interrupted: {t}", .{err});
+                log.warn("events worker backoff sleep interrupted: {t}", .{err});
             };
         };
     }
@@ -1785,6 +1787,14 @@ fn handsFreeWorkerMain(app: *VoiceApp) void {
     app.stopContinuousMic();
 }
 
+fn openTuiLogFile(io: std.Io, path_opt: ?[]const u8) ?std.Io.File {
+    const path = path_opt orelse return null;
+    if (std.Io.Dir.path.dirname(path)) |dir| {
+        std.Io.Dir.cwd().createDirPath(io, dir) catch return null;
+    }
+    return std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true }) catch null;
+}
+
 /// Runs the interactive `tau voice` TUI (or `--once` headless one-shot mode) and
 /// returns a POSIX exit code (`0` OK, `1` runtime error).
 pub fn run(gpa: Allocator, io: std.Io, opts: VoiceOptions) u8 {
@@ -1816,7 +1826,14 @@ pub fn run(gpa: Allocator, io: std.Io, opts: VoiceOptions) u8 {
         return runOnce(gpa, io, opts, sid);
     }
 
+    const tui_log_file: ?std.Io.File = openTuiLogFile(io, opts.log_path);
+    defer if (tui_log_file) |f| f.close(io);
+    if (tui_log_file) |f| {
+        protocol.logging.enterTuiMode(f.handle);
+    }
+
     var term = tui.Terminal.enter() catch {
+        protocol.logging.leaveTuiMode();
         gpa.free(sid);
         writeErr("tau voice: stdout/stdin is not a TTY (use --once for headless mode)\n");
         return 1;
@@ -2137,7 +2154,7 @@ fn sendDaemonCancelAndHeard(
         var r = r_const.*;
         r.deinit(gpa);
     } else |err| {
-        std.log.warn("voice cancel notify failed: {t}", .{err});
+        log.warn("voice cancel notify failed: {t}", .{err});
     }
 
     if (heard_opt) |hb| {
@@ -2151,7 +2168,7 @@ fn sendDaemonCancelAndHeard(
             var r = r_const.*;
             r.deinit(gpa);
         } else |err| {
-            std.log.warn("voice heard notify failed: {t}", .{err});
+            log.warn("voice heard notify failed: {t}", .{err});
         }
     }
 }

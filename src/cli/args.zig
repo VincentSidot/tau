@@ -10,6 +10,7 @@ pub const ConnOpts = struct {
     no_daemon: bool = false,
     neutrino_url: ?[]const u8 = null,
     data_dir: ?[]const u8 = null,
+    log_level: ?[]const u8 = null,
     json: bool = false,
 };
 
@@ -23,6 +24,7 @@ pub const Command = union(enum) {
         data_dir: ?[]const u8 = null,
         neutrino_url: []const u8 = "http://127.0.0.1:8081",
         default_model: []const u8 = "qwen4-35b-a3b",
+        log_level: ?[]const u8 = null,
     },
     health: ConnOpts,
     tools: struct {
@@ -201,6 +203,7 @@ fn parseDaemonArgs(rest: []const []const u8) ParseError!Command {
     var data_dir: ?[]const u8 = null;
     var neutrino_url: []const u8 = "http://127.0.0.1:8081";
     var default_model: []const u8 = "qwen4-35b-a3b";
+    var log_level: ?[]const u8 = null;
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
         const f = rest[i];
@@ -224,6 +227,10 @@ fn parseDaemonArgs(rest: []const []const u8) ParseError!Command {
             i += 1;
             if (i >= rest.len) return error.MissingValue;
             default_model = rest[i];
+        } else if (std.mem.eql(u8, f, "--log-level")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            log_level = rest[i];
         } else if (std.mem.eql(u8, f, "--help") or std.mem.eql(u8, f, "-h")) {
             return .help;
         } else {
@@ -236,6 +243,7 @@ fn parseDaemonArgs(rest: []const []const u8) ParseError!Command {
         .data_dir = data_dir,
         .neutrino_url = neutrino_url,
         .default_model = default_model,
+        .log_level = log_level,
     } };
 }
 
@@ -267,6 +275,12 @@ fn tryParseConnFlag(args: []const []const u8, idx: *usize, conn: *ConnOpts) Pars
         idx.* += 1;
         if (idx.* >= args.len) return error.MissingValue;
         conn.data_dir = args[idx.*];
+        return true;
+    }
+    if (std.mem.eql(u8, f, "--log-level")) {
+        idx.* += 1;
+        if (idx.* >= args.len) return error.MissingValue;
+        conn.log_level = args[idx.*];
         return true;
     }
     if (std.mem.eql(u8, f, "--json")) {
@@ -898,7 +912,11 @@ test "parseArgs covers fork, distill, compact, and --image" {
     try std.testing.expect(c13.chat.conn.no_daemon);
     try std.testing.expectEqualStrings("http://100.64.0.3:8081", c13.chat.conn.neutrino_url.?);
 
-    const c14 = try parseArgs(&.{ "voice", "--standalone", "--voice", "amy" });
+    const c14 = try parseArgs(&.{ "voice", "--standalone", "--voice", "amy", "--log-level", "warn,voice=debug" });
     try std.testing.expect(c14.voice.conn.no_daemon);
     try std.testing.expectEqualStrings("amy", c14.voice.voice);
+    try std.testing.expectEqualStrings("warn,voice=debug", c14.voice.conn.log_level.?);
+
+    const c15 = try parseArgs(&.{ "daemon", "--log-level", "debug" });
+    try std.testing.expectEqualStrings("debug", c15.daemon.log_level.?);
 }

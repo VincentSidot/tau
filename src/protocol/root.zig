@@ -3,6 +3,9 @@
 
 const std = @import("std");
 
+/// Zero-allocation scoped logging runtime (`TAU_LOG` filtering + TUI-safe sink).
+pub const logging = @import("log.zig");
+
 const Allocator = std.mem.Allocator;
 
 /// Current semantic version of `tau`.
@@ -503,4 +506,8 @@ test "urlEncode and urlDecode round-trip paths with spaces and symbols" {
     const dec = try urlDecode(gpa, enc);
     defer gpa.free(dec);
     try std.testing.expectEqualStrings(orig, dec);
+}
+
+test {
+    _ = logging;
 }
