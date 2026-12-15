@@ -362,8 +362,8 @@ pub const TaskManager = struct {
     }
 
     /// Spawns a background ephemeral exploration for `session_id` with `goal`.
-    /// Defaults to `reasoning_effort = "low"` (with per-step adaptive escalation
-    /// inside `explore.zig`) so fast explorations avoid heavy `<think>` overhead.
+    /// Defaults to `reasoning_effort = "high"` (with per-step adaptive drop to `"low"`
+    /// on mechanical collection turns inside `explore.zig`).
     pub fn spawn(
         self: *TaskManager,
         engine: *core.Engine,
@@ -388,7 +388,7 @@ pub const TaskManager = struct {
             seq,
             session_id,
             goal,
-            reasoning_effort orelse "low",
+            reasoning_effort orelse "high",
             tools_scope,
             max_steps,
             now_s,
@@ -868,7 +868,7 @@ pub const TaskManager = struct {
         const payload = try std.json.Stringify.valueAlloc(gpa, .{
             .task_id = task_id,
             .status = "running",
-            .reasoning_effort = parsed.value.reasoning_effort orelse "low",
+            .reasoning_effort = parsed.value.reasoning_effort orelse "high",
         }, .{});
         return .{ .output = payload, .exit_code = 0 };
     }

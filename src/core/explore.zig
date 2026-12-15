@@ -20,8 +20,9 @@ pub const ProgressHooks = struct {
 };
 
 /// Level-1 per-step adaptive reasoning policy for multi-step sub-agent loops:
-/// keeps mechanical collection turns fast (`off` or `low`) and automatically
-/// escalates on step 0, tool errors, repeated-call loops, parent messages,
+/// never drops thinking to `"off"` when base effort is enabled (preventing vocal-persona
+/// leakage), keeps mechanical collection turns fast at `"low"`, and uses `"high"` for
+/// initial planning (step 0 when base is `"high"`), tool errors, loops, parent messages,
 /// synthesis, or explicit sub-agent escalation requests.
 pub fn stepReasoningEffort(
     base_effort: ?[]const u8,
@@ -39,11 +40,9 @@ pub fn stepReasoningEffort(
         if (step == 0 or last_had_error or has_parent_msg or is_synthesis or escalated) return "high";
         return "low";
     }
-    // Default (`"low"` / `"adaptive"`): plan & synthesize at `"low"`, collect mechanically at `"off"`,
-    // escalate to `"high"` on tool errors, loops, or explicit escalation.
+    // `"low"` / `"adaptive"`: stay at `"low"` for normal steps (never `"off"`), escalate to `"high"` on error/escalation.
     if (escalated or last_had_error) return "high";
-    if (step == 0 or has_parent_msg or is_synthesis) return "low";
-    return "off";
+    return "low";
 }
 
 /// Runs a disposable `cache_policy = "ephemeral"` sub-exploration (used by both
@@ -79,7 +78,7 @@ pub fn runEphemeralExploration(
     sanitizeTrailingOrphanToolCalls(&scratch_nodes);
 
     const progress_rule: []const u8 = if (hooks != null)
-        "\n- You also have `report_progress(message, notify_parent?, escalate_thinking?)`: call it proactively on important intermediate findings, to answer any `[MESSAGE FROM PARENT AGENT]` immediately (with `notify_parent=true`), or with `escalate_thinking=true` if you hit a subtle bug requiring deeper reasoning on the next step."
+        "\n- You also have `report_progress(message, notify_parent?, escalate_thinking?)`: ONLY use it for a brief 1-sentence mid-flight status update while you still have more work to do, or to answer a `[MESSAGE FROM PARENT AGENT]` right away (`notify_parent=true`). NEVER call `report_progress` when you are already ready to give your final summary — just return your final answer directly."
     else
         "";
 

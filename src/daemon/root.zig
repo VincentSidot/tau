@@ -456,7 +456,7 @@ test "daemon supports PATCH /sessions/:id/heard, GET /tasks, and GET /sessions/:
     const replies = [_]llm.MockReply{
         .{ .tool_calls = &delegate_calls, .match_reasoning = "none" },
         .{ .content = "Bonjour voici la longue reponse vocale.", .match_reasoning = "none" },
-        .{ .content = "Status green.", .match_reasoning = "low" },
+        .{ .content = "Status green.", .match_reasoning = "high" },
     };
     var mock: llm.MockClient = .{ .replies = &replies, .io = io };
 

@@ -248,13 +248,15 @@ pub const VoiceRenderer = struct {
             } else if (t.max_slots > 0) {
                 try out.print(gpa, " · " ++ ansi.dim ++ "🤖 0/{d}" ++ ansi.reset_cyan, .{t.max_slots});
             }
+            const pre_color = if (working_agents > 0) ansi.bold_yellow else ansi.dim;
+            const dec_color = if (working_agents > 0) ansi.bold_green else ansi.dim;
             if (t.prefill_tps >= 1000.0) {
-                try out.print(gpa, " · " ++ ansi.bold_yellow ++ "pre {d:.1}k t/s" ++ ansi.reset_cyan, .{t.prefill_tps / 1000.0});
+                try out.print(gpa, " · {s}pre {d:.1}k t/s" ++ ansi.reset_cyan, .{ pre_color, t.prefill_tps / 1000.0 });
             } else if (t.prefill_tps > 0.5) {
-                try out.print(gpa, " · " ++ ansi.bold_yellow ++ "pre {d:.0} t/s" ++ ansi.reset_cyan, .{t.prefill_tps});
+                try out.print(gpa, " · {s}pre {d:.0} t/s" ++ ansi.reset_cyan, .{ pre_color, t.prefill_tps });
             }
             if (t.decode_tps > 0.5) {
-                try out.print(gpa, " · " ++ ansi.bold_green ++ "dec {d:.1} t/s" ++ ansi.reset_cyan, .{t.decode_tps});
+                try out.print(gpa, " · {s}dec {d:.1} t/s" ++ ansi.reset_cyan, .{ dec_color, t.decode_tps });
             } else if (working_agents > 0) {
                 try out.appendSlice(gpa, " · " ++ ansi.dim ++ "dec …" ++ ansi.reset_cyan);
             }

@@ -119,7 +119,7 @@ pub const builtin_defs = [_]ToolDef{
         .name = "delegate_async",
         .description = "Offload heavy multi-file exploration, builds/tests, or deep analysis onto a background sub-agent so the current turn can reply immediately. For quick 1-3 command/file checks, call bash/read directly instead. Returns a task_id.",
         .parameters_json =
-        \\{"type":"object","properties":{"goal":{"type":"string","description":"Focused goal for the background sub-agent"},"tools_scope":{"type":"array","items":{"type":"string"},"description":"Optional tool subset (default [\"read\",\"bash\"])"},"reasoning_effort":{"type":"string","description":"Optional base reasoning effort: \"low\" (default, adaptive per-step), \"high\" (hard debug/architecture), or \"off\""}},"required":["goal"]}
+        \\{"type":"object","properties":{"goal":{"type":"string","description":"Focused goal for the background sub-agent"},"tools_scope":{"type":"array","items":{"type":"string"},"description":"Optional tool subset (default [\"read\",\"bash\"], or [] for pure reasoning)"},"reasoning_effort":{"type":"string","description":"Optional base reasoning effort: \"high\" (default, adaptive per-step dropping to \"low\" on collection turns), \"low\", or \"off\""}},"required":["goal"]}
         ,
     },
     .{

@@ -783,7 +783,7 @@ pub fn statsWorkerMain(app: *VoiceApp) void {
             log.debug("voice telemetry poll failed: {t}", .{err});
         }
 
-        app.io.sleep(.fromMilliseconds(350), .awake) catch break;
+        app.io.sleep(.fromMilliseconds(200), .awake) catch break;
     }
 }
 
@@ -825,7 +825,7 @@ fn handleTaskProgress(app: *VoiceApp, tid: []const u8, msg: []const u8, notify_p
         app.gpa.free(wakeup_body);
         return;
     };
-    const src_dup = app.gpa.dupe(u8, "task") catch {
+    const src_dup = app.gpa.dupe(u8, "task_progress") catch {
         app.gpa.free(empty_wav);
         app.gpa.free(wakeup_body);
         return;

@@ -705,14 +705,14 @@ test "TaskManager never evicts running tasks, supports cancel/error paths & Cond
 
 test "stepReasoningEffort adapts per-step effort and escalates on errors/escalation" {
     const f = core.explore.stepReasoningEffort;
-    // Default low: step 0 = low, mechanical step 1 = off, error/escalation = high, synthesis = low
+    // Low: never drops to off, escalates to high on error or explicit escalation
     try std.testing.expectEqualStrings("low", f("low", 0, false, false, false, false).?);
-    try std.testing.expectEqualStrings("off", f("low", 1, false, false, false, false).?);
+    try std.testing.expectEqualStrings("low", f("low", 1, false, false, false, false).?);
     try std.testing.expectEqualStrings("high", f("low", 1, true, false, false, false).?);
     try std.testing.expectEqualStrings("high", f("low", 2, false, false, false, true).?);
     try std.testing.expectEqualStrings("low", f("low", 2, false, true, false, false).?);
     try std.testing.expectEqualStrings("low", f("low", 2, false, false, true, false).?);
-    // High: step 0 = high, mechanical step 1 = low, error/parent/synth = high
+    // High (default): step 0 = high, mechanical step 1 = low, error/parent/synth = high
     try std.testing.expectEqualStrings("high", f("high", 0, false, false, false, false).?);
     try std.testing.expectEqualStrings("low", f("high", 1, false, false, false, false).?);
     try std.testing.expectEqualStrings("high", f("high", 1, true, false, false, false).?);
@@ -740,7 +740,7 @@ test "delegate_async avoids redundant second ack turn when announcement was alre
     }};
     const replies = [_]llm.MockReply{
         .{ .content = "Ok, je regarde en arrière-plan.", .tool_calls = &del_calls, .match_reasoning = "off" },
-        .{ .content = "Done checking repo.", .match_reasoning = "low" },
+        .{ .content = "Done checking repo.", .match_reasoning = "high" },
     };
     var mock: llm.MockClient = .{ .replies = &replies, .io = io };
     var cancel = std.atomic.Value(bool).init(false);

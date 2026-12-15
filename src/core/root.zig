@@ -274,6 +274,8 @@ pub const Engine = struct {
         }
 
         const is_task_wakeup = if (req.source) |src| std.mem.eql(u8, src, "task") else false;
+        const is_progress_wakeup = if (req.source) |src| std.mem.eql(u8, src, "task_progress") else false;
+        const block_redelegate = is_task_wakeup or is_progress_wakeup;
         var owned_wakeup_content: ?[]u8 = null;
         defer if (owned_wakeup_content) |wc| gpa.free(wc);
         const turn_content: []const u8 = if (is_task_wakeup and !std.mem.startsWith(u8, req.content, "[async task ")) blk: {
@@ -477,7 +479,7 @@ pub const Engine = struct {
                 var tr = if (std.mem.eql(u8, tc.name, "fork_distill"))
                     try self.execInlineForkDistill(gpa, session_id, owned_refs.refs, tc.arguments, client, cancel_flag)
                 else if (std.mem.eql(u8, tc.name, "delegate_async"))
-                    if (is_task_wakeup)
+                    if (block_redelegate)
                         tools.ToolResult{
                             .output = try gpa.dupe(u8, "delegate_async is disabled during an async task completion wakeup to prevent re-delegation loops; answer the user directly with the completed task result."),
                             .exit_code = 1,
