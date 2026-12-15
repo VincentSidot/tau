@@ -5,7 +5,8 @@ Minimal, pure-Zig (`0.17.1`), **single static binary** agent harness built
 (`tau`).
 
 Read `docs/SPEC.md` for architecture and contracts, and `docs/STATE.md` for
-current milestone status.
+current milestone status. For quick agent setup/operation see
+`docs/ai-onboarding.md`; for human-paced guides see `docs/onboarding/README.md`.
 
 ## Principles & Guardrails
 
@@ -54,6 +55,10 @@ current milestone status.
   logs away from `stderr` via the custom `std_options.logFn`).
 - **Explicit error sets & `///` doc comments on all public APIs.** Zero hidden
   allocations; pass allocators explicitly.
+- **Keep docs in sync with code:** adding/renaming a `src/<module>/`, CLI
+  subcommand (`src/cli/args.zig`), or `build.zig` option requires updating
+  `AGENTS.md`, `docs/ai-onboarding.md`, and `docs/onboarding/` (`tools/doc_drift.py --strict`
+  enforces this in `zig build qa` / `pre-push`).
 
 ## Commands
 

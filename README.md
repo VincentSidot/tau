@@ -70,3 +70,8 @@ git config core.hooksPath .githooks
 - `zig build test` — unit, fuzz corpus, OOM, FD-leak & `tau <-> neutrino-serve` contract tests.
 - `zig build qa` / `zig build qa-full` — lint (0 warnings), tests, Linux + macOS cross-compile, file-size budget (`<= 1,000 L`), and static ReleaseSafe build (`pre-push` enforces `qa --fast`).
 - **Tickets & status:** tracked in `.tickets/<id>/ticket.md`; current milestones and implemented capabilities live in [docs/STATE.md](docs/STATE.md) and developer rules in [AGENTS.md](AGENTS.md).
+
+## Onboarding
+
+- **Humans (Setup, Concepts, Builds/Customization, Usage & Development):** [docs/onboarding/README.md](docs/onboarding/README.md)
+- **AI Agents (Quick Bootstrap):** [docs/ai-onboarding.md](docs/ai-onboarding.md)

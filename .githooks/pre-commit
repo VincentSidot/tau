@@ -23,3 +23,7 @@ if ! "$ZIG" build test; then
     echo "pre-commit: tests failed -- commit aborted (bypass: git commit --no-verify)" >&2
     exit 1
 fi
+
+if command -v python3 >/dev/null 2>&1 && [ -f tools/doc_drift.py ]; then
+    python3 tools/doc_drift.py --staged || true
+fi

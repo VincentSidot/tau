@@ -90,6 +90,7 @@ def main() -> int:
 
     ok = True
     ok &= run_step("zig build lint (0 warnings)", ["zig", "build", "lint"], fail_on_warn=True)
+    ok &= run_step("tools/doc_drift.py --strict", ["python3", "tools/doc_drift.py", "--strict"])
     ok &= run_step("zig build test", ["zig", "build", "test"])
     if not args.no_cross:
         ok &= run_step("cross-compile (linux + macos)", ["zig", "build", "check-targets"])
