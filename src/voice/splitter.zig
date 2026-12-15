@@ -13,6 +13,138 @@ const std = @import("std");
 
 const Allocator = std.mem.Allocator;
 
+/// Expressive TTS vocal style supported by VoXtream3 (`neutrino#105`, `tau#7`).
+pub const VoiceStyle = enum {
+    neutral,
+    warm,
+    excited,
+    calm,
+    serious,
+
+    /// Parses a case-insensitive ASCII style tag name (without surrounding brackets).
+    pub fn parse(raw: []const u8) ?VoiceStyle {
+        if (std.ascii.eqlIgnoreCase(raw, "neutral")) return .neutral;
+        if (std.ascii.eqlIgnoreCase(raw, "warm")) return .warm;
+        if (std.ascii.eqlIgnoreCase(raw, "excited")) return .excited;
+        if (std.ascii.eqlIgnoreCase(raw, "calm")) return .calm;
+        if (std.ascii.eqlIgnoreCase(raw, "serious")) return .serious;
+        return null;
+    }
+
+    /// Returns the canonical wire name for `neutrino-serve` `/v1/audio/speech{,/stream}`.
+    pub fn asStr(self: VoiceStyle) []const u8 {
+        return @tagName(self);
+    }
+};
+
+/// Zero-allocation streaming parser for optional leading `[style]` tags emitted by
+/// the voice LLM (`[neutral]`, `[warm]`, `[excited]`, `[calm]`, `[serious]`).
+///
+/// Buffers up to `max_tag_len` (12) bytes while a leading `[` is open so tags split
+/// across SSE deltas (e.g. `"[ca"` + `"lm] "`) are never spoken aloud or leaked into
+/// the transcript. Unknown bracketed text (e.g. `"[foo]"`, `"[1]"`) is flushed verbatim.
+pub const StyleTagFilter = struct {
+    /// Maximum bytes buffered while checking for a leading `[style]` tag.
+    pub const max_tag_len: usize = 12;
+
+    active_style: ?VoiceStyle = null,
+    pending: [max_tag_len]u8 = undefined,
+    pending_len: usize = 0,
+    at_segment_start: bool = true,
+    skip_leading_space: bool = false,
+
+    /// Resets filter state for a new assistant turn.
+    pub fn reset(self: *StyleTagFilter) void {
+        self.active_style = null;
+        self.pending_len = 0;
+        self.at_segment_start = true;
+        self.skip_leading_space = false;
+    }
+
+    /// Filters `delta` into caller-provided `out` slice with zero heap allocations.
+    /// `out.len` must be at least `delta.len + max_tag_len`.
+    pub fn pushSlice(self: *StyleTagFilter, delta: []const u8, out: []u8) usize {
+        var n: usize = 0;
+        for (delta) |c| {
+            if (self.skip_leading_space) {
+                self.skip_leading_space = false;
+                if (c == ' ') continue;
+            }
+            if (self.pending_len > 0) {
+                self.pending[self.pending_len] = c;
+                self.pending_len += 1;
+                if (c == ']') {
+                    if (VoiceStyle.parse(self.pending[1 .. self.pending_len - 1])) |st| {
+                        self.active_style = st;
+                        self.pending_len = 0;
+                        self.at_segment_start = false;
+                        self.skip_leading_space = true;
+                        continue;
+                    }
+                    @memcpy(out[n .. n + self.pending_len], self.pending[0..self.pending_len]);
+                    n += self.pending_len;
+                    self.pending_len = 0;
+                    self.at_segment_start = false;
+                    continue;
+                }
+                if (!std.ascii.isAlphabetic(c) or self.pending_len == max_tag_len) {
+                    @memcpy(out[n .. n + self.pending_len], self.pending[0..self.pending_len]);
+                    n += self.pending_len;
+                    self.pending_len = 0;
+                    self.at_segment_start = (c == '.' or c == '!' or c == '?' or c == '\n');
+                    continue;
+                }
+                continue;
+            }
+            if (self.at_segment_start) {
+                if (c == '[') {
+                    self.pending[0] = '[';
+                    self.pending_len = 1;
+                    continue;
+                }
+                if (!isAsciiSpace(c)) {
+                    self.at_segment_start = false;
+                }
+            }
+            out[n] = c;
+            n += 1;
+            if (c == '.' or c == '!' or c == '?' or c == '\n') {
+                self.at_segment_start = true;
+            }
+        }
+        return n;
+    }
+
+    /// Flushes any unclosed pending bytes verbatim into `out` at end of turn.
+    pub fn flushSlice(self: *StyleTagFilter, out: []u8) usize {
+        if (self.pending_len == 0) return 0;
+        const n = self.pending_len;
+        @memcpy(out[0..n], self.pending[0..n]);
+        self.pending_len = 0;
+        return n;
+    }
+
+    /// Appends filtered bytes from `delta` into a reusable `ArrayList(u8)`.
+    pub fn pushList(self: *StyleTagFilter, gpa: Allocator, delta: []const u8, out: *std.ArrayList(u8)) Allocator.Error!void {
+        if (delta.len == 0) return;
+        const old_len = out.items.len;
+        try out.ensureTotalCapacity(gpa, old_len + delta.len + max_tag_len);
+        const dst = out.allocatedSlice()[old_len .. old_len + delta.len + max_tag_len];
+        const written = self.pushSlice(delta, dst);
+        out.items.len = old_len + written;
+    }
+
+    /// Flushes any unclosed pending bytes into `out` at end of turn.
+    pub fn flushList(self: *StyleTagFilter, gpa: Allocator, out: *std.ArrayList(u8)) Allocator.Error!void {
+        if (self.pending_len == 0) return;
+        const old_len = out.items.len;
+        try out.ensureTotalCapacity(gpa, old_len + self.pending_len);
+        const dst = out.allocatedSlice()[old_len .. old_len + self.pending_len];
+        const written = self.flushSlice(dst);
+        out.items.len = old_len + written;
+    }
+};
+
 /// One speakable TTS chunk paired with its byte range in the original assistant reply.
 pub const SpeechChunk = struct {
     /// Cleaned UTF-8 text ready for `POST /v1/audio/speech` (owned).
@@ -21,6 +153,8 @@ pub const SpeechChunk = struct {
     src_start: usize,
     /// Exclusive byte end in the original assistant text.
     src_end: usize,
+    /// Optional expressive TTS style active for this chunk (`tau#7`).
+    style: ?VoiceStyle = null,
 
     /// Frees the owned `text` slice.
     pub fn deinit(self: *SpeechChunk, gpa: Allocator) void {
@@ -38,6 +172,7 @@ pub const WordFeeder = struct {
     raw: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
     emitted_count: usize = 0,
+    current_style: ?VoiceStyle = null,
 
     /// Releases internal accumulation buffer.
     pub fn deinit(self: *WordFeeder, gpa: Allocator) void {
@@ -49,6 +184,12 @@ pub const WordFeeder = struct {
         self.raw.clearRetainingCapacity();
         self.cursor = 0;
         self.emitted_count = 0;
+        self.current_style = null;
+    }
+
+    /// Updates the active expressive TTS style propagated onto emitted chunks.
+    pub fn setStyle(self: *WordFeeder, style: ?VoiceStyle) void {
+        self.current_style = style;
     }
 
     /// Feeds one LLM delta and appends any ready word batches to `out`.
@@ -89,7 +230,9 @@ pub const WordFeeder = struct {
         end: usize,
         out: *std.ArrayList(SpeechChunk),
     ) Allocator.Error!void {
-        const cleaned = try cleanForSpeech(gpa, self.raw.items[start..end]);
+        const span = self.raw.items[start..end];
+        if (extractLeadingStyleTag(span)) |st| self.current_style = st;
+        const cleaned = try cleanForSpeech(gpa, span);
         if (cleaned.len == 0) {
             gpa.free(cleaned);
             return;
@@ -98,10 +241,42 @@ pub const WordFeeder = struct {
             .text = cleaned,
             .src_start = start,
             .src_end = end,
+            .style = self.current_style,
         });
         self.emitted_count += 1;
     }
 };
+
+fn hasUnclosedStyleTag(pending: []const u8) bool {
+    const start = if (pending.len > StyleTagFilter.max_tag_len)
+        pending.len - StyleTagFilter.max_tag_len
+    else
+        0;
+    var idx = pending.len;
+    while (idx > start) {
+        idx -= 1;
+        if (pending[idx] == ']') return false;
+        if (pending[idx] == '[') {
+            const tail = pending[idx + 1 ..];
+            if (tail.len < StyleTagFilter.max_tag_len - 1) {
+                for (tail) |c| {
+                    if (!std.ascii.isAlphabetic(c)) return false;
+                }
+                return true;
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
+fn extractLeadingStyleTag(raw: []const u8) ?VoiceStyle {
+    const trimmed = std.mem.trimStart(u8, raw, " \t\r\n");
+    if (trimmed.len < 3 or trimmed[0] != '[') return null;
+    const close = std.mem.findScalarPos(u8, trimmed, 1, ']') orelse return null;
+    if (close >= StyleTagFilter.max_tag_len) return null;
+    return VoiceStyle.parse(trimmed[1..close]);
+}
 
 fn findWordBatchBoundary(pending: []const u8, is_first: bool) ?usize {
     // Emit micro-clauses (4-8 words, or punctuation after >= 2-3 words) so French
@@ -110,10 +285,11 @@ fn findWordBatchBoundary(pending: []const u8, is_first: bool) ?usize {
     const min_bytes: usize = if (is_first) 16 else 32;
     const min_punct_words: usize = if (is_first) 2 else 3;
 
-    // Avoid flushing while inside an incomplete `[mood: ...]` tag.
+    // Avoid flushing while inside an incomplete `[mood: ...]` or `[style]` tag.
     if (std.mem.find(u8, pending, "[mood:")) |m_start| {
         if (std.mem.findScalarPos(u8, pending, m_start, ']') == null) return null;
     }
+    if (hasUnclosedStyleTag(pending)) return null;
 
     var words: usize = 0;
     var in_word = false;
@@ -146,6 +322,7 @@ pub const Splitter = struct {
     raw: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
     emitted_count: usize = 0,
+    current_style: ?VoiceStyle = null,
 
     /// Releases internal accumulation buffer.
     pub fn deinit(self: *Splitter, gpa: Allocator) void {
@@ -157,6 +334,7 @@ pub const Splitter = struct {
         self.raw.clearRetainingCapacity();
         self.cursor = 0;
         self.emitted_count = 0;
+        self.current_style = null;
     }
 
     /// Feeds a streamed assistant text delta and appends any ready chunks to `out`.
@@ -197,7 +375,9 @@ pub const Splitter = struct {
         end: usize,
         out: *std.ArrayList(SpeechChunk),
     ) Allocator.Error!void {
-        const cleaned = try cleanForSpeech(gpa, self.raw.items[start..end]);
+        const span = self.raw.items[start..end];
+        if (extractLeadingStyleTag(span)) |st| self.current_style = st;
+        const cleaned = try cleanForSpeech(gpa, span);
         if (cleaned.len == 0) {
             gpa.free(cleaned);
             return;
@@ -206,6 +386,7 @@ pub const Splitter = struct {
             .text = cleaned,
             .src_start = start,
             .src_end = end,
+            .style = self.current_style,
         });
         self.emitted_count += 1;
     }
@@ -213,6 +394,7 @@ pub const Splitter = struct {
 
 /// Finds the earliest speakable boundary inside `pending` (returns relative end offset).
 fn findBoundary(pending: []const u8, allow_clause: bool) ?usize {
+    if (hasUnclosedStyleTag(pending)) return null;
     const min_clause_bytes: usize = 10;
     const min_sentence_bytes: usize = 4;
     const first_chunk_max_words: usize = 6;
@@ -278,11 +460,18 @@ pub fn cleanForSpeech(gpa: Allocator, raw: []const u8) Allocator.Error![]u8 {
     var i: usize = 0;
     var at_line_start = true;
     while (i < raw.len) {
-        // Strip `[mood: ...]` tags if a persona emits them.
-        if (raw[i] == '[' and std.mem.startsWith(u8, raw[i..], "[mood:")) {
-            if (std.mem.findScalarPos(u8, raw, i + 1, ']')) |close| {
-                i = close + 1;
-                continue;
+        // Strip `[mood: ...]` and known `[style]` control tags (`tau#7`), leaving unknown `[foo]` intact.
+        if (raw[i] == '[') {
+            if (std.mem.startsWith(u8, raw[i..], "[mood:")) {
+                if (std.mem.findScalarPos(u8, raw, i + 1, ']')) |close| {
+                    i = close + 1;
+                    continue;
+                }
+            } else if (std.mem.findScalarPos(u8, raw, i + 1, ']')) |close| {
+                if (close - i < StyleTagFilter.max_tag_len and VoiceStyle.parse(raw[i + 1 .. close]) != null) {
+                    i = close + 1;
+                    continue;
+                }
             }
         }
         if (at_line_start) {
@@ -457,4 +646,71 @@ test "HeardMapper interpolates playback time on valid UTF-8 boundaries" {
     try std.testing.expect((txt[mid] & 0xC0) != 0x80);
     try std.testing.expectEqual(@as(usize, 0), hm.heardBytesAt(txt, 0));
     try std.testing.expectEqual(txt.len, hm.heardBytesAt(txt, 3000));
+}
+
+test "StyleTagFilter parses complete, split, mid-turn, and unknown tags with zero allocations" {
+    var f: StyleTagFilter = .{};
+    var out_buf: [256]u8 = undefined;
+
+    // 1. Complete tag at turn start.
+    const n1 = f.pushSlice("[warm] Salut ! ", &out_buf);
+    try std.testing.expectEqual(VoiceStyle.warm, f.active_style.?);
+    try std.testing.expectEqualStrings("Salut ! ", out_buf[0..n1]);
+
+    // 2. Mid-turn style shift split across SSE deltas (`[ca` + `lm] `).
+    const n2a = f.pushSlice("[ca", &out_buf);
+    try std.testing.expectEqual(@as(usize, 0), n2a);
+    try std.testing.expectEqual(VoiceStyle.warm, f.active_style.?);
+    const n2b = f.pushSlice("lm] Tout va bien.", &out_buf);
+    try std.testing.expectEqual(VoiceStyle.calm, f.active_style.?);
+    try std.testing.expectEqualStrings("Tout va bien.", out_buf[0..n2b]);
+
+    // 3. Unknown bracketed text preserved verbatim without changing active_style.
+    const n3 = f.pushSlice(" [foo] garde ça.", &out_buf);
+    try std.testing.expectEqual(VoiceStyle.calm, f.active_style.?);
+    try std.testing.expectEqualStrings(" [foo] garde ça.", out_buf[0..n3]);
+
+    // 4. Unclosed tag at end-of-turn flushed verbatim.
+    const n4 = f.pushSlice(" [exci", &out_buf);
+    try std.testing.expectEqualStrings(" ", out_buf[0..n4]);
+    const n5 = f.flushSlice(&out_buf);
+    try std.testing.expectEqualStrings("[exci", out_buf[0..n5]);
+}
+
+test "WordFeeder propagates style across split deltas and preserves unknown brackets" {
+    const gpa = std.testing.allocator;
+    var filter: StyleTagFilter = .{};
+    var filtered: std.ArrayList(u8) = .empty;
+    defer filtered.deinit(gpa);
+    var wf: WordFeeder = .{};
+    defer wf.deinit(gpa);
+    var chunks: std.ArrayList(SpeechChunk) = .empty;
+    defer {
+        for (chunks.items) |*c| c.deinit(gpa);
+        chunks.deinit(gpa);
+    }
+
+    const deltas = [_][]const u8{ "[ser", "ious] Le ", "build passe ", "sur [test] ", "sans erreur." };
+    for (deltas) |d| {
+        filtered.clearRetainingCapacity();
+        try filter.pushList(gpa, d, &filtered);
+        wf.setStyle(filter.active_style);
+        if (filtered.items.len > 0) {
+            try wf.pushDelta(gpa, filtered.items, &chunks);
+        }
+    }
+    filtered.clearRetainingCapacity();
+    try filter.flushList(gpa, &filtered);
+    if (filtered.items.len > 0) try wf.pushDelta(gpa, filtered.items, &chunks);
+    try wf.finish(gpa, &chunks);
+
+    try std.testing.expect(chunks.items.len >= 1);
+    try std.testing.expectEqual(VoiceStyle.serious, chunks.items[0].style.?);
+    var joined: std.ArrayList(u8) = .empty;
+    defer joined.deinit(gpa);
+    for (chunks.items, 0..) |c, i| {
+        if (i > 0) try joined.append(gpa, ' ');
+        try joined.appendSlice(gpa, c.text);
+    }
+    try std.testing.expectEqualStrings("Le build passe sur [test] sans erreur.", joined.items);
 }

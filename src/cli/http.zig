@@ -38,6 +38,7 @@ pub const TtsStreamClient = struct {
         voice: []const u8,
         lang: []const u8,
         speed: f32,
+        style: ?[]const u8,
     ) ClientError!TtsStreamClient {
         if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.IoFailed;
         const stream = try connectEndpoint(io, endpoint);
@@ -45,11 +46,18 @@ pub const TtsStreamClient = struct {
         const fd = stream.socket.handle;
 
         var req_buf: [512]u8 = undefined;
-        const req_head = std.mem.print(
-            &req_buf,
-            "POST /v1/audio/speech/stream?voice={s}&lang={s}&speed={d:.2} HTTP/1.1\r\nHost: localhost\r\nUpgrade: neutrino-tts-stream\r\nConnection: Upgrade\r\n\r\n",
-            .{ voice, lang, speed },
-        ) catch return error.IoFailed;
+        const req_head = if (style) |st|
+            std.mem.print(
+                &req_buf,
+                "POST /v1/audio/speech/stream?voice={s}&lang={s}&speed={d:.2}&style={s} HTTP/1.1\r\nHost: localhost\r\nUpgrade: neutrino-tts-stream\r\nConnection: Upgrade\r\n\r\n",
+                .{ voice, lang, speed, st },
+            ) catch return error.IoFailed
+        else
+            std.mem.print(
+                &req_buf,
+                "POST /v1/audio/speech/stream?voice={s}&lang={s}&speed={d:.2} HTTP/1.1\r\nHost: localhost\r\nUpgrade: neutrino-tts-stream\r\nConnection: Upgrade\r\n\r\n",
+                .{ voice, lang, speed },
+            ) catch return error.IoFailed;
         if (!writeAllRawFd(fd, req_head)) return error.IoFailed;
 
         // Read response head byte-by-byte until `\r\n\r\n` so zero binary frame bytes are consumed.

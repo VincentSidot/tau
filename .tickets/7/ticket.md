@@ -1,11 +1,12 @@
 ---
 id: 7
 title: Voice expressive style tags & spoken-form prompt rules (VoXtream3 multi-style TTS + Jev-Tiny mood loop)
-status: OPEN
+status: CLOSED
 priority: low
 area: voice
 target: voice-ux
 created: 2026-12-15
+closed: 2026-12-15
 ---
 
 ## Description
@@ -33,3 +34,4 @@ Wire `tau voice` to the VoXtream3 diction & multi-style emotion improvements in 
 ## Log
 
 - 2026-12-15 created (OPEN)
+- 2026-12-15 closed: Added zero-allocation streaming `StyleTagFilter` + `VoiceStyle` (`neutral`, `warm`, `excited`, `calm`, `serious`) in `src/voice/splitter.zig` (buffers unclosed `[` up to 12 bytes across SSE deltas, strips known tags cleanly before TUI display & TTS while keeping unknown `[foo]` verbatim and `heard_bytes` 1:1 aligned), forwarded `style` in `TtsStreamClient.open` (`/v1/audio/speech/stream?style=...`, automatically reopening on mid-turn style shifts to hit VoXtream3's 6-slot LRU cache) and chunked `/v1/audio/speech` JSON fallback, and updated `default_voice_persona` with `Jev-Tiny` mood -> style mapping and French spoken-form rules. Verified via unit tests + `zig build lint` (0 warnings) + `tools/qa.py --fast`.

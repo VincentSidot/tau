@@ -52,6 +52,7 @@ const LiveTtsSession = struct {
     assistant_idx: usize,
     turn_start_ns: i96,
     tts_req_ns: i96,
+    active_style: ?splitter.VoiceStyle = null,
     client: http.TtsStreamClient,
     reader_thread: ?std.Thread = null,
     finish_sent: bool = false,
@@ -61,6 +62,7 @@ const LiveTtsSession = struct {
         ep_id: u64,
         a_idx: usize,
         t_start_ns: i96,
+        style: ?splitter.VoiceStyle,
     ) ?*@This() {
         app_ptr.mu.lockUncancelable(app_ptr.io);
         const v_name = app_ptr.currentVoiceLocked();
@@ -71,7 +73,8 @@ const LiveTtsSession = struct {
         app_ptr.mu.unlock(app_ptr.io);
 
         const req_ns = voice.nowNs(app_ptr.io);
-        const client = http.TtsStreamClient.open(app_ptr.io, app_ptr.endpoint, v_buf[0..v_len], app_ptr.lang, spd) catch return null;
+        const style_str: ?[]const u8 = if (style) |s| s.asStr() else null;
+        const client = http.TtsStreamClient.open(app_ptr.io, app_ptr.endpoint, v_buf[0..v_len], app_ptr.lang, spd, style_str) catch return null;
         const sess = app_ptr.gpa.create(@This()) catch {
             var c = client;
             c.close();
@@ -83,6 +86,7 @@ const LiveTtsSession = struct {
             .assistant_idx = a_idx,
             .turn_start_ns = t_start_ns,
             .tts_req_ns = req_ns,
+            .active_style = style,
             .client = client,
         };
         app_ptr.setActiveTtsStream(&sess.client);
@@ -187,10 +191,32 @@ const TurnStreamState = struct {
     assistant_idx: usize,
     turn_start_ns: i96,
     got_first_tok: bool = false,
+    tag_filter: splitter.StyleTagFilter = .{},
+    filtered_buf: std.ArrayList(u8) = .empty,
     wf: splitter.WordFeeder = .{},
     chunks: std.ArrayList(splitter.SpeechChunk) = .empty,
     live_tts: ?*LiveTtsSession = null,
     stream_unsupported: bool = false,
+
+    fn flushTagPending(self: *@This()) void {
+        self.filtered_buf.clearRetainingCapacity();
+        self.tag_filter.flushList(self.app.gpa, &self.filtered_buf) catch return;
+        if (self.filtered_buf.items.len == 0) return;
+        self.app.mu.lockUncancelable(self.app.io);
+        if (self.assistant_idx < self.app.items.items.len) {
+            self.app.items.items[self.assistant_idx].text.appendSlice(self.app.gpa, self.filtered_buf.items) catch |err| {
+                log.warn("voice tag flush append failed: {t}", .{err});
+            };
+        }
+        self.app.mu.unlock(self.app.io);
+        self.wf.setStyle(self.tag_filter.active_style);
+        self.chunks.clearRetainingCapacity();
+        self.wf.pushDelta(self.app.gpa, self.filtered_buf.items, &self.chunks) catch return;
+        for (self.chunks.items) |ch| {
+            self.dispatchWordChunk(ch);
+        }
+        self.chunks.clearRetainingCapacity();
+    }
 
     fn dispatchWordChunk(self: *@This(), ch: splitter.SpeechChunk) void {
         self.app.mu.lockUncancelable(self.app.io);
@@ -204,13 +230,13 @@ const TurnStreamState = struct {
         self.app.mu.unlock(self.app.io);
 
         if (self.live_tts) |lt| {
-            if (lt.finish_sent) {
+            if (lt.finish_sent or lt.active_style != ch.style) {
                 lt.joinAndDestroy();
                 self.live_tts = null;
             }
         }
         if (self.live_tts == null and !self.stream_unsupported) {
-            if (LiveTtsSession.start(self.app, self.epoch, self.assistant_idx, self.turn_start_ns)) |sess| {
+            if (LiveTtsSession.start(self.app, self.epoch, self.assistant_idx, self.turn_start_ns, ch.style)) |sess| {
                 self.live_tts = sess;
             } else {
                 self.stream_unsupported = true;
@@ -258,6 +284,11 @@ const TurnStreamState = struct {
             },
             .delta => {
                 if (ev.text) |t| {
+                    self.filtered_buf.clearRetainingCapacity();
+                    self.tag_filter.pushList(self.app.gpa, t, &self.filtered_buf) catch return;
+                    self.wf.setStyle(self.tag_filter.active_style);
+                    const clean_delta = self.filtered_buf.items;
+
                     self.app.mu.lockUncancelable(self.app.io);
                     if (self.assistant_idx < self.app.items.items.len) {
                         const it = &self.app.items.items[self.assistant_idx];
@@ -265,18 +296,22 @@ const TurnStreamState = struct {
                             self.got_first_tok = true;
                             it.ttft_ms = voice.elapsedMs(self.app.io, self.turn_start_ns);
                         }
-                        it.text.appendSlice(self.app.gpa, t) catch |err| {
-                            log.warn("voice delta append failed: {t}", .{err});
-                        };
+                        if (clean_delta.len > 0) {
+                            it.text.appendSlice(self.app.gpa, clean_delta) catch |err| {
+                                log.warn("voice delta append failed: {t}", .{err});
+                            };
+                        }
                     }
                     self.app.mu.unlock(self.app.io);
 
-                    self.chunks.clearRetainingCapacity();
-                    self.wf.pushDelta(self.app.gpa, t, &self.chunks) catch return;
-                    for (self.chunks.items) |ch| {
-                        self.dispatchWordChunk(ch);
+                    if (clean_delta.len > 0) {
+                        self.chunks.clearRetainingCapacity();
+                        self.wf.pushDelta(self.app.gpa, clean_delta, &self.chunks) catch return;
+                        for (self.chunks.items) |ch| {
+                            self.dispatchWordChunk(ch);
+                        }
+                        self.chunks.clearRetainingCapacity();
                     }
-                    self.chunks.clearRetainingCapacity();
                 }
             },
             .tool_start, .tool_call_request => self.handleToolStart(ev.name),
@@ -299,6 +334,7 @@ const TurnStreamState = struct {
     }
 
     fn handleToolStart(self: *@This(), name_opt: ?[]const u8) void {
+        self.flushTagPending();
         self.chunks.clearRetainingCapacity();
         self.wf.finish(self.app.gpa, &self.chunks) catch |err| {
             log.warn("voice pre-tool word feeder finish failed: {t}", .{err});
@@ -566,6 +602,7 @@ fn streamTurnAndTts(
         if (st.live_tts) |lt| lt.joinAndDestroy();
         for (st.chunks.items) |*c| c.deinit(app.gpa);
         st.chunks.deinit(app.gpa);
+        st.filtered_buf.deinit(app.gpa);
         st.wf.deinit(app.gpa);
     }
 
@@ -589,6 +626,7 @@ fn streamTurnAndTts(
     };
 
     if (app.epoch.load(.acquire) == ep and !app.turn_cancel.load(.acquire)) {
+        st.flushTagPending();
         st.chunks.clearRetainingCapacity();
         st.wf.finish(app.gpa, &st.chunks) catch |err| {
             log.warn("word feeder finish failed: {t}", .{err});

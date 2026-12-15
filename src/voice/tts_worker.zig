@@ -223,13 +223,15 @@ fn processTtsJob(app: *VoiceApp, job: *const TtsJob) void {
         language: []const u8,
         response_format: []const u8 = "pcm",
         speed: f32,
+        style: ?[]const u8 = null,
     };
     const speech_json = std.json.Stringify.valueAlloc(app.gpa, SpeechPayload{
         .input = job.chunk.text,
         .voice = job.voice[0..job.voice_len],
         .language = job.lang[0..job.lang_len],
         .speed = job.speed,
-    }, .{}) catch return;
+        .style = if (job.chunk.style) |s| s.asStr() else null,
+    }, .{ .emit_null_optional_fields = false }) catch return;
     defer app.gpa.free(speech_json);
 
     const StreamSink = struct {
