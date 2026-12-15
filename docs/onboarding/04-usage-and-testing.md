@@ -141,7 +141,7 @@ tau rm -s "$SID"
 | `UnknownCommand` when passing a bare prompt | Use the explicit subcommand: `tau send -s <SID> "your prompt"` (or `tau chat`). |
 | `tau voice` has no audio input/output | Install `pw-cat` (PipeWire) or `pacat` (PulseAudio) on Linux, or `sox` on macOS, and confirm `neutrino-serve` was built with `voice-1m`. |
 | Tool denied unexpectedly | Check `~/.config/tau/hooks.zon` and `<cwd>/.tau/hooks.zon` (`pre_tool` exit `2`), or check active `--allowed-tools` / `--tool-mode`. |
-| Wrong Zig compiler version | Run `zig version` from the `tau` repo root; `.zvm` requires `0.17.1`. |
+| Wrong Zig compiler version | Check `zig version`; `build.zig.zon` requires `0.17.1`. |
 
 ---
 

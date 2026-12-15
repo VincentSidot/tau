@@ -9,19 +9,17 @@ This guide takes you from a fresh checkout of `tau` to a running daemon and your
 | Requirement | Details |
 |---|---|
 | **OS** | Linux `x86_64` (pure static ELF, no libc) or macOS `aarch64` |
-| **Zig** | **`0.17.1`** exact (pinned in `.zvm`) |
+| **Zig** | **`0.17.1`** exact (required by `build.zig.zon`) |
 | **LLM Backend** | A running `neutrino-serve` (default `http://127.0.0.1:8081`) — see [../neutrino/docs/onboarding/01-setup-from-scratch.md](../../../neutrino/docs/onboarding/01-setup-from-scratch.md) — or any OpenAI-compatible HTTP endpoint |
 | **Audio I/O *(optional, only for `tau voice`)*** | `pw-cat` (PipeWire) or `pacat` (PulseAudio) on Linux; `sox` on macOS |
 
-Verify Zig `0.17.1` from the `tau` repository root:
+Install **Zig `0.17.1`** from [ziglang.org/download](https://ziglang.org/download/) (or your preferred Zig version manager) and verify it is active from the `tau` repository root:
 
 ```sh
 cd /path/to/tau
 zig version
 # Expected: 0.17.1
 ```
-
-> **Note (`zvm`):** `.zvm` pins Zig `0.17.1` per directory. Always run `zig` from the repo root so `zvm` picks the right compiler version.
 
 ---
 

@@ -10,7 +10,7 @@
 
 - **What:** Minimal, pure-Zig (`0.17.1`), **single static binary** (`~1.1 MiB`, zero libc on Linux, zero external dependencies beyond `std`) agent harness built *first* for [`neutrino`](../../neutrino).
 - **One binary, four modes:** `tau daemon` (HTTP/1.1 + SSE server over Unix socket or TCP), `tau` (stateless scriptable CLI), `tau chat` (streaming terminal REPL), and `tau voice` (full-duplex voice TUI).
-- **Zig version & `zvm` trap:** `.zvm` pins Zig `0.17.1` per directory. Always run `zig` from the `tau` repo root and verify `zig version` is `0.17.1`.
+- **Zig version:** `build.zig.zon` requires **Zig `0.17.1`** (`zig version` must print `0.17.1`). Always run `zig` from the `tau` repo root.
 - **Companion engine:** `../neutrino` (`neutrino-serve`, default `http://127.0.0.1:8081`; see [../neutrino/docs/ai-onboarding.md](../../neutrino/docs/ai-onboarding.md)). Falls back gracefully to any standard OpenAI-compatible server.
 
 ---

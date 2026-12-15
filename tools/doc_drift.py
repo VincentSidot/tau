@@ -3,8 +3,8 @@
 
 Checks that `README.md`, `AGENTS.md`, `docs/ai-onboarding.md`, and
 `docs/onboarding/*.md` stay aligned with the codebase:
-1. Zig version pinned in `.zvm` matches `README.md`, `AGENTS.md`,
-   `docs/ai-onboarding.md`, and `docs/onboarding/01-setup-from-scratch.md`.
+1. Zig version in `build.zig.zon` (`minimum_zig_version`) matches `README.md`,
+   `AGENTS.md`, `docs/ai-onboarding.md`, and `docs/onboarding/01-setup-from-scratch.md`.
 2. Every top-level `src/<dir>/` module is documented in `AGENTS.md`,
    `docs/ai-onboarding.md`, and `docs/onboarding/05-development.md`.
 3. Every user-facing CLI subcommand in `src/cli/args.zig` (`parseArgs`) is
@@ -53,6 +53,7 @@ INTERNAL_CLI_SUBCOMMANDS = {
 BUILD_OPT_RE = re.compile(r'b\.option\([^,]+,\s*"([a-z0-9-]+)"')
 PARSE_ARGS_BLOCK_RE = re.compile(r"pub fn parseArgs\(.*?\n\}", re.DOTALL)
 SUBCMD_RE = re.compile(r'std\.mem\.eql\(u8,\s*sub,\s*"([^"]+)"\)')
+MIN_ZIG_VER_RE = re.compile(r'\.minimum_zig_version\s*=\s*"([^"]+)"')
 MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 
 
@@ -71,17 +72,18 @@ def read_text(path: str) -> str:
         return fh.read()
 
 
-def check_zvm_version(root: str, docs: dict[str, str]) -> list[str]:
-    zvm_path = os.path.join(root, ".zvm")
-    if not os.path.isfile(zvm_path):
+def check_zig_version(root: str, docs: dict[str, str]) -> list[str]:
+    zon_path = os.path.join(root, "build.zig.zon")
+    if not os.path.isfile(zon_path):
         return []
-    zvm_ver = read_text(zvm_path).strip()
-    if not zvm_ver:
+    m = MIN_ZIG_VER_RE.search(read_text(zon_path))
+    if not m:
         return []
+    zig_ver = m.group(1).strip()
     warns: list[str] = []
     for doc_rel in (README_PATH, AGENTS_PATH, AI_ONBOARDING_PATH, ONBOARDING_SETUP_PATH):
-        if zvm_ver not in docs.get(doc_rel, ""):
-            warns.append(f"Zig version '{zvm_ver}' from .zvm is not mentioned in {doc_rel}")
+        if zig_ver not in docs.get(doc_rel, ""):
+            warns.append(f"Zig version '{zig_ver}' from build.zig.zon is not mentioned in {doc_rel}")
     return warns
 
 
@@ -258,7 +260,7 @@ def main(argv: list[str]) -> int:
         docs[rel] = read_text(full) if os.path.isfile(full) else ""
 
     warns: list[str] = []
-    warns.extend(check_zvm_version(root, docs))
+    warns.extend(check_zig_version(root, docs))
     warns.extend(check_src_modules(root, docs))
     warns.extend(check_cli_subcommands(root, docs[ONBOARDING_USAGE_PATH]))
     warns.extend(check_build_options(root, docs[ONBOARDING_BUILDS_PATH]))
@@ -269,7 +271,7 @@ def main(argv: list[str]) -> int:
             print(f"doc-drift: {w}")
         return 1 if args.strict else 0
 
-    print("doc-drift: OK (zvm, modules, CLI subcommands, build options & links in sync)")
+    print("doc-drift: OK (zig version, modules, CLI subcommands, build options & links in sync)")
     return 0
 
 
