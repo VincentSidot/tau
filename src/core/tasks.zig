@@ -64,6 +64,7 @@ const TaskEntry = struct {
     tools_scope: ?[][]u8 = null,
     status: protocol.TaskStatus = .running,
     steps: u32 = 0,
+    tool_calls_executed: u32 = 0,
     summary: ?[]u8 = null,
     err_msg: ?[]u8 = null,
     created_ts: i64 = 0,
@@ -560,7 +561,7 @@ pub const TaskManager = struct {
         const entry = args.entry;
 
         var owned_refs = args.engine.store.loadRefs(entry.session_id) catch |err| {
-            self.finishEntry(entry, .failed, 0, null, @errorName(err));
+            self.finishEntry(entry, .failed, 0, 0, null, @errorName(err));
             return;
         };
         defer owned_refs.deinit();
@@ -586,18 +587,21 @@ pub const TaskManager = struct {
             &entry.cancel_flag,
         ) catch |err| {
             if (err == error.Cancelled or entry.cancel_flag.load(.acquire)) {
-                self.finishEntry(entry, .cancelled, 0, null, "cancelled");
+                self.finishEntry(entry, .cancelled, 0, 0, null, "cancelled");
             } else {
-                self.finishEntry(entry, .failed, 0, null, @errorName(err));
+                self.finishEntry(entry, .failed, 0, 0, null, @errorName(err));
             }
             return;
         };
         if (std.mem.trim(u8, sub.summary, " \t\r\n").len == 0) {
             self.gpa.free(sub.summary);
-            self.finishEntry(entry, .failed, sub.steps, null, "sub-agent completed without producing a summary");
+            self.finishEntry(entry, .failed, sub.steps, sub.tool_calls_executed, null, "sub-agent completed without producing a summary");
             return;
         }
-        self.finishEntry(entry, .done, sub.steps, sub.summary, null);
+        if (sub.tool_calls_executed == 0) {
+            std.log.info("task {s} completed in {d} step(s) with 0 tool calls", .{ entry.id, sub.steps });
+        }
+        self.finishEntry(entry, .done, sub.steps, sub.tool_calls_executed, sub.summary, null);
     }
 
     fn finishEntry(
@@ -605,6 +609,7 @@ pub const TaskManager = struct {
         entry: *TaskEntry,
         status: protocol.TaskStatus,
         steps: u32,
+        tool_calls_executed: u32,
         summary_owned: ?[]u8,
         err_msg_opt: ?[]const u8,
     ) void {
@@ -616,6 +621,7 @@ pub const TaskManager = struct {
 
         entry.status = status;
         entry.steps = steps;
+        entry.tool_calls_executed = tool_calls_executed;
         entry.summary = summary_owned;
         entry.err_msg = err_copy;
         entry.finished_ts = now_s;
@@ -650,6 +656,7 @@ fn cloneEntryInfo(a: Allocator, entry: *const TaskEntry) Allocator.Error!protoco
         .status = entry.status,
         .reasoning_effort = try a.dupe(u8, entry.reasoning_effort),
         .steps = entry.steps,
+        .tool_calls_executed = entry.tool_calls_executed,
         .summary = if (entry.summary) |s| try a.dupe(u8, s) else null,
         .@"error" = if (entry.err_msg) |e| try a.dupe(u8, e) else null,
         .created_ts = entry.created_ts,

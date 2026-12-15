@@ -83,6 +83,7 @@ pub const TurnOutcome = struct {
 pub const ExplorationResult = struct {
     summary: []u8,
     steps: u32,
+    tool_calls_executed: u32 = 0,
 };
 
 /// Result returned by `Engine.runDistill` (Read-Distill-Drop).
@@ -838,9 +839,21 @@ pub const Engine = struct {
 
         var scratch_nodes: std.ArrayList(protocol.SessionNode) = .empty;
         try scratch_nodes.appendSlice(a, base.nodes);
+        // Drop any trailing unresolved `assistant(tool_calls)` (e.g. when `delegate_async`
+        // or `fork_distill` runs before the parent appends its `.tool` result node) so the
+        // chat template never sees an orphan tool_call followed by `.user`.
+        sanitizeTrailingOrphanToolCalls(&scratch_nodes);
 
         const distill_prompt = try a.print(
-            "[DISPOSABLE BRANCH — READ-DISTILL-DROP]\nTask: {s}\nInspect what is needed, then reply with a compact, factual summary for the parent session.",
+            \\[DISPOSABLE BRANCH — FACTUAL BACKGROUND INVESTIGATOR]
+            \\Task: {s}
+            \\Rules:
+            \\- Ignore any parent spoken-brevity or voice-style instructions while investigating; you are a factual background researcher.
+            \\- NEVER cite, invent, or guess file paths, symbol names, config keys, or numeric constants from memory.
+            \\- You MUST inspect the workspace with your available tools (`bash`, `read`, etc.) first to verify every path, symbol, and value before reporting it.
+            \\- If a requested file or symbol does not exist, state explicitly what you checked and observed.
+            \\- Once verified, reply with a concise, exact, evidence-backed summary for the parent session.
+        ,
             .{task},
         );
         try scratch_nodes.append(a, .{
@@ -861,6 +874,7 @@ pub const Engine = struct {
         const eff_allowed: []const []const u8 = allowed_tools orelse &default_sub_tools;
 
         var steps: u32 = 0;
+        var tool_calls_executed: u32 = 0;
         var final_text: []const u8 = "";
         var last_nonempty_text: []const u8 = "";
         while (steps < max_steps) : (steps += 1) {
@@ -918,6 +932,7 @@ pub const Engine = struct {
                 }
                 var tr = try self.tools_reg.execute(gpa, refs.cwd, tc.name, tc.arguments);
                 defer tr.deinit(gpa);
+                tool_calls_executed += 1;
                 try scratch_nodes.append(a, .{
                     .id = "distill-tool",
                     .kind = .tool,
@@ -957,7 +972,11 @@ pub const Engine = struct {
             }
         }
 
-        return .{ .summary = try gpa.dupe(u8, final_text), .steps = steps };
+        return .{
+            .summary = try gpa.dupe(u8, final_text),
+            .steps = steps,
+            .tool_calls_executed = tool_calls_executed,
+        };
     }
 
     fn buildToolSchemas(
@@ -1002,6 +1021,50 @@ pub const Engine = struct {
         return list.toOwnedSlice(gpa);
     }
 };
+
+/// Strips any trailing `assistant(tool_calls)` exchange whose tool calls do not
+/// yet have matching `.tool` result nodes (for example when `delegate_async` or
+/// `fork_distill` runs before the parent turn persists its `.tool` result), keeping
+/// the chat template well-formed and preserving the cached KV prefix up to the
+/// preceding turn.
+fn sanitizeTrailingOrphanToolCalls(nodes: *std.ArrayList(protocol.SessionNode)) void {
+    while (nodes.items.len > 0) {
+        var tool_start = nodes.items.len;
+        while (tool_start > 0 and nodes.items[tool_start - 1].kind == .tool) {
+            tool_start -= 1;
+        }
+        if (tool_start == 0) {
+            nodes.shrinkRetainingCapacity(0);
+            return;
+        }
+        const prev = nodes.items[tool_start - 1];
+        if (prev.kind != .assistant or prev.tool_calls.len == 0) {
+            if (tool_start < nodes.items.len) {
+                nodes.shrinkRetainingCapacity(tool_start);
+            }
+            return;
+        }
+        const trailing_tools = nodes.items[tool_start..];
+        var all_resolved = true;
+        for (prev.tool_calls) |tc| {
+            var found = false;
+            for (trailing_tools) |tn| {
+                if (tn.call_id) |cid| {
+                    if (std.mem.eql(u8, cid, tc.id)) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if (!found) {
+                all_resolved = false;
+                break;
+            }
+        }
+        if (all_resolved) return;
+        nodes.shrinkRetainingCapacity(tool_start - 1);
+    }
+}
 
 fn findClientTool(client_tools: []const protocol.ClientToolDef, name: []const u8) ?protocol.ClientToolDef {
     for (client_tools) |ct| {
@@ -1481,6 +1544,152 @@ test "runBackgroundExploration forces tool-free synthesis when max_steps is exha
     defer info.deinit();
     try std.testing.expectEqual(protocol.TaskStatus.failed, info.info.status);
     try std.testing.expect(info.info.@"error" != null);
+}
+
+test "runEphemeralExploration strips orphan trailing tool_calls, grounds prompt & keeps temp=1.0" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try gpa.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(tmp_path);
+
+    var eng = try Engine.init(gpa, io, tmp_path, tmp_path);
+    defer eng.deinit();
+
+    const sid = try eng.store.createSession(tmp_path, "mock-model", "You are tau.");
+    defer gpa.free(sid);
+
+    // Append user message followed by an unresolved `assistant(tool_calls=[delegate_async])`
+    // (simulating the race where `delegate_async` spawns before the parent appends `.tool`).
+    const n_user = try eng.store.appendNode(sid, .{ .id = "", .kind = .user, .content = "Check VAD threshold" });
+    defer gpa.free(n_user);
+    const pending_calls = [_]protocol.ToolCall{
+        .{ .id = "call_async_1", .name = "delegate_async", .arguments = "{\"goal\":\"check vad\"}" },
+        .{ .id = "call_other_2", .name = "read", .arguments = "{\"path\":\"foo\"}" },
+    };
+    const n_asst = try eng.store.appendNode(sid, .{
+        .id = "",
+        .kind = .assistant,
+        .content = "Je regarde.",
+        .tool_calls = &pending_calls,
+    });
+    defer gpa.free(n_asst);
+    // Partial resolution: only `call_other_2` has a `.tool` node; `call_async_1` is still orphan.
+    const n_partial_tool = try eng.store.appendNode(sid, .{
+        .id = "",
+        .kind = .tool,
+        .call_id = "call_other_2",
+        .tool_name = "read",
+        .content = "partial",
+        .exit_code = 0,
+    });
+    defer gpa.free(n_partial_tool);
+
+    const InspectingLlm = struct {
+        saw_orphan_before_user: bool = false,
+        saw_grounded_prompt: bool = false,
+        saw_temp_one: bool = false,
+        step_idx: u32 = 0,
+
+        fn client(self: *@This()) llm.Client {
+            return .{
+                .ctx = self,
+                .completeStreamFn = completeErased,
+                .evictNamespaceFn = noopEvict,
+                .setVramFreeMibFn = noopVram,
+            };
+        }
+
+        fn noopEvict(_: *anyopaque, _: Allocator, _: []const u8) bool {
+            return true;
+        }
+        fn noopVram(_: *anyopaque, _: Allocator, _: ?u64, _: bool) bool {
+            return true;
+        }
+
+        fn completeErased(
+            ctx: *anyopaque,
+            alloc: Allocator,
+            req: llm.ChatRequest,
+            _: ?llm.DeltaSink,
+            _: *const std.atomic.Value(bool),
+        ) llm.Error!llm.CompletionResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            // Verify no assistant(tool_calls) is immediately followed by a `.user` node.
+            for (req.nodes, 0..) |node, i| {
+                if (node.kind == .assistant and node.tool_calls.len > 0) {
+                    if (i + 1 < req.nodes.len and req.nodes[i + 1].kind != .tool) {
+                        self.saw_orphan_before_user = true;
+                    }
+                }
+            }
+            if (self.step_idx == 0) {
+                if (req.nodes.len > 0) {
+                    const last = req.nodes[req.nodes.len - 1];
+                    if (last.kind == .user and last.content != null) {
+                        if (std.mem.find(u8, last.content.?, "NEVER cite, invent, or guess") != null) {
+                            self.saw_grounded_prompt = true;
+                        }
+                    }
+                }
+                if (@abs(req.temperature - 1.0) < 0.001) self.saw_temp_one = true;
+                self.step_idx += 1;
+                const calls = try alloc.alloc(llm.CompletionResult.OwnedToolCall, 1);
+                calls[0] = .{
+                    .id = try alloc.dupe(u8, "tc_verify"),
+                    .name = try alloc.dupe(u8, "bash"),
+                    .arguments = try alloc.dupe(u8, "{\"cmd\":\"echo verified_vad\"}"),
+                };
+                return .{
+                    .content = try alloc.dupe(u8, ""),
+                    .reasoning = try alloc.dupe(u8, ""),
+                    .tool_calls = calls,
+                };
+            }
+            self.step_idx += 1;
+            return .{
+                .content = try alloc.dupe(u8, "Verified: verified_vad"),
+                .reasoning = try alloc.dupe(u8, ""),
+                .tool_calls = try alloc.alloc(llm.CompletionResult.OwnedToolCall, 0),
+            };
+        }
+    };
+
+    var inspector = InspectingLlm{};
+    var refs = try eng.store.loadRefs(sid);
+    defer refs.deinit();
+    var cancel = std.atomic.Value(bool).init(false);
+
+    const res = try eng.runBackgroundExploration(
+        gpa,
+        sid,
+        refs.refs,
+        "Check VAD threshold",
+        null,
+        "high",
+        4,
+        inspector.client(),
+        &cancel,
+    );
+    defer gpa.free(res.summary);
+
+    try std.testing.expect(!inspector.saw_orphan_before_user);
+    try std.testing.expect(inspector.saw_grounded_prompt);
+    try std.testing.expect(inspector.saw_temp_one);
+    try std.testing.expectEqual(@as(u32, 1), res.tool_calls_executed);
+    try std.testing.expectEqualStrings("Verified: verified_vad", res.summary);
+
+    // Also verify TaskManager propagates `tool_calls_executed` into `TaskInfo`.
+    var inspector2 = InspectingLlm{};
+    const tid = try eng.tasks.spawn(&eng, sid, "Check VAD threshold", null, "high", 4, inspector2.client());
+    defer gpa.free(tid);
+    try std.testing.expect(eng.tasks.waitUntilDone(tid, 5000));
+    var task_info = (try eng.tasks.get(tid)).?;
+    defer task_info.deinit();
+    try std.testing.expectEqual(@as(u32, 1), task_info.info.tool_calls_executed);
+    try std.testing.expect(!inspector2.saw_orphan_before_user);
 }
 
 test {

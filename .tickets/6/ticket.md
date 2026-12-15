@@ -1,7 +1,7 @@
 ---
 id: 6
 title: Harden delegate_async sub-agents against hallucinations (fix orphan tool_call race & ground distill_prompt)
-status: OPEN
+status: CLOSED
 priority: high
 area: core
 target: reliability
@@ -44,3 +44,4 @@ Live hands-free voice session (`s-6b207e38-1.jsonl`, 2026-12-15) surfaced two ag
 ## Log
 
 - 2026-12-15 created (OPEN)
+- 2026-12-15 closed (CLOSED): Added `sanitizeTrailingOrphanToolCalls` in `runEphemeralExploration` so unresolved trailing `assistant(tool_calls)` are stripped before `distill-0`, grounded `distill_prompt` to enforce tool-backed verification while preserving `temperature = 1.0` for thinking turns, added `tool_calls_executed` observability on `ExplorationResult`/`TaskInfo`, tightened `default_voice_persona` tool-call rule, and added a deterministic regression test.

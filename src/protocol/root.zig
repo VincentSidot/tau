@@ -285,6 +285,7 @@ pub const TaskInfo = struct {
     status: TaskStatus,
     reasoning_effort: []const u8,
     steps: u32 = 0,
+    tool_calls_executed: u32 = 0,
     summary: ?[]const u8 = null,
     @"error": ?[]const u8 = null,
     created_ts: i64 = 0,
