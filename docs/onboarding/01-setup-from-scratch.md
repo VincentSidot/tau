@@ -6,7 +6,7 @@
 |---|---|
 | **OS / Arch** | Linux `x86_64` (pure static ELF, no libc) or macOS `aarch64` |
 | **Zig** | **`0.17.1`** (`build.zig.zon`) |
-| **LLM Backend** | Running `neutrino-serve` (default `http://127.0.0.1:8081`, [setup](../../../neutrino/docs/onboarding/01-setup-from-scratch.md)) or any OpenAI-compatible HTTP endpoint |
+| **LLM Backend** | Running `neutrino-serve` (default `http://127.0.0.1:8081`) or any OpenAI-compatible HTTP endpoint |
 | **Audio *(optional, `tau voice` only)*** | `pw-cat` (PipeWire) or `pacat` (PulseAudio) on Linux; `sox` on macOS |
 
 ```sh

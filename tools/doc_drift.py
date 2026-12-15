@@ -151,7 +151,9 @@ def check_markdown_links(root: str) -> list[str]:
             if not target_path:
                 continue
             resolved = os.path.normpath(os.path.join(base_dir, target_path))
-            if not os.path.exists(resolved):
+            if resolved != root and not resolved.startswith(root + os.sep):
+                warns.append(f"link escapes repository root in {rel}: ({target})")
+            elif not os.path.exists(resolved):
                 warns.append(f"broken link in {rel}: ({target})")
     return warns
 

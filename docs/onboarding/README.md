@@ -1,6 +1,6 @@
 # `tau` — Documentation
 
-Minimal, pure-Zig (`0.17.1`), **single static binary** (`~1.1 MiB`, zero libc on Linux, zero external deps) agent harness built for [`neutrino`](../../../neutrino/docs/onboarding/README.md).
+Minimal, pure-Zig (`0.17.1`), **single static binary** (`~1.1 MiB`, zero libc on Linux, zero external deps) agent harness built for `neutrino`.
 
 ## Setup, Builds, Customization & Operations
 
@@ -17,4 +17,4 @@ Minimal, pure-Zig (`0.17.1`), **single static binary** (`~1.1 MiB`, zero libc on
 
 - **AI Agents:** [docs/ai-onboarding.md](../ai-onboarding.md) · [AGENTS.md](../../AGENTS.md)
 - **Specification & Status:** [docs/SPEC.md](../SPEC.md) · [docs/STATE.md](../STATE.md)
-- **Inference Engine (`neutrino`):** [../neutrino/docs/onboarding/README.md](../../../neutrino/docs/onboarding/README.md)
+- **Inference Engine:** `neutrino` (separate repository; see `docs/onboarding/README.md` in `neutrino`)

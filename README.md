@@ -1,6 +1,6 @@
 # tau
 
-A minimal, pure-Zig (`0.17.1`), **single static binary** (`~1.1 MiB`, zero libc, zero external dependencies) agent harness built *first* for [`neutrino`](../neutrino).
+A minimal, pure-Zig (`0.17.1`), **single static binary** (`~1.1 MiB`, zero libc, zero external dependencies) agent harness built *first* for `neutrino`.
 
 One binary provides:
 - **`tau daemon`** — multi-threaded HTTP/1.1 + SSE session & tool server over Unix socket or TCP.

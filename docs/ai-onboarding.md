@@ -10,7 +10,7 @@
 
 - **Stack:** Pure-Zig (`0.17.1`, `build.zig.zon`), **single static binary** (`~1.1 MiB`, zero libc on Linux, zero external deps beyond `std`).
 - **Four modes in one binary:** `tau daemon` (HTTP/1.1 + SSE over Unix socket or TCP), `tau` (stateless CLI), `tau chat` (streaming REPL), `tau voice` (full-duplex voice TUI).
-- **Backend:** Built for [`../neutrino`](../../neutrino/docs/ai-onboarding.md) (`http://127.0.0.1:8081` default); degrades cleanly to any standard OpenAI-compatible HTTP endpoint.
+- **Backend:** Built for `neutrino` (`neutrino-serve`, `http://127.0.0.1:8081` default); degrades cleanly to any standard OpenAI-compatible HTTP endpoint.
 
 ---
 
