@@ -42,7 +42,7 @@ pub const default_voice_persona: []const u8 =
     \\Si une capture d'écran est jointe, elle montre l'écran actuel de l'utilisateur en direct (avec son curseur).
 ;
 
-const available_voices = [_][]const u8{ "amy", "gaspard", "jm", "larafale" };
+const available_voices = [_][]const u8{ "amy", "gaspard", "jm" };
 const thinking_levels = [_][]const u8{ "off", "low", "high" };
 
 /// Startup options for `tau voice`.

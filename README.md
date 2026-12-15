@@ -35,7 +35,7 @@ tau "Summarize the failing test in src/serve/"              # one-shot turn
 tau --image screenshot.png "What error is on screen?"       # multimodal turn
 tau --standalone --neutrino http://127.0.0.1:8081 "Hi"      # ephemeral in-process mode (no daemon)
 tau chat                                                    # interactive streaming REPL
-tau voice --hands-free --voice larafale                     # full-duplex voice TUI (Space = mute/unmute)
+tau voice --hands-free --voice amy                          # full-duplex voice TUI (Space = mute/unmute)
 ```
 
 Custom tools, lifecycle hooks (`pre_tool` / `post_tool` / `on_compact`), and MCP servers are loaded live per turn from `~/.config/tau/` and `<cwd>/.tau/` (`.zon` files, including optional `gpu_vram_mib` for automatic `neutrino` VRAM handoff).

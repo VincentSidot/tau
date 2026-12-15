@@ -27,7 +27,7 @@ pub const KeyEvent = union(enum) {
     speed_up,
     /// `[-]` decrease speaking speed.
     speed_down,
-    /// `[v]` cycle TTS voice (`amy` -> `gaspard` -> `jm` -> `larafale`).
+    /// `[v]` cycle TTS voice (`amy` -> `gaspard` -> `jm`).
     cycle_voice,
     /// `[s]` toggle live desktop screen vision (`screen:on` / `screen:off`).
     toggle_screen,
@@ -526,7 +526,7 @@ test "VoiceRenderer renders live multi-agent count and aggregated prefill/decode
         .session_id = "s-demo-1",
         .state = .thinking,
         .ptt_hold_mode = false,
-        .voice_name = "larafale",
+        .voice_name = "amy",
         .lang = "fr",
         .speed = 1.0,
         .thinking = "off",
@@ -568,7 +568,7 @@ test "VoiceRenderer renders atomic VRAM and Host RAM stacked bars with live aux 
         .session_id = "s-mem-1",
         .state = .speaking,
         .ptt_hold_mode = false,
-        .voice_name = "larafale",
+        .voice_name = "amy",
         .lang = "fr",
         .speed = 1.0,
         .thinking = "off",
