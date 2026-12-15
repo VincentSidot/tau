@@ -185,6 +185,29 @@ pub const HttpClient = struct {
         return readHttpBodyAlloc(gpa, &sr.interface, 256 * 1024);
     }
 
+    /// Fetches `GET /health` from upstream `neutrino-serve` and returns the raw JSON body (caller frees).
+    pub fn proxyHealth(self: *HttpClient, gpa: Allocator) Error![]u8 {
+        const hp = protocol.parseHostPort(self.base_url) catch return error.InvalidUrl;
+        const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch return error.InvalidUrl;
+        const stream = addr.connect(self.io, .{ .mode = .stream }) catch return error.ConnectionFailed;
+        defer stream.close(self.io);
+
+        var wbuf: [512]u8 = undefined;
+        var sw = stream.writer(self.io, &wbuf);
+        var hbuf: [256]u8 = undefined;
+        const hdr = std.mem.print(
+            &hbuf,
+            "GET /health HTTP/1.1\r\nHost: {s}:{d}\r\nConnection: close\r\n\r\n",
+            .{ hp.host, hp.port },
+        ) catch return error.IoFailed;
+        sw.interface.writeAll(hdr) catch return error.IoFailed;
+        sw.interface.flush() catch return error.IoFailed;
+
+        var rbuf: [4096]u8 = undefined;
+        var sr = stream.reader(self.io, &rbuf);
+        return readHttpBodyAlloc(gpa, &sr.interface, 64 * 1024);
+    }
+
     /// Callback invoked for each raw audio chunk streamed by `proxyAudioSpeechStream`.
     /// Returning `false` aborts the upstream connection immediately (barge-in).
     pub const AudioChunkCallback = struct {

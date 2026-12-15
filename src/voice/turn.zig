@@ -703,3 +703,50 @@ pub fn eventsWorkerMain(app: *VoiceApp) void {
         };
     }
 }
+
+const DaemonTelemetryJson = struct {
+    ok: bool = false,
+    active_slots: u32 = 0,
+    max_slots: u32 = 0,
+    queued_requests: u32 = 0,
+    running_tasks: u32 = 0,
+    decode_tps: f64 = 0.0,
+    prefill_tps: f64 = 0.0,
+    vram_used_mib: u64 = 0,
+};
+
+/// Polls `GET /llm/telemetry` on `tau daemon` every 350 ms to refresh aggregated
+/// multi-agent prefill/decode tok/s, working agent count, and VRAM in the TUI header.
+pub fn statsWorkerMain(app: *VoiceApp) void {
+    while (!app.quit_flag.load(.acquire)) {
+        if (http.requestJson(app.gpa, app.io, app.endpoint, "GET", "/llm/telemetry", null)) |*r_const| {
+            var r = r_const.*;
+            defer r.deinit(app.gpa);
+            if (r.status == 200) {
+                if (std.json.parseFromSlice(DaemonTelemetryJson, app.gpa, r.body, .{ .ignore_unknown_fields = true })) |parsed| {
+                    defer parsed.deinit();
+                    const v = parsed.value;
+                    app.mu.lockUncancelable(app.io);
+                    app.llm_telemetry = .{
+                        .connected = v.ok,
+                        .active_slots = v.active_slots,
+                        .max_slots = v.max_slots,
+                        .queued_requests = v.queued_requests,
+                        .running_tasks = v.running_tasks,
+                        .decode_tps = v.decode_tps,
+                        .prefill_tps = v.prefill_tps,
+                        .vram_used_mib = v.vram_used_mib,
+                    };
+                    app.active_tasks = v.running_tasks;
+                    app.mu.unlock(app.io);
+                } else |err| {
+                    log.debug("voice telemetry JSON parse failed: {t}", .{err});
+                }
+            }
+        } else |err| {
+            log.debug("voice telemetry poll failed: {t}", .{err});
+        }
+
+        app.io.sleep(.fromMilliseconds(350), .awake) catch break;
+    }
+}

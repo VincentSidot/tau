@@ -514,6 +514,17 @@ pub const TaskManager = struct {
         return finished;
     }
 
+    /// Returns the number of currently active (`.running`) background sub-agent tasks.
+    pub fn runningCount(self: *TaskManager) u32 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        var count: u32 = 0;
+        for (self.entry_order.items) |entry| {
+            if (entry.status == .running) count += 1;
+        }
+        return count;
+    }
+
     /// Returns the number of currently unjoined worker thread handles (diagnostic/test helper).
     pub fn unjoinedThreadCount(self: *TaskManager) usize {
         self.mu.lockUncancelable(self.io);

@@ -270,3 +270,55 @@ fn respondAudioError(
         else => try routes.respondError(gpa, req, .bad_gateway, "upstream neutrino /v1/audio request failed"),
     }
 }
+
+const UpstreamHealthJson = struct {
+    active_slots: u32 = 0,
+    max_slots: u32 = 0,
+    queued_requests: u32 = 0,
+    aggregate_decode_tps: f64 = 0.0,
+    aggregate_prefill_tps: f64 = 0.0,
+    vram_used_mib: u64 = 0,
+};
+
+/// Handles `GET /llm/telemetry`: aggregates live `neutrino-serve` GPU throughput
+/// (`aggregate_prefill_tps`, `aggregate_decode_tps`, `active_slots`, `queued_requests`,
+/// `vram_used_mib`) with `tau daemon`'s running background sub-agent count.
+pub fn handleLlmTelemetry(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    const running_tasks = d.engine.tasks.runningCount();
+    var h: UpstreamHealthJson = .{};
+    var upstream_ok = false;
+
+    if (d.http_llm.proxyHealth(d.gpa)) |raw| {
+        defer d.gpa.free(raw);
+        if (std.json.parseFromSlice(UpstreamHealthJson, d.gpa, raw, .{ .ignore_unknown_fields = true })) |parsed| {
+            defer parsed.deinit();
+            h = parsed.value;
+            upstream_ok = true;
+        } else |err| {
+            log.debug("llm telemetry health JSON parse failed: {t}", .{err});
+        }
+    } else |err| {
+        log.debug("llm telemetry upstream health probe failed: {t}", .{err});
+    }
+
+    var buf: [384]u8 = undefined;
+    const body = std.mem.print(
+        &buf,
+        "{{\"ok\":{},\"active_slots\":{d},\"max_slots\":{d},\"queued_requests\":{d}," ++
+            "\"running_tasks\":{d},\"decode_tps\":{d:.2},\"prefill_tps\":{d:.1},\"vram_used_mib\":{d}}}\n",
+        .{
+            upstream_ok,
+            h.active_slots,
+            h.max_slots,
+            h.queued_requests,
+            running_tasks,
+            h.aggregate_decode_tps,
+            h.aggregate_prefill_tps,
+            h.vram_used_mib,
+        },
+    ) catch "{\"ok\":false}\n";
+    try req.respond(body, .{ .status = .ok, .extra_headers = &json_headers });
+}

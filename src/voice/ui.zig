@@ -67,6 +67,18 @@ pub const VoiceState = enum {
     }
 };
 
+/// Live aggregated LLM & multi-agent telemetry polled from `tau daemon` (`GET /llm/telemetry`).
+pub const LiveTelemetry = struct {
+    connected: bool = false,
+    active_slots: u32 = 0,
+    max_slots: u32 = 0,
+    queued_requests: u32 = 0,
+    running_tasks: u32 = 0,
+    decode_tps: f64 = 0.0,
+    prefill_tps: f64 = 0.0,
+    vram_used_mib: u64 = 0,
+};
+
 /// Snapshot of voice UI state passed into `VoiceRenderer.render`.
 pub const ViewSnapshot = struct {
     session_id: []const u8,
@@ -85,6 +97,7 @@ pub const ViewSnapshot = struct {
     vu_milli: u32,
     rec_ms: u64,
     active_tasks: u32,
+    telemetry: LiveTelemetry = .{},
     notice: []const u8,
     scroll_offset: usize,
     items: []const TranscriptItem,
@@ -199,6 +212,33 @@ pub const VoiceRenderer = struct {
         const short_sid = if (snap.session_id.len > 14) snap.session_id[0..14] else snap.session_id;
         try out.appendSlice(gpa, ansi.cyan ++ "╭─ " ++ ansi.bold ++ "tau voice" ++ ansi.reset_cyan ++ " · ");
         try out.appendSlice(gpa, short_sid);
+        if (snap.telemetry.connected) {
+            const t = snap.telemetry;
+            const main_busy: u32 = if (snap.state == .thinking) 1 else 0;
+            const working_agents: u32 = @max(t.active_slots + t.queued_requests, t.running_tasks + main_busy);
+            if (working_agents > 0) {
+                if (t.max_slots > 0) {
+                    try out.print(gpa, " · " ++ ansi.bold_green ++ "🤖 {d}/{d}" ++ ansi.reset_cyan, .{ working_agents, t.max_slots });
+                } else {
+                    try out.print(gpa, " · " ++ ansi.bold_green ++ "🤖 {d}" ++ ansi.reset_cyan, .{working_agents});
+                }
+            } else if (t.max_slots > 0) {
+                try out.print(gpa, " · " ++ ansi.dim ++ "🤖 0/{d}" ++ ansi.reset_cyan, .{t.max_slots});
+            }
+            if (t.prefill_tps >= 1000.0) {
+                try out.print(gpa, " · " ++ ansi.bold_yellow ++ "pre {d:.1}k t/s" ++ ansi.reset_cyan, .{t.prefill_tps / 1000.0});
+            } else if (t.prefill_tps > 0.5) {
+                try out.print(gpa, " · " ++ ansi.bold_yellow ++ "pre {d:.0} t/s" ++ ansi.reset_cyan, .{t.prefill_tps});
+            }
+            if (t.decode_tps > 0.5) {
+                try out.print(gpa, " · " ++ ansi.bold_green ++ "dec {d:.1} t/s" ++ ansi.reset_cyan, .{t.decode_tps});
+            } else if (working_agents > 0) {
+                try out.appendSlice(gpa, " · " ++ ansi.dim ++ "dec …" ++ ansi.reset_cyan);
+            }
+            if (t.vram_used_mib > 0) {
+                try out.print(gpa, " · " ++ ansi.dim ++ "{d:.1}G" ++ ansi.reset_cyan, .{@as(f64, @floatFromInt(t.vram_used_mib)) / 1024.0});
+            }
+        }
         try out.appendSlice(gpa, " " ++ ansi.reset ++ ansi.clear_eol ++ "\r\n");
 
         // Status + VU line
@@ -333,4 +373,46 @@ test "decodeInput maps Kitty press/repeat/release and legacy ASCII into voice Ke
 
     const r = decodeInput("r");
     try std.testing.expectEqual(KeyEvent.cycle_thinking, r.event.?);
+}
+
+test "VoiceRenderer renders live multi-agent count and aggregated prefill/decode tok/s" {
+    const gpa = std.testing.allocator;
+    var renderer = VoiceRenderer.init(gpa);
+    defer renderer.deinit();
+
+    const frame = try renderer.renderFrameToSlice(120, 24, .{
+        .session_id = "s-demo-1",
+        .state = .thinking,
+        .ptt_hold_mode = false,
+        .voice_name = "larafale",
+        .lang = "fr",
+        .speed = 1.0,
+        .thinking = "off",
+        .show_thoughts = false,
+        .screen_vision = false,
+        .hands_free = true,
+        .mic_muted = false,
+        .eou_holding = false,
+        .jev_status = "",
+        .vu_milli = 0,
+        .rec_ms = 0,
+        .active_tasks = 1,
+        .telemetry = .{
+            .connected = true,
+            .active_slots = 2,
+            .max_slots = 4,
+            .queued_requests = 0,
+            .running_tasks = 1,
+            .decode_tps = 268.4,
+            .prefill_tps = 4320.0,
+            .vram_used_mib = 21_606,
+        },
+        .notice = "",
+        .scroll_offset = 0,
+        .items = &.{},
+    });
+    try std.testing.expect(std.mem.find(u8, frame, "2/4") != null);
+    try std.testing.expect(std.mem.find(u8, frame, "pre 4.3k t/s") != null);
+    try std.testing.expect(std.mem.find(u8, frame, "dec 268.4 t/s") != null);
+    try std.testing.expect(std.mem.find(u8, frame, "21.1G") != null);
 }

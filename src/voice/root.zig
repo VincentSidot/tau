@@ -90,6 +90,7 @@ pub const VoiceApp = struct {
     jev_status_len: usize = 0,
     scroll_offset: usize = 0,
     active_tasks: u32 = 0,
+    llm_telemetry: tui.LiveTelemetry = .{},
     notice_buf: [128]u8 = @splat(0),
     notice_len: usize = 0,
     items: std.ArrayList(tui.TranscriptItem) = .empty,
@@ -125,6 +126,7 @@ pub const VoiceApp = struct {
     turn_thread: ?std.Thread = null,
     tts_thread: ?std.Thread = null,
     events_thread: ?std.Thread = null,
+    stats_thread: ?std.Thread = null,
     hands_free_thread: ?std.Thread = null,
     warm_thread: ?std.Thread = null,
 
@@ -188,6 +190,7 @@ pub const VoiceApp = struct {
         if (self.warm_thread) |t| t.join();
         if (self.turn_thread) |t| t.join();
         if (self.tts_thread) |t| t.join();
+        if (self.stats_thread) |t| t.join();
         if (self.events_thread) |t| t.join();
 
         self.tts_queue.deinit(self.gpa);
@@ -733,6 +736,7 @@ pub const VoiceApp = struct {
             .vu_milli = vu,
             .rec_ms = rec_ms,
             .active_tasks = self.active_tasks,
+            .telemetry = self.llm_telemetry,
             .notice = self.notice_buf[0..self.notice_len],
             .scroll_offset = self.scroll_offset,
             .items = self.items.items,
@@ -804,6 +808,7 @@ pub fn run(gpa: Allocator, io: std.Io, opts: VoiceOptions) u8 {
         return 1;
     };
     app.events_thread = std.Thread.spawn(.{}, turn.eventsWorkerMain, .{&app}) catch null;
+    app.stats_thread = std.Thread.spawn(.{}, turn.statsWorkerMain, .{&app}) catch null;
     app.hands_free_thread = std.Thread.spawn(.{}, hands_free.handsFreeWorkerMain, .{&app}) catch null;
     app.triggerTtsWarmAsync();
 
