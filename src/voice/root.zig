@@ -83,6 +83,7 @@ pub const VoiceApp = struct {
     thinking_idx: usize = 0,
     speed: f32 = 1.0,
     show_thoughts: bool = false,
+    show_mem_bars: bool = true,
     screen_vision: bool = false,
     hf_recording: bool = false,
     eou_holding: bool = false,
@@ -728,6 +729,7 @@ pub const VoiceApp = struct {
             .speed = self.speed,
             .thinking = self.currentThinkingLocked(),
             .show_thoughts = self.show_thoughts,
+            .show_mem_bars = self.show_mem_bars,
             .screen_vision = self.screen_vision,
             .hands_free = self.hands_free.load(.acquire),
             .mic_muted = self.mic_muted.load(.acquire),
@@ -902,6 +904,12 @@ pub fn run(gpa: Allocator, io: std.Io, opts: VoiceOptions) u8 {
                     app.mu.lockUncancelable(io);
                     app.show_thoughts = !app.show_thoughts;
                     app.setNoticeLocked(if (app.show_thoughts) "thoughts: shown" else "thoughts: hidden");
+                    app.mu.unlock(io);
+                },
+                .toggle_mem_bars => {
+                    app.mu.lockUncancelable(io);
+                    app.show_mem_bars = !app.show_mem_bars;
+                    app.setNoticeLocked(if (app.show_mem_bars) "mem bars: ON" else "mem bars: OFF");
                     app.mu.unlock(io);
                 },
                 .replay => app.replayLastAssistant(),

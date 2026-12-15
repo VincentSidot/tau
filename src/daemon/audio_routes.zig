@@ -271,6 +271,16 @@ fn respondAudioError(
     }
 }
 
+const UpstreamAuxJson = struct {
+    vision_vram_mib: u64 = 0,
+    stt_vram_mib: u64 = 0,
+    tts_vram_mib: u64 = 0,
+    jev_vram_mib: u64 = 0,
+    img_vram_mib: u64 = 0,
+    vram_mib: u64 = 0,
+    pinned_mib: u64 = 0,
+};
+
 const UpstreamHealthJson = struct {
     active_slots: u32 = 0,
     max_slots: u32 = 0,
@@ -278,11 +288,20 @@ const UpstreamHealthJson = struct {
     aggregate_decode_tps: f64 = 0.0,
     aggregate_prefill_tps: f64 = 0.0,
     vram_used_mib: u64 = 0,
+    vram_total_mib: u64 = 0,
+    vram_ceiling_mib: u64 = 0,
+    moe_vram_mib: u64 = 0,
+    moe_host_mib: u64 = 0,
+    moe_resident_pct: f64 = 0.0,
+    kv_vram_mib: u64 = 0,
+    kv_host_mib: u64 = 0,
+    ram_used_mib: u64 = 0,
+    ram_total_mib: u64 = 0,
+    aux: UpstreamAuxJson = .{},
 };
 
-/// Handles `GET /llm/telemetry`: aggregates live `neutrino-serve` GPU throughput
-/// (`aggregate_prefill_tps`, `aggregate_decode_tps`, `active_slots`, `queued_requests`,
-/// `vram_used_mib`) with `tau daemon`'s running background sub-agent count.
+/// Handles `GET /llm/telemetry`: aggregates live `neutrino-serve` GPU throughput,
+/// atomic VRAM & Host RAM breakdown, and `tau daemon`'s running background sub-agent count.
 pub fn handleLlmTelemetry(
     d: *daemon_mod.Daemon,
     req: *std.http.Server.Request,
@@ -304,11 +323,18 @@ pub fn handleLlmTelemetry(
         log.debug("llm telemetry upstream health probe failed: {t}", .{err});
     }
 
-    var buf: [384]u8 = undefined;
+    var buf: [1024]u8 = undefined;
     const body = std.mem.print(
         &buf,
         "{{\"ok\":{},\"active_slots\":{d},\"max_slots\":{d},\"queued_requests\":{d}," ++
-            "\"running_tasks\":{d},\"decode_tps\":{d:.2},\"prefill_tps\":{d:.1},\"vram_used_mib\":{d}}}\n",
+            "\"running_tasks\":{d},\"decode_tps\":{d:.2},\"prefill_tps\":{d:.1}," ++
+            "\"vram_used_mib\":{d},\"vram_total_mib\":{d},\"vram_ceiling_mib\":{d}," ++
+            "\"moe_vram_mib\":{d},\"moe_host_mib\":{d},\"moe_resident_pct\":{d:.1}," ++
+            "\"kv_vram_mib\":{d},\"kv_host_mib\":{d}," ++
+            "\"vis_vram_mib\":{d},\"stt_vram_mib\":{d},\"tts_vram_mib\":{d}," ++
+            "\"jev_vram_mib\":{d},\"img_vram_mib\":{d}," ++
+            "\"aux_vram_mib\":{d},\"aux_pinned_mib\":{d}," ++
+            "\"ram_used_mib\":{d},\"ram_total_mib\":{d}}}\n",
         .{
             upstream_ok,
             h.active_slots,
@@ -318,6 +344,22 @@ pub fn handleLlmTelemetry(
             h.aggregate_decode_tps,
             h.aggregate_prefill_tps,
             h.vram_used_mib,
+            h.vram_total_mib,
+            h.vram_ceiling_mib,
+            h.moe_vram_mib,
+            h.moe_host_mib,
+            h.moe_resident_pct,
+            h.kv_vram_mib,
+            h.kv_host_mib,
+            h.aux.vision_vram_mib,
+            h.aux.stt_vram_mib,
+            h.aux.tts_vram_mib,
+            h.aux.jev_vram_mib,
+            h.aux.img_vram_mib,
+            h.aux.vram_mib,
+            h.aux.pinned_mib,
+            h.ram_used_mib,
+            h.ram_total_mib,
         },
     ) catch "{\"ok\":false}\n";
     try req.respond(body, .{ .status = .ok, .extra_headers = &json_headers });

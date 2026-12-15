@@ -35,6 +35,8 @@ pub const KeyEvent = union(enum) {
     toggle_hands_free,
     /// `[h]` toggle dimmed reasoning trace visibility.
     toggle_thoughts,
+    /// `[g]` toggle live VRAM + Host RAM stacked progress bars in the header.
+    toggle_mem_bars,
     /// `[p]` replay last assistant response via TTS.
     replay,
     /// `[x]` start a fresh voice session on `tau daemon`.
@@ -67,7 +69,7 @@ pub const VoiceState = enum {
     }
 };
 
-/// Live aggregated LLM & multi-agent telemetry polled from `tau daemon` (`GET /llm/telemetry`).
+/// Live aggregated LLM, multi-agent, VRAM, and Host RAM telemetry polled from `tau daemon` (`GET /llm/telemetry`).
 pub const LiveTelemetry = struct {
     connected: bool = false,
     active_slots: u32 = 0,
@@ -77,6 +79,22 @@ pub const LiveTelemetry = struct {
     decode_tps: f64 = 0.0,
     prefill_tps: f64 = 0.0,
     vram_used_mib: u64 = 0,
+    vram_total_mib: u64 = 0,
+    vram_ceiling_mib: u64 = 0,
+    moe_vram_mib: u64 = 0,
+    moe_host_mib: u64 = 0,
+    moe_resident_pct: f64 = 0.0,
+    kv_vram_mib: u64 = 0,
+    kv_host_mib: u64 = 0,
+    vis_vram_mib: u64 = 0,
+    stt_vram_mib: u64 = 0,
+    tts_vram_mib: u64 = 0,
+    jev_vram_mib: u64 = 0,
+    img_vram_mib: u64 = 0,
+    aux_vram_mib: u64 = 0,
+    aux_pinned_mib: u64 = 0,
+    ram_used_mib: u64 = 0,
+    ram_total_mib: u64 = 0,
 };
 
 /// Snapshot of voice UI state passed into `VoiceRenderer.render`.
@@ -89,6 +107,7 @@ pub const ViewSnapshot = struct {
     speed: f32,
     thinking: []const u8,
     show_thoughts: bool,
+    show_mem_bars: bool = true,
     screen_vision: bool,
     hands_free: bool,
     mic_muted: bool,
@@ -135,6 +154,7 @@ fn mapCommonKey(key: tui.term.Key, is_kitty: bool) ?KeyEvent {
             's', 'S' => .toggle_screen,
             'm', 'M' => .toggle_hands_free,
             'h', 'H' => .toggle_thoughts,
+            'g', 'G' => .toggle_mem_bars,
             'p', 'P' => .replay,
             'x', 'X' => .clear_session,
             'k', 'K' => .scroll_up,
@@ -189,12 +209,12 @@ pub const VoiceRenderer = struct {
         snap: ViewSnapshot,
     ) Allocator.Error![]const u8 {
         const inner_w: usize = if (cols > 4) cols - 4 else 20;
-        try self.buildHeader(inner_w, snap);
+        const header_rows = try self.buildHeader(inner_w, snap);
         try self.buildFooter(cols, snap.hands_free);
         return self.core.renderFrameToSlice(
             cols,
             rows,
-            4,
+            header_rows,
             2,
             self.header_buf.items,
             self.footer_buf.items,
@@ -204,10 +224,13 @@ pub const VoiceRenderer = struct {
         );
     }
 
-    fn buildHeader(self: *VoiceRenderer, inner_w: usize, snap: ViewSnapshot) Allocator.Error!void {
+    fn buildHeader(self: *VoiceRenderer, inner_w: usize, snap: ViewSnapshot) Allocator.Error!usize {
         self.header_buf.clearRetainingCapacity();
         const out = &self.header_buf;
         const gpa = self.gpa;
+        const show_vram_bar = snap.show_mem_bars and snap.telemetry.connected and snap.telemetry.vram_total_mib > 0;
+        const show_ram_bar = snap.show_mem_bars and snap.telemetry.connected and snap.telemetry.ram_total_mib > 0;
+        var header_rows: usize = 4;
 
         const short_sid = if (snap.session_id.len > 14) snap.session_id[0..14] else snap.session_id;
         try out.appendSlice(gpa, ansi.cyan ++ "╭─ " ++ ansi.bold ++ "tau voice" ++ ansi.reset_cyan ++ " · ");
@@ -235,11 +258,21 @@ pub const VoiceRenderer = struct {
             } else if (working_agents > 0) {
                 try out.appendSlice(gpa, " · " ++ ansi.dim ++ "dec …" ++ ansi.reset_cyan);
             }
-            if (t.vram_used_mib > 0) {
+            if (!show_vram_bar and t.vram_used_mib > 0) {
                 try out.print(gpa, " · " ++ ansi.dim ++ "{d:.1}G" ++ ansi.reset_cyan, .{@as(f64, @floatFromInt(t.vram_used_mib)) / 1024.0});
             }
         }
         try out.appendSlice(gpa, " " ++ ansi.reset ++ ansi.clear_eol ++ "\r\n");
+
+        const bar_w: usize = if (inner_w >= 100) 28 else if (inner_w >= 76) 20 else 14;
+        if (show_vram_bar) {
+            try appendVramBarLine(gpa, out, snap.telemetry, bar_w);
+            header_rows += 1;
+        }
+        if (show_ram_bar) {
+            try appendRamBarLine(gpa, out, snap.telemetry, bar_w);
+            header_rows += 1;
+        }
 
         // Status + VU line
         try out.appendSlice(gpa, ansi.cyan ++ "│" ++ ansi.reset ++ " ");
@@ -326,6 +359,7 @@ pub const VoiceRenderer = struct {
         try out.appendSlice(gpa, ansi.cyan ++ "╰");
         try ansi.appendRule(gpa, out, @min(inner_w + 2, 120));
         try out.appendSlice(gpa, ansi.reset ++ ansi.clear_eol ++ "\r\n");
+        return header_rows;
     }
 
     fn buildFooter(self: *VoiceRenderer, cols: u16, hands_free: bool) Allocator.Error!void {
@@ -339,16 +373,122 @@ pub const VoiceRenderer = struct {
         if (hands_free) {
             try out.appendSlice(
                 gpa,
-                ansi.dim ++ "[SPACE] mute/unmute  [m] ptt  [s] screen  [r] think  [-/+] speed  [v] voice  [h] thoughts  [p] replay  [x] clear  [q] quit" ++ ansi.reset ++ ansi.clear_eol,
+                ansi.dim ++ "[SPACE] mute/unmute  [m] ptt  [s] screen  [r] think  [-/+] speed  [v] voice  [g] mem  [h] thoughts  [p] replay  [x] clear  [q] quit" ++ ansi.reset ++ ansi.clear_eol,
             );
         } else {
             try out.appendSlice(
                 gpa,
-                ansi.dim ++ "[SPACE] talk  [m] hands-free  [s] screen  [r] think  [-/+] speed  [v] voice  [h] thoughts  [p] replay  [x] clear  [q] quit" ++ ansi.reset ++ ansi.clear_eol,
+                ansi.dim ++ "[SPACE] talk  [m] hands-free  [s] screen  [r] think  [-/+] speed  [v] voice  [g] mem  [h] thoughts  [p] replay  [x] clear  [q] quit" ++ ansi.reset ++ ansi.clear_eol,
             );
         }
     }
 };
+
+fn appendMibCompact(gpa: Allocator, out: *std.ArrayList(u8), mib: u64) Allocator.Error!void {
+    if (mib >= 1024) {
+        try out.print(gpa, "{d:.1}G", .{@as(f64, @floatFromInt(mib)) / 1024.0});
+    } else {
+        try out.print(gpa, "{d}M", .{mib});
+    }
+}
+
+fn appendLegendSwatch(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    color: []const u8,
+    label: []const u8,
+    mib: u64,
+) Allocator.Error!void {
+    try out.appendSlice(gpa, " ");
+    try out.appendSlice(gpa, color);
+    try out.appendSlice(gpa, "■");
+    try out.appendSlice(gpa, ansi.reset);
+    try out.appendSlice(gpa, label);
+    try out.append(gpa, ' ');
+    try appendMibCompact(gpa, out, mib);
+}
+
+fn appendVramBarLine(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    t: LiveTelemetry,
+    bar_w: usize,
+) Allocator.Error!void {
+    const tracked_aux = t.vis_vram_mib + t.stt_vram_mib + t.tts_vram_mib + t.jev_vram_mib + t.img_vram_mib;
+    const aux_total = @max(tracked_aux, t.aux_vram_mib);
+    const other_aux = aux_total -| tracked_aux;
+    const core_mib = t.vram_used_mib -| (t.moe_vram_mib + t.kv_vram_mib + aux_total);
+
+    const segs = [_]ansi.BarSegment{
+        .{ .color = ansi.blue, .mib = core_mib },
+        .{ .color = ansi.cyan, .mib = t.moe_vram_mib },
+        .{ .color = ansi.magenta, .mib = t.kv_vram_mib },
+        .{ .color = ansi.green, .mib = t.stt_vram_mib },
+        .{ .color = ansi.yellow, .mib = t.tts_vram_mib },
+        .{ .color = ansi.red, .mib = t.jev_vram_mib },
+        .{ .color = ansi.bright_magenta, .mib = t.vis_vram_mib + t.img_vram_mib + other_aux },
+    };
+
+    try out.appendSlice(gpa, ansi.cyan ++ "│" ++ ansi.reset ++ " " ++ ansi.bold ++ "VRAM" ++ ansi.reset ++ " ");
+    try ansi.appendStackedBar(gpa, out, &segs, t.vram_total_mib, t.vram_ceiling_mib, bar_w);
+    try out.print(
+        gpa,
+        " {d:.1}/{d:.1}G ",
+        .{
+            @as(f64, @floatFromInt(t.vram_used_mib)) / 1024.0,
+            @as(f64, @floatFromInt(t.vram_total_mib)) / 1024.0,
+        },
+    );
+
+    if (core_mib > 0) try appendLegendSwatch(gpa, out, ansi.blue, "core", core_mib);
+    if (t.moe_vram_mib > 0) {
+        try appendLegendSwatch(gpa, out, ansi.cyan, "moe", t.moe_vram_mib);
+        if (t.moe_resident_pct > 0.0) {
+            try out.print(gpa, ansi.dim ++ "({d:.0}%)" ++ ansi.reset, .{t.moe_resident_pct});
+        }
+    }
+    if (t.kv_vram_mib > 0) try appendLegendSwatch(gpa, out, ansi.magenta, "kv", t.kv_vram_mib);
+    if (t.stt_vram_mib > 0) try appendLegendSwatch(gpa, out, ansi.green, "stt", t.stt_vram_mib);
+    if (t.tts_vram_mib > 0) try appendLegendSwatch(gpa, out, ansi.yellow, "tts", t.tts_vram_mib);
+    if (t.jev_vram_mib > 0) try appendLegendSwatch(gpa, out, ansi.red, "jev", t.jev_vram_mib);
+    if (t.vis_vram_mib > 0) try appendLegendSwatch(gpa, out, ansi.bright_magenta, "vis", t.vis_vram_mib);
+    if (t.img_vram_mib > 0) try appendLegendSwatch(gpa, out, ansi.bright_magenta, "img", t.img_vram_mib);
+    if (other_aux > 0) try appendLegendSwatch(gpa, out, ansi.bright_magenta, "aux", other_aux);
+    if (aux_total == 0) try out.appendSlice(gpa, " " ++ ansi.dim ++ "aux 0" ++ ansi.reset);
+    try out.appendSlice(gpa, ansi.clear_eol ++ "\r\n");
+}
+
+fn appendRamBarLine(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    t: LiveTelemetry,
+    bar_w: usize,
+) Allocator.Error!void {
+    const sys_mib = t.ram_used_mib -| (t.moe_host_mib + t.kv_host_mib + t.aux_pinned_mib);
+    const segs = [_]ansi.BarSegment{
+        .{ .color = ansi.cyan, .mib = t.moe_host_mib },
+        .{ .color = ansi.magenta, .mib = t.kv_host_mib },
+        .{ .color = ansi.yellow, .mib = t.aux_pinned_mib },
+        .{ .color = ansi.blue, .mib = sys_mib },
+    };
+
+    try out.appendSlice(gpa, ansi.cyan ++ "│" ++ ansi.reset ++ "  " ++ ansi.bold ++ "RAM" ++ ansi.reset ++ " ");
+    try ansi.appendStackedBar(gpa, out, &segs, t.ram_total_mib, 0, bar_w);
+    try out.print(
+        gpa,
+        " {d:.1}/{d:.1}G ",
+        .{
+            @as(f64, @floatFromInt(t.ram_used_mib)) / 1024.0,
+            @as(f64, @floatFromInt(t.ram_total_mib)) / 1024.0,
+        },
+    );
+
+    if (t.moe_host_mib > 0) try appendLegendSwatch(gpa, out, ansi.cyan, "moe", t.moe_host_mib);
+    if (t.kv_host_mib > 0) try appendLegendSwatch(gpa, out, ansi.magenta, "kv", t.kv_host_mib);
+    if (t.aux_pinned_mib > 0) try appendLegendSwatch(gpa, out, ansi.yellow, "aux", t.aux_pinned_mib);
+    if (sys_mib > 0) try appendLegendSwatch(gpa, out, ansi.blue, "sys", sys_mib);
+    try out.appendSlice(gpa, ansi.clear_eol ++ "\r\n");
+}
 
 test "decodeInput maps Kitty press/repeat/release and legacy ASCII into voice KeyEvents" {
     const p = decodeInput("\x1b[32u");
@@ -415,4 +555,69 @@ test "VoiceRenderer renders live multi-agent count and aggregated prefill/decode
     try std.testing.expect(std.mem.find(u8, frame, "pre 4.3k t/s") != null);
     try std.testing.expect(std.mem.find(u8, frame, "dec 268.4 t/s") != null);
     try std.testing.expect(std.mem.find(u8, frame, "21.1G") != null);
+}
+
+test "VoiceRenderer renders atomic VRAM and Host RAM stacked bars with live aux legend and [g] toggle" {
+    const gpa = std.testing.allocator;
+    var renderer = VoiceRenderer.init(gpa);
+    defer renderer.deinit();
+
+    var snap: ViewSnapshot = .{
+        .session_id = "s-mem-1",
+        .state = .speaking,
+        .ptt_hold_mode = false,
+        .voice_name = "larafale",
+        .lang = "fr",
+        .speed = 1.0,
+        .thinking = "off",
+        .show_thoughts = false,
+        .show_mem_bars = true,
+        .screen_vision = false,
+        .hands_free = true,
+        .mic_muted = false,
+        .eou_holding = false,
+        .jev_status = "",
+        .vu_milli = 0,
+        .rec_ms = 0,
+        .active_tasks = 0,
+        .telemetry = .{
+            .connected = true,
+            .active_slots = 1,
+            .max_slots = 4,
+            .vram_used_mib = 21_504,
+            .vram_total_mib = 24_576,
+            .vram_ceiling_mib = 23_200,
+            .moe_vram_mib = 14_336,
+            .moe_host_mib = 17_000,
+            .moe_resident_pct = 86.0,
+            .kv_vram_mib = 2_048,
+            .kv_host_mib = 3_072,
+            .stt_vram_mib = 280,
+            .tts_vram_mib = 708,
+            .jev_vram_mib = 260,
+            .aux_vram_mib = 1_248,
+            .aux_pinned_mib = 1_120,
+            .ram_used_mib = 32_768,
+            .ram_total_mib = 65_536,
+        },
+        .notice = "",
+        .scroll_offset = 0,
+        .items = &.{},
+    };
+
+    const with_bars = try renderer.renderFrameToSlice(140, 24, snap);
+    try std.testing.expect(std.mem.find(u8, with_bars, "VRAM") != null);
+    try std.testing.expect(std.mem.find(u8, with_bars, "RAM") != null);
+    try std.testing.expect(std.mem.find(u8, with_bars, "core") != null);
+    try std.testing.expect(std.mem.find(u8, with_bars, "moe") != null);
+    try std.testing.expect(std.mem.find(u8, with_bars, "(86%)") != null);
+    try std.testing.expect(std.mem.find(u8, with_bars, "stt 280M") != null);
+    try std.testing.expect(std.mem.find(u8, with_bars, "tts 708M") != null);
+    try std.testing.expect(std.mem.find(u8, with_bars, "jev 260M") != null);
+    try std.testing.expect(std.mem.find(u8, with_bars, "│") != null);
+
+    snap.show_mem_bars = false;
+    const without_bars = try renderer.renderFrameToSlice(140, 24, snap);
+    try std.testing.expect(std.mem.find(u8, without_bars, "VRAM") == null);
+    try std.testing.expect(std.mem.find(u8, without_bars, "21.0G") != null);
 }

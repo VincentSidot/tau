@@ -29,6 +29,10 @@ pub const blue = "\x1b[34m";
 pub const magenta = "\x1b[35m";
 /// Foreground cyan.
 pub const cyan = "\x1b[36m";
+/// Bright magenta foreground (vision / image-gen memory segments).
+pub const bright_magenta = "\x1b[95m";
+/// Bright white foreground (ceiling tick markers).
+pub const bright_white = "\x1b[97m";
 /// Bold red.
 pub const bold_red = "\x1b[1;31m";
 /// Bold green.
@@ -96,6 +100,104 @@ pub fn appendVuBar(gpa: Allocator, out: *std.ArrayList(u8), vu_milli: u32) Alloc
         if (i == 11) try out.appendSlice(gpa, yellow);
         if (i == 14) try out.appendSlice(gpa, red);
         try out.appendSlice(gpa, if (i < filled) "█" else "░");
+    }
+    try out.appendSlice(gpa, reset);
+}
+
+/// One colored segment inside a stacked memory progress bar.
+pub const BarSegment = struct {
+    color: []const u8,
+    mib: u64,
+};
+
+/// Appends a multi-segment color-coded stacked progress bar of `width` visible cells.
+/// Any non-zero segment gets at least 1 cell when `width` permits so small live engines
+/// (e.g. STT 280 MiB, Jev 250 MiB) visibly appear/disappear as `VramArbiter` moves them.
+/// When `ceiling_mib` is within `(0, total_mib)`, draws a vertical ceiling tick `│`.
+pub fn appendStackedBar(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    segments: []const BarSegment,
+    total_mib: u64,
+    ceiling_mib: u64,
+    width: usize,
+) Allocator.Error!void {
+    if (width == 0) return;
+    if (total_mib == 0) {
+        try out.appendSlice(gpa, dim);
+        for (0..width) |_| try out.appendSlice(gpa, "░");
+        try out.appendSlice(gpa, reset);
+        return;
+    }
+
+    var counts: [12]usize = @splat(0);
+    const n_seg = @min(segments.len, counts.len);
+    var sum_cells: usize = 0;
+    var used_mib: u64 = 0;
+    for (0..n_seg) |i| {
+        const m = segments[i].mib;
+        used_mib += m;
+        if (m == 0) continue;
+        const scaled: usize = @intCast((m * @as(u64, width) + total_mib / 2) / total_mib);
+        counts[i] = @max(@as(usize, 1), scaled);
+        sum_cells += counts[i];
+    }
+
+    // Clamp total filled cells to `width` by trimming the widest segments first.
+    while (sum_cells > width) {
+        var max_idx: ?usize = null;
+        var max_val: usize = 1;
+        for (0..n_seg) |i| {
+            if (counts[i] > max_val) {
+                max_val = counts[i];
+                max_idx = i;
+            }
+        }
+        const idx = max_idx orelse blk: {
+            // More non-zero segments than cells: drop the last non-zero segment.
+            var last: usize = n_seg;
+            while (last > 0) {
+                last -= 1;
+                if (counts[last] > 0) break :blk last;
+            }
+            break :blk 0;
+        };
+        counts[idx] -= 1;
+        sum_cells -= 1;
+    }
+
+    const ceil_col: ?usize = if (ceiling_mib > 0 and ceiling_mib < total_mib)
+        @min(width - 1, @as(usize, @intCast((ceiling_mib * @as(u64, width) + total_mib / 2) / total_mib)))
+    else
+        null;
+    const over_ceil = ceiling_mib > 0 and used_mib > ceiling_mib;
+
+    var cur_seg: usize = 0;
+    var seg_rem: usize = if (n_seg > 0) counts[0] else 0;
+    var last_color: []const u8 = "";
+
+    for (0..width) |col| {
+        while (cur_seg < n_seg and seg_rem == 0) {
+            cur_seg += 1;
+            if (cur_seg < n_seg) seg_rem = counts[cur_seg];
+        }
+        const in_seg = cur_seg < n_seg;
+        const seg_color = if (in_seg) segments[cur_seg].color else dim;
+        if (in_seg) seg_rem -= 1;
+
+        if (ceil_col != null and col == ceil_col.?) {
+            try out.appendSlice(gpa, if (over_ceil) bold_red else bold ++ bright_white);
+            try out.appendSlice(gpa, "│");
+            try out.appendSlice(gpa, reset);
+            last_color = "";
+        } else {
+            if (!std.mem.eql(u8, last_color, seg_color)) {
+                try out.appendSlice(gpa, reset);
+                try out.appendSlice(gpa, seg_color);
+                last_color = seg_color;
+            }
+            try out.appendSlice(gpa, if (in_seg) "█" else "░");
+        }
     }
     try out.appendSlice(gpa, reset);
 }
@@ -182,4 +284,23 @@ test "appendWrappedSpans wraps paragraphs into contiguous LineSpans" {
     try std.testing.expectEqual(@as(usize, 2), spans.items.len);
     try std.testing.expectEqualStrings("  " ++ yellow ++ "one two three" ++ reset, spans.items[0].slice(buf.items));
     try std.testing.expectEqualStrings("  " ++ yellow ++ "four five six" ++ reset, spans.items[1].slice(buf.items));
+}
+
+test "appendStackedBar preserves exact visible width, min-1-cell segments, and ceiling tick" {
+    const gpa = std.testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+
+    const segs = [_]BarSegment{
+        .{ .color = blue, .mib = 3_200 },
+        .{ .color = cyan, .mib = 14_500 },
+        .{ .color = magenta, .mib = 2_100 },
+        .{ .color = green, .mib = 280 }, // small active STT must still claim >= 1 cell
+        .{ .color = yellow, .mib = 708 },
+    };
+    try appendStackedBar(gpa, &buf, &segs, 24_576, 23_200, 28);
+    try std.testing.expectEqual(@as(usize, 28), visibleWidth(buf.items));
+    try std.testing.expect(std.mem.find(u8, buf.items, green) != null);
+    try std.testing.expect(std.mem.find(u8, buf.items, yellow) != null);
+    try std.testing.expect(std.mem.find(u8, buf.items, "│") != null);
 }

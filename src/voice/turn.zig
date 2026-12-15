@@ -713,10 +713,26 @@ const DaemonTelemetryJson = struct {
     decode_tps: f64 = 0.0,
     prefill_tps: f64 = 0.0,
     vram_used_mib: u64 = 0,
+    vram_total_mib: u64 = 0,
+    vram_ceiling_mib: u64 = 0,
+    moe_vram_mib: u64 = 0,
+    moe_host_mib: u64 = 0,
+    moe_resident_pct: f64 = 0.0,
+    kv_vram_mib: u64 = 0,
+    kv_host_mib: u64 = 0,
+    vis_vram_mib: u64 = 0,
+    stt_vram_mib: u64 = 0,
+    tts_vram_mib: u64 = 0,
+    jev_vram_mib: u64 = 0,
+    img_vram_mib: u64 = 0,
+    aux_vram_mib: u64 = 0,
+    aux_pinned_mib: u64 = 0,
+    ram_used_mib: u64 = 0,
+    ram_total_mib: u64 = 0,
 };
 
 /// Polls `GET /llm/telemetry` on `tau daemon` every 350 ms to refresh aggregated
-/// multi-agent prefill/decode tok/s, working agent count, and VRAM in the TUI header.
+/// multi-agent prefill/decode tok/s, working agent count, and atomic VRAM/RAM breakdown.
 pub fn statsWorkerMain(app: *VoiceApp) void {
     while (!app.quit_flag.load(.acquire)) {
         if (http.requestJson(app.gpa, app.io, app.endpoint, "GET", "/llm/telemetry", null)) |*r_const| {
@@ -736,6 +752,22 @@ pub fn statsWorkerMain(app: *VoiceApp) void {
                         .decode_tps = v.decode_tps,
                         .prefill_tps = v.prefill_tps,
                         .vram_used_mib = v.vram_used_mib,
+                        .vram_total_mib = v.vram_total_mib,
+                        .vram_ceiling_mib = v.vram_ceiling_mib,
+                        .moe_vram_mib = v.moe_vram_mib,
+                        .moe_host_mib = v.moe_host_mib,
+                        .moe_resident_pct = v.moe_resident_pct,
+                        .kv_vram_mib = v.kv_vram_mib,
+                        .kv_host_mib = v.kv_host_mib,
+                        .vis_vram_mib = v.vis_vram_mib,
+                        .stt_vram_mib = v.stt_vram_mib,
+                        .tts_vram_mib = v.tts_vram_mib,
+                        .jev_vram_mib = v.jev_vram_mib,
+                        .img_vram_mib = v.img_vram_mib,
+                        .aux_vram_mib = v.aux_vram_mib,
+                        .aux_pinned_mib = v.aux_pinned_mib,
+                        .ram_used_mib = v.ram_used_mib,
+                        .ram_total_mib = v.ram_total_mib,
                     };
                     app.active_tasks = v.running_tasks;
                     app.mu.unlock(app.io);
