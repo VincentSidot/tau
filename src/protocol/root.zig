@@ -460,6 +460,25 @@ pub fn urlDecode(gpa: Allocator, raw: []const u8) Allocator.Error![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
+/// Appends `s` as a valid RFC 8259 JSON string literal (including quotes).
+pub fn appendJsonString(gpa: Allocator, out: *std.ArrayList(u8), s: []const u8) Allocator.Error!void {
+    try out.append(gpa, '"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try out.appendSlice(gpa, "\\\""),
+            '\\' => try out.appendSlice(gpa, "\\\\"),
+            '\n' => try out.appendSlice(gpa, "\\n"),
+            '\r' => try out.appendSlice(gpa, "\\r"),
+            '\t' => try out.appendSlice(gpa, "\\t"),
+            0x08 => try out.appendSlice(gpa, "\\b"),
+            0x0c => try out.appendSlice(gpa, "\\f"),
+            0x00...0x07, 0x0b, 0x0e...0x1f => try out.print(gpa, "\\u{x:0>4}", .{c}),
+            else => try out.append(gpa, c),
+        }
+    }
+    try out.append(gpa, '"');
+}
+
 test "parseHostPort handles host:port and http URLs" {
     const a = try parseHostPort("127.0.0.1:7420");
     try std.testing.expectEqualStrings("127.0.0.1", a.host);
@@ -506,6 +525,14 @@ test "urlEncode and urlDecode round-trip paths with spaces and symbols" {
     const dec = try urlDecode(gpa, enc);
     defer gpa.free(dec);
     try std.testing.expectEqualStrings(orig, dec);
+}
+
+test "appendJsonString escapes RFC 8259 special and control characters" {
+    const gpa = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try appendJsonString(gpa, &out, "a\"b\\c\nd\re\tf\x08g\x0ch\x01i");
+    try std.testing.expectEqualStrings("\"a\\\"b\\\\c\\nd\\re\\tf\\bg\\fh\\u0001i\"", out.items);
 }
 
 test {

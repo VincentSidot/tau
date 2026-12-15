@@ -1,7 +1,7 @@
 ---
 id: 3
 title: Architecture & test hygiene: centralize JSON escaping, split voice/chat/core monoliths, ring TTS queue & close 0-test gaps
-status: OPEN
+status: CLOSED
 priority: medium
 area: refactor
 target: maintainability
@@ -34,3 +34,4 @@ Clean up structural debt accumulated during rapid post-M4 iteration (`tau chat`,
 ## Log
 
 - 2026-12-15 created (OPEN)
+- 2026-12-15 closed (CLOSED): Centralized RFC 8259 JSON string escaping (`protocol.appendJsonString`) in `src/protocol/root.zig` with unit tests, extracted `src/llm/mock.zig`, `src/core/explore.zig` + `src/core/tests.zig`, `src/cli/slash.zig`, `src/daemon/audio_routes.zig`, and split `src/voice/root.zig` (`2,277 L` -> `~1,006 L`) into `tts_worker.zig` (with O(1) `TtsQueue` ring FIFO replacing `orderedRemove(0)`), `turn.zig`, `hands_free.zig`, and `headless.zig`. Closed 0-test gaps with deterministic leak-checked unit tests for `daemon/routes.zig`, `daemon/client_tools.zig`, and `cli/http.zig` (added `http` test target to `build.zig`).

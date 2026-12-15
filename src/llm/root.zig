@@ -613,32 +613,32 @@ fn parseHttpStatus(line: []const u8) ?u16 {
 /// Encodes `ChatRequest` as an OpenAI + neutrino JSON body.
 pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: ChatRequest) Allocator.Error!void {
     try out.appendSlice(gpa, "{\"model\":");
-    try sse.appendJsonString(gpa, out, req.model);
+    try protocol.appendJsonString(gpa, out, req.model);
     try out.appendSlice(gpa, ",\"stream\":true,\"temperature\":");
     try out.print(gpa, "{d:.3}", .{req.temperature});
     try out.print(gpa, ",\"max_tokens\":{d}", .{req.max_tokens});
 
     if (req.reasoning_effort) |re| {
         try out.appendSlice(gpa, ",\"reasoning_effort\":");
-        try sse.appendJsonString(gpa, out, re);
+        try protocol.appendJsonString(gpa, out, re);
     }
     if (req.cache_namespace) |ns| {
         try out.appendSlice(gpa, ",\"cache_namespace\":");
-        try sse.appendJsonString(gpa, out, ns);
+        try protocol.appendJsonString(gpa, out, ns);
     }
     if (req.cache_policy) |cp| {
         try out.appendSlice(gpa, ",\"cache_policy\":");
-        try sse.appendJsonString(gpa, out, cp);
+        try protocol.appendJsonString(gpa, out, cp);
     }
     if (req.tool_mode) |tm| {
         try out.appendSlice(gpa, ",\"tool_mode\":");
-        try sse.appendJsonString(gpa, out, tm);
+        try protocol.appendJsonString(gpa, out, tm);
     }
     if (req.allowed_tools) |at| {
         try out.appendSlice(gpa, ",\"allowed_tools\":[");
         for (at, 0..) |name, i| {
             if (i > 0) try out.append(gpa, ',');
-            try sse.appendJsonString(gpa, out, name);
+            try protocol.appendJsonString(gpa, out, name);
         }
         try out.append(gpa, ']');
     }
@@ -648,9 +648,9 @@ pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: ChatR
         for (req.tools, 0..) |t, i| {
             if (i > 0) try out.append(gpa, ',');
             try out.appendSlice(gpa, "{\"type\":\"function\",\"function\":{\"name\":");
-            try sse.appendJsonString(gpa, out, t.name);
+            try protocol.appendJsonString(gpa, out, t.name);
             try out.appendSlice(gpa, ",\"description\":");
-            try sse.appendJsonString(gpa, out, t.description);
+            try protocol.appendJsonString(gpa, out, t.description);
             try out.appendSlice(gpa, ",\"parameters\":");
             try out.appendSlice(gpa, t.parameters_json);
             try out.appendSlice(gpa, "}}");
@@ -680,7 +680,7 @@ pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: ChatR
             .meta, .heard => unreachable,
             .system => {
                 try out.appendSlice(gpa, "{\"role\":\"system\",\"content\":");
-                try sse.appendJsonString(gpa, out, node.content orelse "");
+                try protocol.appendJsonString(gpa, out, node.content orelse "");
                 try out.append(gpa, '}');
             },
             .user => {
@@ -690,7 +690,7 @@ pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: ChatR
             },
             .compact => {
                 try out.appendSlice(gpa, "{\"role\":\"user\",\"content\":");
-                try sse.appendJsonString(gpa, out, node.content orelse "");
+                try protocol.appendJsonString(gpa, out, node.content orelse "");
                 try out.append(gpa, '}');
             },
             .assistant => {
@@ -712,12 +712,12 @@ pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: ChatR
                                     .{unheard},
                                 );
                             defer gpa.free(annotated);
-                            try sse.appendJsonString(gpa, out, annotated);
+                            try protocol.appendJsonString(gpa, out, annotated);
                         } else {
-                            try sse.appendJsonString(gpa, out, c);
+                            try protocol.appendJsonString(gpa, out, c);
                         }
                     } else {
-                        try sse.appendJsonString(gpa, out, c);
+                        try protocol.appendJsonString(gpa, out, c);
                     }
                 } else {
                     try out.appendSlice(gpa, "null");
@@ -727,11 +727,11 @@ pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: ChatR
                     for (node.tool_calls, 0..) |tc, ci| {
                         if (ci > 0) try out.append(gpa, ',');
                         try out.appendSlice(gpa, "{\"id\":");
-                        try sse.appendJsonString(gpa, out, tc.id);
+                        try protocol.appendJsonString(gpa, out, tc.id);
                         try out.appendSlice(gpa, ",\"type\":\"function\",\"function\":{\"name\":");
-                        try sse.appendJsonString(gpa, out, tc.name);
+                        try protocol.appendJsonString(gpa, out, tc.name);
                         try out.appendSlice(gpa, ",\"arguments\":");
-                        try sse.appendJsonString(gpa, out, tc.arguments);
+                        try protocol.appendJsonString(gpa, out, tc.arguments);
                         try out.appendSlice(gpa, "}}");
                     }
                     try out.append(gpa, ']');
@@ -740,7 +740,7 @@ pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: ChatR
             },
             .tool => {
                 try out.appendSlice(gpa, "{\"role\":\"tool\",\"tool_call_id\":");
-                try sse.appendJsonString(gpa, out, node.call_id orelse "");
+                try protocol.appendJsonString(gpa, out, node.call_id orelse "");
                 try out.appendSlice(gpa, ",\"content\":");
                 try appendMultimodalContent(gpa, out, node.content, node.images, skip_images, &seen_images);
                 try out.append(gpa, '}');
@@ -759,7 +759,7 @@ fn appendMultimodalContent(
     seen_images: *usize,
 ) Allocator.Error!void {
     if (images.len == 0) {
-        try sse.appendJsonString(gpa, out, content_opt orelse "");
+        try protocol.appendJsonString(gpa, out, content_opt orelse "");
         return;
     }
     const base_idx = seen_images.*;
@@ -774,9 +774,9 @@ fn appendMultimodalContent(
         if (txt.len > 0) {
             const combined = try gpa.print("{s}\n[previous image omitted]", .{txt});
             defer gpa.free(combined);
-            try sse.appendJsonString(gpa, out, combined);
+            try protocol.appendJsonString(gpa, out, combined);
         } else {
-            try sse.appendJsonString(gpa, out, "[previous image omitted]");
+            try protocol.appendJsonString(gpa, out, "[previous image omitted]");
         }
         return;
     }
@@ -787,14 +787,14 @@ fn appendMultimodalContent(
         if (base_idx + i < skip_images) continue;
         if (emitted > 0) try out.append(gpa, ',');
         try out.appendSlice(gpa, "{\"type\":\"image_url\",\"image_url\":{\"url\":");
-        try sse.appendJsonString(gpa, out, uri);
+        try protocol.appendJsonString(gpa, out, uri);
         try out.appendSlice(gpa, "}}");
         emitted += 1;
     }
     if (content_opt) |txt| {
         if (txt.len > 0) {
             try out.appendSlice(gpa, ",{\"type\":\"text\",\"text\":");
-            try sse.appendJsonString(gpa, out, txt);
+            try protocol.appendJsonString(gpa, out, txt);
             try out.append(gpa, '}');
         }
     }
@@ -802,157 +802,9 @@ fn appendMultimodalContent(
 }
 
 /// Scripted reply returned by `MockClient` in unit tests.
-pub const MockReply = struct {
-    content: []const u8 = "",
-    reasoning: []const u8 = "",
-    tool_calls: []const protocol.ToolCall = &.{},
-    prompt_tokens: u32 = 32,
-    completion_tokens: u32 = 12,
-    cached_tokens: u32 = 16,
-    /// Optional artificial delay (ms) used to simulate slow background thinking tasks in tests.
-    delay_ms: u64 = 0,
-    /// Optional `reasoning_effort` filter (e.g. `"high"` or `"none"`) so concurrent
-    /// foreground/background turns claim deterministic replies without races.
-    match_reasoning: ?[]const u8 = null,
-};
-
+pub const MockReply = @import("mock.zig").MockReply;
 /// Deterministic thread-safe in-memory LLM stub for testing `core.AgentLoop` and async tasks.
-pub const MockClient = struct {
-    replies: []const MockReply,
-    used_mask: std.atomic.Value(u64) = .init(0),
-    calls_seen: std.atomic.Value(u32) = .init(0),
-    evictions_seen: std.atomic.Value(u32) = .init(0),
-    vram_calls_seen: std.atomic.Value(u32) = .init(0),
-    high_reasoning_calls: std.atomic.Value(u32) = .init(0),
-    ephemeral_calls: std.atomic.Value(u32) = .init(0),
-    /// Optional `std.Io` handle used when a scripted `MockReply.delay_ms > 0`.
-    io: ?std.Io = null,
-
-    /// Returns the generic `Client` handle backed by this `MockClient`.
-    pub fn client(self: *MockClient) Client {
-        return .{
-            .ctx = self,
-            .completeStreamFn = completeStreamErased,
-            .evictNamespaceFn = evictErased,
-            .setVramFreeMibFn = vramErased,
-        };
-    }
-
-    fn claimReplyIndex(self: *MockClient, reasoning_effort: ?[]const u8) ?usize {
-        const limit = @min(self.replies.len, 64);
-        while (true) {
-            const mask = self.used_mask.load(.acquire);
-            var chosen: ?usize = null;
-            // First pass: exact `match_reasoning` match if available.
-            if (reasoning_effort) |re| {
-                for (self.replies[0..limit], 0..) |rep, i| {
-                    if ((mask & (@as(u64, 1) << @intCast(i))) != 0) continue;
-                    if (rep.match_reasoning) |mr| {
-                        if (std.mem.eql(u8, mr, re)) {
-                            chosen = i;
-                            break;
-                        }
-                    }
-                }
-            }
-            // Second pass: first unclaimed wildcard reply (`match_reasoning == null`).
-            if (chosen == null) {
-                for (self.replies[0..limit], 0..) |rep, i| {
-                    if ((mask & (@as(u64, 1) << @intCast(i))) != 0) continue;
-                    if (rep.match_reasoning == null) {
-                        chosen = i;
-                        break;
-                    }
-                }
-            }
-            const idx = chosen orelse return null;
-            const next_mask = mask | (@as(u64, 1) << @intCast(idx));
-            if (self.used_mask.cmpxchgWeak(mask, next_mask, .acq_rel, .acquire) == null) {
-                return idx;
-            }
-        }
-    }
-
-    fn evictErased(ctx: *anyopaque, _: Allocator, _: []const u8) bool {
-        const self: *MockClient = @ptrCast(@alignCast(ctx));
-        _ = self.evictions_seen.fetchAdd(1, .acq_rel);
-        return true;
-    }
-
-    fn vramErased(ctx: *anyopaque, _: Allocator, _: ?u64, _: bool) bool {
-        const self: *MockClient = @ptrCast(@alignCast(ctx));
-        _ = self.vram_calls_seen.fetchAdd(1, .acq_rel);
-        return true;
-    }
-
-    fn completeStreamErased(
-        ctx: *anyopaque,
-        gpa: Allocator,
-        req: ChatRequest,
-        sink: ?DeltaSink,
-        cancel_flag: *const std.atomic.Value(bool),
-    ) Error!CompletionResult {
-        const self: *MockClient = @ptrCast(@alignCast(ctx));
-        if (cancel_flag.load(.acquire)) return error.Cancelled;
-        const idx = self.claimReplyIndex(req.reasoning_effort) orelse return error.NoMockReply;
-        const r = self.replies[idx];
-        _ = self.calls_seen.fetchAdd(1, .acq_rel);
-
-        if (req.reasoning_effort) |re| {
-            if (std.mem.eql(u8, re, "high")) {
-                _ = self.high_reasoning_calls.fetchAdd(1, .acq_rel);
-            }
-        }
-        if (req.cache_policy) |cp| {
-            if (std.mem.eql(u8, cp, "ephemeral")) {
-                _ = self.ephemeral_calls.fetchAdd(1, .acq_rel);
-            }
-        }
-
-        if (r.delay_ms > 0) {
-            if (self.io) |io_inst| {
-                var elapsed: u64 = 0;
-                while (elapsed < r.delay_ms) : (elapsed += 5) {
-                    if (cancel_flag.load(.acquire)) return error.Cancelled;
-                    const step = @min(@as(u64, 5), r.delay_ms - elapsed);
-                    io_inst.sleep(.fromMilliseconds(@intCast(step)), .awake) catch |err| {
-                        log.warn("mock sleep interrupted: {t}", .{err});
-                        break;
-                    };
-                }
-            }
-        }
-        if (cancel_flag.load(.acquire)) return error.Cancelled;
-
-        if (sink) |s| {
-            if (r.reasoning.len > 0) s.onReasoning(r.reasoning);
-            if (r.content.len > 0) s.onContent(r.content);
-        }
-
-        const out_calls = try gpa.alloc(CompletionResult.OwnedToolCall, r.tool_calls.len);
-        errdefer gpa.free(out_calls);
-        var built: usize = 0;
-        errdefer {
-            for (out_calls[0..built]) |*c| c.deinit(gpa);
-        }
-        for (r.tool_calls, 0..) |tc, i| {
-            out_calls[i] = .{
-                .id = try gpa.dupe(u8, tc.id),
-                .name = try gpa.dupe(u8, tc.name),
-                .arguments = try gpa.dupe(u8, tc.arguments),
-            };
-            built = i + 1;
-        }
-        return .{
-            .content = try gpa.dupe(u8, r.content),
-            .reasoning = try gpa.dupe(u8, r.reasoning),
-            .tool_calls = out_calls,
-            .prompt_tokens = r.prompt_tokens,
-            .completion_tokens = r.completion_tokens,
-            .cached_tokens = r.cached_tokens,
-        };
-    }
-};
+pub const MockClient = @import("mock.zig").MockClient;
 
 test {
     _ = sse;

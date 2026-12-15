@@ -1,11 +1,11 @@
 //! HTTP/1.1 + SSE request handlers for `tau daemon`.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const protocol = @import("protocol");
 const store = @import("store");
 const core = @import("core");
 const daemon_mod = @import("root.zig");
+const audio_routes = @import("audio_routes.zig");
 
 const log = std.log.scoped(.routes);
 const Allocator = std.mem.Allocator;
@@ -17,14 +17,6 @@ const json_headers = [_]std.http.Header{
 const sse_headers = [_]std.http.Header{
     .{ .name = "content-type", .value = "text/event-stream" },
     .{ .name = "cache-control", .value = "no-cache" },
-};
-
-const pcm_headers = [_]std.http.Header{
-    .{ .name = "content-type", .value = "audio/pcm" },
-};
-
-const wav_headers = [_]std.http.Header{
-    .{ .name = "content-type", .value = "audio/wav" },
 };
 
 /// Dispatches one HTTP request received by `daemon_mod.Daemon`.
@@ -134,27 +126,27 @@ pub fn dispatch(
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/audio/transcriptions")) {
-        try handleAudioTranscriptions(d, req, query);
+        try audio_routes.handleAudioTranscriptions(d, req, query);
         return;
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/audio/decide")) {
-        try handleAudioDecide(d, req, query);
+        try audio_routes.handleAudioDecide(d, req, query);
         return;
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/audio/speech")) {
-        try handleAudioSpeech(d, req);
+        try audio_routes.handleAudioSpeech(d, req);
         return;
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/audio/speech/stream")) {
-        try handleAudioSpeechStreamUpgrade(d, req, query, client_fd);
+        try audio_routes.handleAudioSpeechStreamUpgrade(d, req, query, client_fd);
         return;
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/audio/warm")) {
-        try handleAudioWarm(d, req);
+        try audio_routes.handleAudioWarm(d, req);
         return;
     }
 
@@ -879,7 +871,8 @@ fn handleTurn(
     }
 }
 
-fn readBody(
+/// Reads an HTTP request body up to 32 MiB, returning `null` if the limit is exceeded.
+pub fn readBody(
     gpa: Allocator,
     req: *std.http.Server.Request,
 ) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!?[]u8 {
@@ -893,7 +886,8 @@ fn readBody(
     return data;
 }
 
-fn respondJson(
+/// Serializes `payload` as JSON (using a 2 KiB stack buffer before spilling to `gpa`) and responds.
+pub fn respondJson(
     gpa: Allocator,
     req: *std.http.Server.Request,
     status: std.http.Status,
@@ -909,7 +903,8 @@ fn respondJson(
     try req.respond(body, .{ .status = status, .extra_headers = &json_headers });
 }
 
-fn respondError(
+/// Responds with a structured JSON `ErrorResponse` and HTTP `status`.
+pub fn respondError(
     gpa: Allocator,
     req: *std.http.Server.Request,
     status: std.http.Status,
@@ -948,251 +943,6 @@ fn respondVramError(
     }
 }
 
-fn handleAudioTranscriptions(
-    d: *daemon_mod.Daemon,
-    req: *std.http.Server.Request,
-    query: []const u8,
-) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
-    const raw_ct = req.head.content_type orelse "audio/wav";
-    const ct = try d.gpa.dupe(u8, raw_ct);
-    defer d.gpa.free(ct);
-    const q_copy = try d.gpa.dupe(u8, query);
-    defer d.gpa.free(q_copy);
-
-    const body = (try readBody(d.gpa, req)) orelse {
-        try respondError(d.gpa, req, .payload_too_large, "audio upload exceeds 32 MiB limit");
-        return;
-    };
-    defer d.gpa.free(body);
-
-    const raw_json = d.http_llm.proxyAudioTranscriptions(d.gpa, body, ct, q_copy) catch |err| {
-        try respondAudioError(d.gpa, req, err);
-        return;
-    };
-    defer d.gpa.free(raw_json);
-    try req.respond(raw_json, .{ .status = .ok, .extra_headers = &json_headers });
-}
-
-fn handleAudioDecide(
-    d: *daemon_mod.Daemon,
-    req: *std.http.Server.Request,
-    query: []const u8,
-) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
-    const raw_ct = req.head.content_type orelse "audio/wav";
-    const ct = try d.gpa.dupe(u8, raw_ct);
-    defer d.gpa.free(ct);
-    const q_copy = try d.gpa.dupe(u8, query);
-    defer d.gpa.free(q_copy);
-
-    const body = (try readBody(d.gpa, req)) orelse {
-        try respondError(d.gpa, req, .payload_too_large, "audio decide upload exceeds 32 MiB limit");
-        return;
-    };
-    defer d.gpa.free(body);
-
-    const raw_json = d.http_llm.proxyAudioDecide(d.gpa, body, ct, q_copy) catch |err| {
-        try respondAudioError(d.gpa, req, err);
-        return;
-    };
-    defer d.gpa.free(raw_json);
-    try req.respond(raw_json, .{ .status = .ok, .extra_headers = &json_headers });
-}
-
-fn handleAudioSpeech(
-    d: *daemon_mod.Daemon,
-    req: *std.http.Server.Request,
-) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
-    const body = (try readBody(d.gpa, req)) orelse {
-        try respondError(d.gpa, req, .payload_too_large, "speech request body too large");
-        return;
-    };
-    defer d.gpa.free(body);
-
-    const is_wav = std.mem.find(u8, body, "\"wav\"") != null and std.mem.find(u8, body, "\"pcm\"") == null;
-    const hdrs: []const std.http.Header = if (is_wav) &wav_headers else &pcm_headers;
-
-    var stream_buf: [8192]u8 = undefined;
-    var bw = try req.respondStreaming(&stream_buf, .{
-        .respond_options = .{
-            .status = .ok,
-            .extra_headers = hdrs,
-        },
-    });
-
-    const StreamRelay = struct {
-        bw: *std.http.BodyWriter,
-        failed: bool = false,
-
-        fn onChunk(ctx: *anyopaque, bytes: []const u8) bool {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            if (self.failed) return false;
-            self.bw.writer.writeAll(bytes) catch {
-                self.failed = true;
-                return false;
-            };
-            self.bw.writer.flush() catch {
-                self.failed = true;
-                return false;
-            };
-            self.bw.flush() catch {
-                self.failed = true;
-                return false;
-            };
-            return true;
-        }
-    };
-    var relay: StreamRelay = .{ .bw = &bw };
-    d.http_llm.proxyAudioSpeechStream(body, .{ .ctx = &relay, .onChunkFn = StreamRelay.onChunk }) catch |err| switch (err) {
-        error.Cancelled => {
-            req.head.keep_alive = false;
-            return;
-        },
-        else => {
-            req.head.keep_alive = false;
-            return;
-        },
-    };
-    if (!relay.failed) {
-        bw.end() catch |err| {
-            log.warn("failed ending audio speech relay: {t}", .{err});
-        };
-    }
-}
-
-fn handleAudioWarm(
-    d: *daemon_mod.Daemon,
-    req: *std.http.Server.Request,
-) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
-    const body = (try readBody(d.gpa, req)) orelse {
-        try respondError(d.gpa, req, .payload_too_large, "warm request body too large");
-        return;
-    };
-    defer d.gpa.free(body);
-    _ = d.http_llm.proxyAudioWarm(body);
-    try respondJson(d.gpa, req, .ok, protocol.OkResponse{});
-}
-
-/// Transparent full-duplex TCP tunnel for upgraded `POST /v1/audio/speech/stream` (`#80`).
-fn handleAudioSpeechStreamUpgrade(
-    d: *daemon_mod.Daemon,
-    req: *std.http.Server.Request,
-    query: []const u8,
-    client_fd: std.posix.fd_t,
-) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) {
-        try respondError(d.gpa, req, .not_implemented, "speech stream upgrade requires POSIX");
-        return;
-    }
-    const hp = protocol.parseHostPort(d.http_llm.base_url) catch {
-        try respondError(d.gpa, req, .bad_gateway, "invalid upstream neutrino URL");
-        return;
-    };
-    const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch {
-        try respondError(d.gpa, req, .bad_gateway, "invalid upstream neutrino address");
-        return;
-    };
-    const upstream = addr.connect(d.io, .{ .mode = .stream }) catch {
-        try respondError(d.gpa, req, .bad_gateway, "cannot connect to upstream neutrino-serve");
-        return;
-    };
-    defer upstream.close(d.io);
-    const up_fd = upstream.socket.handle;
-
-    var req_buf: [512]u8 = undefined;
-    const up_req = if (query.len > 0)
-        std.mem.print(
-            &req_buf,
-            "POST /v1/audio/speech/stream?{s} HTTP/1.1\r\nHost: {s}:{d}\r\nUpgrade: neutrino-tts-stream\r\nConnection: Upgrade\r\n\r\n",
-            .{ query, hp.host, hp.port },
-        ) catch return
-    else
-        std.mem.print(
-            &req_buf,
-            "POST /v1/audio/speech/stream HTTP/1.1\r\nHost: {s}:{d}\r\nUpgrade: neutrino-tts-stream\r\nConnection: Upgrade\r\n\r\n",
-            .{ hp.host, hp.port },
-        ) catch return;
-
-    if (!writeAllRawFd(up_fd, up_req)) {
-        try respondError(d.gpa, req, .bad_gateway, "failed writing upgrade request to neutrino-serve");
-        return;
-    }
-
-    // Read upstream HTTP response head byte-by-byte until `\r\n\r\n` so zero body bytes are consumed.
-    var resp_hdr: [1024]u8 = undefined;
-    var rlen: usize = 0;
-    while (rlen < resp_hdr.len) {
-        var b: [1]u8 = undefined;
-        const rc = std.posix.system.read(up_fd, &b, 1);
-        const err = std.posix.errno(rc);
-        if (err == .INTR) continue;
-        if (err != .SUCCESS or rc == 0) {
-            try respondError(d.gpa, req, .bad_gateway, "upstream closed during speech stream upgrade");
-            return;
-        }
-        resp_hdr[rlen] = b[0];
-        rlen += 1;
-        if (rlen >= 4 and std.mem.eql(u8, resp_hdr[rlen - 4 .. rlen], "\r\n\r\n")) break;
-    }
-    const hdr_slice = resp_hdr[0..rlen];
-    if (std.mem.find(u8, hdr_slice, " 101 ") == null) {
-        try respondError(d.gpa, req, .bad_gateway, "upstream rejected speech stream upgrade");
-        return;
-    }
-
-    req.head.keep_alive = false;
-    if (!writeAllRawFd(client_fd, hdr_slice)) return;
-
-    const PumpCtx = struct {
-        src_fd: std.posix.fd_t,
-        dst_fd: std.posix.fd_t,
-
-        fn run(ctx: @This()) void {
-            var buf: [4096]u8 = undefined;
-            while (true) {
-                const rc = std.posix.system.read(ctx.src_fd, &buf, buf.len);
-                const err = std.posix.errno(rc);
-                if (err == .INTR) continue;
-                if (err != .SUCCESS or rc == 0) break;
-                const n: usize = @intCast(rc);
-                if (!writeAllRawFd(ctx.dst_fd, buf[0..n])) break;
-            }
-            _ = std.posix.system.shutdown(ctx.dst_fd, std.posix.SHUT.WR);
-        }
-    };
-
-    const up_thread = std.Thread.spawn(.{}, PumpCtx.run, .{PumpCtx{ .src_fd = client_fd, .dst_fd = up_fd }}) catch return;
-    defer {
-        _ = std.posix.system.shutdown(client_fd, std.posix.SHUT.RD);
-        _ = std.posix.system.shutdown(up_fd, std.posix.SHUT.RDWR);
-        up_thread.join();
-    }
-    PumpCtx.run(.{ .src_fd = up_fd, .dst_fd = client_fd });
-}
-
-fn writeAllRawFd(fd: std.posix.fd_t, src: []const u8) bool {
-    var off: usize = 0;
-    while (off < src.len) {
-        const rc = std.posix.system.write(fd, src[off..].ptr, src.len - off);
-        const err = std.posix.errno(rc);
-        if (err == .INTR) continue;
-        if (err != .SUCCESS or rc == 0) return false;
-        off += @intCast(rc);
-    }
-    return true;
-}
-
-fn respondAudioError(
-    gpa: Allocator,
-    req: *std.http.Server.Request,
-    err: anytype,
-) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
-    switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.ConnectionFailed => try respondError(gpa, req, .bad_gateway, "cannot connect to upstream neutrino-serve"),
-        else => try respondError(gpa, req, .bad_gateway, "upstream neutrino /v1/audio request failed"),
-    }
-}
-
 fn queryParam(query: []const u8, key: []const u8) ?[]const u8 {
     if (query.len == 0) return null;
     var it = std.mem.splitScalar(u8, query, '&');
@@ -1201,4 +951,78 @@ fn queryParam(query: []const u8, key: []const u8) ?[]const u8 {
         if (std.mem.eql(u8, pair[0..eq], key)) return pair[eq + 1 ..];
     }
     return null;
+}
+
+test "queryParam extracts keys cleanly from query strings" {
+    try std.testing.expect(queryParam("", "cwd") == null);
+    try std.testing.expectEqualStrings("/tmp", queryParam("cwd=/tmp&lang=fr", "cwd").?);
+    try std.testing.expectEqualStrings("fr", queryParam("cwd=/tmp&lang=fr", "lang").?);
+    try std.testing.expect(queryParam("cwd=/tmp&flag_only", "flag_only") == null);
+    try std.testing.expect(queryParam("a=1&b=2", "c") == null);
+}
+
+test "routes dispatch handles /health, /tools, /tasks, /sessions 404/400 & unknown routes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try gpa.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(tmp_path);
+
+    var emb = try daemon_mod.Embedded.start(gpa, io, tmp_path, null, "http://127.0.0.1:1", null);
+    defer emb.deinit();
+
+    const ua = try std.Io.net.UnixAddress.init(emb.sock_path);
+    const send_raw = struct {
+        fn call(alloc: Allocator, io_: std.Io, a: std.Io.net.UnixAddress, raw_req: []const u8) ![]u8 {
+            const s = try a.connect(io_);
+            defer s.close(io_);
+            var wbuf: [1024]u8 = undefined;
+            var sw = s.writer(io_, &wbuf);
+            try sw.interface.writeAll(raw_req);
+            try sw.interface.flush();
+            var rbuf: [4096]u8 = undefined;
+            var sr = s.reader(io_, &rbuf);
+            return try sr.interface.allocRemaining(alloc, .limited(1 << 20));
+        }
+    }.call;
+
+    // GET /health -> 200 OK JSON
+    const r_health = try send_raw(gpa, io, ua, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer gpa.free(r_health);
+    try std.testing.expect(std.mem.find(u8, r_health, "200 OK") != null);
+    try std.testing.expect(std.mem.find(u8, r_health, "\"status\":\"ok\"") != null);
+
+    // GET /tools?cwd=%2Ftmp -> 200 OK JSON with builtin tools
+    const r_tools = try send_raw(gpa, io, ua, "GET /tools?cwd=%2Ftmp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer gpa.free(r_tools);
+    try std.testing.expect(std.mem.find(u8, r_tools, "200 OK") != null);
+    try std.testing.expect(std.mem.find(u8, r_tools, "\"bash\"") != null);
+
+    // GET /tasks -> 200 OK empty task list
+    const r_tasks = try send_raw(gpa, io, ua, "GET /tasks HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer gpa.free(r_tasks);
+    try std.testing.expect(std.mem.find(u8, r_tasks, "200 OK") != null);
+    try std.testing.expect(std.mem.find(u8, r_tasks, "\"tasks\":[]") != null);
+
+    // POST /tasks/t-999/cancel -> 404 Not Found
+    const r_tcancel = try send_raw(gpa, io, ua, "POST /tasks/t-999/cancel HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    defer gpa.free(r_tcancel);
+    try std.testing.expect(std.mem.find(u8, r_tcancel, "404") != null);
+
+    // GET /sessions/s-missing -> 404 Not Found
+    const r_missing = try send_raw(gpa, io, ua, "GET /sessions/s-missing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer gpa.free(r_missing);
+    try std.testing.expect(std.mem.find(u8, r_missing, "404") != null);
+
+    // POST /sessions with malformed JSON -> 400 Bad Request
+    const r_bad = try send_raw(gpa, io, ua, "POST /sessions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nConnection: close\r\n\r\n{bad!");
+    defer gpa.free(r_bad);
+    try std.testing.expect(std.mem.find(u8, r_bad, "400") != null);
+
+    // Unknown route -> 404 Not Found
+    const r_unk = try send_raw(gpa, io, ua, "GET /nope HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer gpa.free(r_unk);
+    try std.testing.expect(std.mem.find(u8, r_unk, "404") != null);
 }

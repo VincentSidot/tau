@@ -254,25 +254,6 @@ pub const StreamAccumulator = struct {
     }
 };
 
-/// Appends `s` as a valid RFC 8259 JSON string literal (including quotes).
-pub fn appendJsonString(gpa: Allocator, out: *std.ArrayList(u8), s: []const u8) Allocator.Error!void {
-    try out.append(gpa, '"');
-    for (s) |c| {
-        switch (c) {
-            '"' => try out.appendSlice(gpa, "\\\""),
-            '\\' => try out.appendSlice(gpa, "\\\\"),
-            '\n' => try out.appendSlice(gpa, "\\n"),
-            '\r' => try out.appendSlice(gpa, "\\r"),
-            '\t' => try out.appendSlice(gpa, "\\t"),
-            0x08 => try out.appendSlice(gpa, "\\b"),
-            0x0c => try out.appendSlice(gpa, "\\f"),
-            0x00...0x07, 0x0b, 0x0e...0x1f => try out.print(gpa, "\\u{x:0>4}", .{c}),
-            else => try out.append(gpa, c),
-        }
-    }
-    try out.append(gpa, '"');
-}
-
 /// Helper converting `OwnedToolCall` slices to `protocol.ToolCall` views.
 pub fn asProtocolCalls(gpa: Allocator, calls: []const CompletionResult.OwnedToolCall) Allocator.Error![]protocol.ToolCall {
     const out = try gpa.alloc(protocol.ToolCall, calls.len);

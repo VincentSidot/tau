@@ -1,0 +1,272 @@
+//! Audio proxy routes (`/v1/audio/transcriptions`, `/v1/audio/decide`,
+//! `/v1/audio/speech`, `/v1/audio/speech/stream`, `/v1/audio/warm`)
+//! extracted from `src/daemon/routes.zig`.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const protocol = @import("protocol");
+const daemon_mod = @import("root.zig");
+const routes = @import("routes.zig");
+
+const log = std.log.scoped(.routes);
+const Allocator = std.mem.Allocator;
+
+const json_headers = [_]std.http.Header{
+    .{ .name = "content-type", .value = "application/json" },
+};
+
+const pcm_headers = [_]std.http.Header{
+    .{ .name = "content-type", .value = "audio/pcm" },
+};
+
+const wav_headers = [_]std.http.Header{
+    .{ .name = "content-type", .value = "audio/wav" },
+};
+
+/// Proxies `POST /v1/audio/transcriptions` to upstream `neutrino-serve`.
+pub fn handleAudioTranscriptions(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    query: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    const raw_ct = req.head.content_type orelse "audio/wav";
+    const ct = try d.gpa.dupe(u8, raw_ct);
+    defer d.gpa.free(ct);
+    const q_copy = try d.gpa.dupe(u8, query);
+    defer d.gpa.free(q_copy);
+
+    const body = (try routes.readBody(d.gpa, req)) orelse {
+        try routes.respondError(d.gpa, req, .payload_too_large, "audio upload exceeds 32 MiB limit");
+        return;
+    };
+    defer d.gpa.free(body);
+
+    const raw_json = d.http_llm.proxyAudioTranscriptions(d.gpa, body, ct, q_copy) catch |err| {
+        try respondAudioError(d.gpa, req, err);
+        return;
+    };
+    defer d.gpa.free(raw_json);
+    try req.respond(raw_json, .{ .status = .ok, .extra_headers = &json_headers });
+}
+
+/// Proxies `POST /v1/audio/decide` (Jev EOU / barge-in / mood) to `neutrino-serve`.
+pub fn handleAudioDecide(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    query: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    const raw_ct = req.head.content_type orelse "audio/wav";
+    const ct = try d.gpa.dupe(u8, raw_ct);
+    defer d.gpa.free(ct);
+    const q_copy = try d.gpa.dupe(u8, query);
+    defer d.gpa.free(q_copy);
+
+    const body = (try routes.readBody(d.gpa, req)) orelse {
+        try routes.respondError(d.gpa, req, .payload_too_large, "audio decide upload exceeds 32 MiB limit");
+        return;
+    };
+    defer d.gpa.free(body);
+
+    const raw_json = d.http_llm.proxyAudioDecide(d.gpa, body, ct, q_copy) catch |err| {
+        try respondAudioError(d.gpa, req, err);
+        return;
+    };
+    defer d.gpa.free(raw_json);
+    try req.respond(raw_json, .{ .status = .ok, .extra_headers = &json_headers });
+}
+
+/// Proxies streaming chunked TTS `POST /v1/audio/speech` to `neutrino-serve`.
+pub fn handleAudioSpeech(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    const body = (try routes.readBody(d.gpa, req)) orelse {
+        try routes.respondError(d.gpa, req, .payload_too_large, "speech request body too large");
+        return;
+    };
+    defer d.gpa.free(body);
+
+    const is_wav = std.mem.find(u8, body, "\"wav\"") != null and std.mem.find(u8, body, "\"pcm\"") == null;
+    const hdrs: []const std.http.Header = if (is_wav) &wav_headers else &pcm_headers;
+
+    var stream_buf: [8192]u8 = undefined;
+    var bw = try req.respondStreaming(&stream_buf, .{
+        .respond_options = .{
+            .status = .ok,
+            .extra_headers = hdrs,
+        },
+    });
+
+    const StreamRelay = struct {
+        bw: *std.http.BodyWriter,
+        failed: bool = false,
+
+        fn onChunk(ctx: *anyopaque, bytes: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.failed) return false;
+            self.bw.writer.writeAll(bytes) catch {
+                self.failed = true;
+                return false;
+            };
+            self.bw.writer.flush() catch {
+                self.failed = true;
+                return false;
+            };
+            self.bw.flush() catch {
+                self.failed = true;
+                return false;
+            };
+            return true;
+        }
+    };
+    var relay: StreamRelay = .{ .bw = &bw };
+    d.http_llm.proxyAudioSpeechStream(body, .{ .ctx = &relay, .onChunkFn = StreamRelay.onChunk }) catch |err| switch (err) {
+        error.Cancelled => {
+            req.head.keep_alive = false;
+            return;
+        },
+        else => {
+            req.head.keep_alive = false;
+            return;
+        },
+    };
+    if (!relay.failed) {
+        bw.end() catch |err| {
+            log.warn("failed ending audio speech relay: {t}", .{err});
+        };
+    }
+}
+
+/// Proxies `POST /v1/audio/warm` to pre-load VoXtream3 voice caches.
+pub fn handleAudioWarm(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    const body = (try routes.readBody(d.gpa, req)) orelse {
+        try routes.respondError(d.gpa, req, .payload_too_large, "warm request body too large");
+        return;
+    };
+    defer d.gpa.free(body);
+    _ = d.http_llm.proxyAudioWarm(body);
+    try routes.respondJson(d.gpa, req, .ok, protocol.OkResponse{});
+}
+
+/// Transparent full-duplex TCP tunnel for upgraded `POST /v1/audio/speech/stream` (`#80`).
+pub fn handleAudioSpeechStreamUpgrade(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    query: []const u8,
+    client_fd: std.posix.fd_t,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) {
+        try routes.respondError(d.gpa, req, .not_implemented, "speech stream upgrade requires POSIX");
+        return;
+    }
+    const hp = protocol.parseHostPort(d.http_llm.base_url) catch {
+        try routes.respondError(d.gpa, req, .bad_gateway, "invalid upstream neutrino URL");
+        return;
+    };
+    const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch {
+        try routes.respondError(d.gpa, req, .bad_gateway, "invalid upstream neutrino address");
+        return;
+    };
+    const upstream = addr.connect(d.io, .{ .mode = .stream }) catch {
+        try routes.respondError(d.gpa, req, .bad_gateway, "cannot connect to upstream neutrino-serve");
+        return;
+    };
+    defer upstream.close(d.io);
+    const up_fd = upstream.socket.handle;
+
+    var req_buf: [512]u8 = undefined;
+    const up_req = if (query.len > 0)
+        std.mem.print(
+            &req_buf,
+            "POST /v1/audio/speech/stream?{s} HTTP/1.1\r\nHost: {s}:{d}\r\nUpgrade: neutrino-tts-stream\r\nConnection: Upgrade\r\n\r\n",
+            .{ query, hp.host, hp.port },
+        ) catch return
+    else
+        std.mem.print(
+            &req_buf,
+            "POST /v1/audio/speech/stream HTTP/1.1\r\nHost: {s}:{d}\r\nUpgrade: neutrino-tts-stream\r\nConnection: Upgrade\r\n\r\n",
+            .{ hp.host, hp.port },
+        ) catch return;
+
+    if (!writeAllRawFd(up_fd, up_req)) {
+        try routes.respondError(d.gpa, req, .bad_gateway, "failed writing upgrade request to neutrino-serve");
+        return;
+    }
+
+    var resp_hdr: [1024]u8 = undefined;
+    var rlen: usize = 0;
+    while (rlen < resp_hdr.len) {
+        var b: [1]u8 = undefined;
+        const rc = std.posix.system.read(up_fd, &b, 1);
+        const err = std.posix.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) {
+            try routes.respondError(d.gpa, req, .bad_gateway, "upstream closed during speech stream upgrade");
+            return;
+        }
+        resp_hdr[rlen] = b[0];
+        rlen += 1;
+        if (rlen >= 4 and std.mem.eql(u8, resp_hdr[rlen - 4 .. rlen], "\r\n\r\n")) break;
+    }
+    const hdr_slice = resp_hdr[0..rlen];
+    if (std.mem.find(u8, hdr_slice, " 101 ") == null) {
+        try routes.respondError(d.gpa, req, .bad_gateway, "upstream rejected speech stream upgrade");
+        return;
+    }
+
+    req.head.keep_alive = false;
+    if (!writeAllRawFd(client_fd, hdr_slice)) return;
+
+    const PumpCtx = struct {
+        src_fd: std.posix.fd_t,
+        dst_fd: std.posix.fd_t,
+
+        fn run(ctx: @This()) void {
+            var buf: [4096]u8 = undefined;
+            while (true) {
+                const rc = std.posix.system.read(ctx.src_fd, &buf, buf.len);
+                const err = std.posix.errno(rc);
+                if (err == .INTR) continue;
+                if (err != .SUCCESS or rc == 0) break;
+                const n: usize = @intCast(rc);
+                if (!writeAllRawFd(ctx.dst_fd, buf[0..n])) break;
+            }
+            _ = std.posix.system.shutdown(ctx.dst_fd, std.posix.SHUT.WR);
+        }
+    };
+
+    const up_thread = std.Thread.spawn(.{}, PumpCtx.run, .{PumpCtx{ .src_fd = client_fd, .dst_fd = up_fd }}) catch return;
+    defer {
+        _ = std.posix.system.shutdown(client_fd, std.posix.SHUT.RD);
+        _ = std.posix.system.shutdown(up_fd, std.posix.SHUT.RDWR);
+        up_thread.join();
+    }
+    PumpCtx.run(.{ .src_fd = up_fd, .dst_fd = client_fd });
+}
+
+fn writeAllRawFd(fd: std.posix.fd_t, src: []const u8) bool {
+    var off: usize = 0;
+    while (off < src.len) {
+        const rc = std.posix.system.write(fd, src[off..].ptr, src.len - off);
+        const err = std.posix.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS or rc == 0) return false;
+        off += @intCast(rc);
+    }
+    return true;
+}
+
+fn respondAudioError(
+    gpa: Allocator,
+    req: *std.http.Server.Request,
+    err: anytype,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ConnectionFailed => try routes.respondError(gpa, req, .bad_gateway, "cannot connect to upstream neutrino-serve"),
+        else => try routes.respondError(gpa, req, .bad_gateway, "upstream neutrino /v1/audio request failed"),
+    }
+}

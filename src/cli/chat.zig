@@ -8,6 +8,12 @@ const protocol = @import("protocol");
 const http = @import("http");
 const tui = @import("tui");
 const render = @import("render.zig");
+/// Interactive slash command parser and handlers.
+pub const slash = @import("slash.zig");
+/// Re-exported parsed slash command type.
+pub const SlashCommand = slash.SlashCommand;
+/// Re-exported slash command parser.
+pub const parseSlashCommand = slash.parseSlashCommand;
 
 const log = std.log.scoped(.chat);
 const Allocator = std.mem.Allocator;
@@ -27,70 +33,6 @@ pub const ChatOptions = struct {
     allowed_tools_csv: ?[]const u8 = null,
     show_thoughts: bool = false,
 };
-
-/// Parsed interactive slash command.
-pub const SlashCommand = union(enum) {
-    help,
-    quit,
-    thoughts,
-    reasoning: ?[]const u8,
-    tools,
-    allow: ?[]const u8,
-    image: struct {
-        path: []const u8,
-        prompt: ?[]const u8 = null,
-    },
-    fork: ?[]const u8,
-    branch: ?[]const u8,
-    distill: ?[]const u8,
-    compact: ?[]const u8,
-    tree,
-    rollback: ?[]const u8,
-    vram: ?[]const u8,
-    tasks,
-    new_session,
-    unknown: []const u8,
-};
-
-/// Parses a line starting with `/` into a `SlashCommand`.
-/// Returns `null` for non-slash lines.
-pub fn parseSlashCommand(line: []const u8) ?SlashCommand {
-    const trimmed = std.mem.trim(u8, line, " \t\r\n");
-    if (trimmed.len == 0 or trimmed[0] != '/') return null;
-
-    const rest_raw = trimmed[1..];
-    const sp = std.mem.findAny(u8, rest_raw, " \t");
-    const cmd = if (sp) |idx| rest_raw[0..idx] else rest_raw;
-    const arg_raw = if (sp) |idx| std.mem.trim(u8, rest_raw[idx + 1 ..], " \t") else "";
-    const arg: ?[]const u8 = if (arg_raw.len > 0) arg_raw else null;
-
-    if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "?")) return .help;
-    if (std.mem.eql(u8, cmd, "quit") or std.mem.eql(u8, cmd, "exit") or std.mem.eql(u8, cmd, "q")) return .quit;
-    if (std.mem.eql(u8, cmd, "thoughts") or std.mem.eql(u8, cmd, "think")) return .thoughts;
-    if (std.mem.eql(u8, cmd, "reasoning") or std.mem.eql(u8, cmd, "r")) return .{ .reasoning = arg };
-    if (std.mem.eql(u8, cmd, "tools")) return .tools;
-    if (std.mem.eql(u8, cmd, "allow")) return .{ .allow = arg };
-    if (std.mem.eql(u8, cmd, "fork")) return .{ .fork = arg };
-    if (std.mem.eql(u8, cmd, "branch") or std.mem.eql(u8, cmd, "b")) return .{ .branch = arg };
-    if (std.mem.eql(u8, cmd, "distill")) return .{ .distill = arg };
-    if (std.mem.eql(u8, cmd, "compact")) return .{ .compact = arg };
-    if (std.mem.eql(u8, cmd, "tree")) return .tree;
-    if (std.mem.eql(u8, cmd, "rollback")) return .{ .rollback = arg };
-    if (std.mem.eql(u8, cmd, "vram")) return .{ .vram = arg };
-    if (std.mem.eql(u8, cmd, "tasks")) return .tasks;
-    if (std.mem.eql(u8, cmd, "new")) return .new_session;
-    if (std.mem.eql(u8, cmd, "image") or std.mem.eql(u8, cmd, "img")) {
-        const a = arg orelse return .{ .unknown = trimmed };
-        const p_sp = std.mem.findAny(u8, a, " \t");
-        if (p_sp) |idx| {
-            const p = a[0..idx];
-            const rem = std.mem.trim(u8, a[idx + 1 ..], " \t");
-            return .{ .image = .{ .path = p, .prompt = if (rem.len > 0) rem else null } };
-        }
-        return .{ .image = .{ .path = a, .prompt = null } };
-    }
-    return .{ .unknown = cmd };
-}
 
 /// Signal-safe `SIGINT` flag so `Ctrl+C` cancels an active turn without killing `tau chat`.
 const sigint_guard = struct {
@@ -117,7 +59,8 @@ const sigint_guard = struct {
     }
 };
 
-const ChatState = struct {
+/// Mutable interactive REPL session state shared with `slash.zig`.
+pub const ChatState = struct {
     gpa: Allocator,
     io: std.Io,
     endpoint: protocol.Endpoint,
@@ -135,7 +78,8 @@ const ChatState = struct {
     show_thoughts: bool = false,
     event_cursor: u64 = 0,
 
-    fn deinit(self: *ChatState) void {
+    /// Releases all owned session/option strings.
+    pub fn deinit(self: *ChatState) void {
         self.gpa.free(self.session_id);
         self.gpa.free(self.branch);
         if (self.reasoning) |r| self.gpa.free(r);
@@ -144,7 +88,8 @@ const ChatState = struct {
         if (self.staged_image) |img| self.gpa.free(img);
     }
 
-    fn setOwnedOpt(self: *ChatState, slot: *?[]u8, val: ?[]const u8) Allocator.Error!void {
+    /// Replaces an optional owned string field with a duplicate of `val`.
+    pub fn setOwnedOpt(self: *ChatState, slot: *?[]u8, val: ?[]const u8) Allocator.Error!void {
         if (slot.*) |old| {
             self.gpa.free(old);
             slot.* = null;
@@ -154,13 +99,15 @@ const ChatState = struct {
         }
     }
 
-    fn setBranch(self: *ChatState, name: []const u8) Allocator.Error!void {
+    /// Updates the active branch name.
+    pub fn setBranch(self: *ChatState, name: []const u8) Allocator.Error!void {
         const dup = try self.gpa.dupe(u8, name);
         self.gpa.free(self.branch);
         self.branch = dup;
     }
 
-    fn setSession(self: *ChatState, sid: []const u8, branch_name: []const u8) Allocator.Error!void {
+    /// Switches to a new session ID and branch, resetting the async event cursor.
+    pub fn setSession(self: *ChatState, sid: []const u8, branch_name: []const u8) Allocator.Error!void {
         const sid_dup = try self.gpa.dupe(u8, sid);
         errdefer self.gpa.free(sid_dup);
         const br_dup = try self.gpa.dupe(u8, branch_name);
@@ -205,8 +152,8 @@ pub fn run(gpa: Allocator, io: std.Io, opts: ChatOptions) u8 {
         const msg = std.mem.trim(u8, line_buf.items, " \t\r\n");
         if (msg.len == 0) continue;
 
-        if (parseSlashCommand(msg)) |cmd| {
-            if (!handleSlash(&state, cmd)) break;
+        if (slash.parseSlashCommand(msg)) |cmd| {
+            if (!slash.handleSlash(&state, cmd)) break;
             continue;
         }
 
@@ -299,12 +246,14 @@ fn initState(gpa: Allocator, io: std.Io, opts: ChatOptions) ?ChatState {
     return st;
 }
 
-const CreatedSession = struct {
+/// Returned session ID and initial branch name when creating a new chat session.
+pub const CreatedSession = struct {
     id: []u8,
     branch: []u8,
 };
 
-fn createSession(
+/// Creates a new session on `tau daemon` for `tau chat`.
+pub fn createSession(
     gpa: Allocator,
     io: std.Io,
     endpoint: protocol.Endpoint,
@@ -447,351 +396,6 @@ fn readSingleLine(gpa: Allocator, out: *std.ArrayList(u8)) ReadStatus {
             return .eof;
         }
     }
-}
-
-fn handleSlash(st: *ChatState, cmd: SlashCommand) bool {
-    switch (cmd) {
-        .quit => return false,
-        .help => {
-            render.writeStdout(st.io, chat_help_text);
-            return true;
-        },
-        .thoughts => {
-            st.show_thoughts = !st.show_thoughts;
-            var buf: [64]u8 = undefined;
-            const msg = std.mem.print(&buf, "{s}thoughts: {s}{s}\n", .{
-                ansi.dim, if (st.show_thoughts) "on" else "off", ansi.reset,
-            }) catch "\n";
-            render.writeStdout(st.io, msg);
-            return true;
-        },
-        .reasoning => |arg_opt| {
-            const val = arg_opt orelse {
-                var buf: [96]u8 = undefined;
-                const msg = std.mem.print(&buf, "{s}reasoning={s} (use: /reasoning off|low|medium|high|xhigh|default){s}\n", .{
-                    ansi.dim, st.reasoning orelse "default", ansi.reset,
-                }) catch "\n";
-                render.writeStdout(st.io, msg);
-                return true;
-            };
-            const next: ?[]const u8 = if (std.mem.eql(u8, val, "default") or std.mem.eql(u8, val, "auto")) null else val;
-            st.setOwnedOpt(&st.reasoning, next) catch return true;
-            var buf: [96]u8 = undefined;
-            const msg = std.mem.print(&buf, "{s}reasoning set to {s} (KV prefix preserved){s}\n", .{
-                ansi.dim, st.reasoning orelse "default", ansi.reset,
-            }) catch "\n";
-            render.writeStdout(st.io, msg);
-            return true;
-        },
-        .tools => {
-            const enc = protocol.urlEncode(st.gpa, st.cwd) catch return true;
-            defer st.gpa.free(enc);
-            const path = st.gpa.print("/tools?cwd={s}", .{enc}) catch return true;
-            defer st.gpa.free(path);
-            var resp = http.requestJson(st.gpa, st.io, st.endpoint, "GET", path, null) catch |err| {
-                reportErr(st.io, err);
-                return true;
-            };
-            defer resp.deinit(st.gpa);
-            if (resp.status == 200) {
-                render.printToolsTable(st.gpa, st.io, resp.body);
-            } else {
-                render.writeStderr(st.io, resp.body);
-                render.writeStderr(st.io, "\n");
-            }
-            return true;
-        },
-        .allow => |arg_opt| {
-            const val = arg_opt orelse {
-                var buf: [128]u8 = undefined;
-                const cur = if (st.tool_mode) |m| m else if (st.allowed_tools_csv) |a| a else "all";
-                const msg = std.mem.print(&buf, "{s}tools={s} (use: /allow all | /allow none | /allow read,edit){s}\n", .{
-                    ansi.dim, cur, ansi.reset,
-                }) catch "\n";
-                render.writeStdout(st.io, msg);
-                return true;
-            };
-            if (std.mem.eql(u8, val, "all")) {
-                st.setOwnedOpt(&st.tool_mode, null) catch return true;
-                st.setOwnedOpt(&st.allowed_tools_csv, null) catch return true;
-            } else if (std.mem.eql(u8, val, "none")) {
-                st.setOwnedOpt(&st.tool_mode, "none") catch return true;
-                st.setOwnedOpt(&st.allowed_tools_csv, null) catch return true;
-            } else {
-                st.setOwnedOpt(&st.tool_mode, null) catch return true;
-                st.setOwnedOpt(&st.allowed_tools_csv, val) catch return true;
-            }
-            var buf: [128]u8 = undefined;
-            const cur = if (st.tool_mode) |m| m else if (st.allowed_tools_csv) |a| a else "all";
-            const msg = std.mem.print(&buf, "{s}tools set to {s} (KV prefix preserved){s}\n", .{
-                ansi.dim, cur, ansi.reset,
-            }) catch "\n";
-            render.writeStdout(st.io, msg);
-            return true;
-        },
-        .image => |img| {
-            if (img.prompt) |p| {
-                sendTurn(st, p, img.path);
-            } else {
-                st.setOwnedOpt(&st.staged_image, img.path) catch return true;
-                var buf: [256]u8 = undefined;
-                const msg = std.mem.print(&buf, "{s}staged image: {s} (will attach to next message){s}\n", .{
-                    ansi.dim, img.path, ansi.reset,
-                }) catch "\n";
-                render.writeStdout(st.io, msg);
-            }
-            return true;
-        },
-        .fork => |name_opt| {
-            const path = st.gpa.print("/sessions/{s}/fork", .{st.session_id}) catch return true;
-            defer st.gpa.free(path);
-            const body = std.json.Stringify.valueAlloc(st.gpa, protocol.ForkRequest{ .name = name_opt }, .{
-                .emit_null_optional_fields = false,
-            }) catch return true;
-            defer st.gpa.free(body);
-            var resp = http.requestJson(st.gpa, st.io, st.endpoint, "POST", path, body) catch |err| {
-                reportErr(st.io, err);
-                return true;
-            };
-            defer resp.deinit(st.gpa);
-            if (resp.status != 200) {
-                render.writeStderr(st.io, resp.body);
-                render.writeStderr(st.io, "\n");
-                return true;
-            }
-            const parsed = std.json.parseFromSlice(protocol.ForkResponse, st.gpa, resp.body, .{ .ignore_unknown_fields = true }) catch return true;
-            defer parsed.deinit();
-            st.setBranch(parsed.value.branch) catch return true;
-            var buf: [160]u8 = undefined;
-            const msg = std.mem.print(&buf, "{s}forked & switched to branch '{s}' (head={s}){s}\n", .{
-                ansi.green, parsed.value.branch, parsed.value.head, ansi.reset,
-            }) catch "\n";
-            render.writeStdout(st.io, msg);
-            return true;
-        },
-        .branch => |name_opt| {
-            if (name_opt) |name| {
-                st.setBranch(name) catch return true;
-                var buf: [128]u8 = undefined;
-                const msg = std.mem.print(&buf, "{s}switched to branch '{s}'{s}\n", .{
-                    ansi.dim, st.branch, ansi.reset,
-                }) catch "\n";
-                render.writeStdout(st.io, msg);
-                return true;
-            }
-            const path = st.gpa.print("/sessions/{s}", .{st.session_id}) catch return true;
-            defer st.gpa.free(path);
-            var resp = http.requestJson(st.gpa, st.io, st.endpoint, "GET", path, null) catch |err| {
-                reportErr(st.io, err);
-                return true;
-            };
-            defer resp.deinit(st.gpa);
-            const parsed = std.json.parseFromSlice(protocol.SessionDetailResponse, st.gpa, resp.body, .{ .ignore_unknown_fields = true }) catch return true;
-            defer parsed.deinit();
-            var buf: [160]u8 = undefined;
-            for (parsed.value.branches) |br| {
-                const mark: []const u8 = if (std.mem.eql(u8, br.name, st.branch)) "*" else " ";
-                const line = std.mem.print(&buf, "{s} {s}\thead={s}\n", .{ mark, br.name, br.head }) catch continue;
-                render.writeStdout(st.io, line);
-            }
-            return true;
-        },
-        .distill => |task_opt| {
-            const task = task_opt orelse {
-                render.writeStderr(st.io, "usage: /distill <task>\n");
-                return true;
-            };
-            runDistillCmd(st, task);
-            return true;
-        },
-        .compact => |instr_opt| {
-            const path = st.gpa.print("/sessions/{s}/compact", .{st.session_id}) catch return true;
-            defer st.gpa.free(path);
-            const body = std.json.Stringify.valueAlloc(st.gpa, protocol.CompactRequest{ .instructions = instr_opt }, .{
-                .emit_null_optional_fields = false,
-            }) catch return true;
-            defer st.gpa.free(body);
-            render.writeStdout(st.io, ansi.dim ++ "compacting..." ++ ansi.reset ++ "\n");
-            var resp = http.requestJson(st.gpa, st.io, st.endpoint, "POST", path, body) catch |err| {
-                reportErr(st.io, err);
-                return true;
-            };
-            defer resp.deinit(st.gpa);
-            if (resp.status != 200) {
-                render.writeStderr(st.io, resp.body);
-                render.writeStderr(st.io, "\n");
-                return true;
-            }
-            const parsed = std.json.parseFromSlice(protocol.CompactResponse, st.gpa, resp.body, .{ .ignore_unknown_fields = true }) catch return true;
-            defer parsed.deinit();
-            var buf: [256]u8 = undefined;
-            const hdr = std.mem.print(&buf, "{s}compacted head={s} ns:{s}->{s} evicted={}{s}\n", .{
-                ansi.green, parsed.value.head, parsed.value.old_namespace, parsed.value.new_namespace, parsed.value.evicted_cache, ansi.reset,
-            }) catch "\n";
-            render.writeStdout(st.io, hdr);
-            render.writeStdout(st.io, parsed.value.summary);
-            render.writeStdout(st.io, "\n");
-            return true;
-        },
-        .tree => {
-            const path = st.gpa.print("/sessions/{s}", .{st.session_id}) catch return true;
-            defer st.gpa.free(path);
-            var resp = http.requestJson(st.gpa, st.io, st.endpoint, "GET", path, null) catch |err| {
-                reportErr(st.io, err);
-                return true;
-            };
-            defer resp.deinit(st.gpa);
-            const parsed = std.json.parseFromSlice(protocol.SessionDetailResponse, st.gpa, resp.body, .{ .ignore_unknown_fields = true }) catch return true;
-            defer parsed.deinit();
-            var buf: [320]u8 = undefined;
-            for (parsed.value.nodes) |n| {
-                const mark: []const u8 = if (std.mem.eql(u8, n.id, parsed.value.summary.head)) "*" else " ";
-                const parent = n.parent orelse "-";
-                const raw = n.content orelse n.tool_name orelse "";
-                const preview = firstLineClip(raw, 60);
-                const line = std.mem.print(&buf, "{s} {s}\t<- {s}\t[{s}]\t{s}\n", .{
-                    mark, n.id, parent, @tagName(n.kind), preview,
-                }) catch continue;
-                render.writeStdout(st.io, line);
-            }
-            return true;
-        },
-        .rollback => |node_opt| {
-            const nid = node_opt orelse {
-                render.writeStderr(st.io, "usage: /rollback <node_id>\n");
-                return true;
-            };
-            const path = st.gpa.print("/sessions/{s}/rollback", .{st.session_id}) catch return true;
-            defer st.gpa.free(path);
-            const body = std.json.Stringify.valueAlloc(st.gpa, protocol.RollbackRequest{ .node_id = nid }, .{}) catch return true;
-            defer st.gpa.free(body);
-            var resp = http.requestJson(st.gpa, st.io, st.endpoint, "POST", path, body) catch |err| {
-                reportErr(st.io, err);
-                return true;
-            };
-            defer resp.deinit(st.gpa);
-            render.writeStdout(st.io, resp.body);
-            render.writeStdout(st.io, "\n");
-            return true;
-        },
-        .vram => |arg_opt| {
-            var body_owned: ?[]u8 = null;
-            defer if (body_owned) |b| st.gpa.free(b);
-            var method: []const u8 = "GET";
-            if (arg_opt) |raw| {
-                const mib = std.fmt.parseInt(u64, raw, 10) catch {
-                    render.writeStderr(st.io, "usage: /vram [<ceiling_mib>]\n");
-                    return true;
-                };
-                const Payload = struct { vram_ceiling_mib: u64 };
-                body_owned = std.json.Stringify.valueAlloc(st.gpa, Payload{ .vram_ceiling_mib = mib }, .{}) catch return true;
-                method = "POST";
-            }
-            var resp = http.requestJson(st.gpa, st.io, st.endpoint, method, "/vram", body_owned) catch |err| {
-                reportErr(st.io, err);
-                return true;
-            };
-            defer resp.deinit(st.gpa);
-            render.writeStdout(st.io, resp.body);
-            render.writeStdout(st.io, "\n");
-            return true;
-        },
-        .tasks => {
-            const path = st.gpa.print("/tasks?session={s}", .{st.session_id}) catch return true;
-            defer st.gpa.free(path);
-            var resp = http.requestJson(st.gpa, st.io, st.endpoint, "GET", path, null) catch |err| {
-                reportErr(st.io, err);
-                return true;
-            };
-            defer resp.deinit(st.gpa);
-            const parsed = std.json.parseFromSlice(protocol.TasksListResponse, st.gpa, resp.body, .{ .ignore_unknown_fields = true }) catch {
-                render.writeStdout(st.io, resp.body);
-                render.writeStdout(st.io, "\n");
-                return true;
-            };
-            defer parsed.deinit();
-            if (parsed.value.tasks.len == 0) {
-                render.writeStdout(st.io, ansi.dim ++ "(no background tasks)" ++ ansi.reset ++ "\n");
-                return true;
-            }
-            var buf: [320]u8 = undefined;
-            for (parsed.value.tasks) |t| {
-                const line = std.mem.print(&buf, "{s}\t[{s}]\tsteps={d}\t{s}\n", .{
-                    t.id, @tagName(t.status), t.steps, firstLineClip(t.goal, 60),
-                }) catch continue;
-                render.writeStdout(st.io, line);
-            }
-            return true;
-        },
-        .new_session => {
-            const created = createSession(st.gpa, st.io, st.endpoint, st.cwd, st.system, st.persona, st.model) orelse return true;
-            defer {
-                st.gpa.free(created.id);
-                st.gpa.free(created.branch);
-            }
-            st.setSession(created.id, created.branch) catch return true;
-            st.setOwnedOpt(&st.staged_image, null) catch return true;
-            var buf: [160]u8 = undefined;
-            const msg = std.mem.print(&buf, "{s}started fresh session {s}{s}\n", .{
-                ansi.green, st.session_id, ansi.reset,
-            }) catch "\n";
-            render.writeStdout(st.io, msg);
-            return true;
-        },
-        .unknown => |name| {
-            var buf: [160]u8 = undefined;
-            const msg = std.mem.print(&buf, "{s}unknown command '/{s}' (try /help){s}\n", .{
-                ansi.yellow, name, ansi.reset,
-            }) catch "unknown command\n";
-            render.writeStdout(st.io, msg);
-            return true;
-        },
-    }
-}
-
-fn runDistillCmd(st: *ChatState, task: []const u8) void {
-    var allowed_list: std.ArrayList([]const u8) = .empty;
-    defer allowed_list.deinit(st.gpa);
-    if (st.allowed_tools_csv) |csv| {
-        var it = std.mem.splitScalar(u8, csv, ',');
-        while (it.next()) |item| {
-            const t = std.mem.trim(u8, item, " \t");
-            if (t.len > 0) allowed_list.append(st.gpa, t) catch return;
-        }
-    }
-    const body = std.json.Stringify.valueAlloc(st.gpa, protocol.DistillRequest{
-        .task = task,
-        .allowed_tools = if (st.allowed_tools_csv != null) allowed_list.items else null,
-        .reasoning_effort = st.reasoning,
-    }, .{ .emit_null_optional_fields = false }) catch return;
-    defer st.gpa.free(body);
-
-    const path = st.gpa.print("/sessions/{s}/distill", .{st.session_id}) catch return;
-    defer st.gpa.free(path);
-    render.writeStdout(st.io, ansi.dim ++ "distilling in isolated fork..." ++ ansi.reset ++ "\n");
-    var resp = http.requestJson(st.gpa, st.io, st.endpoint, "POST", path, body) catch |err| {
-        reportErr(st.io, err);
-        return;
-    };
-    defer resp.deinit(st.gpa);
-    if (resp.status != 200) {
-        render.writeStderr(st.io, resp.body);
-        render.writeStderr(st.io, "\n");
-        return;
-    }
-    const parsed = std.json.parseFromSlice(protocol.DistillResponse, st.gpa, resp.body, .{ .ignore_unknown_fields = true }) catch {
-        render.writeStdout(st.io, resp.body);
-        render.writeStdout(st.io, "\n");
-        return;
-    };
-    defer parsed.deinit();
-    var buf: [160]u8 = undefined;
-    const hdr = std.mem.print(&buf, "{s}[distill steps={d} head={s}]{s}\n", .{
-        ansi.magenta, parsed.value.steps, parsed.value.head, ansi.reset,
-    }) catch "";
-    render.writeStdout(st.io, hdr);
-    render.writeStdout(st.io, parsed.value.summary);
-    render.writeStdout(st.io, "\n\n");
 }
 
 const ChatSseRenderer = struct {
@@ -943,7 +547,8 @@ fn turnWorkerMain(ctx: *TurnWorkerCtx) void {
     };
 }
 
-fn sendTurn(st: *ChatState, content: []const u8, inline_image: ?[]const u8) void {
+/// Sends a user message (with optional image path) to `tau daemon` and streams the reply.
+pub fn sendTurn(st: *ChatState, content: []const u8, inline_image: ?[]const u8) void {
     sendTurnWithSource(st, content, inline_image, null, null);
 }
 
@@ -1130,13 +735,15 @@ fn pollPendingEvents(st: *ChatState) void {
     }
 }
 
-fn firstLineClip(raw: []const u8, max_len: usize) []const u8 {
+/// Returns the first line of `raw` clipped to at most `max_len` bytes.
+pub fn firstLineClip(raw: []const u8, max_len: usize) []const u8 {
     const nl = std.mem.findAny(u8, raw, "\r\n") orelse raw.len;
     const line = raw[0..nl];
     return line[0..@min(line.len, max_len)];
 }
 
-fn reportErr(io: std.Io, err: http.ClientError) void {
+/// Prints a human-readable error line for a daemon HTTP client error.
+pub fn reportErr(io: std.Io, err: http.ClientError) void {
     render.writeStderr(io, ansi.red);
     render.writeStderr(io, switch (err) {
         error.DaemonNotRunning => "tau chat: daemon is not running (start with: tau daemon)\n",
@@ -1150,54 +757,6 @@ fn reportErr(io: std.Io, err: http.ClientError) void {
     render.writeStderr(io, ansi.reset);
 }
 
-const chat_help_text =
-    \\Slash commands:
-    \\  /thoughts                  toggle live reasoning trace
-    \\  /reasoning <lvl|default>   set reasoning effort (off|low|medium|high|xhigh) without KV reset
-    \\  /tools                     list tools registered in daemon
-    \\  /allow <all|none|a,b>      mask/unmask tools on the fly without KV reset
-    \\  /image <path> [prompt]     attach an image (stages for next turn or sends immediately)
-    \\  /fork [name]               fork current head to a new branch & switch to it
-    \\  /branch [name]             list branches or switch active branch
-    \\  /distill <task>            run an isolated fork_distill exploration
-    \\  /compact [instructions]    compact session & evict old KV cache namespace
-    \\  /tree                      show session node tree
-    \\  /rollback <node_id>        rewind branch head to a previous node
-    \\  /vram [ceiling_mib]        inspect VRAM or adjust ceiling
-    \\  /tasks                     list async delegate_async tasks
-    \\  /new                       start a fresh session
-    \\  /quit                      exit (session stays alive in daemon)
-    \\
-    \\Tips: end a line with '\' for multiline input, Ctrl+C cancels a running turn.
-    \\
-;
-
-test "parseSlashCommand parses all core commands" {
-    try std.testing.expect(parseSlashCommand("hello world") == null);
-    try std.testing.expectEqual(SlashCommand.help, parseSlashCommand("/help").?);
-    try std.testing.expectEqual(SlashCommand.quit, parseSlashCommand("  /q  ").?);
-    try std.testing.expectEqual(SlashCommand.thoughts, parseSlashCommand("/thoughts").?);
-
-    const r = parseSlashCommand("/reasoning off").?;
-    try std.testing.expectEqualStrings("off", r.reasoning.?);
-
-    const a = parseSlashCommand("/allow read,edit").?;
-    try std.testing.expectEqualStrings("read,edit", a.allow.?);
-
-    const img1 = parseSlashCommand("/image shot.png").?;
-    try std.testing.expectEqualStrings("shot.png", img1.image.path);
-    try std.testing.expect(img1.image.prompt == null);
-
-    const img2 = parseSlashCommand("/image shot.png Describe this error").?;
-    try std.testing.expectEqualStrings("shot.png", img2.image.path);
-    try std.testing.expectEqualStrings("Describe this error", img2.image.prompt.?);
-
-    const fk = parseSlashCommand("/fork exp-1").?;
-    try std.testing.expectEqualStrings("exp-1", fk.fork.?);
-
-    const dst = parseSlashCommand("/distill find all TODOs").?;
-    try std.testing.expectEqualStrings("find all TODOs", dst.distill.?);
-
-    const unk = parseSlashCommand("/bogus 123").?;
-    try std.testing.expectEqualStrings("bogus", unk.unknown);
+test {
+    _ = slash;
 }

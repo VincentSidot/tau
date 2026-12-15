@@ -359,3 +359,73 @@ pub fn parseCreateSessionPayload(gpa: Allocator, body: []const u8) error{ Invali
     res.arena = arena;
     return res;
 }
+
+test "PendingClientCalls handles delivery, duplicate submit, timeout (124), cancel (130) & images" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var pending: PendingClientCalls = .{};
+    defer pending.deinit(gpa);
+
+    // 1. Register + submit with multimodal images -> awaitResult returns output & images cleanly.
+    try pending.register(gpa, io, "s-1", "c-1");
+    const imgs = [_][]const u8{"data:image/png;base64,AAAA"};
+    try std.testing.expectEqual(SubmitStatus.delivered, pending.submit(gpa, io, "s-1", .{
+        .call_id = "c-1",
+        .output = "Route 101",
+        .images = &imgs,
+        .exit_code = 0,
+    }));
+    // Duplicate submission must be rejected as already_resolved; unknown call as not_found.
+    try std.testing.expectEqual(SubmitStatus.already_resolved, pending.submit(gpa, io, "s-1", .{ .call_id = "c-1", .output = "dup" }));
+    try std.testing.expectEqual(SubmitStatus.not_found, pending.submit(gpa, io, "s-1", .{ .call_id = "missing", .output = "x" }));
+
+    var cancel = std.atomic.Value(bool).init(false);
+    var res1 = try pending.awaitResult(gpa, io, "s-1", "c-1", 1000, &cancel, null);
+    defer res1.deinit(gpa);
+    try std.testing.expectEqual(@as(i32, 0), res1.exit_code);
+    try std.testing.expectEqualStrings("Route 101", res1.output);
+    try std.testing.expectEqual(@as(usize, 1), res1.images.len);
+    try std.testing.expectEqualStrings("data:image/png;base64,AAAA", res1.images[0]);
+
+    // 2. Timeout path -> synthetic exit_code 124.
+    try pending.register(gpa, io, "s-1", "c-timeout");
+    var res_to = try pending.awaitResult(gpa, io, "s-1", "c-timeout", 15, &cancel, null);
+    defer res_to.deinit(gpa);
+    try std.testing.expectEqual(@as(i32, 124), res_to.exit_code);
+
+    // 3. Cancel path -> synthetic exit_code 130.
+    try pending.register(gpa, io, "s-1", "c-cancel");
+    cancel.store(true, .release);
+    var res_cancel = try pending.awaitResult(gpa, io, "s-1", "c-cancel", 5000, &cancel, null);
+    defer res_cancel.deinit(gpa);
+    try std.testing.expectEqual(@as(i32, 130), res_cancel.exit_code);
+
+    // 4. clearSession cleans up orphaned pending calls with zero leaks.
+    try pending.register(gpa, io, "s-2", "c-orphan");
+    pending.clearSession(gpa, io, "s-2");
+    try std.testing.expectEqual(SubmitStatus.not_found, pending.submit(gpa, io, "s-2", .{ .call_id = "c-orphan", .output = "" }));
+}
+
+test "parseCreateSessionPayload parses object/string schemas, timeout_ms & rejects invalid payloads" {
+    const gpa = std.testing.allocator;
+
+    const valid_json =
+        \\{"cwd":"/tmp","model":"qwen4","client_tools":[
+        \\  {"name":"emu_step","description":"Step game","parameters":{"type":"object","properties":{"btn":{"type":"string"}}},"timeout_ms":0},
+        \\  {"name":"ui_toast","description":"Toast","parameters_json":"{\"type\":\"object\"}","timeout_ms":4500}
+        \\]}
+    ;
+    var parsed = try parseCreateSessionPayload(gpa, valid_json);
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("/tmp", parsed.cwd);
+    try std.testing.expectEqualStrings("qwen4", parsed.model.?);
+    try std.testing.expectEqual(@as(usize, 2), parsed.client_tools.len);
+    try std.testing.expectEqualStrings("emu_step", parsed.client_tools[0].name);
+    try std.testing.expectEqual(@as(u32, 0), parsed.client_tools[0].timeout_ms);
+    try std.testing.expectEqual(@as(u32, 4500), parsed.client_tools[1].timeout_ms);
+
+    try std.testing.expectError(error.InvalidJson, parseCreateSessionPayload(gpa, "not json"));
+    try std.testing.expectError(error.InvalidJson, parseCreateSessionPayload(gpa, "{\"client_tools\":[{\"name\":\"x\"}]}"));
+    try std.testing.expectError(error.InvalidJson, parseCreateSessionPayload(gpa, "{\"client_tools\":[{\"name\":\"x\",\"description\":\"d\",\"timeout_ms\":-1}]}"));
+}

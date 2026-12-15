@@ -881,3 +881,8 @@ test "daemon client_tools HTTP+SSE: collision 400, live /tool_result + 409/404, 
     try std.testing.expect(std.mem.find(u8, turn2_sse, "\"exit_code\":124") != null);
     try std.testing.expect(std.mem.find(u8, turn2_sse, "Handled timeout.") != null);
 }
+
+test {
+    _ = routes;
+    _ = client_tools;
+}

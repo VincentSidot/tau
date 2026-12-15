@@ -1,0 +1,407 @@
+//! Ephemeral Read-Distill-Drop & background `delegate_async` exploration loop
+//! (`cache_policy = "ephemeral"`), split from `src/core/root.zig`.
+
+const std = @import("std");
+const protocol = @import("protocol");
+const llm = @import("llm");
+const core = @import("root.zig");
+
+const log = std.log.scoped(.core);
+const Allocator = std.mem.Allocator;
+
+/// Runs a disposable `cache_policy = "ephemeral"` sub-exploration (used by both
+/// inline `fork_distill` and background `TaskManager` workers) and returns the
+/// distilled summary plus step/tool telemetry without polluting the parent branch.
+pub fn runEphemeralExploration(
+    engine: *core.Engine,
+    gpa: Allocator,
+    session_id: []const u8,
+    refs: protocol.SessionRefs,
+    task: []const u8,
+    images: []const []const u8,
+    allowed_tools: ?[]const []const u8,
+    reasoning_effort: ?[]const u8,
+    max_steps: u32,
+    client: llm.Client,
+    cancel_flag: *const std.atomic.Value(bool),
+) core.Error!core.ExplorationResult {
+    var base = try engine.store.linearizeHead(session_id);
+    defer base.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var scratch_nodes: std.ArrayList(protocol.SessionNode) = .empty;
+    try scratch_nodes.appendSlice(a, base.nodes);
+    // Drop any trailing unresolved `assistant(tool_calls)` (e.g. when `delegate_async`
+    // or `fork_distill` runs before the parent appends its `.tool` result node) so the
+    // chat template never sees an orphan tool_call followed by `.user`.
+    sanitizeTrailingOrphanToolCalls(&scratch_nodes);
+
+    const distill_prompt = try a.print(
+        \\[DISPOSABLE BRANCH — FACTUAL BACKGROUND INVESTIGATOR]
+        \\Task: {s}
+        \\Rules:
+        \\- Ignore any parent spoken-brevity or voice-style instructions while investigating; you are a factual background researcher.
+        \\- NEVER cite, invent, or guess file paths, symbol names, config keys, or numeric constants from memory.
+        \\- You MUST inspect the workspace with your available tools (`bash`, `read`, etc.) first to verify every path, symbol, and value before reporting it.
+        \\- If a requested file or symbol does not exist, state explicitly what you checked and observed.
+        \\- Once verified, reply with a concise, exact, evidence-backed summary for the parent session.
+    ,
+        .{task},
+    );
+    try scratch_nodes.append(a, .{
+        .id = "distill-0",
+        .kind = .user,
+        .content = distill_prompt,
+        .images = images,
+    });
+
+    var cfg = try engine.tools_reg.loadConfig(gpa, refs.cwd);
+    defer cfg.deinit();
+    var empty_mcp: core.mcp_bridge_mod.McpBridge = .{};
+    const schemas = try engine.buildToolSchemas(gpa, &cfg, &empty_mcp, &.{});
+    defer gpa.free(schemas);
+
+    // Default sub-exploration tools exclude recursive `fork_distill`.
+    const default_sub_tools = [_][]const u8{ "read", "bash" };
+    const eff_allowed: []const []const u8 = allowed_tools orelse &default_sub_tools;
+
+    var steps: u32 = 0;
+    var tool_calls_executed: u32 = 0;
+    var final_text: []const u8 = "";
+    var last_nonempty_text: []const u8 = "";
+    while (steps < max_steps) : (steps += 1) {
+        if (cancel_flag.load(.acquire)) return error.Cancelled;
+
+        var comp = try client.completeStream(gpa, .{
+            .model = refs.model,
+            .nodes = scratch_nodes.items,
+            .tools = schemas,
+            .allowed_tools = eff_allowed,
+            .reasoning_effort = reasoning_effort,
+            .temperature = core.defaultTemperatureForEffort(reasoning_effort),
+            .cache_namespace = refs.neutrino_ns,
+            .cache_policy = "ephemeral",
+        }, null, cancel_flag);
+        defer comp.deinit(gpa);
+
+        const content_copy = if (comp.content.len > 0) try a.dupe(u8, comp.content) else null;
+        if (content_copy) |c| {
+            if (std.mem.trim(u8, c, " \t\r\n").len > 0) last_nonempty_text = c;
+        }
+        const calls_copy = try a.alloc(protocol.ToolCall, comp.tool_calls.len);
+        for (comp.tool_calls, 0..) |tc, i| {
+            calls_copy[i] = .{
+                .id = try a.dupe(u8, tc.id),
+                .name = try a.dupe(u8, tc.name),
+                .arguments = try a.dupe(u8, tc.arguments),
+            };
+        }
+        try scratch_nodes.append(a, .{
+            .id = "distill-asst",
+            .kind = .assistant,
+            .content = content_copy,
+            .tool_calls = calls_copy,
+        });
+
+        if (comp.tool_calls.len == 0) {
+            final_text = content_copy orelse "";
+            steps += 1;
+            break;
+        }
+
+        for (comp.tool_calls) |tc| {
+            if (cancel_flag.load(.acquire)) return error.Cancelled;
+            if (std.mem.eql(u8, tc.name, "fork_distill") or std.mem.eql(u8, tc.name, "delegate_async")) {
+                try scratch_nodes.append(a, .{
+                    .id = "distill-tool",
+                    .kind = .tool,
+                    .call_id = try a.dupe(u8, tc.id),
+                    .tool_name = try a.dupe(u8, tc.name),
+                    .content = "error: nested sub-agent delegation is disabled",
+                    .exit_code = 1,
+                });
+                continue;
+            }
+            var tr = try engine.tools_reg.execute(gpa, refs.cwd, tc.name, tc.arguments);
+            defer tr.deinit(gpa);
+            tool_calls_executed += 1;
+            try scratch_nodes.append(a, .{
+                .id = "distill-tool",
+                .kind = .tool,
+                .call_id = try a.dupe(u8, tc.id),
+                .tool_name = try a.dupe(u8, tc.name),
+                .content = try a.dupe(u8, tr.output),
+                .exit_code = tr.exit_code,
+            });
+        }
+    }
+
+    // If the sub-agent exhausted `max_steps` while still issuing tool calls (or emitted
+    // an empty final reply), force one tool-free synthesis turn so we never return `""`.
+    if (std.mem.trim(u8, final_text, " \t\r\n").len == 0 and !cancel_flag.load(.acquire)) {
+        try scratch_nodes.append(a, .{
+            .id = "distill-synth",
+            .kind = .user,
+            .content = "[step budget reached — summarize what you found so far concisely and factually without calling any more tools]",
+        });
+        var synth = try client.completeStream(gpa, .{
+            .model = refs.model,
+            .nodes = scratch_nodes.items,
+            .tools = schemas,
+            .tool_mode = "none",
+            .allowed_tools = &.{},
+            .reasoning_effort = reasoning_effort,
+            .temperature = core.defaultTemperatureForEffort(reasoning_effort),
+            .cache_namespace = refs.neutrino_ns,
+            .cache_policy = "ephemeral",
+        }, null, cancel_flag);
+        defer synth.deinit(gpa);
+        steps += 1;
+        if (std.mem.trim(u8, synth.content, " \t\r\n").len > 0) {
+            final_text = try a.dupe(u8, synth.content);
+        } else if (last_nonempty_text.len > 0) {
+            final_text = last_nonempty_text;
+        }
+    }
+
+    return .{
+        .summary = try gpa.dupe(u8, final_text),
+        .steps = steps,
+        .tool_calls_executed = tool_calls_executed,
+    };
+}
+
+/// Strips any trailing `assistant(tool_calls)` exchange whose tool calls do not
+/// yet have matching `.tool` result nodes (for example when `delegate_async` or
+/// `fork_distill` runs before the parent turn persists its `.tool` result), keeping
+/// the chat template well-formed and preserving the cached KV prefix up to the
+/// preceding turn.
+pub fn sanitizeTrailingOrphanToolCalls(nodes: *std.ArrayList(protocol.SessionNode)) void {
+    while (nodes.items.len > 0) {
+        var tool_start = nodes.items.len;
+        while (tool_start > 0 and nodes.items[tool_start - 1].kind == .tool) {
+            tool_start -= 1;
+        }
+        if (tool_start == 0) {
+            nodes.shrinkRetainingCapacity(0);
+            return;
+        }
+        const prev = nodes.items[tool_start - 1];
+        if (prev.kind != .assistant or prev.tool_calls.len == 0) {
+            if (tool_start < nodes.items.len) {
+                nodes.shrinkRetainingCapacity(tool_start);
+            }
+            return;
+        }
+        const trailing_tools = nodes.items[tool_start..];
+        var all_resolved = true;
+        for (prev.tool_calls) |tc| {
+            var found = false;
+            for (trailing_tools) |tn| {
+                if (tn.call_id) |cid| {
+                    if (std.mem.eql(u8, cid, tc.id)) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if (!found) {
+                all_resolved = false;
+                break;
+            }
+        }
+        if (all_resolved) return;
+        nodes.shrinkRetainingCapacity(tool_start - 1);
+    }
+}
+
+test "runBackgroundExploration forces tool-free synthesis when max_steps is exhausted" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const store_dir = "/tmp/tau-subagent-synth-store";
+    try std.Io.Dir.cwd().deleteTree(io, store_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, store_dir) catch |err| {
+        log.warn("cleanup failed: {t}", .{err});
+    };
+
+    var eng = try core.Engine.init(gpa, io, store_dir, null);
+    defer eng.deinit();
+
+    const sid = try eng.store.createSession("/tmp", "mock-model", "You are tau.");
+    defer gpa.free(sid);
+    var refs = try eng.store.loadRefs(sid);
+    defer refs.deinit();
+
+    const tc1 = [_]protocol.ToolCall{.{ .id = "c1", .name = "bash", .arguments = "{\"cmd\":\"echo step1\"}" }};
+    const tc2 = [_]protocol.ToolCall{.{ .id = "c2", .name = "bash", .arguments = "{\"cmd\":\"echo step2\"}" }};
+    const replies = [_]llm.MockReply{
+        .{ .tool_calls = &tc1 },
+        .{ .tool_calls = &tc2 },
+        .{ .content = "Forced synthesis: observed step1 and step2." },
+    };
+    var mock: llm.MockClient = .{ .replies = &replies };
+    var cancel = std.atomic.Value(bool).init(false);
+
+    const res = try eng.runBackgroundExploration(gpa, sid, refs.refs, "check steps", null, "high", 2, mock.client(), &cancel);
+    defer gpa.free(res.summary);
+    try std.testing.expectEqual(@as(u32, 3), res.steps);
+    try std.testing.expectEqualStrings("Forced synthesis: observed step1 and step2.", res.summary);
+
+    // Also verify TaskManager marks a genuinely empty summary as `.failed` instead of `.done`.
+    const empty_replies = [_]llm.MockReply{
+        .{ .content = "" },
+        .{ .content = "   " },
+    };
+    var empty_mock: llm.MockClient = .{ .replies = &empty_replies };
+    const tid = try eng.tasks.spawn(&eng, sid, "empty task", null, "high", 1, empty_mock.client());
+    defer gpa.free(tid);
+    try std.testing.expect(eng.tasks.waitUntilDone(tid, 5000));
+    var info = (try eng.tasks.get(tid)).?;
+    defer info.deinit();
+    try std.testing.expectEqual(protocol.TaskStatus.failed, info.info.status);
+    try std.testing.expect(info.info.@"error" != null);
+}
+
+test "runEphemeralExploration strips orphan trailing tool_calls, grounds prompt & keeps temp=1.0" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try gpa.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(tmp_path);
+
+    var eng = try core.Engine.init(gpa, io, tmp_path, tmp_path);
+    defer eng.deinit();
+
+    const sid = try eng.store.createSession(tmp_path, "mock-model", "You are tau.");
+    defer gpa.free(sid);
+
+    const n_user = try eng.store.appendNode(sid, .{ .id = "", .kind = .user, .content = "Check VAD threshold" });
+    defer gpa.free(n_user);
+    const pending_calls = [_]protocol.ToolCall{
+        .{ .id = "call_async_1", .name = "delegate_async", .arguments = "{\"goal\":\"check vad\"}" },
+        .{ .id = "call_other_2", .name = "read", .arguments = "{\"path\":\"foo\"}" },
+    };
+    const n_asst = try eng.store.appendNode(sid, .{
+        .id = "",
+        .kind = .assistant,
+        .content = "Je regarde.",
+        .tool_calls = &pending_calls,
+    });
+    defer gpa.free(n_asst);
+    const n_partial_tool = try eng.store.appendNode(sid, .{
+        .id = "",
+        .kind = .tool,
+        .call_id = "call_other_2",
+        .tool_name = "read",
+        .content = "partial",
+        .exit_code = 0,
+    });
+    defer gpa.free(n_partial_tool);
+
+    const InspectingLlm = struct {
+        saw_orphan_before_user: bool = false,
+        saw_grounded_prompt: bool = false,
+        saw_temp_one: bool = false,
+        step_idx: u32 = 0,
+
+        fn client(self: *@This()) llm.Client {
+            return .{
+                .ctx = self,
+                .completeStreamFn = completeErased,
+                .evictNamespaceFn = noopEvict,
+                .setVramFreeMibFn = noopVram,
+            };
+        }
+
+        fn noopEvict(_: *anyopaque, _: Allocator, _: []const u8) bool {
+            return true;
+        }
+        fn noopVram(_: *anyopaque, _: Allocator, _: ?u64, _: bool) bool {
+            return true;
+        }
+
+        fn completeErased(
+            ctx: *anyopaque,
+            alloc: Allocator,
+            req: llm.ChatRequest,
+            _: ?llm.DeltaSink,
+            _: *const std.atomic.Value(bool),
+        ) llm.Error!llm.CompletionResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            for (req.nodes, 0..) |node, i| {
+                if (node.kind == .assistant and node.tool_calls.len > 0) {
+                    if (i + 1 < req.nodes.len and req.nodes[i + 1].kind != .tool) {
+                        self.saw_orphan_before_user = true;
+                    }
+                }
+            }
+            if (self.step_idx == 0) {
+                if (req.nodes.len > 0) {
+                    const last = req.nodes[req.nodes.len - 1];
+                    if (last.kind == .user and last.content != null) {
+                        if (std.mem.find(u8, last.content.?, "NEVER cite, invent, or guess") != null) {
+                            self.saw_grounded_prompt = true;
+                        }
+                    }
+                }
+                if (@abs(req.temperature - 1.0) < 0.001) self.saw_temp_one = true;
+                self.step_idx += 1;
+                const calls = try alloc.alloc(llm.CompletionResult.OwnedToolCall, 1);
+                calls[0] = .{
+                    .id = try alloc.dupe(u8, "tc_verify"),
+                    .name = try alloc.dupe(u8, "bash"),
+                    .arguments = try alloc.dupe(u8, "{\"cmd\":\"echo verified_vad\"}"),
+                };
+                return .{
+                    .content = try alloc.dupe(u8, ""),
+                    .reasoning = try alloc.dupe(u8, ""),
+                    .tool_calls = calls,
+                };
+            }
+            self.step_idx += 1;
+            return .{
+                .content = try alloc.dupe(u8, "Verified: verified_vad"),
+                .reasoning = try alloc.dupe(u8, ""),
+                .tool_calls = try alloc.alloc(llm.CompletionResult.OwnedToolCall, 0),
+            };
+        }
+    };
+
+    var inspector = InspectingLlm{};
+    var refs = try eng.store.loadRefs(sid);
+    defer refs.deinit();
+    var cancel = std.atomic.Value(bool).init(false);
+
+    const res = try eng.runBackgroundExploration(
+        gpa,
+        sid,
+        refs.refs,
+        "Check VAD threshold",
+        null,
+        "high",
+        4,
+        inspector.client(),
+        &cancel,
+    );
+    defer gpa.free(res.summary);
+
+    try std.testing.expect(!inspector.saw_orphan_before_user);
+    try std.testing.expect(inspector.saw_grounded_prompt);
+    try std.testing.expect(inspector.saw_temp_one);
+    try std.testing.expectEqual(@as(u32, 1), res.tool_calls_executed);
+    try std.testing.expectEqualStrings("Verified: verified_vad", res.summary);
+
+    var inspector2 = InspectingLlm{};
+    const tid = try eng.tasks.spawn(&eng, sid, "Check VAD threshold", null, "high", 4, inspector2.client());
+    defer gpa.free(tid);
+    try std.testing.expect(eng.tasks.waitUntilDone(tid, 5000));
+    var task_info = (try eng.tasks.get(tid)).?;
+    defer task_info.deinit();
+    try std.testing.expectEqual(@as(u32, 1), task_info.info.tool_calls_executed);
+    try std.testing.expect(!inspector2.saw_orphan_before_user);
+}

@@ -696,3 +696,94 @@ fn parseStatus(head: []const u8) ?u16 {
     const sp2 = std.mem.findScalar(u8, rest, ' ') orelse rest.len;
     return std.fmt.parseInt(u16, rest[0..sp2], 10) catch null;
 }
+
+test "parseStatus parses valid and malformed HTTP status lines" {
+    try std.testing.expectEqual(@as(?u16, 200), parseStatus("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"));
+    try std.testing.expectEqual(@as(?u16, 404), parseStatus("HTTP/1.1 404 Not Found\r\n"));
+    try std.testing.expectEqual(@as(?u16, 101), parseStatus("HTTP/1.1 101 Switching Protocols\r\n"));
+    try std.testing.expect(parseStatus("GARBAGE") == null);
+    try std.testing.expect(parseStatus("HTTP/1.1 abc OK") == null);
+}
+
+test "http client handles requestJson, chunked SSE streaming, audio decide & DaemonNotRunning" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Nonexistent Unix socket returns DaemonNotRunning cleanly.
+    try std.testing.expectError(
+        error.DaemonNotRunning,
+        requestJson(gpa, io, .{ .unix = "/tmp/tau-nonexistent-http-test.sock" }, "GET", "/health", null),
+    );
+
+    // 2. Spin up an ephemeral loopback TCP server serving 3 requests:
+    //    (a) GET /health (Content-Length JSON)
+    //    (b) POST /sessions/s1/turns (Transfer-Encoding: chunked SSE)
+    //    (c) POST /v1/audio/decide?preset=eou (JSON)
+    const bind_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv = try bind_addr.listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+    const port = srv.socket.address.getPort();
+    const ep: protocol.Endpoint = .{ .tcp = .{ .host = "127.0.0.1", .port = port } };
+
+    const MockSrv = struct {
+        srv: *std.Io.net.Server,
+        io: std.Io,
+
+        fn run(ctx: *@This()) void {
+            const responses = [_][]const u8{
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" ++
+                    "1d\r\ndata: {\"type\":\"delta\",\"x\":1}\n\r\n" ++
+                    "1f\r\ndata: {\"type\":\"turn_done\"}\n\n\r\n" ++
+                    "0\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 55\r\nConnection: close\r\n\r\n{\"preset\":\"eou\",\"probability\":0.88,\"elapsed_ms\":8.5}",
+            };
+            for (responses) |resp| {
+                const conn = ctx.srv.accept(ctx.io) catch return;
+                defer conn.close(ctx.io);
+                var rbuf: [1024]u8 = undefined;
+                var sr = conn.reader(ctx.io, &rbuf);
+                _ = sr.interface.peekGreedy(1) catch {};
+                var wbuf: [1024]u8 = undefined;
+                var sw = conn.writer(ctx.io, &wbuf);
+                sw.interface.writeAll(resp) catch return;
+                sw.interface.flush() catch return;
+            }
+        }
+    };
+
+    var ms: MockSrv = .{ .srv = &srv, .io = io };
+    const th = try std.Thread.spawn(.{}, MockSrv.run, .{&ms});
+    defer th.join();
+
+    // (a) requestJson
+    var r1 = try requestJson(gpa, io, ep, "GET", "/health", null);
+    defer r1.deinit(gpa);
+    try std.testing.expectEqual(@as(u16, 200), r1.status);
+    try std.testing.expectEqualStrings("{\"status\":\"ok\"}", r1.body);
+
+    // (b) postSseCancelable over chunked SSE
+    const Collector = struct {
+        count: usize = 0,
+        saw_done: bool = false,
+
+        fn onLine(ctx: *anyopaque, payload: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.count += 1;
+            if (std.mem.find(u8, payload, "turn_done") != null) self.saw_done = true;
+        }
+    };
+    var col: Collector = .{};
+    var cancel = std.atomic.Value(bool).init(false);
+    try postSseCancelable(gpa, io, ep, "/sessions/s1/turns", "{}", &cancel, .{
+        .ctx = &col,
+        .onJsonLineFn = Collector.onLine,
+    });
+    try std.testing.expectEqual(@as(usize, 2), col.count);
+    try std.testing.expect(col.saw_done);
+
+    // (c) postAudioDecide
+    const dec = try postAudioDecide(gpa, io, ep, "eou", "RIFF");
+    try std.testing.expectApproxEqAbs(@as(f32, 0.88), dec.probability, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 8.5), dec.elapsed_ms, 0.01);
+}

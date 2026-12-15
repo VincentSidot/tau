@@ -134,6 +134,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "mcp", .mod = mcp_mod },
         .{ .name = "core", .mod = core_mod },
         .{ .name = "daemon", .mod = daemon_mod },
+        .{ .name = "http", .mod = http_mod },
         .{ .name = "tui", .mod = tui_mod },
         .{ .name = "voice", .mod = voice_mod },
         .{ .name = "cli", .mod = cli_mod },
