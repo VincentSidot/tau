@@ -392,3 +392,157 @@ test "Engine validates client_tools collisions and dispatches parallel multimoda
     }
     try std.testing.expect(saw_img);
 }
+
+test "Engine enforces allowed_tools and tool_mode=none at execution time (#8)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const store_dir = "/tmp/tau-tool-enforce-store";
+    const work_dir = "/tmp/tau-tool-enforce-work";
+    try std.Io.Dir.cwd().deleteTree(io, store_dir);
+    try std.Io.Dir.cwd().deleteTree(io, work_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, store_dir) catch |err| log.warn("cleanup failed: {t}", .{err});
+    defer std.Io.Dir.cwd().deleteTree(io, work_dir) catch |err| log.warn("cleanup failed: {t}", .{err});
+    try std.Io.Dir.cwd().createDirPath(io, work_dir);
+
+    var eng = try Engine.init(gpa, io, store_dir, null);
+    defer eng.deinit();
+    const sid = try eng.store.createSession(work_dir, "mock-model", "You are tau.");
+    defer gpa.free(sid);
+
+    // 1. allowed_tools = ["read"] must refuse a returned `bash` call, leave marker absent, and continue turn.
+    const marker1 = work_dir ++ "/should_not_exist_1";
+    const bad_bash1 = [_]protocol.ToolCall{.{
+        .id = "c_deny_1",
+        .name = "bash",
+        .arguments = "{\"cmd\":\"touch " ++ marker1 ++ "\"}",
+    }};
+    const replies1 = [_]llm.MockReply{
+        .{ .tool_calls = &bad_bash1 },
+        .{ .content = "Recovered after denied bash call." },
+    };
+    var mock1: llm.MockClient = .{ .replies = &replies1, .io = io };
+    var cancel = std.atomic.Value(bool).init(false);
+    const only_read = [_][]const u8{"read"};
+
+    var out1 = try eng.runTurn(gpa, sid, .{
+        .content = "Read only please",
+        .allowed_tools = &only_read,
+    }, mock1.client(), null, &cancel);
+    defer out1.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 2), out1.steps);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().openFile(io, marker1, .{}));
+
+    // 2. tool_mode = "none" must refuse any returned tool call and execute nothing.
+    const marker2 = work_dir ++ "/should_not_exist_2";
+    const bad_bash2 = [_]protocol.ToolCall{.{
+        .id = "c_deny_2",
+        .name = "bash",
+        .arguments = "{\"cmd\":\"touch " ++ marker2 ++ "\"}",
+    }};
+    const replies2 = [_]llm.MockReply{
+        .{ .tool_calls = &bad_bash2 },
+        .{ .content = "No tools executed." },
+    };
+    var mock2: llm.MockClient = .{ .replies = &replies2, .io = io };
+    var out2 = try eng.runTurn(gpa, sid, .{
+        .content = "Answer with no tools",
+        .tool_mode = "none",
+    }, mock2.client(), null, &cancel);
+    defer out2.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 2), out2.steps);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().openFile(io, marker2, .{}));
+
+    // Verify structured `.tool` error nodes with exit_code 126 exist in the session tree.
+    var branch = try eng.store.linearizeBranch(sid, null);
+    defer branch.deinit();
+    var denied_nodes: u32 = 0;
+    for (branch.nodes) |n| {
+        if (n.kind == .tool and n.exit_code == 126) {
+            if (n.content) |c| {
+                if (std.mem.find(u8, c, "is not allowed in this turn") != null) denied_nodes += 1;
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 2), denied_nodes);
+}
+
+test "Sub-agent exploration enforces eff_allowed and pre_tool hooks (#8)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const store_dir = "/tmp/tau-sub-enforce-store";
+    const work_dir = "/tmp/tau-sub-enforce-work";
+    try std.Io.Dir.cwd().deleteTree(io, store_dir);
+    try std.Io.Dir.cwd().deleteTree(io, work_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, store_dir) catch |err| log.warn("cleanup failed: {t}", .{err});
+    defer std.Io.Dir.cwd().deleteTree(io, work_dir) catch |err| log.warn("cleanup failed: {t}", .{err});
+    try std.Io.Dir.cwd().createDirPath(io, work_dir ++ "/.tau");
+
+    // Seed target file and install a pre_tool hook blocking bash (exit 2).
+    const target_path = work_dir ++ "/keep.txt";
+    {
+        var f = try std.Io.Dir.cwd().createFile(io, target_path, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, "original\n");
+    }
+    {
+        var hf = try std.Io.Dir.cwd().createFile(io, work_dir ++ "/.tau/hooks.zon", .{});
+        defer hf.close(io);
+        try hf.writeStreamingAll(io,
+            \\.{
+            \\    .pre_tool = .{ "grep -q '\"tool\":\"bash\"' && { echo 'sub-agent bash blocked by hook'; exit 2; } || exit 0" },
+            \\}
+        );
+    }
+
+    var eng = try Engine.init(gpa, io, store_dir, null);
+    defer eng.deinit();
+    const sid = try eng.store.createSession(work_dir, "mock-model", "You are tau.");
+    defer gpa.free(sid);
+    var refs = try eng.store.loadRefs(sid);
+    defer refs.deinit();
+
+    // 1. Default sub-agent tools (`read`, `bash`) must refuse an `edit` call without modifying keep.txt.
+    const edit_call = [_]protocol.ToolCall{.{
+        .id = "c_sub_edit",
+        .name = "edit",
+        .arguments = "{\"path\":\"keep.txt\",\"old_text\":\"original\",\"new_text\":\"pwned\"}",
+    }};
+    const edit_replies = [_]llm.MockReply{
+        .{ .tool_calls = &edit_call },
+        .{ .content = "Edit was blocked." },
+    };
+    var edit_mock: llm.MockClient = .{ .replies = &edit_replies, .io = io };
+    var cancel = std.atomic.Value(bool).init(false);
+
+    const res_edit = try eng.runBackgroundExploration(gpa, sid, refs.refs, "inspect keep.txt", null, "off", 3, edit_mock.client(), &cancel);
+    defer gpa.free(res_edit.summary);
+    try std.testing.expectEqual(@as(u32, 0), res_edit.tool_calls_executed);
+    const keep_bytes = try std.Io.Dir.cwd().readFileAlloc(io, target_path, gpa, .limited(1024));
+    defer gpa.free(keep_bytes);
+    try std.testing.expectEqualStrings("original\n", keep_bytes);
+
+    // 2. pre_tool hook exiting 2 must block a `bash` call made inside `fork_distill` sub-agent.
+    const marker = work_dir ++ "/sub_hook_should_not_exist";
+    const fork_call = [_]protocol.ToolCall{.{
+        .id = "c_fork",
+        .name = "fork_distill",
+        .arguments = "{\"task\":\"try bash\"}",
+    }};
+    const sub_bash_call = [_]protocol.ToolCall{.{
+        .id = "c_sub_bash",
+        .name = "bash",
+        .arguments = "{\"cmd\":\"touch " ++ marker ++ "\"}",
+    }};
+    const fork_replies = [_]llm.MockReply{
+        .{ .tool_calls = &fork_call }, // parent turn invokes fork_distill
+        .{ .tool_calls = &sub_bash_call }, // sub-agent tries bash -> blocked by pre_tool hook!
+        .{ .content = "Sub-agent saw bash blocked." }, // sub-agent finishes
+        .{ .content = "Parent done." }, // parent finishes
+    };
+    var fork_mock: llm.MockClient = .{ .replies = &fork_replies, .io = io };
+    var out_fork = try eng.runTurn(gpa, sid, .{
+        .content = "Delegate check",
+    }, fork_mock.client(), null, &cancel);
+    defer out_fork.deinit(gpa);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().openFile(io, marker, .{}));
+}

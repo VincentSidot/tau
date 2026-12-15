@@ -125,7 +125,20 @@ pub fn runEphemeralExploration(
                 });
                 continue;
             }
-            var tr = try engine.tools_reg.execute(gpa, refs.cwd, tc.name, tc.arguments);
+            if (!core.isToolAllowed(null, eff_allowed, tc.name)) {
+                const denied_msg = try a.print("error: tool '{s}' is not allowed in this sub-exploration", .{tc.name});
+                log.warn("blocked disallowed sub-agent tool call '{s}' (session={s})", .{ tc.name, session_id });
+                try scratch_nodes.append(a, .{
+                    .id = "distill-tool",
+                    .kind = .tool,
+                    .call_id = try a.dupe(u8, tc.id),
+                    .tool_name = try a.dupe(u8, tc.name),
+                    .content = denied_msg,
+                    .exit_code = 126,
+                });
+                continue;
+            }
+            var tr = try engine.executeToolGuarded(gpa, &cfg, session_id, refs.cwd, tc.name, tc.arguments, client);
             defer tr.deinit(gpa);
             tool_calls_executed += 1;
             try scratch_nodes.append(a, .{

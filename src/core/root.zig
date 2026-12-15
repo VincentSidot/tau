@@ -17,6 +17,7 @@ const TaskManager = tasks_mod.TaskManager;
 /// Ephemeral Read-Distill-Drop and background exploration helpers.
 pub const explore = @import("explore.zig");
 
+const log = std.log.scoped(.core);
 const Allocator = std.mem.Allocator;
 
 /// Callback receiving structured `TurnEvent`s emitted during an agent turn.
@@ -359,10 +360,11 @@ pub const Engine = struct {
                 break;
             }
 
-            // Pre-register and dispatch every client tool call in this batch up front
+            // Pre-register and dispatch every allowed client tool call in this batch up front
             // so frontends can execute parallel client tool calls concurrently without
             // racing `POST /sessions/:id/tool_result` against registration.
             for (completion.tool_calls) |tc| {
+                if (!isToolAllowed(req.tool_mode, req.allowed_tools, tc.name)) continue;
                 if (findClientTool(owned_refs.refs.client_tools, tc.name)) |ct_def| {
                     if (client_bridge) |cb| {
                         try cb.registerFn(cb.ctx, tc.id, ct_def.timeout_ms);
@@ -381,6 +383,36 @@ pub const Engine = struct {
 
             var cancelled_mid_batch = false;
             for (completion.tool_calls) |tc| {
+                if (!isToolAllowed(req.tool_mode, req.allowed_tools, tc.name)) {
+                    const denied_msg = try gpa.print("error: tool '{s}' is not allowed in this turn", .{tc.name});
+                    defer gpa.free(denied_msg);
+                    log.warn("blocked disallowed tool call '{s}' (session={s}, tool_mode={s})", .{
+                        tc.name,
+                        session_id,
+                        req.tool_mode orelse "auto",
+                    });
+                    const tool_node_id = try self.store.appendNodeOnBranch(session_id, target_branch, null, .{
+                        .id = "",
+                        .kind = .tool,
+                        .call_id = tc.id,
+                        .tool_name = tc.name,
+                        .content = denied_msg,
+                        .exit_code = 126,
+                    });
+                    gpa.free(last_head);
+                    last_head = tool_node_id;
+                    if (sink) |s| {
+                        s.emit(.{
+                            .type = .tool_end,
+                            .call_id = tc.id,
+                            .name = tc.name,
+                            .output = denied_msg,
+                            .exit_code = 126,
+                        });
+                    }
+                    continue;
+                }
+
                 if (findClientTool(owned_refs.refs.client_tools, tc.name)) |ct_def| {
                     var ctr = if (client_bridge) |cb|
                         try cb.awaitFn(cb.ctx, gpa, tc.id, ct_def.timeout_ms, cancel_flag)
@@ -625,7 +657,9 @@ pub const Engine = struct {
         };
     }
 
-    fn executeToolGuarded(
+    /// Executes a host or custom `.zon` tool guarded by `pre_tool` deny hooks,
+    /// automatic GPU VRAM handoff, and `post_tool` notify hooks.
+    pub fn executeToolGuarded(
         self: *Engine,
         gpa: Allocator,
         cfg: *const tools.config.LoadedConfig,
@@ -896,6 +930,21 @@ fn findClientTool(client_tools: []const protocol.ClientToolDef, name: []const u8
         if (std.mem.eql(u8, ct.name, name)) return ct;
     }
     return null;
+}
+
+/// Returns true iff `name` is permitted to execute under the turn's `tool_mode`
+/// and `allowed_tools` policy (defense-in-depth independent of server-side logit masking).
+pub fn isToolAllowed(tool_mode: ?[]const u8, allowed_tools: ?[]const []const u8, name: []const u8) bool {
+    if (tool_mode) |tm| {
+        if (std.mem.eql(u8, tm, "none")) return false;
+    }
+    if (allowed_tools) |list| {
+        for (list) |allowed| {
+            if (std.mem.eql(u8, allowed, name)) return true;
+        }
+        return false;
+    }
+    return true;
 }
 
 /// Recommended default sampling temperature: `1.0` for thinking turns (prevents
