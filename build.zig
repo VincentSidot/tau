@@ -70,6 +70,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "protocol", .module = protocol_mod }},
     });
+    const tui_mod = b.createModule(.{
+        .root_source_file = b.path("src/tui/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "protocol", .module = protocol_mod }},
+    });
     const voice_mod = b.createModule(.{
         .root_source_file = b.path("src/voice/root.zig"),
         .target = target,
@@ -77,6 +83,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "protocol", .module = protocol_mod },
             .{ .name = "http", .module = http_mod },
+            .{ .name = "tui", .module = tui_mod },
         },
     });
     const cli_mod = b.createModule(.{
@@ -87,6 +94,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "protocol", .module = protocol_mod },
             .{ .name = "daemon", .module = daemon_mod },
             .{ .name = "http", .module = http_mod },
+            .{ .name = "tui", .module = tui_mod },
             .{ .name = "voice", .module = voice_mod },
         },
     });
@@ -126,6 +134,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "mcp", .mod = mcp_mod },
         .{ .name = "core", .mod = core_mod },
         .{ .name = "daemon", .mod = daemon_mod },
+        .{ .name = "tui", .mod = tui_mod },
         .{ .name = "voice", .mod = voice_mod },
         .{ .name = "cli", .mod = cli_mod },
     };

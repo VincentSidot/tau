@@ -10,8 +10,8 @@ const http = @import("http");
 pub const audio = @import("audio.zig");
 /// Streaming clause/sentence splitter and UTF-8 `heard_bytes` mapper.
 pub const splitter = @import("splitter.zig");
-/// Minimalist full-screen ANSI TUI and Kitty keyboard protocol decoder.
-pub const tui = @import("tui.zig");
+/// Voice-specific keymap and status-header adapter over `src/tui/`.
+pub const tui = @import("ui.zig");
 /// Zero-C-dep desktop screen capture (`grim` on Hyprland/Wayland, `screencapture` on macOS).
 pub const screen = @import("screen.zig");
 
@@ -96,6 +96,7 @@ const VoiceApp = struct {
     notice_buf: [128]u8 = @splat(0),
     notice_len: usize = 0,
     items: std.ArrayList(tui.TranscriptItem) = .empty,
+    renderer: tui.VoiceRenderer,
     active_assistant_idx: ?usize = null,
     turn_stream_done: bool = true,
     heard_mapper: splitter.HeardMapper = .{},
@@ -163,6 +164,7 @@ const VoiceApp = struct {
             .speed = std.math.clamp(opts.speed, 0.5, 1.5),
             .screen_vision = opts.screen_vision,
             .hands_free = .init(opts.hands_free),
+            .renderer = tui.VoiceRenderer.init(gpa),
         };
     }
 
@@ -193,6 +195,7 @@ const VoiceApp = struct {
         self.tts_queue.deinit(self.gpa);
         self.heard_mapper.deinit(self.gpa);
         self.pending_task_notes.deinit(self.gpa);
+        self.renderer.deinit();
         for (self.items.items) |*it| it.deinit(self.gpa);
         self.items.deinit(self.gpa);
         self.gpa.free(self.session_id);
@@ -715,7 +718,7 @@ const VoiceApp = struct {
             .scroll_offset = self.scroll_offset,
             .items = self.items.items,
         };
-        tui.renderFrame(self.gpa, snap) catch |err| {
+        self.renderer.renderFrame(snap) catch |err| {
             log.warn("tui render failed: {t}", .{err});
         };
     }
@@ -1854,7 +1857,8 @@ pub fn run(gpa: Allocator, io: std.Io, opts: VoiceOptions) u8 {
     app.render(term.kitty_seen);
 
     while (!app.quit_flag.load(.acquire)) {
-        const key_opt = term.pollKey(33); // ~30 fps UI refresh for VU meter & streaming text
+        const raw_key = term.pollKey(33); // ~30 fps UI refresh for VU meter & streaming text
+        const key_opt = if (raw_key) |dk| tui.mapKey(dk) else null;
         if (key_opt) |key| {
             switch (key) {
                 .quit => {

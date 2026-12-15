@@ -1,7 +1,7 @@
 ---
 id: 4
 title: Extract shared pure-Zig TUI library (src/tui/) unifying tau voice and tau chat rendering, input & zero-alloc viewport
-status: OPEN
+status: CLOSED
 priority: medium
 area: tui
 target: maintainability
@@ -32,3 +32,4 @@ Centralize terminal UI primitives, ANSI styling, transcript rendering, and keybo
 ## Log
 
 - 2026-12-15 created (OPEN)
+- 2026-12-15 closed (CLOSED): Extracted shared zero-dependency `src/tui/` (`term.zig`, `ansi.zig`, `transcript.zig`, `root.zig`) with portable raw-mode `termios`, generic Kitty/legacy key decoder, unified ANSI styles/wrapping/VU helpers, and persistent zero-steady-state-allocation `TuiRenderer` (verified by `CountingAllocator` unit test with 0 allocs across 40 post-warmup frames). Retired `src/voice/tui.zig` into thin adapter `src/voice/ui.zig`, updated `src/cli/chat.zig` to reuse `tui.ansi`, and verified Linux + `aarch64-macos` builds, tests, and `zlinter` (`0` issues).

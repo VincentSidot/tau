@@ -6,20 +6,12 @@ const std = @import("std");
 const builtin = @import("builtin");
 const protocol = @import("protocol");
 const http = @import("http");
+const tui = @import("tui");
 const render = @import("render.zig");
 
 const log = std.log.scoped(.chat);
 const Allocator = std.mem.Allocator;
-
-const ansi_reset = "\x1b[0m";
-const ansi_bold = "\x1b[1m";
-const ansi_dim = "\x1b[2m";
-const ansi_dim_italic = "\x1b[2;3m";
-const ansi_red = "\x1b[31m";
-const ansi_green = "\x1b[32m";
-const ansi_yellow = "\x1b[33m";
-const ansi_cyan = "\x1b[36m";
-const ansi_magenta = "\x1b[35m";
+const ansi = tui.ansi;
 
 /// Startup options for `tau chat`.
 pub const ChatOptions = struct {
@@ -223,7 +215,7 @@ pub fn run(gpa: Allocator, io: std.Io, opts: ChatOptions) u8 {
 
     var buf: [160]u8 = undefined;
     const bye = std.mem.print(&buf, "{s}resume with: tau chat -s {s}{s}\n", .{
-        ansi_dim, state.session_id, ansi_reset,
+        ansi.dim, state.session_id, ansi.reset,
     }) catch "\n";
     render.writeStdout(io, bye);
     return 0;
@@ -300,7 +292,7 @@ fn initState(gpa: Allocator, io: std.Io, opts: ChatOptions) ?ChatState {
     if (resumed) {
         var buf: [160]u8 = undefined;
         const msg = std.mem.print(&buf, "{s}resumed session {s} ({d} nodes){s}\n", .{
-            ansi_dim, st.session_id, resumed_nodes, ansi_reset,
+            ansi.dim, st.session_id, resumed_nodes, ansi.reset,
         }) catch "";
         render.writeStdout(io, msg);
     }
@@ -361,17 +353,17 @@ fn printBanner(st: *const ChatState) void {
         &buf,
         "{s}{s}tau chat{s} · session={s} · branch={s} · cwd={s}\n{s}reasoning={s} · tools={s} · thoughts={s} · /help for commands · Ctrl+C cancels turn · Ctrl+D quits{s}\n\n",
         .{
-            ansi_bold,
-            ansi_cyan,
-            ansi_reset,
+            ansi.bold,
+            ansi.cyan,
+            ansi.reset,
             st.session_id,
             st.branch,
             st.cwd,
-            ansi_dim,
+            ansi.dim,
             r_lbl,
             t_lbl,
             if (st.show_thoughts) "on" else "off",
-            ansi_reset,
+            ansi.reset,
         },
     ) catch "tau chat\n\n";
     render.writeStdout(st.io, line);
@@ -399,7 +391,7 @@ fn printPrompt(st: *const ChatState) void {
     }
 
     const prompt = std.mem.print(&buf, "{s}{s}tau{s} {s}[{s}]{s} › ", .{
-        ansi_bold, ansi_cyan, ansi_reset, ansi_dim, fbs.items, ansi_reset,
+        ansi.bold, ansi.cyan, ansi.reset, ansi.dim, fbs.items, ansi.reset,
     }) catch "tau › ";
     render.writeStdout(st.io, prompt);
 }
@@ -425,7 +417,7 @@ fn readUserMessage(gpa: Allocator, io: std.Io, out: *std.ArrayList(u8)) ReadStat
         if (line.items.len > 0 and line.items[line.items.len - 1] == '\\') {
             out.appendSlice(gpa, line.items[0 .. line.items.len - 1]) catch return .eof;
             out.append(gpa, '\n') catch return .eof;
-            render.writeStdout(io, ansi_dim ++ "... › " ++ ansi_reset);
+            render.writeStdout(io, ansi.dim ++ "... › " ++ ansi.reset);
             continue;
         }
         out.appendSlice(gpa, line.items) catch return .eof;
@@ -468,7 +460,7 @@ fn handleSlash(st: *ChatState, cmd: SlashCommand) bool {
             st.show_thoughts = !st.show_thoughts;
             var buf: [64]u8 = undefined;
             const msg = std.mem.print(&buf, "{s}thoughts: {s}{s}\n", .{
-                ansi_dim, if (st.show_thoughts) "on" else "off", ansi_reset,
+                ansi.dim, if (st.show_thoughts) "on" else "off", ansi.reset,
             }) catch "\n";
             render.writeStdout(st.io, msg);
             return true;
@@ -477,7 +469,7 @@ fn handleSlash(st: *ChatState, cmd: SlashCommand) bool {
             const val = arg_opt orelse {
                 var buf: [96]u8 = undefined;
                 const msg = std.mem.print(&buf, "{s}reasoning={s} (use: /reasoning off|low|medium|high|xhigh|default){s}\n", .{
-                    ansi_dim, st.reasoning orelse "default", ansi_reset,
+                    ansi.dim, st.reasoning orelse "default", ansi.reset,
                 }) catch "\n";
                 render.writeStdout(st.io, msg);
                 return true;
@@ -486,7 +478,7 @@ fn handleSlash(st: *ChatState, cmd: SlashCommand) bool {
             st.setOwnedOpt(&st.reasoning, next) catch return true;
             var buf: [96]u8 = undefined;
             const msg = std.mem.print(&buf, "{s}reasoning set to {s} (KV prefix preserved){s}\n", .{
-                ansi_dim, st.reasoning orelse "default", ansi_reset,
+                ansi.dim, st.reasoning orelse "default", ansi.reset,
             }) catch "\n";
             render.writeStdout(st.io, msg);
             return true;
@@ -514,7 +506,7 @@ fn handleSlash(st: *ChatState, cmd: SlashCommand) bool {
                 var buf: [128]u8 = undefined;
                 const cur = if (st.tool_mode) |m| m else if (st.allowed_tools_csv) |a| a else "all";
                 const msg = std.mem.print(&buf, "{s}tools={s} (use: /allow all | /allow none | /allow read,edit){s}\n", .{
-                    ansi_dim, cur, ansi_reset,
+                    ansi.dim, cur, ansi.reset,
                 }) catch "\n";
                 render.writeStdout(st.io, msg);
                 return true;
@@ -532,7 +524,7 @@ fn handleSlash(st: *ChatState, cmd: SlashCommand) bool {
             var buf: [128]u8 = undefined;
             const cur = if (st.tool_mode) |m| m else if (st.allowed_tools_csv) |a| a else "all";
             const msg = std.mem.print(&buf, "{s}tools set to {s} (KV prefix preserved){s}\n", .{
-                ansi_dim, cur, ansi_reset,
+                ansi.dim, cur, ansi.reset,
             }) catch "\n";
             render.writeStdout(st.io, msg);
             return true;
@@ -544,7 +536,7 @@ fn handleSlash(st: *ChatState, cmd: SlashCommand) bool {
                 st.setOwnedOpt(&st.staged_image, img.path) catch return true;
                 var buf: [256]u8 = undefined;
                 const msg = std.mem.print(&buf, "{s}staged image: {s} (will attach to next message){s}\n", .{
-                    ansi_dim, img.path, ansi_reset,
+                    ansi.dim, img.path, ansi.reset,
                 }) catch "\n";
                 render.writeStdout(st.io, msg);
             }
@@ -572,7 +564,7 @@ fn handleSlash(st: *ChatState, cmd: SlashCommand) bool {
             st.setBranch(parsed.value.branch) catch return true;
             var buf: [160]u8 = undefined;
             const msg = std.mem.print(&buf, "{s}forked & switched to branch '{s}' (head={s}){s}\n", .{
-                ansi_green, parsed.value.branch, parsed.value.head, ansi_reset,
+                ansi.green, parsed.value.branch, parsed.value.head, ansi.reset,
             }) catch "\n";
             render.writeStdout(st.io, msg);
             return true;
@@ -582,7 +574,7 @@ fn handleSlash(st: *ChatState, cmd: SlashCommand) bool {
                 st.setBranch(name) catch return true;
                 var buf: [128]u8 = undefined;
                 const msg = std.mem.print(&buf, "{s}switched to branch '{s}'{s}\n", .{
-                    ansi_dim, st.branch, ansi_reset,
+                    ansi.dim, st.branch, ansi.reset,
                 }) catch "\n";
                 render.writeStdout(st.io, msg);
                 return true;
@@ -619,7 +611,7 @@ fn handleSlash(st: *ChatState, cmd: SlashCommand) bool {
                 .emit_null_optional_fields = false,
             }) catch return true;
             defer st.gpa.free(body);
-            render.writeStdout(st.io, ansi_dim ++ "compacting..." ++ ansi_reset ++ "\n");
+            render.writeStdout(st.io, ansi.dim ++ "compacting..." ++ ansi.reset ++ "\n");
             var resp = http.requestJson(st.gpa, st.io, st.endpoint, "POST", path, body) catch |err| {
                 reportErr(st.io, err);
                 return true;
@@ -634,7 +626,7 @@ fn handleSlash(st: *ChatState, cmd: SlashCommand) bool {
             defer parsed.deinit();
             var buf: [256]u8 = undefined;
             const hdr = std.mem.print(&buf, "{s}compacted head={s} ns:{s}->{s} evicted={}{s}\n", .{
-                ansi_green, parsed.value.head, parsed.value.old_namespace, parsed.value.new_namespace, parsed.value.evicted_cache, ansi_reset,
+                ansi.green, parsed.value.head, parsed.value.old_namespace, parsed.value.new_namespace, parsed.value.evicted_cache, ansi.reset,
             }) catch "\n";
             render.writeStdout(st.io, hdr);
             render.writeStdout(st.io, parsed.value.summary);
@@ -719,7 +711,7 @@ fn handleSlash(st: *ChatState, cmd: SlashCommand) bool {
             };
             defer parsed.deinit();
             if (parsed.value.tasks.len == 0) {
-                render.writeStdout(st.io, ansi_dim ++ "(no background tasks)" ++ ansi_reset ++ "\n");
+                render.writeStdout(st.io, ansi.dim ++ "(no background tasks)" ++ ansi.reset ++ "\n");
                 return true;
             }
             var buf: [320]u8 = undefined;
@@ -741,7 +733,7 @@ fn handleSlash(st: *ChatState, cmd: SlashCommand) bool {
             st.setOwnedOpt(&st.staged_image, null) catch return true;
             var buf: [160]u8 = undefined;
             const msg = std.mem.print(&buf, "{s}started fresh session {s}{s}\n", .{
-                ansi_green, st.session_id, ansi_reset,
+                ansi.green, st.session_id, ansi.reset,
             }) catch "\n";
             render.writeStdout(st.io, msg);
             return true;
@@ -749,7 +741,7 @@ fn handleSlash(st: *ChatState, cmd: SlashCommand) bool {
         .unknown => |name| {
             var buf: [160]u8 = undefined;
             const msg = std.mem.print(&buf, "{s}unknown command '/{s}' (try /help){s}\n", .{
-                ansi_yellow, name, ansi_reset,
+                ansi.yellow, name, ansi.reset,
             }) catch "unknown command\n";
             render.writeStdout(st.io, msg);
             return true;
@@ -776,7 +768,7 @@ fn runDistillCmd(st: *ChatState, task: []const u8) void {
 
     const path = st.gpa.print("/sessions/{s}/distill", .{st.session_id}) catch return;
     defer st.gpa.free(path);
-    render.writeStdout(st.io, ansi_dim ++ "distilling in isolated fork..." ++ ansi_reset ++ "\n");
+    render.writeStdout(st.io, ansi.dim ++ "distilling in isolated fork..." ++ ansi.reset ++ "\n");
     var resp = http.requestJson(st.gpa, st.io, st.endpoint, "POST", path, body) catch |err| {
         reportErr(st.io, err);
         return;
@@ -795,7 +787,7 @@ fn runDistillCmd(st: *ChatState, task: []const u8) void {
     defer parsed.deinit();
     var buf: [160]u8 = undefined;
     const hdr = std.mem.print(&buf, "{s}[distill steps={d} head={s}]{s}\n", .{
-        ansi_magenta, parsed.value.steps, parsed.value.head, ansi_reset,
+        ansi.magenta, parsed.value.steps, parsed.value.head, ansi.reset,
     }) catch "";
     render.writeStdout(st.io, hdr);
     render.writeStdout(st.io, parsed.value.summary);
@@ -815,7 +807,7 @@ const ChatSseRenderer = struct {
 
     fn endThoughtBlock(self: *ChatSseRenderer) void {
         if (self.in_thought) {
-            render.writeStdout(self.io, ansi_reset ++ "\n");
+            render.writeStdout(self.io, ansi.reset ++ "\n");
             self.in_thought = false;
         } else if (self.thought_indicator_shown) {
             render.writeStdout(self.io, "\r\x1b[2K");
@@ -834,12 +826,12 @@ const ChatSseRenderer = struct {
                 self.thought_chars += t.len;
                 if (self.show_thoughts) {
                     if (!self.in_thought) {
-                        render.writeStdout(self.io, ansi_dim_italic);
+                        render.writeStdout(self.io, ansi.dim_italic);
                         self.in_thought = true;
                     }
                     render.writeStdout(self.io, t);
                 } else if (!self.thought_indicator_shown and !self.in_delta) {
-                    render.writeStdout(self.io, ansi_dim ++ "thinking..." ++ ansi_reset);
+                    render.writeStdout(self.io, ansi.dim ++ "thinking..." ++ ansi.reset);
                     self.thought_indicator_shown = true;
                 }
             },
@@ -858,18 +850,18 @@ const ChatSseRenderer = struct {
                 var buf: [320]u8 = undefined;
                 const args_preview = firstLineClip(ev.arguments orelse "", 120);
                 const msg = std.mem.print(&buf, "{s}{s}▶ {s}{s}{s}({s}){s}\n", .{
-                    ansi_bold, ansi_cyan, ev.name orelse "?", ansi_reset, ansi_dim, args_preview, ansi_reset,
+                    ansi.bold, ansi.cyan, ev.name orelse "?", ansi.reset, ansi.dim, args_preview, ansi.reset,
                 }) catch "[tool]\n";
                 render.writeStdout(self.io, msg);
             },
             .usage => {},
             .tool_end => {
                 const code = ev.exit_code orelse 0;
-                const col = if (code == 0) ansi_green else ansi_red;
+                const col = if (code == 0) ansi.green else ansi.red;
                 const icon = if (code == 0) "✓" else "✗";
                 var buf: [160]u8 = undefined;
                 const msg = std.mem.print(&buf, "{s}{s} {s} (exit={d}){s}\n", .{
-                    col, icon, ev.name orelse "?", code, ansi_reset,
+                    col, icon, ev.name orelse "?", code, ansi.reset,
                 }) catch "[tool done]\n";
                 render.writeStdout(self.io, msg);
             },
@@ -886,7 +878,7 @@ const ChatSseRenderer = struct {
                     &buf,
                     "{s}[head={s} steps={d} prompt={d} cached={d} ({d}%) gen={d} {d}.{d}s]{s}\n\n",
                     .{
-                        ansi_dim,
+                        ansi.dim,
                         ev.head orelse "?",
                         ev.steps orelse 0,
                         prompt_toks,
@@ -895,7 +887,7 @@ const ChatSseRenderer = struct {
                         ev.completion_tokens orelse 0,
                         dt_ms / 1000,
                         (dt_ms % 1000) / 100,
-                        ansi_reset,
+                        ansi.reset,
                     },
                 ) catch "\n";
                 render.writeStdout(self.io, msg);
@@ -903,10 +895,10 @@ const ChatSseRenderer = struct {
             .task_done => {
                 var buf: [320]u8 = undefined;
                 const msg = std.mem.print(&buf, "{s}[task:{s} {s}]{s} {s}\n", .{
-                    ansi_magenta,
+                    ansi.magenta,
                     ev.task_id orelse "?",
                     ev.status orelse "done",
-                    ansi_reset,
+                    ansi.reset,
                     firstLineClip(ev.text orelse ev.message orelse "", 180),
                 }) catch "[task]\n";
                 render.writeStdout(self.io, msg);
@@ -916,7 +908,7 @@ const ChatSseRenderer = struct {
                 self.had_error = true;
                 var buf: [320]u8 = undefined;
                 const msg = std.mem.print(&buf, "{s}error: {s}{s}\n\n", .{
-                    ansi_red, ev.message orelse "unknown error", ansi_reset,
+                    ansi.red, ev.message orelse "unknown error", ansi.reset,
                 }) catch "error\n";
                 render.writeStderr(self.io, msg);
             },
@@ -970,7 +962,7 @@ fn sendTurnWithSource(
     const effective_img = inline_image orelse st.staged_image;
     if (effective_img) |img_path| {
         owned_img = render.encodeImageFileToDataUri(st.gpa, st.io, img_path) catch {
-            render.writeStderr(st.io, ansi_red ++ "tau chat: failed to read image file: " ++ ansi_reset);
+            render.writeStderr(st.io, ansi.red ++ "tau chat: failed to read image file: " ++ ansi.reset);
             render.writeStderr(st.io, img_path);
             render.writeStderr(st.io, "\n");
             return;
@@ -1048,7 +1040,7 @@ fn sendTurnWithSource(
 
     if (cancelled) {
         renderer.endThoughtBlock();
-        render.writeStdout(st.io, "\n" ++ ansi_yellow ++ "[cancelled]" ++ ansi_reset ++ "\n\n");
+        render.writeStdout(st.io, "\n" ++ ansi.yellow ++ "[cancelled]" ++ ansi.reset ++ "\n\n");
     } else if (ctx.err_out) |err| {
         renderer.endThoughtBlock();
         reportErr(st.io, err);
@@ -1096,10 +1088,10 @@ fn pollPendingEvents(st: *ChatState) void {
                 const summary = ev.text orelse ev.message orelse "tâche terminée";
                 var buf: [320]u8 = undefined;
                 const msg = std.mem.print(&buf, "{s}⚡ [async task:{s} {s}]{s} {s}\n", .{
-                    ansi_magenta,
+                    ansi.magenta,
                     tid,
                     status,
-                    ansi_reset,
+                    ansi.reset,
                     firstLineClip(summary, 200),
                 }) catch return;
                 render.writeStdout(self.st.io, msg);
@@ -1145,7 +1137,7 @@ fn firstLineClip(raw: []const u8, max_len: usize) []const u8 {
 }
 
 fn reportErr(io: std.Io, err: http.ClientError) void {
-    render.writeStderr(io, ansi_red);
+    render.writeStderr(io, ansi.red);
     render.writeStderr(io, switch (err) {
         error.DaemonNotRunning => "tau chat: daemon is not running (start with: tau daemon)\n",
         error.SocketPathTooLong => "tau chat: Unix socket path exceeds 108 bytes\n",
@@ -1155,7 +1147,7 @@ fn reportErr(io: std.Io, err: http.ClientError) void {
         error.IoFailed => "tau chat: communication error with daemon\n",
         error.OutOfMemory => "tau chat: out of memory\n",
     });
-    render.writeStderr(io, ansi_reset);
+    render.writeStderr(io, ansi.reset);
 }
 
 const chat_help_text =
