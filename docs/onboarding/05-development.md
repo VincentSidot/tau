@@ -1,18 +1,13 @@
-# 05 — Development Onboarding
+# 05 — Development Guide
 
-> This document is for **contributors and engineers** working on `tau`'s Zig source code.
-> If you only want to install, customize, and run `tau`, see [01 — Setup From Scratch](01-setup-from-scratch.md) through [04 — Usage & Testing](04-usage-and-testing.md).
-
-Before writing code, read:
-- [AGENTS.md](../../AGENTS.md) — module boundaries, allocator/daemon hygiene, and commands.
-- [docs/SPEC.md](../SPEC.md) — the 4 stable contracts (JSONL store, HTTP+SSE protocol, CLI ergonomics, tools/hooks/`client_tools`).
-- [docs/STATE.md](../STATE.md) — current milestone status and implemented capabilities.
+> For contributors modifying `tau`'s Zig source code.
+> Read [AGENTS.md](../../AGENTS.md), [docs/SPEC.md](../SPEC.md), and [docs/STATE.md](../STATE.md) before changing module contracts.
 
 ---
 
 ## 1. Strict 10-Module Architecture
 
-`build.zig` enforces a clean acyclic dependency graph. Every source file has a **target of `<= 800` lines** and a **hard cap of `<= 1,000` lines** (enforced by `zig build qa`):
+Acyclic dependency graph enforced by `build.zig`. Target `<= 800 L` per file, hard cap `<= 1,000 L` (`zig build qa`):
 
 ```text
 src/
@@ -23,77 +18,48 @@ src/
 ├── mcp/        # Zero-dep JSON-RPC 2.0 MCP stdio client
 ├── core/       # Pure agent loop + TaskManager (knows neither HTTP nor terminal)
 ├── daemon/     # Multi-threaded HTTP/1.1 + SSE server + client_tools + /v1/audio/* relay
-├── tui/        # Shared pure-Zig ANSI/input/transcript library (used by chat & voice)
+├── tui/        # Shared pure-Zig ANSI/input/transcript library (chat + voice)
 ├── voice/      # PipeWire/PulseAudio/CoreAudio I/O, StyleTagFilter, WordFeeder, hands_free
 └── cli/        # Thin stateless CLI + tau chat (never auto-starts daemon)
 ```
 
-**Core boundary rule:** `src/core/` must remain completely independent of HTTP sockets and terminal I/O so it stays 100% testable in `< 1 s` via `MockLlm`.
+`src/core/` must never depend on HTTP sockets or terminal I/O so it remains 100% testable via `MockLlm` in `< 1 s`.
 
 ---
 
-## 2. First-Time Developer Setup
-
-Enable repository git hooks once:
+## 2. Developer Setup
 
 ```sh
-git config core.hooksPath .githooks
+git config core.hooksPath .githooks   # enable pre-commit + pre-push hooks
 ```
 
-- `pre-commit` runs `zig build lint` (**0 errors, 0 warnings**) and `zig build test`.
-- `pre-push` runs `python3 tools/qa.py --fast` (lint, tests, cross-compile check, `<= 1,000 L` file budget).
-
-Check existing tickets in `.tickets/<id>/ticket.md`.
+- `pre-commit`: `zig build lint` (0 warnings), `zig build test`, advisory `tools/doc_drift.py --staged`.
+- `pre-push`: `python3 tools/qa.py --fast` (`lint`, `doc_drift.py --strict`, `test`, `check-targets`, file-size budget).
 
 ---
 
 ## 3. Non-Negotiable Engineering Rules
 
-### Zero External Dependencies
-- Only Zig `std` is allowed — no libc on Linux (`x86_64-linux-none` static ELF), no TUI framework, no SQLite, no embedded scripting VM.
-- Keep macOS (`aarch64-macos`) compiling cleanly; verify with `zig build check-targets`.
-
-### Lint & API Hygiene
-- Run `zig build fmt` before committing.
-- `zig build lint` (`zlinter`) must pass with **0 errors and 0 warnings**:
-  - `no_hidden_allocations`, `require_errdefer_dealloc`, `no_panic`, `no_literal_only_bool_expression`, `no_redundant_comptime`, `no_global_vars`
-  - `require_doc_comment` (`///` on all public APIs) and explicit error sets
-  - Custom rules:
-    - `no_debug_print` — use `std.log.scoped(.<module>)` everywhere (during full-screen TUI, `std_options.logFn` routes logs away from `stderr`).
-    - `no_sse_json_value` — never parse `std.json.Value` per SSE line; decode into typed structs.
-
-### Allocator Discipline
-- **HTTP requests & daemon RPCs (`daemon/routes.zig`):** per-request / per-worker `ArenaAllocator` (`.reset(.retain_capacity)`) + stack `FixedBufferAllocator` for short JSON, headers, and errors.
-- **Hot loops (`llm/sse.zig` per-token, `tui/` 40 FPS redraw, `voice/audio.zig` & `StyleTagFilter` frames):** **zero steady-state heap allocations** — reuse scratch buffers via `.reset(.retain_capacity)` / `.clearRetainingCapacity()`.
-- **Sentinel slices:** preserve `[:0]u8` from `currentPathAlloc` / `dupeZ` until `free`.
-
-### Long-Lived Daemon Hygiene
-- Every spawned worker thread must be joined or detached on completion (never leaked until `deinit()`).
-- Bound all daemon-lifetime caches/lists (`TaskManager`, session caches) with explicit caps/rings.
-- Use `std.Io.Condition` instead of `sleep` polling loops.
-- Avoid `O(N²)` rescans (`store` merges, linear ID scans) and `orderedRemove(0)` on hot queues.
-
-### Zero Silent KV Invalidation
-- Never mutate position-0 `system` prompt nodes.
-- Enforce `allowed_tools` / `tool_mode` both in `core` at tool-execution time and in `neutrino`'s sampler mask.
+- **Zero external deps:** Zig `std` only — no libc on Linux (`x86_64-linux-none` static ELF), keep `aarch64-macos` green (`zig build check-targets`).
+- **Lint & API:** `zig build fmt` before commit; `zig build lint` (**0 errors, 0 warnings**): `no_hidden_allocations`, `require_errdefer_dealloc`, `no_panic`, `no_literal_only_bool_expression`, `no_redundant_comptime`, `no_global_vars`, `require_doc_comment`, explicit error sets, plus custom `no_debug_print` (`std.log.scoped(.<module>)`, routed away from `stderr` in TUI) and `no_sse_json_value` (typed JSON structs only in SSE).
+- **Allocator lifetimes:**
+  - HTTP/RPC handlers (`daemon/routes.zig`): per-request `ArenaAllocator` (`.reset(.retain_capacity)`) + stack `FixedBufferAllocator` for bounded JSON/headers.
+  - Hot loops (`llm/sse.zig`, `tui/` 40 FPS redraw, `voice/audio.zig` & `StyleTagFilter`): **0 steady-state heap allocations**.
+  - Preserve sentinel slices (`[:0]u8`) from `currentPathAlloc`/`dupeZ` until `free`.
+- **Daemon hygiene:** join/detach every worker thread on completion, bound all daemon caches/rings, use `std.Io.Condition` (no sleep-poll loops), avoid `O(N²)` rescans and `orderedRemove(0)` on hot queues.
+- **Zero silent KV invalidation:** never mutate position-0 `system` nodes; enforce `allowed_tools` / `tool_mode` in both `core` and `neutrino`.
 
 ---
 
-## 4. Writing & Running Tests
+## 4. Testing, Docs & Commits
 
-Every change to `core/`, `daemon/`, `store/`, `llm/`, `tui/`, or `voice/` requires deterministic tests using `std.testing.allocator` and `MockLlm` (including error and cancellation paths):
+Every change in `core/`, `daemon/`, `store/`, `llm/`, `tui/`, or `voice/` requires deterministic `std.testing.allocator` + `MockLlm` tests (including error/cancel paths):
 
 ```sh
-zig build test             # all 11 test modules (unit, fuzz, OOM, FD-leak, wire contracts)
-zig build lint             # zlinter (0 errors, 0 warnings)
-zig build check-targets    # x86_64-linux-none + aarch64-macos
-zig build qa               # fast QA suite
-zig build qa-full          # full QA + ReleaseSafe static binary
+zig build test             # unit, fuzz, OOM, FD-leak, wire-contract tests
+zig build qa               # fast QA (+ doc_drift --strict + cross-compile + <=1000L budget)
+zig build qa-full          # + stripped ReleaseSafe binary
 ```
 
----
-
-## 5. Commits & Tickets
-
-- Track non-trivial work in `.tickets/<id>/ticket.md` and keep `docs/STATE.md` accurate when milestones land.
+- Track non-trivial work in `.tickets/<id>/ticket.md` and keep `docs/STATE.md` / onboarding docs in sync (`python3 tools/doc_drift.py --strict`).
 - Commit format: `[TAG] scope: summary` (`[ADD]`, `[FIX]`, `[REFACTOR]`, `[DOC]`, `[CLEAN]`).

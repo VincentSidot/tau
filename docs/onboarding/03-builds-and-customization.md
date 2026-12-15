@@ -1,52 +1,28 @@
 # 03 — Builds & Customization
 
-This guide shows how to compile the exact `tau` binary you need (Linux static, macOS, debug vs release) and how to customize `tau`'s tools, hooks, and MCP servers **without recompiling**.
+## 1. Build Options & Targets
 
----
-
-## 1. Compiling Exactly What You Want
-
-`tau` has zero external dependencies beyond Zig `std`, so every build is fast and self-contained.
-
-### Build Options
 | Flag | Default | Effect |
 |---|---|---|
-| `-Doptimize=Debug\|ReleaseSafe\|ReleaseFast\|ReleaseSmall` | `Debug` | Optimization & safety mode (`ReleaseSafe` recommended for daily use) |
-| `-Dstrip=true\|false` | `true` for non-Debug | Strips debug info (`~1.1 MiB` static binary in `ReleaseSafe`) |
-| `-Dtarget=<triple>` | `native` with `.abi = .none` on Linux | Cross-compile target (e.g. `x86_64-linux-none`, `aarch64-macos`) |
+| `-Doptimize=Debug\|ReleaseSafe\|ReleaseFast\|ReleaseSmall` | `Debug` | Optimization / safety mode (`ReleaseSafe` recommended for daily use) |
+| `-Dstrip=true\|false` | `true` for non-Debug | Strips symbols (`~1.1 MiB` static binary in `ReleaseSafe`) |
+| `-Dtarget=<triple>` | native (`.abi = .none` on Linux) | Cross-compile target (`x86_64-linux-none`, `aarch64-macos`) |
 
-### Build Recipes
-
-**Daily-driver static Linux binary (`~1.1 MiB`, zero libc, portable across distros):**
 ```sh
-zig build -Doptimize=ReleaseSafe
-```
-
-**Fast debug build for local testing:**
-```sh
-zig build
-```
-
-**Cross-compile for macOS Apple Silicon (`aarch64-macos`):**
-```sh
-zig build -Dtarget=aarch64-macos -Doptimize=ReleaseSafe
-```
-
-**Verify both Linux static and macOS builds at once:**
-```sh
-zig build check-targets
+zig build -Doptimize=ReleaseSafe                            # static Linux ELF (~1.1 MiB, zero libc)
+zig build                                                   # Debug
+zig build -Dtarget=aarch64-macos -Doptimize=ReleaseSafe     # macOS arm64
+zig build check-targets                                     # verify both targets
 ```
 
 ---
 
-## 2. Live Customization (No Recompilation)
+## 2. Live Configuration (No Recompile)
 
-`tau` does **not** require recompiling to add tools, safety guardrails, or MCP servers. On **every turn**, `tau daemon` merges configuration live from two directories (project-local overrides global):
-1. Global: `~/.config/tau/`
-2. Project-local: `<cwd>/.tau/`
+Loaded per turn by merging `~/.config/tau/` (global) with `<cwd>/.tau/` (project-local overrides):
 
-### A. Custom Tools (`tools/*.zon`)
-Drop any `.zon` descriptor into `~/.config/tau/tools/` or `<cwd>/.tau/tools/` pointing to any executable or script (Zig, Python, Bash, compiled binary):
+### Custom Tools (`tools/*.zon`)
+Point to any executable or script:
 
 ```zig
 // .tau/tools/blender_render.zon
@@ -55,44 +31,32 @@ Drop any `.zon` descriptor into `~/.config/tau/tools/` or `<cwd>/.tau/tools/` po
     .description = "Render the active Blender scene and return the output PNG path.",
     .exec = .{ "python3", ".tau/scripts/blender_render.py" },
     .timeout_ms = 60_000,
-    .gpu_vram_mib = 4096, // optional: asks neutrino-serve to free 4 GiB via /v1/vram/budget first!
+    .gpu_vram_mib = 4096, // optional: shrinks neutrino via /v1/vram/budget before running, restores after
     .parameters =
     \\{"type":"object","properties":{"samples":{"type":"integer"}},"required":[]}
     ,
 }
 ```
 
-**Execution contract:**
-- `tau daemon` writes the tool arguments as JSON to the process's `stdin`.
-- `TAU_SESSION_ID` and `TAU_CWD` are passed in the environment.
-- `stdout` is returned to the model (safely truncated if huge). A non-zero exit code is returned to the model as a structured tool error.
-- If `.gpu_vram_mib` is set, `tau` automatically shrinks `neutrino-serve`'s Elastic MoE VRAM budget before running the tool and restores it immediately after!
+Execution contract: JSON args on `stdin`, `TAU_SESSION_ID` / `TAU_CWD` in env, `stdout` returned to the model (capped), non-zero exit returned as structured tool error.
 
-### B. Lifecycle Hooks (`hooks.zon`)
-Create `~/.config/tau/hooks.zon` or `<cwd>/.tau/hooks.zon` to intercept tool calls or compaction:
-
+### Lifecycle Hooks (`hooks.zon`)
 ```zig
 // .tau/hooks.zon
 .{
-    .pre_tool = .{ ".tau/hooks/check_bash.sh" },
+    .pre_tool = .{ ".tau/hooks/check_bash.sh" }, // exit 0 = allow, exit 2 = deny (stdout -> model)
     .post_tool = .{},
     .on_compact = .{},
 }
 ```
 
-- **`pre_tool`:** receives tool call details; exit `0` to allow, or exit `2` to **deny** (its `stdout` is sent back to the model as the denial reason).
-- **`post_tool`:** runs after a tool completes.
-- **`on_compact`:** runs during `tau compact`.
+### MCP Servers (`mcp.zon`)
+Zero-dep JSON-RPC 2.0 MCP stdio servers (`initialize`, `tools/list`, server `instructions` capture, `tools/call`). Inspect merged tools anytime:
 
-### C. MCP Servers (`mcp.zon`)
-Connect zero-dependency JSON-RPC 2.0 MCP stdio servers (such as `kerr` for long-term memory/RAG) by adding `mcp.zon` in `~/.config/tau/mcp.zon` or `<cwd>/.tau/mcp.zon`. `tau` automatically runs `initialize`, `tools/list`, captures server `instructions`, and bridges `tools/call`.
-
-Verify all active tools (core + `.zon` + MCP) at any time:
 ```sh
-tau tools
 tau tools --cwd /path/to/project --json
 ```
 
 ---
 
-**Next:** [04 — Usage & Testing](04-usage-and-testing.md)
+**Next:** [04 — Usage & Verification](04-usage-and-testing.md)

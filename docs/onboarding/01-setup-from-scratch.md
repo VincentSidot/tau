@@ -1,86 +1,61 @@
-# 01 — Setup From Scratch
+# 01 — Setup & Quickstart
 
-This guide takes you from a fresh checkout of `tau` to a running daemon and your first agent session.
+## 1. Requirements
 
----
-
-## 1. Prerequisites
-
-| Requirement | Details |
+| Dependency | Requirement |
 |---|---|
-| **OS** | Linux `x86_64` (pure static ELF, no libc) or macOS `aarch64` |
-| **Zig** | **`0.17.1`** exact (required by `build.zig.zon`) |
-| **LLM Backend** | A running `neutrino-serve` (default `http://127.0.0.1:8081`) — see [../neutrino/docs/onboarding/01-setup-from-scratch.md](../../../neutrino/docs/onboarding/01-setup-from-scratch.md) — or any OpenAI-compatible HTTP endpoint |
-| **Audio I/O *(optional, only for `tau voice`)*** | `pw-cat` (PipeWire) or `pacat` (PulseAudio) on Linux; `sox` on macOS |
-
-Install **Zig `0.17.1`** from [ziglang.org/download](https://ziglang.org/download/) (or your preferred Zig version manager) and verify it is active from the `tau` repository root:
+| **OS / Arch** | Linux `x86_64` (pure static ELF, no libc) or macOS `aarch64` |
+| **Zig** | **`0.17.1`** (`build.zig.zon`) |
+| **LLM Backend** | Running `neutrino-serve` (default `http://127.0.0.1:8081`, [setup](../../../neutrino/docs/onboarding/01-setup-from-scratch.md)) or any OpenAI-compatible HTTP endpoint |
+| **Audio *(optional, `tau voice` only)*** | `pw-cat` (PipeWire) or `pacat` (PulseAudio) on Linux; `sox` on macOS |
 
 ```sh
-cd /path/to/tau
-zig version
-# Expected: 0.17.1
+zig version        # 0.17.1
 ```
 
 ---
 
-## 2. Build & Run Unit Tests
-
-Build a stripped static release binary (`~1.1 MiB`) and verify all unit tests pass:
+## 2. Build & Test
 
 ```sh
 zig build test
-zig build -Doptimize=ReleaseSafe
+zig build -Doptimize=ReleaseSafe     # -> zig-out/bin/tau (~1.1 MiB stripped static binary)
 ```
-
-The single binary is installed at `zig-out/bin/tau`. You can symlink or copy it anywhere on your `PATH` (for example `~/.local/bin/tau`).
 
 ---
 
-## 3. Start `tau daemon`
+## 3. Start `tau daemon` & Run a Session
 
-`tau` separates its long-lived state (`tau daemon`) from its thin CLI (`tau`). The CLI **never auto-starts** the daemon, so start it in a terminal (or as a `systemd --user` service):
+The CLI **never auto-starts** `tau daemon` (fail-fast). Launch it on the default Unix socket (`$XDG_RUNTIME_DIR/tau/taud.sock`, mode `0600`) or TCP:
 
 ```sh
 ./zig-out/bin/tau daemon --neutrino http://127.0.0.1:8081
-```
-
-By default, the daemon listens on a Unix domain socket (`$XDG_RUNTIME_DIR/tau/taud.sock`, mode `0600`) and stores session trees under `~/.local/share/tau/sessions/`.
-
-To listen on TCP instead (e.g. for remote clients or VMs):
-
-```sh
+# Or TCP:
 ./zig-out/bin/tau daemon --listen 127.0.0.1:7420 --neutrino http://127.0.0.1:8081
 ```
 
----
+Sessions persist as append-only JSONL trees under `~/.local/share/tau/sessions/`.
 
-## 4. Verify & Run Your First Turn
-
-In a second terminal, check daemon health (and its connection to `neutrino-serve`):
+Verify and run a turn:
 
 ```sh
-./zig-out/bin/tau health
+tau health
+SID=$(tau new --cwd . --quiet)
+tau send -s "$SID" "Summarize src/core/"
 ```
 
-Create a session in your current directory and send a first message:
+Interactive REPL:
 
 ```sh
-SID=$(./zig-out/bin/tau new --cwd . --quiet)
-./zig-out/bin/tau send -s "$SID" "List the top-level directories here and summarize what this repo does."
+tau chat
 ```
 
-Or launch the interactive streaming terminal REPL:
+Ephemeral in-process mode (no daemon required):
 
 ```sh
-./zig-out/bin/tau chat
-```
-
-Or try a quick one-shot turn **without** running `tau daemon` (ephemeral in-process mode):
-
-```sh
-./zig-out/bin/tau send --no-daemon --neutrino http://127.0.0.1:8081 -s scratch "Hello from standalone tau!"
+tau send --no-daemon --neutrino http://127.0.0.1:8081 -s scratch "Ping"
 ```
 
 ---
 
-**Next:** [02 — Core Concepts](02-concepts.md)
+**Next:** [02 — Architecture & Concepts](02-concepts.md)
