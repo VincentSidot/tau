@@ -162,6 +162,14 @@ pub const SseRenderer = struct {
                 }) catch "[done]\n";
                 writeStderr(self.io, msg);
             },
+            .task_progress => {
+                var buf: [256]u8 = undefined;
+                const msg = std.mem.print(&buf, "[task:{s} progress] {s}\n", .{
+                    ev.task_id orelse "?",
+                    ev.text orelse ev.message orelse "",
+                }) catch "[task progress]\n";
+                writeStderr(self.io, msg);
+            },
             .task_done => {
                 var buf: [256]u8 = undefined;
                 const msg = std.mem.print(&buf, "[task:{s} status={s}] {s}\n", .{

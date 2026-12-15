@@ -329,7 +329,7 @@ const TurnStreamState = struct {
                 }
                 self.app.mu.unlock(self.app.io);
             },
-            .tool_end, .task_done => {},
+            .tool_end, .task_progress, .task_done => {},
         }
     }
 
@@ -684,6 +684,10 @@ pub fn eventsWorkerMain(app: *VoiceApp) void {
                     const tid = ev.task_id orelse "task";
                     const status = ev.status orelse "done";
                     self.app.handleTaskDone(tid, status, summary);
+                } else if (ev.type == .task_progress) {
+                    const msg = ev.text orelse ev.message orelse "";
+                    const tid = ev.task_id orelse "task";
+                    handleTaskProgress(self.app, tid, msg, ev.notify_parent orelse false);
                 }
             }
         };
@@ -781,4 +785,60 @@ pub fn statsWorkerMain(app: *VoiceApp) void {
 
         app.io.sleep(.fromMilliseconds(350), .awake) catch break;
     }
+}
+
+fn handleTaskProgress(app: *VoiceApp, tid: []const u8, msg: []const u8, notify_parent: bool) void {
+    if (msg.len == 0) return;
+    var cur_state: voice.tui.VoiceState = .idle;
+    app.mu.lockUncancelable(app.io);
+    cur_state = app.state;
+    var item: voice.tui.TranscriptItem = .{ .role = .system };
+    item.text.print(app.gpa, "⏳ [{s}] {s}", .{ tid, msg }) catch |err| {
+        log.warn("async progress append failed: {t}", .{err});
+    };
+    app.items.append(app.gpa, item) catch {
+        item.deinit(app.gpa);
+        app.mu.unlock(app.io);
+        return;
+    };
+    var nbuf: [64]u8 = undefined;
+    const clip = msg[0..@min(msg.len, 42)];
+    const nmsg = std.mem.print(&nbuf, "⏳ {s}: {s}", .{ tid, clip }) catch "⏳ task progress";
+    app.setNoticeLocked(nmsg);
+    if (notify_parent and cur_state == .recording) {
+        app.pending_task_notes.print(app.gpa, "[preliminary report from running task {s}]\n{s}\n", .{ tid, msg }) catch |err| {
+            log.warn("progress pending note append failed: {t}", .{err});
+        };
+        app.mu.unlock(app.io);
+        return;
+    }
+    app.mu.unlock(app.io);
+
+    if (!notify_parent) return;
+    if (cur_state == .speaking or cur_state == .thinking) return;
+
+    const wakeup_body = app.gpa.print(
+        "[preliminary report from running background task {s} — share this update concisely in your own voice; the task is still running, do not re-delegate]\n{s}",
+        .{ tid, msg },
+    ) catch return;
+    const empty_wav = app.gpa.alloc(u8, 0) catch {
+        app.gpa.free(wakeup_body);
+        return;
+    };
+    const src_dup = app.gpa.dupe(u8, "task") catch {
+        app.gpa.free(empty_wav);
+        app.gpa.free(wakeup_body);
+        return;
+    };
+    const tid_dup = app.gpa.dupe(u8, tid) catch {
+        app.gpa.free(src_dup);
+        app.gpa.free(empty_wav);
+        app.gpa.free(wakeup_body);
+        return;
+    };
+    app.launchTurnWorker(.{
+        .wav = empty_wav,
+        .duration_ms = 0,
+        .has_speech = true,
+    }, wakeup_body, src_dup, tid_dup);
 }

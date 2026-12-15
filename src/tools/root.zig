@@ -56,12 +56,17 @@ pub const core_tools = [_]protocol.ToolSummary{
     },
     .{
         .name = "delegate_async",
-        .description = "Spawn a background thinking=high sub-agent on an ephemeral branch without blocking this turn.",
+        .description = "Spawn a background adaptive-thinking sub-agent for heavy multi-file or long-running work without blocking this turn.",
         .source = "core",
     },
     .{
         .name = "task_status",
-        .description = "Inspect the status and distilled summary of delegated background tasks.",
+        .description = "Inspect live progress (steps, current activity, recent actions, preliminary reports) and final summary of delegated background tasks.",
+        .source = "core",
+    },
+    .{
+        .name = "message_task",
+        .description = "Send a live question, status request, or steering instruction to a running background sub-agent.",
         .source = "core",
     },
     .{
@@ -69,6 +74,15 @@ pub const core_tools = [_]protocol.ToolSummary{
         .description = "Cancel a running delegated background task by task_id.",
         .source = "core",
     },
+};
+
+/// Sub-agent-only tool definition injected into background `delegate_async` explorations.
+pub const sub_agent_report_progress_def: ToolDef = .{
+    .name = "report_progress",
+    .description = "Send a live preliminary progress report or answer a parent agent message while keeping the task running.",
+    .parameters_json =
+    \\{"type":"object","properties":{"message":{"type":"string","description":"Concise factual progress update or answer to the parent agent"},"notify_parent":{"type":"boolean","description":"Set true to proactively notify/wake the parent agent immediately (e.g. answering a parent question or flagging a blocker)"},"escalate_thinking":{"type":"boolean","description":"Set true to boost reasoning_effort to high on the next step for a hard bug or tricky decision"}},"required":["message"]}
+    ,
 };
 
 /// OpenAI function schemas for the tools actively wired into M1 (`read`, `edit`, `bash`).
@@ -103,16 +117,23 @@ pub const builtin_defs = [_]ToolDef{
     },
     .{
         .name = "delegate_async",
-        .description = "Offload deep reasoning or multi-step tool work onto a background thinking=high sub-agent so the current (voice) turn can reply immediately. Returns a task_id.",
+        .description = "Offload heavy multi-file exploration, builds/tests, or deep analysis onto a background sub-agent so the current turn can reply immediately. For quick 1-3 command/file checks, call bash/read directly instead. Returns a task_id.",
         .parameters_json =
-        \\{"type":"object","properties":{"goal":{"type":"string","description":"Focused goal for the background sub-agent"},"tools_scope":{"type":"array","items":{"type":"string"},"description":"Optional tool subset (default [\"read\",\"bash\"])"},"reasoning_effort":{"type":"string","description":"Optional reasoning effort (default \"high\")"}},"required":["goal"]}
+        \\{"type":"object","properties":{"goal":{"type":"string","description":"Focused goal for the background sub-agent"},"tools_scope":{"type":"array","items":{"type":"string"},"description":"Optional tool subset (default [\"read\",\"bash\"])"},"reasoning_effort":{"type":"string","description":"Optional base reasoning effort: \"low\" (default, adaptive per-step), \"high\" (hard debug/architecture), or \"off\""}},"required":["goal"]}
         ,
     },
     .{
         .name = "task_status",
-        .description = "Check the status and distilled result of a delegated background task, or list all tasks for this session when task_id is omitted.",
+        .description = "Check live progress (elapsed_s, steps, current_activity, recent_actions, preliminary reports) and final summary of a delegated background task, or list all tasks for this session when task_id is omitted.",
         .parameters_json =
         \\{"type":"object","properties":{"task_id":{"type":"string","description":"Optional task_id returned by delegate_async"}}}
+        ,
+    },
+    .{
+        .name = "message_task",
+        .description = "Send a live question, status check, or steering instruction to a running background sub-agent (delivered between its tool steps).",
+        .parameters_json =
+        \\{"type":"object","properties":{"task_id":{"type":"string","description":"task_id returned by delegate_async"},"message":{"type":"string","description":"Question or steering instruction for the running sub-agent"}},"required":["task_id","message"]}
         ,
     },
     .{

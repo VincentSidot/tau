@@ -4,10 +4,47 @@
 const std = @import("std");
 const protocol = @import("protocol");
 const llm = @import("llm");
+const tools = @import("tools");
 const core = @import("root.zig");
 
 const log = std.log.scoped(.core);
 const Allocator = std.mem.Allocator;
+
+/// Optional live progress and parent-inbox bridge attached when `runEphemeralExploration`
+/// executes inside a background `TaskManager` worker.
+pub const ProgressHooks = struct {
+    ctx: *anyopaque,
+    onActivityFn: *const fn (ctx: *anyopaque, step: u32, tool_calls: u32, activity: []const u8, push_recent: bool) void,
+    onReportFn: *const fn (ctx: *anyopaque, message: []const u8, notify_parent: bool) void,
+    drainInboxFn: *const fn (ctx: *anyopaque, gpa: Allocator) Allocator.Error![][]u8,
+};
+
+/// Level-1 per-step adaptive reasoning policy for multi-step sub-agent loops:
+/// keeps mechanical collection turns fast (`off` or `low`) and automatically
+/// escalates on step 0, tool errors, repeated-call loops, parent messages,
+/// synthesis, or explicit sub-agent escalation requests.
+pub fn stepReasoningEffort(
+    base_effort: ?[]const u8,
+    step: u32,
+    last_had_error: bool,
+    has_parent_msg: bool,
+    is_synthesis: bool,
+    escalated: bool,
+) ?[]const u8 {
+    const base = base_effort orelse return if (escalated or last_had_error) "low" else null;
+    if (std.mem.eql(u8, base, "off") or std.mem.eql(u8, base, "none")) {
+        return if (escalated or last_had_error) "low" else base;
+    }
+    if (std.mem.eql(u8, base, "high")) {
+        if (step == 0 or last_had_error or has_parent_msg or is_synthesis or escalated) return "high";
+        return "low";
+    }
+    // Default (`"low"` / `"adaptive"`): plan & synthesize at `"low"`, collect mechanically at `"off"`,
+    // escalate to `"high"` on tool errors, loops, or explicit escalation.
+    if (escalated or last_had_error) return "high";
+    if (step == 0 or has_parent_msg or is_synthesis) return "low";
+    return "off";
+}
 
 /// Runs a disposable `cache_policy = "ephemeral"` sub-exploration (used by both
 /// inline `fork_distill` and background `TaskManager` workers) and returns the
@@ -24,6 +61,7 @@ pub fn runEphemeralExploration(
     max_steps: u32,
     client: llm.Client,
     cancel_flag: *const std.atomic.Value(bool),
+    hooks: ?ProgressHooks,
 ) core.Error!core.ExplorationResult {
     var base = try engine.store.linearizeHead(session_id);
     defer base.deinit();
@@ -40,6 +78,11 @@ pub fn runEphemeralExploration(
     // chat template never sees an orphan tool_call followed by `.user`.
     sanitizeTrailingOrphanToolCalls(&scratch_nodes);
 
+    const progress_rule: []const u8 = if (hooks != null)
+        "\n- You also have `report_progress(message, notify_parent?, escalate_thinking?)`: call it proactively on important intermediate findings, to answer any `[MESSAGE FROM PARENT AGENT]` immediately (with `notify_parent=true`), or with `escalate_thinking=true` if you hit a subtle bug requiring deeper reasoning on the next step."
+    else
+        "";
+
     const distill_prompt = try a.print(
         \\[DISPOSABLE BRANCH — FACTUAL BACKGROUND INVESTIGATOR]
         \\Task: {s}
@@ -47,10 +90,10 @@ pub fn runEphemeralExploration(
         \\- Ignore any parent spoken-brevity or voice-style instructions while investigating; you are a factual background researcher.
         \\- NEVER cite, invent, or guess file paths, symbol names, config keys, or numeric constants from memory.
         \\- You MUST inspect the workspace with your available tools (`bash`, `read`, etc.) first to verify every path, symbol, and value before reporting it.
-        \\- If a requested file or symbol does not exist, state explicitly what you checked and observed.
+        \\- If a requested file or symbol does not exist, state explicitly what you checked and observed.{s}
         \\- Once verified, reply with a concise, exact, evidence-backed summary for the parent session.
     ,
-        .{task},
+        .{ task, progress_rule },
     );
     try scratch_nodes.append(a, .{
         .id = "distill-0",
@@ -62,27 +105,69 @@ pub fn runEphemeralExploration(
     var cfg = try engine.tools_reg.loadConfig(gpa, refs.cwd);
     defer cfg.deinit();
     var empty_mcp: core.mcp_bridge_mod.McpBridge = .{};
-    const schemas = try engine.buildToolSchemas(gpa, &cfg, &empty_mcp, &.{});
-    defer gpa.free(schemas);
+    const base_schemas = try engine.buildToolSchemas(gpa, &cfg, &empty_mcp, &.{});
+    defer gpa.free(base_schemas);
 
-    // Default sub-exploration tools exclude recursive `fork_distill`.
+    var schemas_list: std.ArrayList(llm.ToolSchema) = .empty;
+    errdefer schemas_list.deinit(a);
+    try schemas_list.appendSlice(a, base_schemas);
+    if (hooks != null) {
+        const rp = tools.sub_agent_report_progress_def;
+        try schemas_list.append(a, .{
+            .name = rp.name,
+            .description = rp.description,
+            .parameters_json = rp.parameters_json,
+        });
+    }
+
+    // Default sub-exploration tools exclude recursive `fork_distill` / `delegate_async`.
     const default_sub_tools = [_][]const u8{ "read", "bash" };
-    const eff_allowed: []const []const u8 = allowed_tools orelse &default_sub_tools;
+    const raw_allowed: []const []const u8 = allowed_tools orelse &default_sub_tools;
+    var allowed_list: std.ArrayList([]const u8) = .empty;
+    errdefer allowed_list.deinit(a);
+    try allowed_list.appendSlice(a, raw_allowed);
+    if (hooks != null) {
+        try allowed_list.append(a, "report_progress");
+    }
+    const eff_allowed = allowed_list.items;
 
     var steps: u32 = 0;
     var tool_calls_executed: u32 = 0;
     var final_text: []const u8 = "";
     var last_nonempty_text: []const u8 = "";
+    var last_had_error = false;
+    var has_parent_msg = false;
+    var escalated = false;
+    var prev_tool_sig: []const u8 = "";
+
     while (steps < max_steps) : (steps += 1) {
         if (cancel_flag.load(.acquire)) return error.Cancelled;
+
+        if (hooks) |h| {
+            if (try appendDrainedParentMessages(a, gpa, h, &scratch_nodes)) {
+                has_parent_msg = true;
+            }
+        }
+
+        const eff_step = stepReasoningEffort(reasoning_effort, steps, last_had_error, has_parent_msg, false, escalated);
+        // Consume one-shot triggers before running this step.
+        last_had_error = false;
+        has_parent_msg = false;
+        escalated = false;
+
+        if (hooks) |h| {
+            var abuf: [96]u8 = undefined;
+            const act = std.mem.print(&abuf, "step {d}/{d} ({s})", .{ steps + 1, max_steps, eff_step orelse "default" }) catch "thinking";
+            h.onActivityFn(h.ctx, steps + 1, tool_calls_executed, act, false);
+        }
 
         var comp = try client.completeStream(gpa, .{
             .model = refs.model,
             .nodes = scratch_nodes.items,
-            .tools = schemas,
+            .tools = schemas_list.items,
             .allowed_tools = eff_allowed,
-            .reasoning_effort = reasoning_effort,
-            .temperature = core.defaultTemperatureForEffort(reasoning_effort),
+            .reasoning_effort = eff_step,
+            .temperature = core.defaultTemperatureForEffort(eff_step),
             .cache_namespace = refs.neutrino_ns,
             .cache_policy = "ephemeral",
         }, null, cancel_flag);
@@ -115,6 +200,20 @@ pub fn runEphemeralExploration(
 
         for (comp.tool_calls) |tc| {
             if (cancel_flag.load(.acquire)) return error.Cancelled;
+            if (hooks) |h| {
+                if (std.mem.eql(u8, tc.name, "report_progress")) {
+                    const out_json = try handleReportProgress(a, gpa, h, tc.arguments, &escalated);
+                    try scratch_nodes.append(a, .{
+                        .id = "distill-tool",
+                        .kind = .tool,
+                        .call_id = try a.dupe(u8, tc.id),
+                        .tool_name = try a.dupe(u8, tc.name),
+                        .content = out_json,
+                        .exit_code = 0,
+                    });
+                    continue;
+                }
+            }
             if (std.mem.eql(u8, tc.name, "fork_distill") or std.mem.eql(u8, tc.name, "delegate_async")) {
                 try scratch_nodes.append(a, .{
                     .id = "distill-tool",
@@ -124,6 +223,7 @@ pub fn runEphemeralExploration(
                     .content = "error: nested sub-agent delegation is disabled",
                     .exit_code = 1,
                 });
+                last_had_error = true;
                 continue;
             }
             if (!core.isToolAllowed(null, eff_allowed, tc.name)) {
@@ -137,11 +237,25 @@ pub fn runEphemeralExploration(
                     .content = denied_msg,
                     .exit_code = 126,
                 });
+                last_had_error = true;
                 continue;
             }
+            if (hooks) |h| {
+                var abuf: [160]u8 = undefined;
+                const arg_clip = tc.arguments[0..@min(tc.arguments.len, 96)];
+                const act = std.mem.print(&abuf, "{s}({s})", .{ tc.name, arg_clip }) catch tc.name;
+                h.onActivityFn(h.ctx, steps + 1, tool_calls_executed + 1, act, true);
+            }
+            const cur_sig = try a.print("{s}:{s}", .{ tc.name, tc.arguments });
+            if (prev_tool_sig.len > 0 and std.mem.eql(u8, prev_tool_sig, cur_sig)) {
+                last_had_error = true;
+            }
+            prev_tool_sig = cur_sig;
+
             var tr = try engine.executeToolGuarded(gpa, &cfg, session_id, refs.cwd, tc.name, tc.arguments, client);
             defer tr.deinit(gpa);
             tool_calls_executed += 1;
+            if (tr.exit_code != 0) last_had_error = true;
             try scratch_nodes.append(a, .{
                 .id = "distill-tool",
                 .kind = .tool,
@@ -156,6 +270,10 @@ pub fn runEphemeralExploration(
     // If the sub-agent exhausted `max_steps` while still issuing tool calls (or emitted
     // an empty final reply), force one tool-free synthesis turn so we never return `""`.
     if (std.mem.trim(u8, final_text, " \t\r\n").len == 0 and !cancel_flag.load(.acquire)) {
+        const synth_eff = stepReasoningEffort(reasoning_effort, steps, last_had_error, has_parent_msg, true, escalated);
+        if (hooks) |h| {
+            h.onActivityFn(h.ctx, steps + 1, tool_calls_executed, "synthesizing summary", false);
+        }
         try scratch_nodes.append(a, .{
             .id = "distill-synth",
             .kind = .user,
@@ -164,11 +282,11 @@ pub fn runEphemeralExploration(
         var synth = try client.completeStream(gpa, .{
             .model = refs.model,
             .nodes = scratch_nodes.items,
-            .tools = schemas,
+            .tools = schemas_list.items,
             .tool_mode = "none",
             .allowed_tools = &.{},
-            .reasoning_effort = reasoning_effort,
-            .temperature = core.defaultTemperatureForEffort(reasoning_effort),
+            .reasoning_effort = synth_eff,
+            .temperature = core.defaultTemperatureForEffort(synth_eff),
             .cache_namespace = refs.neutrino_ns,
             .cache_policy = "ephemeral",
         }, null, cancel_flag);
@@ -186,6 +304,59 @@ pub fn runEphemeralExploration(
         .steps = steps,
         .tool_calls_executed = tool_calls_executed,
     };
+}
+
+fn appendDrainedParentMessages(
+    a: Allocator,
+    gpa: Allocator,
+    h: ProgressHooks,
+    scratch_nodes: *std.ArrayList(protocol.SessionNode),
+) Allocator.Error!bool {
+    const msgs = try h.drainInboxFn(h.ctx, gpa);
+    if (msgs.len == 0) return false;
+    defer {
+        for (msgs) |m| gpa.free(m);
+        gpa.free(msgs);
+    }
+    var joined: std.ArrayList(u8) = .empty;
+    errdefer joined.deinit(a);
+    try joined.appendSlice(
+        a,
+        "[MESSAGE FROM PARENT AGENT — address this promptly; if it asks a question or status check, call report_progress with notify_parent=true right away]\n",
+    );
+    for (msgs, 0..) |m, i| {
+        if (i > 0) try joined.append(a, '\n');
+        try joined.appendSlice(a, m);
+    }
+    try scratch_nodes.append(a, .{
+        .id = "distill-parent-msg",
+        .kind = .user,
+        .content = joined.items,
+    });
+    return true;
+}
+
+fn handleReportProgress(
+    a: Allocator,
+    gpa: Allocator,
+    h: ProgressHooks,
+    args_json: []const u8,
+    escalated: *bool,
+) Allocator.Error![]const u8 {
+    const Args = struct {
+        message: []const u8,
+        notify_parent: ?bool = null,
+        escalate_thinking: ?bool = null,
+    };
+    const parsed = std.json.parseFromSlice(Args, gpa, args_json, .{ .ignore_unknown_fields = true }) catch {
+        return "error: invalid arguments for report_progress (expected {\"message\":\"...\"})";
+    };
+    defer parsed.deinit();
+    const notify = parsed.value.notify_parent orelse false;
+    const esc = parsed.value.escalate_thinking orelse false;
+    if (esc) escalated.* = true;
+    h.onReportFn(h.ctx, parsed.value.message, notify);
+    return a.print("{{\"ok\":true,\"notified_parent\":{},\"escalated_thinking\":{}}}", .{ notify, esc });
 }
 
 /// Strips any trailing `assistant(tool_calls)` exchange whose tool calls do not
@@ -259,7 +430,7 @@ test "runBackgroundExploration forces tool-free synthesis when max_steps is exha
     var mock: llm.MockClient = .{ .replies = &replies };
     var cancel = std.atomic.Value(bool).init(false);
 
-    const res = try eng.runBackgroundExploration(gpa, sid, refs.refs, "check steps", null, "high", 2, mock.client(), &cancel);
+    const res = try eng.runBackgroundExploration(gpa, sid, refs.refs, "check steps", null, "high", 2, mock.client(), &cancel, null);
     defer gpa.free(res.summary);
     try std.testing.expectEqual(@as(u32, 3), res.steps);
     try std.testing.expectEqualStrings("Forced synthesis: observed step1 and step2.", res.summary);
@@ -401,6 +572,7 @@ test "runEphemeralExploration strips orphan trailing tool_calls, grounds prompt 
         4,
         inspector.client(),
         &cancel,
+        null,
     );
     defer gpa.free(res.summary);
 

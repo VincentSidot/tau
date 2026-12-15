@@ -497,6 +497,16 @@ const ChatSseRenderer = struct {
                 ) catch "\n";
                 render.writeStdout(self.io, msg);
             },
+            .task_progress => {
+                var buf: [320]u8 = undefined;
+                const msg = std.mem.print(&buf, "{s}[task:{s} progress]{s} {s}\n", .{
+                    ansi.cyan,
+                    ev.task_id orelse "?",
+                    ansi.reset,
+                    firstLineClip(ev.text orelse ev.message orelse "", 180),
+                }) catch "[task progress]\n";
+                render.writeStdout(self.io, msg);
+            },
             .task_done => {
                 var buf: [320]u8 = undefined;
                 const msg = std.mem.print(&buf, "{s}[task:{s} {s}]{s} {s}\n", .{
@@ -688,7 +698,20 @@ fn pollPendingEvents(st: *ChatState) void {
             defer parsed.deinit();
             const ev = parsed.value;
             self.st.event_cursor += 1;
-            if (ev.type == .task_done) {
+            if (ev.type == .task_progress) {
+                const tid = ev.task_id orelse "task";
+                const note = ev.text orelse ev.message orelse "";
+                if (note.len > 0) {
+                    var buf: [320]u8 = undefined;
+                    const msg = std.mem.print(&buf, "{s}⏳ [task:{s}]{s} {s}\n", .{
+                        ansi.cyan,
+                        tid,
+                        ansi.reset,
+                        firstLineClip(note, 200),
+                    }) catch return;
+                    render.writeStdout(self.st.io, msg);
+                }
+            } else if (ev.type == .task_done) {
                 const tid = ev.task_id orelse "task";
                 const status = ev.status orelse "done";
                 const summary = ev.text orelse ev.message orelse "tâche terminée";

@@ -123,6 +123,8 @@ pub fn isReservedOrchestrationTool(name: []const u8) bool {
     return std.mem.eql(u8, name, "fork_distill") or
         std.mem.eql(u8, name, "delegate_async") or
         std.mem.eql(u8, name, "task_status") or
+        std.mem.eql(u8, name, "message_task") or
+        std.mem.eql(u8, name, "report_progress") or
         std.mem.eql(u8, name, "cancel_task");
 }
 
@@ -280,7 +282,7 @@ pub const TaskStatus = enum {
     cancelled,
 };
 
-/// Snapshot describing a delegated background sub-agent task.
+/// Snapshot describing a delegated background sub-agent task (including live progress).
 pub const TaskInfo = struct {
     id: []const u8,
     session_id: []const u8,
@@ -288,7 +290,13 @@ pub const TaskInfo = struct {
     status: TaskStatus,
     reasoning_effort: []const u8,
     steps: u32 = 0,
+    max_steps: u32 = 0,
     tool_calls_executed: u32 = 0,
+    elapsed_s: i64 = 0,
+    current_activity: ?[]const u8 = null,
+    recent_actions: []const []const u8 = &.{},
+    reports: []const []const u8 = &.{},
+    pending_messages: u32 = 0,
     summary: ?[]const u8 = null,
     @"error": ?[]const u8 = null,
     created_ts: i64 = 0,
@@ -321,6 +329,7 @@ pub const TurnEvent = struct {
     cached_tokens: ?u32 = null,
     task_id: ?[]const u8 = null,
     status: ?[]const u8 = null,
+    notify_parent: ?bool = null,
     message: ?[]const u8 = null,
     timeout_ms: ?u32 = null,
 };
@@ -334,6 +343,7 @@ pub const EventKind = enum {
     tool_call_request,
     tool_end,
     turn_done,
+    task_progress,
     task_done,
     @"error",
 };

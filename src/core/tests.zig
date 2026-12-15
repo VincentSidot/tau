@@ -169,7 +169,7 @@ test "Engine delegate_async offloads thinking=high task while voice turn returns
     const delegate_calls = [_]protocol.ToolCall{.{
         .id = "c_del",
         .name = "delegate_async",
-        .arguments = "{\"goal\":\"Analyze build logs\",\"tools_scope\":[\"read\"]}",
+        .arguments = "{\"goal\":\"Analyze build logs\",\"tools_scope\":[\"read\"],\"reasoning_effort\":\"high\"}",
     }};
     const replies = [_]llm.MockReply{
         .{ .tool_calls = &delegate_calls, .match_reasoning = "none" },
@@ -514,7 +514,7 @@ test "Sub-agent exploration enforces eff_allowed and pre_tool hooks (#8)" {
     var edit_mock: llm.MockClient = .{ .replies = &edit_replies, .io = io };
     var cancel = std.atomic.Value(bool).init(false);
 
-    const res_edit = try eng.runBackgroundExploration(gpa, sid, refs.refs, "inspect keep.txt", null, "off", 3, edit_mock.client(), &cancel);
+    const res_edit = try eng.runBackgroundExploration(gpa, sid, refs.refs, "inspect keep.txt", null, "off", 3, edit_mock.client(), &cancel, null);
     defer gpa.free(res_edit.summary);
     try std.testing.expectEqual(@as(u32, 0), res_edit.tool_calls_executed);
     const keep_bytes = try std.Io.Dir.cwd().readFileAlloc(io, target_path, gpa, .limited(1024));
@@ -545,4 +545,355 @@ test "Sub-agent exploration enforces eff_allowed and pre_tool hooks (#8)" {
     }, fork_mock.client(), null, &cancel);
     defer out_fork.deinit(gpa);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().openFile(io, marker, .{}));
+}
+
+const StatelessTaskTestLlm = struct {
+    mode: enum { ok, fail, block_until_release } = .ok,
+    io: std.Io,
+    release_flag: std.atomic.Value(bool) = .init(false),
+    started_count: std.atomic.Value(u32) = .init(0),
+
+    fn client(self: *StatelessTaskTestLlm) llm.Client {
+        return .{
+            .ctx = self,
+            .completeStreamFn = completeErased,
+            .evictNamespaceFn = noopEvict,
+            .setVramFreeMibFn = noopVram,
+        };
+    }
+
+    fn noopEvict(_: *anyopaque, _: std.mem.Allocator, _: []const u8) bool {
+        return true;
+    }
+
+    fn noopVram(_: *anyopaque, _: std.mem.Allocator, _: ?u64, _: bool) bool {
+        return true;
+    }
+
+    fn completeErased(
+        ctx: *anyopaque,
+        gpa: std.mem.Allocator,
+        _: llm.ChatRequest,
+        _: ?llm.DeltaSink,
+        cancel_flag: *const std.atomic.Value(bool),
+    ) llm.Error!llm.CompletionResult {
+        const self: *StatelessTaskTestLlm = @ptrCast(@alignCast(ctx));
+        _ = self.started_count.fetchAdd(1, .acq_rel);
+        if (cancel_flag.load(.acquire)) return error.Cancelled;
+
+        switch (self.mode) {
+            .ok => return .{
+                .content = try gpa.dupe(u8, "distilled ok"),
+                .reasoning = try gpa.dupe(u8, ""),
+                .tool_calls = try gpa.alloc(llm.CompletionResult.OwnedToolCall, 0),
+            },
+            .fail => return error.HttpError,
+            .block_until_release => {
+                while (!self.release_flag.load(.acquire)) {
+                    if (cancel_flag.load(.acquire)) return error.Cancelled;
+                    self.io.sleep(.fromMilliseconds(2), .awake) catch break;
+                }
+                if (cancel_flag.load(.acquire)) return error.Cancelled;
+                return .{
+                    .content = try gpa.dupe(u8, "unblocked ok"),
+                    .reasoning = try gpa.dupe(u8, ""),
+                    .tool_calls = try gpa.alloc(llm.CompletionResult.OwnedToolCall, 0),
+                };
+            },
+        }
+    }
+};
+
+test "TaskManager reaps threads and bounds entries/events across >500 tasks" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try gpa.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(tmp_path);
+
+    var eng = try Engine.init(gpa, io, tmp_path, tmp_path);
+    defer eng.deinit();
+
+    const sid = try eng.store.createSession(tmp_path, "mock-model", "You are tau.");
+    defer gpa.free(sid);
+
+    var fast_llm = StatelessTaskTestLlm{ .mode = .ok, .io = io };
+    const total_tasks: usize = 520;
+    for (0..total_tasks) |i| {
+        const goal = try gpa.print("task #{d}", .{i + 1});
+        defer gpa.free(goal);
+        const tid = try eng.tasks.spawn(&eng, sid, goal, null, "high", 1, fast_llm.client());
+        defer gpa.free(tid);
+        try std.testing.expect(eng.tasks.waitUntilDone(tid, 5000));
+    }
+
+    _ = eng.tasks.reapFinished();
+    try std.testing.expectEqual(@as(usize, 0), eng.tasks.unjoinedThreadCount());
+    try std.testing.expectEqual(core.tasks_mod.default_max_completed, eng.tasks.entryCount());
+    try std.testing.expectEqual(core.tasks_mod.default_max_events, eng.tasks.eventCount());
+    try std.testing.expect((try eng.tasks.get("t-1")) == null);
+    var latest = (try eng.tasks.get("t-520")).?;
+    defer latest.deinit();
+    try std.testing.expectEqual(protocol.TaskStatus.done, latest.info.status);
+    try std.testing.expectEqualStrings("distilled ok", latest.info.summary.?);
+
+    var evs = try eng.tasks.collectEvents(sid, 0);
+    defer evs.deinit();
+    try std.testing.expectEqual(core.tasks_mod.default_max_events, evs.events.len);
+    try std.testing.expectEqual(@as(u64, total_tasks), evs.last_seq);
+}
+
+test "TaskManager never evicts running tasks, supports cancel/error paths & Condition wait" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try gpa.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(tmp_path);
+
+    var eng = try Engine.init(gpa, io, tmp_path, tmp_path);
+    defer eng.deinit();
+    eng.tasks.deinit();
+    eng.tasks = core.tasks_mod.TaskManager.initWithLimits(gpa, io, 3, 3);
+
+    const sid = try eng.store.createSession(tmp_path, "mock-model", "You are tau.");
+    defer gpa.free(sid);
+
+    var slow_llm = StatelessTaskTestLlm{ .mode = .block_until_release, .io = io };
+    const slow_id = try eng.tasks.spawn(&eng, sid, "slow task", null, "high", 1, slow_llm.client());
+    defer gpa.free(slow_id);
+
+    try std.testing.expect(!eng.tasks.waitUntilDone(slow_id, 10));
+    try std.testing.expect(!eng.tasks.waitUntilDone("invalid-id", 10));
+
+    var ok_llm = StatelessTaskTestLlm{ .mode = .ok, .io = io };
+    for (0..4) |_| {
+        const tid = try eng.tasks.spawn(&eng, sid, "fast", null, "high", 1, ok_llm.client());
+        defer gpa.free(tid);
+        try std.testing.expect(eng.tasks.waitUntilDone(tid, 5000));
+    }
+
+    var fail_llm = StatelessTaskTestLlm{ .mode = .fail, .io = io };
+    const fail_id = try eng.tasks.spawn(&eng, sid, "failing", null, "high", 1, fail_llm.client());
+    defer gpa.free(fail_id);
+    try std.testing.expect(eng.tasks.waitUntilDone(fail_id, 5000));
+
+    var fail_info = (try eng.tasks.get(fail_id)).?;
+    defer fail_info.deinit();
+    try std.testing.expectEqual(protocol.TaskStatus.failed, fail_info.info.status);
+    try std.testing.expect(fail_info.info.@"error" != null);
+
+    try std.testing.expectEqual(@as(usize, 4), eng.tasks.entryCount());
+    try std.testing.expectEqual(@as(usize, 3), eng.tasks.eventCount());
+    var slow_info = (try eng.tasks.get(slow_id)).?;
+    defer slow_info.deinit();
+    try std.testing.expectEqual(protocol.TaskStatus.running, slow_info.info.status);
+
+    try std.testing.expect(eng.tasks.cancel(slow_id));
+    try std.testing.expect(!eng.tasks.cancel("t-99999"));
+    try std.testing.expect(eng.tasks.waitUntilDone(slow_id, 5000));
+
+    var slow_done = (try eng.tasks.get(slow_id)).?;
+    defer slow_done.deinit();
+    try std.testing.expectEqual(protocol.TaskStatus.cancelled, slow_done.info.status);
+    try std.testing.expectEqual(@as(usize, 0), eng.tasks.unjoinedThreadCount());
+    try std.testing.expectEqual(@as(usize, 3), eng.tasks.entryCount());
+}
+
+test "stepReasoningEffort adapts per-step effort and escalates on errors/escalation" {
+    const f = core.explore.stepReasoningEffort;
+    // Default low: step 0 = low, mechanical step 1 = off, error/escalation = high, synthesis = low
+    try std.testing.expectEqualStrings("low", f("low", 0, false, false, false, false).?);
+    try std.testing.expectEqualStrings("off", f("low", 1, false, false, false, false).?);
+    try std.testing.expectEqualStrings("high", f("low", 1, true, false, false, false).?);
+    try std.testing.expectEqualStrings("high", f("low", 2, false, false, false, true).?);
+    try std.testing.expectEqualStrings("low", f("low", 2, false, true, false, false).?);
+    try std.testing.expectEqualStrings("low", f("low", 2, false, false, true, false).?);
+    // High: step 0 = high, mechanical step 1 = low, error/parent/synth = high
+    try std.testing.expectEqualStrings("high", f("high", 0, false, false, false, false).?);
+    try std.testing.expectEqualStrings("low", f("high", 1, false, false, false, false).?);
+    try std.testing.expectEqualStrings("high", f("high", 1, true, false, false, false).?);
+    try std.testing.expectEqualStrings("high", f("high", 2, false, false, true, false).?);
+}
+
+test "delegate_async avoids redundant second ack turn when announcement was already spoken" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try gpa.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(tmp_path);
+
+    var eng = try Engine.init(gpa, io, tmp_path, tmp_path);
+    defer eng.deinit();
+    const sid = try eng.store.createSession(tmp_path, "mock-model", "You are tau.");
+    defer gpa.free(sid);
+
+    const del_calls = [_]protocol.ToolCall{.{
+        .id = "c_del_ack",
+        .name = "delegate_async",
+        .arguments = "{\"goal\":\"Check repo\"}",
+    }};
+    const replies = [_]llm.MockReply{
+        .{ .content = "Ok, je regarde en arrière-plan.", .tool_calls = &del_calls, .match_reasoning = "off" },
+        .{ .content = "Done checking repo.", .match_reasoning = "low" },
+    };
+    var mock: llm.MockClient = .{ .replies = &replies, .io = io };
+    var cancel = std.atomic.Value(bool).init(false);
+
+    var outcome = try eng.runTurn(gpa, sid, .{
+        .content = "Check le repo",
+        .reasoning_effort = "off",
+    }, mock.client(), null, &cancel);
+    defer outcome.deinit(gpa);
+    // Exactly 1 parent step (no redundant second ack turn!).
+    try std.testing.expectEqual(@as(u32, 1), outcome.steps);
+    try std.testing.expect(eng.tasks.waitUntilDone("t-1", 2000));
+}
+
+test "sub-agent report_progress + bidirectional message_task + live task_status" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try gpa.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(tmp_path);
+
+    var eng = try Engine.init(gpa, io, tmp_path, tmp_path);
+    defer eng.deinit();
+    const sid = try eng.store.createSession(tmp_path, "mock-model", "You are tau.");
+    defer gpa.free(sid);
+
+    const BiDirLlm = struct {
+        io: std.Io,
+        step: std.atomic.Value(u32) = .init(0),
+        gate_step1: std.atomic.Value(bool) = .init(false),
+        saw_parent_msg: std.atomic.Value(bool) = .init(false),
+        saw_escalated_high: std.atomic.Value(bool) = .init(false),
+
+        fn client(self: *@This()) llm.Client {
+            return .{
+                .ctx = self,
+                .completeStreamFn = completeErased,
+                .evictNamespaceFn = noopEvict,
+                .setVramFreeMibFn = noopVram,
+            };
+        }
+        fn noopEvict(_: *anyopaque, _: std.mem.Allocator, _: []const u8) bool {
+            return true;
+        }
+        fn noopVram(_: *anyopaque, _: std.mem.Allocator, _: ?u64, _: bool) bool {
+            return true;
+        }
+        fn completeErased(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            req: llm.ChatRequest,
+            _: ?llm.DeltaSink,
+            cancel_flag: *const std.atomic.Value(bool),
+        ) llm.Error!llm.CompletionResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const s = self.step.fetchAdd(1, .acq_rel);
+            if (s == 0) {
+                const calls = try alloc.alloc(llm.CompletionResult.OwnedToolCall, 1);
+                calls[0] = .{
+                    .id = try alloc.dupe(u8, "rp_1"),
+                    .name = try alloc.dupe(u8, "report_progress"),
+                    .arguments = try alloc.dupe(u8, "{\"message\":\"Found branch.zig\",\"notify_parent\":true,\"escalate_thinking\":true}"),
+                };
+                return .{
+                    .content = try alloc.dupe(u8, ""),
+                    .reasoning = try alloc.dupe(u8, ""),
+                    .tool_calls = calls,
+                };
+            }
+            if (s == 1) {
+                while (!self.gate_step1.load(.acquire)) {
+                    if (cancel_flag.load(.acquire)) return error.Cancelled;
+                    self.io.sleep(.fromMilliseconds(2), .awake) catch break;
+                }
+                if (req.reasoning_effort) |re| {
+                    if (std.mem.eql(u8, re, "high")) self.saw_escalated_high.store(true, .release);
+                }
+                for (req.nodes) |n| {
+                    if (n.content) |c| {
+                        if (std.mem.find(u8, c, "Check rel8 relaxation too") != null) {
+                            self.saw_parent_msg.store(true, .release);
+                        }
+                    }
+                }
+                const calls = try alloc.alloc(llm.CompletionResult.OwnedToolCall, 1);
+                calls[0] = .{
+                    .id = try alloc.dupe(u8, "b_1"),
+                    .name = try alloc.dupe(u8, "bash"),
+                    .arguments = try alloc.dupe(u8, "{\"cmd\":\"echo ok\"}"),
+                };
+                return .{
+                    .content = try alloc.dupe(u8, ""),
+                    .reasoning = try alloc.dupe(u8, ""),
+                    .tool_calls = calls,
+                };
+            }
+            for (req.nodes) |n| {
+                if (n.content) |c| {
+                    if (std.mem.find(u8, c, "Check rel8 relaxation too") != null) {
+                        self.saw_parent_msg.store(true, .release);
+                    }
+                }
+            }
+            return .{
+                .content = try alloc.dupe(u8, "Final report including rel8 relaxation."),
+                .reasoning = try alloc.dupe(u8, ""),
+                .tool_calls = try alloc.alloc(llm.CompletionResult.OwnedToolCall, 0),
+            };
+        }
+    };
+
+    var bidir = BiDirLlm{ .io = io };
+    const tid = try eng.tasks.spawn(&eng, sid, "Inspect jumps", null, "low", 4, bidir.client());
+    defer gpa.free(tid);
+
+    // Wait briefly until step 0 calls report_progress and pushes the task_progress event.
+    var saw_progress = false;
+    for (0..200) |_| {
+        var evs = try eng.tasks.collectEvents(sid, 0);
+        defer evs.deinit();
+        if (evs.events.len > 0 and evs.events[0].type == .task_progress) {
+            try std.testing.expectEqualStrings("Found branch.zig", evs.events[0].text.?);
+            try std.testing.expectEqual(true, evs.events[0].notify_parent.?);
+            saw_progress = true;
+            break;
+        }
+        io.sleep(.fromMilliseconds(5), .awake) catch break;
+    }
+    try std.testing.expect(saw_progress);
+
+    // Deliver a live parent message before step 1 unblocks.
+    try std.testing.expectEqual(
+        core.tasks_mod.SendMessageOutcome.delivered,
+        try eng.tasks.sendMessage(tid, "Check rel8 relaxation too"),
+    );
+
+    // Verify task_status shows live preliminary report and pending message while running.
+    {
+        var live = (try eng.tasks.get(tid)).?;
+        defer live.deinit();
+        try std.testing.expectEqual(protocol.TaskStatus.running, live.info.status);
+        try std.testing.expectEqual(@as(usize, 1), live.info.reports.len);
+        try std.testing.expectEqualStrings("Found branch.zig", live.info.reports[0]);
+    }
+
+    // Release step 1 and verify it escalated to high AND received the parent message before step 2.
+    bidir.gate_step1.store(true, .release);
+    try std.testing.expect(eng.tasks.waitUntilDone(tid, 5000));
+    try std.testing.expect(bidir.saw_escalated_high.load(.acquire));
+    try std.testing.expect(bidir.saw_parent_msg.load(.acquire));
+    var done_info = (try eng.tasks.get(tid)).?;
+    defer done_info.deinit();
+    try std.testing.expectEqual(protocol.TaskStatus.done, done_info.info.status);
 }

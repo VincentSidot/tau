@@ -4,6 +4,7 @@
 const std = @import("std");
 const protocol = @import("protocol");
 const llm = @import("llm");
+const tools = @import("tools");
 const core = @import("root.zig");
 
 const log = std.log.scoped(.tasks);
@@ -56,6 +57,17 @@ pub const SpawnError = error{
     SpawnFailed,
 };
 
+const max_recent_actions: usize = 8;
+const max_preliminary_reports: usize = 8;
+const max_inbox_messages: usize = 8;
+
+/// Delivery outcome for `TaskManager.sendMessage`.
+pub const SendMessageOutcome = enum {
+    delivered,
+    not_found,
+    not_running,
+};
+
 const TaskEntry = struct {
     num_id: u64,
     id: []u8,
@@ -65,7 +77,12 @@ const TaskEntry = struct {
     tools_scope: ?[][]u8 = null,
     status: protocol.TaskStatus = .running,
     steps: u32 = 0,
+    max_steps: u32 = 8,
     tool_calls_executed: u32 = 0,
+    current_activity: ?[]u8 = null,
+    recent_actions: std.ArrayList([]u8) = .empty,
+    reports: std.ArrayList([]u8) = .empty,
+    inbox: std.ArrayList([]u8) = .empty,
     summary: ?[]u8 = null,
     err_msg: ?[]u8 = null,
     created_ts: i64 = 0,
@@ -86,6 +103,7 @@ const TaskEntry = struct {
         goal: []const u8,
         reasoning_effort: []const u8,
         tools_scope: ?[]const []const u8,
+        max_steps: u32,
         created_ts: i64,
     ) Allocator.Error!*TaskEntry {
         const entry = try gpa.create(TaskEntry);
@@ -127,6 +145,7 @@ const TaskEntry = struct {
             .reasoning_effort = re_copy,
             .tools_scope = scope_copy,
             .status = .running,
+            .max_steps = max_steps,
             .created_ts = created_ts,
             .ref_count = 1,
         };
@@ -150,17 +169,31 @@ const TaskEntry = struct {
             for (scope) |s| gpa.free(s);
             gpa.free(scope);
         }
+        if (self.current_activity) |a| gpa.free(a);
+        for (self.recent_actions.items) |a| gpa.free(a);
+        self.recent_actions.deinit(gpa);
+        for (self.reports.items) |r| gpa.free(r);
+        self.reports.deinit(gpa);
+        for (self.inbox.items) |m| gpa.free(m);
+        self.inbox.deinit(gpa);
         if (self.summary) |s| gpa.free(s);
         if (self.err_msg) |e| gpa.free(e);
         gpa.destroy(self);
     }
 };
 
-/// Lightweight event ring slot referencing a completed `TaskEntry` without
-/// duplicating its `session_id`, `summary`, or `err_msg` strings.
+/// Lightweight event ring slot referencing a `TaskEntry` (`task_done` or `task_progress`).
 const TaskDoneEvent = struct {
     seq: u64,
+    kind: protocol.EventKind = .task_done,
+    notify_parent: bool = false,
+    progress_text: ?[]u8 = null,
     entry: *TaskEntry,
+
+    fn release(self: TaskDoneEvent, gpa: Allocator) void {
+        if (self.progress_text) |t| gpa.free(t);
+        self.entry.release(gpa);
+    }
 };
 
 const EventRing = struct {
@@ -172,7 +205,7 @@ const EventRing = struct {
     fn deinit(self: *EventRing, gpa: Allocator) void {
         for (0..self.len) |i| {
             const idx = (self.head + i) % self.buf.len;
-            self.buf[idx].entry.release(gpa);
+            self.buf[idx].release(gpa);
         }
         if (self.buf.len > 0) gpa.free(self.buf);
         self.buf = &.{};
@@ -182,7 +215,7 @@ const EventRing = struct {
 
     fn push(self: *EventRing, gpa: Allocator, ev: TaskDoneEvent) Allocator.Error!void {
         if (self.cap == 0) {
-            ev.entry.release(gpa);
+            ev.release(gpa);
             return;
         }
         if (self.buf.len == 0) {
@@ -194,7 +227,7 @@ const EventRing = struct {
             self.len += 1;
         } else {
             // Ring is full: release the oldest event's entry ref and overwrite.
-            self.buf[self.head].entry.release(gpa);
+            self.buf[self.head].release(gpa);
             self.buf[self.head] = ev;
             self.head = (self.head + 1) % self.buf.len;
         }
@@ -329,8 +362,8 @@ pub const TaskManager = struct {
     }
 
     /// Spawns a background ephemeral exploration for `session_id` with `goal`.
-    /// Defaults to `reasoning_effort = "high"` so fast `thinking=off` turns can
-    /// offload deep reasoning/tool work without blocking. Returns allocated `task_id`.
+    /// Defaults to `reasoning_effort = "low"` (with per-step adaptive escalation
+    /// inside `explore.zig`) so fast explorations avoid heavy `<think>` overhead.
     pub fn spawn(
         self: *TaskManager,
         engine: *core.Engine,
@@ -355,8 +388,9 @@ pub const TaskManager = struct {
             seq,
             session_id,
             goal,
-            reasoning_effort orelse "high",
+            reasoning_effort orelse "low",
             tools_scope,
+            max_steps,
             now_s,
         ) catch return error.OutOfMemory;
         var owned_by_manager = false;
@@ -404,10 +438,105 @@ pub const TaskManager = struct {
         return true;
     }
 
+    /// Delivers a live question or steering message from the parent agent into a running task's inbox.
+    pub fn sendMessage(self: *TaskManager, task_id: []const u8, message: []const u8) Allocator.Error!SendMessageOutcome {
+        const num_id = parseTaskId(task_id) orelse return .not_found;
+        const copy = try self.gpa.dupe(u8, message);
+        errdefer self.gpa.free(copy);
+
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const entry = self.entries_by_id.get(num_id) orelse {
+            self.gpa.free(copy);
+            return .not_found;
+        };
+        if (entry.status != .running) {
+            self.gpa.free(copy);
+            return .not_running;
+        }
+        if (entry.inbox.items.len >= max_inbox_messages) {
+            self.gpa.free(entry.inbox.orderedRemove(0));
+        }
+        try entry.inbox.append(self.gpa, copy);
+        return .delivered;
+    }
+
+    /// Updates live step/activity telemetry for a running `entry`.
+    fn recordActivityEntry(self: *TaskManager, entry: *TaskEntry, step: u32, tool_calls: u32, activity: []const u8, push_recent: bool) void {
+        const act_copy = self.gpa.dupe(u8, activity) catch return;
+        const rec_copy = if (push_recent) self.gpa.dupe(u8, activity) catch null else null;
+
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        entry.steps = @max(entry.steps, step);
+        entry.tool_calls_executed = @max(entry.tool_calls_executed, tool_calls);
+        if (entry.current_activity) |old| self.gpa.free(old);
+        entry.current_activity = act_copy;
+        if (rec_copy) |rc| {
+            if (entry.recent_actions.items.len >= max_recent_actions) {
+                self.gpa.free(entry.recent_actions.orderedRemove(0));
+            }
+            entry.recent_actions.append(self.gpa, rc) catch self.gpa.free(rc);
+        }
+    }
+
+    /// Stores a preliminary report from a running sub-agent and emits a `task_progress` SSE event.
+    fn recordProgressEntry(self: *TaskManager, entry: *TaskEntry, message: []const u8, notify_parent: bool) void {
+        const rep_copy = self.gpa.dupe(u8, message) catch return;
+        const ev_copy = self.gpa.dupe(u8, message) catch {
+            self.gpa.free(rep_copy);
+            return;
+        };
+
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (entry.reports.items.len >= max_preliminary_reports) {
+            self.gpa.free(entry.reports.orderedRemove(0));
+        }
+        entry.reports.append(self.gpa, rep_copy) catch self.gpa.free(rep_copy);
+
+        const seq = self.next_event_seq;
+        self.next_event_seq += 1;
+        entry.ref_count += 1;
+        self.events.push(self.gpa, .{
+            .seq = seq,
+            .kind = .task_progress,
+            .notify_parent = notify_parent,
+            .progress_text = ev_copy,
+            .entry = entry,
+        }) catch |err| {
+            log.warn("task progress event ring OOM for {s}: {t}", .{ entry.id, err });
+            self.gpa.free(ev_copy);
+            entry.ref_count -= 1;
+        };
+        self.cond.broadcast(self.io);
+    }
+
+    /// Atomically drains queued parent messages for `entry` into caller-owned slices.
+    fn drainInboxEntry(self: *TaskManager, entry: *TaskEntry, gpa: Allocator) Allocator.Error![][]u8 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (entry.inbox.items.len == 0) return &.{};
+        const out = try gpa.alloc([]u8, entry.inbox.items.len);
+        var built: usize = 0;
+        errdefer {
+            for (out[0..built]) |s| gpa.free(s);
+            gpa.free(out);
+        }
+        for (entry.inbox.items, 0..) |m, i| {
+            out[i] = try gpa.dupe(u8, m);
+            built = i + 1;
+        }
+        for (entry.inbox.items) |m| self.gpa.free(m);
+        entry.inbox.clearRetainingCapacity();
+        return out;
+    }
+
     /// Returns a cloned snapshot of one task by `task_id`, or `null` if not found.
     pub fn get(self: *TaskManager, task_id: []const u8) Allocator.Error!?OwnedTaskInfo {
         _ = self.reapFinished();
         const num_id = parseTaskId(task_id) orelse return null;
+        const now_s: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(self.io, .real).toNanoseconds(), std.time.ns_per_s));
 
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
@@ -415,13 +544,14 @@ pub const TaskManager = struct {
 
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         errdefer arena.deinit();
-        const info = try cloneEntryInfo(arena.allocator(), entry);
+        const info = try cloneEntryInfo(arena.allocator(), entry, now_s);
         return .{ .arena = arena, .info = info };
     }
 
     /// Lists cloned snapshots of all retained tasks (optionally filtered to `session_id_opt`).
     pub fn list(self: *TaskManager, session_id_opt: ?[]const u8) Allocator.Error!OwnedTaskList {
         _ = self.reapFinished();
+        const now_s: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(self.io, .real).toNanoseconds(), std.time.ns_per_s));
 
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
@@ -436,12 +566,12 @@ pub const TaskManager = struct {
             if (session_id_opt) |sid| {
                 if (!std.mem.eql(u8, entry.session_id, sid)) continue;
             }
-            try out.append(a, try cloneEntryInfo(a, entry));
+            try out.append(a, try cloneEntryInfo(a, entry, now_s));
         }
         return .{ .arena = arena, .items = try out.toOwnedSlice(a) };
     }
 
-    /// Collects all `task_done` events for `session_id` with sequence `> after_seq`.
+    /// Collects all `task_progress` and `task_done` events for `session_id` with sequence `> after_seq`.
     pub fn collectEvents(self: *TaskManager, session_id: []const u8, after_seq: u64) Allocator.Error!OwnedTaskEvents {
         _ = self.reapFinished();
 
@@ -461,14 +591,25 @@ pub const TaskManager = struct {
             const entry = ev.entry;
             if (!std.mem.eql(u8, entry.session_id, session_id)) continue;
             if (ev.seq > max_seq) max_seq = ev.seq;
-            try out.append(a, .{
-                .type = .task_done,
-                .task_id = try a.dupe(u8, entry.id),
-                .status = @tagName(entry.status),
-                .text = if (entry.summary) |s| try a.dupe(u8, s) else null,
-                .message = if (entry.err_msg) |m| try a.dupe(u8, m) else null,
-                .steps = entry.steps,
-            });
+            if (ev.kind == .task_progress) {
+                try out.append(a, .{
+                    .type = .task_progress,
+                    .task_id = try a.dupe(u8, entry.id),
+                    .status = "running",
+                    .notify_parent = ev.notify_parent,
+                    .text = if (ev.progress_text) |t| try a.dupe(u8, t) else null,
+                    .steps = entry.steps,
+                });
+            } else {
+                try out.append(a, .{
+                    .type = .task_done,
+                    .task_id = try a.dupe(u8, entry.id),
+                    .status = @tagName(entry.status),
+                    .text = if (entry.summary) |s| try a.dupe(u8, s) else null,
+                    .message = if (entry.err_msg) |m| try a.dupe(u8, m) else null,
+                    .steps = entry.steps,
+                });
+            }
         }
         return .{ .arena = arena, .events = try out.toOwnedSlice(a), .last_seq = max_seq };
     }
@@ -589,6 +730,33 @@ pub const TaskManager = struct {
             scope_opt = scope_view_buf[0..n];
         }
 
+        const HookCtx = struct {
+            manager: *TaskManager,
+            entry: *TaskEntry,
+
+            fn onActivity(raw: *anyopaque, step: u32, tool_calls: u32, activity: []const u8, push_recent: bool) void {
+                const c: *@This() = @ptrCast(@alignCast(raw));
+                c.manager.recordActivityEntry(c.entry, step, tool_calls, activity, push_recent);
+            }
+
+            fn onReport(raw: *anyopaque, message: []const u8, notify_parent: bool) void {
+                const c: *@This() = @ptrCast(@alignCast(raw));
+                c.manager.recordProgressEntry(c.entry, message, notify_parent);
+            }
+
+            fn drainInbox(raw: *anyopaque, gpa: Allocator) Allocator.Error![][]u8 {
+                const c: *@This() = @ptrCast(@alignCast(raw));
+                return c.manager.drainInboxEntry(c.entry, gpa);
+            }
+        };
+        var hook_ctx: HookCtx = .{ .manager = self, .entry = entry };
+        const hooks: core.explore.ProgressHooks = .{
+            .ctx = &hook_ctx,
+            .onActivityFn = HookCtx.onActivity,
+            .onReportFn = HookCtx.onReport,
+            .drainInboxFn = HookCtx.drainInbox,
+        };
+
         const sub = args.engine.runBackgroundExploration(
             self.gpa,
             entry.session_id,
@@ -599,6 +767,7 @@ pub const TaskManager = struct {
             args.max_steps,
             args.client,
             &entry.cancel_flag,
+            hooks,
         ) catch |err| {
             if (err == error.Cancelled or entry.cancel_flag.load(.acquire)) {
                 self.finishEntry(entry, .cancelled, 0, 0, null, "cancelled");
@@ -660,9 +829,126 @@ pub const TaskManager = struct {
 
         self.cond.broadcast(self.io);
     }
+
+    /// Executes the `delegate_async` tool call on behalf of `Engine.runTurn`.
+    pub fn execDelegateAsync(
+        self: *TaskManager,
+        engine: *core.Engine,
+        gpa: Allocator,
+        session_id: []const u8,
+        args_json: []const u8,
+        client: llm.Client,
+    ) Allocator.Error!tools.ToolResult {
+        const Args = struct {
+            goal: []const u8,
+            tools_scope: ?[]const []const u8 = null,
+            reasoning_effort: ?[]const u8 = null,
+            max_steps: ?u32 = null,
+        };
+        const parsed = std.json.parseFromSlice(Args, gpa, args_json, .{ .ignore_unknown_fields = true }) catch {
+            return .{ .output = try gpa.dupe(u8, "error: invalid arguments for delegate_async (expected {\"goal\": \"...\"})"), .exit_code = 2 };
+        };
+        defer parsed.deinit();
+
+        const max_steps: u32 = @min(parsed.value.max_steps orelse 8, 32);
+        const task_id = self.spawn(
+            engine,
+            session_id,
+            parsed.value.goal,
+            parsed.value.tools_scope,
+            parsed.value.reasoning_effort,
+            max_steps,
+            client,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.SpawnFailed => return .{ .output = try gpa.dupe(u8, "error: failed to spawn background worker thread"), .exit_code = 1 },
+        };
+        defer gpa.free(task_id);
+
+        const payload = try std.json.Stringify.valueAlloc(gpa, .{
+            .task_id = task_id,
+            .status = "running",
+            .reasoning_effort = parsed.value.reasoning_effort orelse "low",
+        }, .{});
+        return .{ .output = payload, .exit_code = 0 };
+    }
+
+    /// Executes the `task_status` tool call returning live progress and reports.
+    pub fn execTaskStatus(
+        self: *TaskManager,
+        gpa: Allocator,
+        session_id: []const u8,
+        args_json: []const u8,
+    ) Allocator.Error!tools.ToolResult {
+        const Args = struct {
+            task_id: ?[]const u8 = null,
+        };
+        const parsed = std.json.parseFromSlice(Args, gpa, args_json, .{ .ignore_unknown_fields = true }) catch {
+            return .{ .output = try gpa.dupe(u8, "error: invalid arguments for task_status"), .exit_code = 2 };
+        };
+        defer parsed.deinit();
+
+        if (parsed.value.task_id) |tid| {
+            var info_opt = try self.get(tid);
+            if (info_opt) |*owned| {
+                defer owned.deinit();
+                const body = try std.json.Stringify.valueAlloc(gpa, owned.info, .{ .emit_null_optional_fields = false });
+                return .{ .output = body, .exit_code = 0 };
+            }
+            return .{ .output = try gpa.print("error: task '{s}' not found", .{tid}), .exit_code = 1 };
+        }
+
+        var listed = try self.list(session_id);
+        defer listed.deinit();
+        const body = try std.json.Stringify.valueAlloc(gpa, protocol.TasksListResponse{
+            .tasks = listed.items,
+        }, .{ .emit_null_optional_fields = false });
+        return .{ .output = body, .exit_code = 0 };
+    }
+
+    /// Executes the `message_task` tool call delivering a live question/instruction to a running task.
+    pub fn execMessageTask(self: *TaskManager, gpa: Allocator, args_json: []const u8) Allocator.Error!tools.ToolResult {
+        const Args = struct { task_id: []const u8, message: []const u8 };
+        const parsed = std.json.parseFromSlice(Args, gpa, args_json, .{ .ignore_unknown_fields = true }) catch
+            return .{ .output = try gpa.dupe(u8, "error: invalid arguments for message_task (expected {\"task_id\":\"...\",\"message\":\"...\"})"), .exit_code = 2 };
+        defer parsed.deinit();
+        return switch (try self.sendMessage(parsed.value.task_id, parsed.value.message)) {
+            .delivered => .{ .output = try gpa.print("{{\"task_id\":\"{s}\",\"delivered\":true}}", .{parsed.value.task_id}), .exit_code = 0 },
+            .not_found => .{ .output = try gpa.print("error: task '{s}' not found", .{parsed.value.task_id}), .exit_code = 1 },
+            .not_running => .{ .output = try gpa.print("error: task '{s}' is no longer running", .{parsed.value.task_id}), .exit_code = 1 },
+        };
+    }
+
+    /// Executes the `cancel_task` tool call on behalf of `Engine.runTurn`.
+    pub fn execCancelTask(
+        self: *TaskManager,
+        gpa: Allocator,
+        args_json: []const u8,
+    ) Allocator.Error!tools.ToolResult {
+        const Args = struct {
+            task_id: []const u8,
+        };
+        const parsed = std.json.parseFromSlice(Args, gpa, args_json, .{ .ignore_unknown_fields = true }) catch {
+            return .{ .output = try gpa.dupe(u8, "error: invalid arguments for cancel_task (expected {\"task_id\": \"...\"})"), .exit_code = 2 };
+        };
+        defer parsed.deinit();
+
+        if (!self.cancel(parsed.value.task_id)) {
+            return .{ .output = try gpa.print("error: task '{s}' not found", .{parsed.value.task_id}), .exit_code = 1 };
+        }
+        return .{
+            .output = try gpa.print("{{\"task_id\":\"{s}\",\"cancelled\":true}}", .{parsed.value.task_id}),
+            .exit_code = 0,
+        };
+    }
 };
 
-fn cloneEntryInfo(a: Allocator, entry: *const TaskEntry) Allocator.Error!protocol.TaskInfo {
+fn cloneEntryInfo(a: Allocator, entry: *const TaskEntry, now_s: i64) Allocator.Error!protocol.TaskInfo {
+    const end_ts = entry.finished_ts orelse now_s;
+    const recent = try a.alloc([]const u8, entry.recent_actions.items.len);
+    for (entry.recent_actions.items, 0..) |act, i| recent[i] = try a.dupe(u8, act);
+    const reps = try a.alloc([]const u8, entry.reports.items.len);
+    for (entry.reports.items, 0..) |r, i| reps[i] = try a.dupe(u8, r);
     return .{
         .id = try a.dupe(u8, entry.id),
         .session_id = try a.dupe(u8, entry.session_id),
@@ -670,182 +956,16 @@ fn cloneEntryInfo(a: Allocator, entry: *const TaskEntry) Allocator.Error!protoco
         .status = entry.status,
         .reasoning_effort = try a.dupe(u8, entry.reasoning_effort),
         .steps = entry.steps,
+        .max_steps = entry.max_steps,
         .tool_calls_executed = entry.tool_calls_executed,
+        .elapsed_s = @max(@as(i64, 0), end_ts - entry.created_ts),
+        .current_activity = if (entry.current_activity) |act| try a.dupe(u8, act) else null,
+        .recent_actions = recent,
+        .reports = reps,
+        .pending_messages = @intCast(entry.inbox.items.len),
         .summary = if (entry.summary) |s| try a.dupe(u8, s) else null,
         .@"error" = if (entry.err_msg) |e| try a.dupe(u8, e) else null,
         .created_ts = entry.created_ts,
         .finished_ts = entry.finished_ts,
     };
-}
-
-// ---- Unit tests ------------------------------------------------------------
-
-const StatelessTestLlm = struct {
-    mode: enum { ok, fail, block_until_release } = .ok,
-    io: std.Io,
-    release_flag: std.atomic.Value(bool) = .init(false),
-    started_count: std.atomic.Value(u32) = .init(0),
-
-    fn client(self: *StatelessTestLlm) llm.Client {
-        return .{
-            .ctx = self,
-            .completeStreamFn = completeErased,
-            .evictNamespaceFn = noopEvict,
-            .setVramFreeMibFn = noopVram,
-        };
-    }
-
-    fn noopEvict(_: *anyopaque, _: Allocator, _: []const u8) bool {
-        return true;
-    }
-
-    fn noopVram(_: *anyopaque, _: Allocator, _: ?u64, _: bool) bool {
-        return true;
-    }
-
-    fn completeErased(
-        ctx: *anyopaque,
-        gpa: Allocator,
-        _: llm.ChatRequest,
-        _: ?llm.DeltaSink,
-        cancel_flag: *const std.atomic.Value(bool),
-    ) llm.Error!llm.CompletionResult {
-        const self: *StatelessTestLlm = @ptrCast(@alignCast(ctx));
-        _ = self.started_count.fetchAdd(1, .acq_rel);
-        if (cancel_flag.load(.acquire)) return error.Cancelled;
-
-        switch (self.mode) {
-            .ok => {
-                return .{
-                    .content = try gpa.dupe(u8, "distilled ok"),
-                    .reasoning = try gpa.dupe(u8, ""),
-                    .tool_calls = try gpa.alloc(llm.CompletionResult.OwnedToolCall, 0),
-                };
-            },
-            .fail => return error.HttpError,
-            .block_until_release => {
-                while (!self.release_flag.load(.acquire)) {
-                    if (cancel_flag.load(.acquire)) return error.Cancelled;
-                    self.io.sleep(.fromMilliseconds(2), .awake) catch |err| {
-                        log.warn("test llm sleep error: {t}", .{err});
-                        break;
-                    };
-                }
-                if (cancel_flag.load(.acquire)) return error.Cancelled;
-                return .{
-                    .content = try gpa.dupe(u8, "unblocked ok"),
-                    .reasoning = try gpa.dupe(u8, ""),
-                    .tool_calls = try gpa.alloc(llm.CompletionResult.OwnedToolCall, 0),
-                };
-            },
-        }
-    }
-};
-
-test "TaskManager reaps threads and bounds entries/events across >500 tasks" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const tmp_path = try gpa.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
-    defer gpa.free(tmp_path);
-
-    var eng = try core.Engine.init(gpa, io, tmp_path, tmp_path);
-    defer eng.deinit();
-
-    const sid = try eng.store.createSession(tmp_path, "mock-model", "You are tau.");
-    defer gpa.free(sid);
-
-    var fast_llm = StatelessTestLlm{ .mode = .ok, .io = io };
-
-    const total_tasks: usize = 520;
-    for (0..total_tasks) |i| {
-        const goal = try gpa.print("task #{d}", .{i + 1});
-        defer gpa.free(goal);
-        const tid = try eng.tasks.spawn(&eng, sid, goal, null, "high", 1, fast_llm.client());
-        defer gpa.free(tid);
-        try std.testing.expect(eng.tasks.waitUntilDone(tid, 5000));
-    }
-
-    _ = eng.tasks.reapFinished();
-    try std.testing.expectEqual(@as(usize, 0), eng.tasks.unjoinedThreadCount());
-    try std.testing.expectEqual(default_max_completed, eng.tasks.entryCount());
-    try std.testing.expectEqual(default_max_events, eng.tasks.eventCount());
-
-    // Oldest task should have been evicted; newest task must remain accessible.
-    try std.testing.expect((try eng.tasks.get("t-1")) == null);
-    var latest = (try eng.tasks.get("t-520")).?;
-    defer latest.deinit();
-    try std.testing.expectEqual(protocol.TaskStatus.done, latest.info.status);
-    try std.testing.expectEqualStrings("distilled ok", latest.info.summary.?);
-
-    var evs = try eng.tasks.collectEvents(sid, 0);
-    defer evs.deinit();
-    try std.testing.expectEqual(default_max_events, evs.events.len);
-    try std.testing.expectEqual(@as(u64, total_tasks), evs.last_seq);
-}
-
-test "TaskManager never evicts running tasks, supports cancel/error paths & Condition wait" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const tmp_path = try gpa.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
-    defer gpa.free(tmp_path);
-
-    var eng = try core.Engine.init(gpa, io, tmp_path, tmp_path);
-    defer eng.deinit();
-    // Use tight limits to verify eviction skips `.running` tasks.
-    eng.tasks.deinit();
-    eng.tasks = TaskManager.initWithLimits(gpa, io, 3, 3);
-
-    const sid = try eng.store.createSession(tmp_path, "mock-model", "You are tau.");
-    defer gpa.free(sid);
-
-    // 1. Spawn a long-running task that stays `.running` while completed tasks churn.
-    var slow_llm = StatelessTestLlm{ .mode = .block_until_release, .io = io };
-    const slow_id = try eng.tasks.spawn(&eng, sid, "slow task", null, "high", 1, slow_llm.client());
-    defer gpa.free(slow_id);
-
-    // Confirm waitUntilDone returns false quickly on timeout while still running.
-    try std.testing.expect(!eng.tasks.waitUntilDone(slow_id, 10));
-    try std.testing.expect(!eng.tasks.waitUntilDone("invalid-id", 10));
-
-    // 2. Spawn 4 fast `.done` tasks + 1 `.failed` task to exceed max_completed=3.
-    var ok_llm = StatelessTestLlm{ .mode = .ok, .io = io };
-    for (0..4) |_| {
-        const tid = try eng.tasks.spawn(&eng, sid, "fast", null, "high", 1, ok_llm.client());
-        defer gpa.free(tid);
-        try std.testing.expect(eng.tasks.waitUntilDone(tid, 5000));
-    }
-
-    var fail_llm = StatelessTestLlm{ .mode = .fail, .io = io };
-    const fail_id = try eng.tasks.spawn(&eng, sid, "failing", null, "high", 1, fail_llm.client());
-    defer gpa.free(fail_id);
-    try std.testing.expect(eng.tasks.waitUntilDone(fail_id, 5000));
-
-    var fail_info = (try eng.tasks.get(fail_id)).?;
-    defer fail_info.deinit();
-    try std.testing.expectEqual(protocol.TaskStatus.failed, fail_info.info.status);
-    try std.testing.expect(fail_info.info.@"error" != null);
-
-    // Slow task must STILL be retained alongside the 3 retained completed tasks (total 4).
-    try std.testing.expectEqual(@as(usize, 4), eng.tasks.entryCount());
-    try std.testing.expectEqual(@as(usize, 3), eng.tasks.eventCount());
-    var slow_info = (try eng.tasks.get(slow_id)).?;
-    defer slow_info.deinit();
-    try std.testing.expectEqual(protocol.TaskStatus.running, slow_info.info.status);
-
-    // 3. Cancel the slow task and verify Condition wakes promptly & reaps its thread.
-    try std.testing.expect(eng.tasks.cancel(slow_id));
-    try std.testing.expect(!eng.tasks.cancel("t-99999"));
-    try std.testing.expect(eng.tasks.waitUntilDone(slow_id, 5000));
-
-    var slow_done = (try eng.tasks.get(slow_id)).?;
-    defer slow_done.deinit();
-    try std.testing.expectEqual(protocol.TaskStatus.cancelled, slow_done.info.status);
-    try std.testing.expectEqual(@as(usize, 0), eng.tasks.unjoinedThreadCount());
-    try std.testing.expectEqual(@as(usize, 3), eng.tasks.entryCount());
 }

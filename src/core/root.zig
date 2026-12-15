@@ -383,6 +383,7 @@ pub const Engine = struct {
             }
 
             var cancelled_mid_batch = false;
+            var only_delegate_ok = completion.tool_calls.len > 0;
             for (completion.tool_calls) |tc| {
                 if (!isToolAllowed(req.tool_mode, req.allowed_tools, tc.name)) {
                     const denied_msg = try gpa.print("error: tool '{s}' is not allowed in this turn", .{tc.name});
@@ -482,16 +483,21 @@ pub const Engine = struct {
                             .exit_code = 1,
                         }
                     else
-                        try self.execDelegateAsync(gpa, session_id, tc.arguments, client)
+                        try self.tasks.execDelegateAsync(self, gpa, session_id, tc.arguments, client)
                 else if (std.mem.eql(u8, tc.name, "task_status"))
-                    try self.execTaskStatus(gpa, session_id, tc.arguments)
+                    try self.tasks.execTaskStatus(gpa, session_id, tc.arguments)
+                else if (std.mem.eql(u8, tc.name, "message_task"))
+                    try self.tasks.execMessageTask(gpa, tc.arguments)
                 else if (std.mem.eql(u8, tc.name, "cancel_task"))
-                    try self.execCancelTask(gpa, tc.arguments)
+                    try self.tasks.execCancelTask(gpa, tc.arguments)
                 else if (mcp_bridge.hasTool(tc.name))
                     try mcp_bridge.call(gpa, tc.name, tc.arguments)
                 else
                     try self.executeToolGuarded(gpa, &cfg, session_id, owned_refs.refs.cwd, tc.name, tc.arguments, client);
                 defer tr.deinit(gpa);
+                if (!std.mem.eql(u8, tc.name, "delegate_async") or tr.exit_code != 0) {
+                    only_delegate_ok = false;
+                }
 
                 const tool_node_id = try self.store.appendNodeOnBranch(session_id, target_branch, null, .{
                     .id = "",
@@ -515,6 +521,12 @@ pub const Engine = struct {
                 }
             }
             if (cancelled_mid_batch) return error.Cancelled;
+            // Avoid a redundant second acknowledgement turn when the assistant already spoke
+            // its launch announcement alongside `delegate_async`.
+            if (only_delegate_ok and std.mem.trim(u8, completion.content, " \t\r\n").len > 0) {
+                steps += 1;
+                break;
+            }
         }
 
         if (sink) |s| {
@@ -563,6 +575,7 @@ pub const Engine = struct {
             req.max_steps orelse 8,
             client,
             cancel_flag,
+            null,
         );
         errdefer gpa.free(sub.summary);
 
@@ -728,103 +741,9 @@ pub const Engine = struct {
             6,
             client,
             cancel_flag,
+            null,
         );
         return .{ .output = sub.summary, .exit_code = 0 };
-    }
-
-    fn execDelegateAsync(
-        self: *Engine,
-        gpa: Allocator,
-        session_id: []const u8,
-        args_json: []const u8,
-        client: llm.Client,
-    ) Allocator.Error!tools.ToolResult {
-        const Args = struct {
-            goal: []const u8,
-            tools_scope: ?[]const []const u8 = null,
-            reasoning_effort: ?[]const u8 = null,
-            max_steps: ?u32 = null,
-        };
-        const parsed = std.json.parseFromSlice(Args, gpa, args_json, .{ .ignore_unknown_fields = true }) catch {
-            return .{ .output = try gpa.dupe(u8, "error: invalid arguments for delegate_async (expected {\"goal\": \"...\"})"), .exit_code = 2 };
-        };
-        defer parsed.deinit();
-
-        const max_steps: u32 = @min(parsed.value.max_steps orelse 8, 32);
-        const task_id = self.tasks.spawn(
-            self,
-            session_id,
-            parsed.value.goal,
-            parsed.value.tools_scope,
-            parsed.value.reasoning_effort,
-            max_steps,
-            client,
-        ) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.SpawnFailed => return .{ .output = try gpa.dupe(u8, "error: failed to spawn background worker thread"), .exit_code = 1 },
-        };
-        defer gpa.free(task_id);
-
-        const payload = try std.json.Stringify.valueAlloc(gpa, .{
-            .task_id = task_id,
-            .status = "running",
-            .reasoning_effort = parsed.value.reasoning_effort orelse "high",
-        }, .{});
-        return .{ .output = payload, .exit_code = 0 };
-    }
-
-    fn execTaskStatus(
-        self: *Engine,
-        gpa: Allocator,
-        session_id: []const u8,
-        args_json: []const u8,
-    ) Allocator.Error!tools.ToolResult {
-        const Args = struct {
-            task_id: ?[]const u8 = null,
-        };
-        const parsed = std.json.parseFromSlice(Args, gpa, args_json, .{ .ignore_unknown_fields = true }) catch {
-            return .{ .output = try gpa.dupe(u8, "error: invalid arguments for task_status"), .exit_code = 2 };
-        };
-        defer parsed.deinit();
-
-        if (parsed.value.task_id) |tid| {
-            var info_opt = try self.tasks.get(tid);
-            if (info_opt) |*owned| {
-                defer owned.deinit();
-                const body = try std.json.Stringify.valueAlloc(gpa, owned.info, .{ .emit_null_optional_fields = false });
-                return .{ .output = body, .exit_code = 0 };
-            }
-            return .{ .output = try gpa.print("error: task '{s}' not found", .{tid}), .exit_code = 1 };
-        }
-
-        var listed = try self.tasks.list(session_id);
-        defer listed.deinit();
-        const body = try std.json.Stringify.valueAlloc(gpa, protocol.TasksListResponse{
-            .tasks = listed.items,
-        }, .{ .emit_null_optional_fields = false });
-        return .{ .output = body, .exit_code = 0 };
-    }
-
-    fn execCancelTask(
-        self: *Engine,
-        gpa: Allocator,
-        args_json: []const u8,
-    ) Allocator.Error!tools.ToolResult {
-        const Args = struct {
-            task_id: []const u8,
-        };
-        const parsed = std.json.parseFromSlice(Args, gpa, args_json, .{ .ignore_unknown_fields = true }) catch {
-            return .{ .output = try gpa.dupe(u8, "error: invalid arguments for cancel_task (expected {\"task_id\": \"...\"})"), .exit_code = 2 };
-        };
-        defer parsed.deinit();
-
-        if (!self.tasks.cancel(parsed.value.task_id)) {
-            return .{ .output = try gpa.print("error: task '{s}' not found", .{parsed.value.task_id}), .exit_code = 1 };
-        }
-        return .{
-            .output = try gpa.print("{{\"task_id\":\"{s}\",\"cancelled\":true}}", .{parsed.value.task_id}),
-            .exit_code = 0,
-        };
     }
 
     /// Runs an isolated `cache_policy = "ephemeral"` exploration for `TaskManager`.
@@ -839,6 +758,7 @@ pub const Engine = struct {
         max_steps: u32,
         client: llm.Client,
         cancel_flag: *const std.atomic.Value(bool),
+        hooks: ?explore.ProgressHooks,
     ) Error!ExplorationResult {
         return self.runEphemeralExploration(
             gpa,
@@ -851,6 +771,7 @@ pub const Engine = struct {
             max_steps,
             client,
             cancel_flag,
+            hooks,
         );
     }
 
@@ -866,6 +787,7 @@ pub const Engine = struct {
         max_steps: u32,
         client: llm.Client,
         cancel_flag: *const std.atomic.Value(bool),
+        hooks: ?explore.ProgressHooks,
     ) Error!ExplorationResult {
         return explore.runEphemeralExploration(
             self,
@@ -879,6 +801,7 @@ pub const Engine = struct {
             max_steps,
             client,
             cancel_flag,
+            hooks,
         );
     }
 
