@@ -186,6 +186,7 @@ pub const ContinuousRing = struct {
     total_samples: u64 = 0,
     hpf_prev_x: f32 = 0.0,
     hpf_prev_y: f32 = 0.0,
+    lpf_prev_y: f32 = 0.0,
     noise_floor: f32 = 0.0025,
     voiced_run_samples: u64 = 0,
     in_speech: bool = false,
@@ -211,20 +212,29 @@ pub const ContinuousRing = struct {
     pub fn pushFrame(self: *ContinuousRing, samples: []const i16) void {
         if (samples.len == 0) return;
 
-        // 1-pole DC/rumble high-pass filter + frame RMS.
+        // Voice-band bandpass (1-pole DC/rumble HPF + 1-pole ~3.8 kHz LPF) + ZCR anti-click guard (`tau#10`).
         var sum_sq: f64 = 0.0;
+        var zero_crossings: usize = 0;
+        var prev_sign = self.lpf_prev_y >= 0.0;
         for (samples) |s| {
             const idx: usize = @intCast(self.total_samples % ring_cap);
             self.ring[idx] = s;
             self.total_samples += 1;
 
             const x = @as(f32, @floatFromInt(s)) / 32768.0;
-            const y = x - self.hpf_prev_x + 0.992 * self.hpf_prev_y;
+            const hp = x - self.hpf_prev_x + 0.992 * self.hpf_prev_y;
             self.hpf_prev_x = x;
-            self.hpf_prev_y = y;
-            sum_sq += @as(f64, y) * @as(f64, y);
+            self.hpf_prev_y = hp;
+            const bp = self.lpf_prev_y + 0.60 * (hp - self.lpf_prev_y);
+            self.lpf_prev_y = bp;
+
+            const cur_sign = bp >= 0.0;
+            if (cur_sign != prev_sign) zero_crossings += 1;
+            prev_sign = cur_sign;
+            sum_sq += @as(f64, bp) * @as(f64, bp);
         }
         const rms: f32 = @floatCast(@sqrt(sum_sq / @as(f64, @floatFromInt(samples.len))));
+        const zcr: f32 = @as(f32, @floatFromInt(zero_crossings)) / @as(f32, @floatFromInt(samples.len));
         const boosted = @min(1.0, @sqrt(@as(f64, rms) * 3.0));
         self.last_vu_milli = @intFromFloat(@round(boosted * 1000.0));
 
@@ -232,7 +242,9 @@ pub const ContinuousRing = struct {
         const stay_thresh: f32 = enter_thresh * 0.60;
 
         if (!self.in_speech) {
-            if (rms >= enter_thresh) {
+            // Reject high-frequency hiss / keyboard clacks (`zcr > 0.60`) at speech onset
+            // while keeping normal speech & fricatives responsive.
+            if (rms >= enter_thresh and zcr <= 0.60) {
                 self.voiced_run_samples += samples.len;
                 self.last_voice_sample = self.total_samples;
                 // Require >= 60 ms of voiced energy to reject keyboard clicks / plosives.
@@ -243,7 +255,9 @@ pub const ContinuousRing = struct {
                 }
             } else {
                 self.voiced_run_samples = 0;
-                self.noise_floor = std.math.clamp(self.noise_floor * 0.96 + rms * 0.04, 0.0015, 0.025);
+                if (rms < enter_thresh) {
+                    self.noise_floor = std.math.clamp(self.noise_floor * 0.96 + rms * 0.04, 0.0015, 0.025);
+                }
             }
         } else {
             if (rms >= stay_thresh) {
@@ -830,11 +844,17 @@ test "ContinuousRing detects speech onset with pre-roll, tracks silence, and cop
     defer ring.deinit(gpa);
 
     var quiet: [320]i16 = @splat(50); // constant DC offset (filtered by HPF)
+    var high_freq_hiss: [320]i16 = undefined;
+    for (&high_freq_hiss, 0..) |*s, i| s.* = if (i % 2 == 0) 4000 else -4000; // 8 kHz Nyquist hiss/click
     var voiced: [320]i16 = undefined;
-    for (&voiced, 0..) |*s, i| s.* = if (i % 2 == 0) 4000 else -4000;
+    for (&voiced, 0..) |*s, i| s.* = if ((i / 16) % 2 == 0) 4000 else -4000; // 500 Hz voice-band square wave
 
     // 500 ms quiet -> stays idle
     for (0..25) |_| ring.pushFrame(&quiet);
+    try std.testing.expect(!ring.snapshot().in_speech);
+
+    // 200 ms high-frequency Nyquist hiss/click -> rejected by voice-band ZCR guard (`tau#10`)
+    for (0..10) |_| ring.pushFrame(&high_freq_hiss);
     try std.testing.expect(!ring.snapshot().in_speech);
 
     // 200 ms voiced -> triggers speech with 240 ms pre-roll
@@ -843,13 +863,13 @@ test "ContinuousRing detects speech onset with pre-roll, tracks silence, and cop
     try std.testing.expect(snap1.in_speech);
     try std.testing.expectEqual(@as(u64, 0), snap1.silence_ms);
     try std.testing.expect(snap1.speech_ms >= 180);
-    try std.testing.expect(snap1.utt_start_sample < 25 * 320); // includes pre-roll!
+    try std.testing.expect(snap1.utt_start_sample < 35 * 320); // includes pre-roll!
 
-    // 400 ms trailing silence -> silence_ms tracks exact pause
+    // 400 ms trailing silence -> silence_ms tracks pause (1-frame IIR ring-down = 380..400 ms)
     for (0..20) |_| ring.pushFrame(&quiet);
     const snap2 = ring.snapshot();
     try std.testing.expect(snap2.in_speech);
-    try std.testing.expectEqual(@as(u64, 400), snap2.silence_ms);
+    try std.testing.expect(snap2.silence_ms >= 380 and snap2.silence_ms <= 400);
 
     const extracted = try ring.copyRangeAlloc(gpa, snap2.utt_start_sample, snap2.total_samples);
     defer gpa.free(extracted);

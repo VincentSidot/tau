@@ -278,10 +278,39 @@ fn extractLeadingStyleTag(raw: []const u8) ?VoiceStyle {
     return VoiceStyle.parse(trimmed[1..close]);
 }
 
+/// Common French liaison / proclitic words where splitting before the next word
+/// breaks `espeak-ng` French liaisons (`les | experts`, `un | autre`, `très | utile`)
+/// or cuts a tight determiner/preposition phrase (`tau#10`).
+fn isFrenchLiaisonWord(word: []const u8) bool {
+    if (word.len == 0 or word.len > 8) return false;
+    var low: [8]u8 = undefined;
+    var n: usize = 0;
+    for (word) |c| {
+        if (c == ',' or c == '.' or c == ';' or c == ':' or c == '!' or c == '?') return false;
+        low[n] = std.ascii.toLower(c);
+        n += 1;
+    }
+    const w = low[0..n];
+    const table = [_][]const u8{
+        "le",    "la",    "les",   "un",   "une",  "des",  "du",          "au",   "aux",
+        "de",    "en",    "dans",  "sans", "sous", "chez", "par",         "pour", "sur",
+        "avec",  "est",   "sont",  "ont",  "peut", "doit", "faut",        "on",   "nous",
+        "vous",  "ils",   "elles", "mon",  "ton",  "son",  "mes",         "tes",  "ses",
+        "nos",   "vos",   "leurs", "ce",   "cet",  "ces",  "tr\xc3\xa8s", "plus", "bien",
+        "trop",  "tout",  "tous",  "pas",  "ne",   "et",   "ou",          "que",  "qui",
+        "petit", "grand", "bon",
+    };
+    for (table) |entry| {
+        if (std.mem.eql(u8, w, entry)) return true;
+    }
+    return false;
+}
+
 fn findWordBatchBoundary(pending: []const u8, is_first: bool) ?usize {
     // Emit micro-clauses (4-8 words, or punctuation after >= 2-3 words) so French
     // liaisons and clause-level intonation in espeak-ng stay natural while keeping TTFA low.
     const target_words: usize = if (is_first) 4 else 8;
+    const max_defer_words: usize = target_words + 2;
     const min_bytes: usize = if (is_first) 16 else 32;
     const min_punct_words: usize = if (is_first) 2 else 3;
 
@@ -293,17 +322,22 @@ fn findWordBatchBoundary(pending: []const u8, is_first: bool) ?usize {
 
     var words: usize = 0;
     var in_word = false;
+    var word_start: usize = 0;
     var i: usize = 0;
     while (i < pending.len) : (i += 1) {
         const c = pending[i];
         const is_sp = isAsciiSpace(c);
         if (!is_sp and !in_word) {
             in_word = true;
+            word_start = i;
             words += 1;
         } else if (is_sp and in_word) {
             in_word = false;
             if (words >= target_words and i >= min_bytes) {
-                return i + 1;
+                const last_word = pending[word_start..i];
+                if (words >= max_defer_words or !isFrenchLiaisonWord(last_word)) {
+                    return i + 1;
+                }
             }
         }
         if (c == '\n' and i >= 2) return i + 1;
@@ -450,8 +484,9 @@ fn isAsciiSpace(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\r' or c == '\n';
 }
 
-/// Strips inline markdown markers (`**`, `__`, `` ` ``, `#`, leading bullets, and
-/// `[mood: ...]` control tags) so TTS receives clean spoken prose.
+/// Strips inline markdown markers (`**`, `__`, `` ` ``, `#`, leading bullets,
+/// fenced code blocks, markdown link URLs, bare `http(s)://` URLs, and
+/// `[mood: ...]` / `[style]` control tags) so TTS receives clean spoken prose (`tau#10`).
 pub fn cleanForSpeech(gpa: Allocator, raw: []const u8) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -460,7 +495,20 @@ pub fn cleanForSpeech(gpa: Allocator, raw: []const u8) Allocator.Error![]u8 {
     var i: usize = 0;
     var at_line_start = true;
     while (i < raw.len) {
-        // Strip `[mood: ...]` and known `[style]` control tags (`tau#7`), leaving unknown `[foo]` intact.
+        // Skip fenced code blocks (```...```) so code syntax is never read aloud.
+        if (std.mem.startsWith(u8, raw[i..], "```")) {
+            if (std.mem.findPos(u8, raw, i + 3, "```")) |close_fence| {
+                i = close_fence + 3;
+            } else {
+                break;
+            }
+            if (out.items.len > 0 and out.items[out.items.len - 1] != ' ') {
+                try out.append(gpa, ' ');
+            }
+            continue;
+        }
+        // Strip `[mood: ...]` and known `[style]` control tags (`tau#7`),
+        // collapse Markdown links `[label](url)` to `label`, leaving unknown `[foo]` intact.
         if (raw[i] == '[') {
             if (std.mem.startsWith(u8, raw[i..], "[mood:")) {
                 if (std.mem.findScalarPos(u8, raw, i + 1, ']')) |close| {
@@ -472,7 +520,23 @@ pub fn cleanForSpeech(gpa: Allocator, raw: []const u8) Allocator.Error![]u8 {
                     i = close + 1;
                     continue;
                 }
+                if (close + 1 < raw.len and raw[close + 1] == '(') {
+                    if (std.mem.findScalarPos(u8, raw, close + 2, ')')) |url_close| {
+                        const label = raw[i + 1 .. close];
+                        if (label.len > 0) {
+                            try out.appendSlice(gpa, label);
+                        }
+                        i = url_close + 1;
+                        at_line_start = false;
+                        continue;
+                    }
+                }
             }
+        }
+        // Omit bare `http://` or `https://` URLs so TTS does not spell out web addresses.
+        if (std.mem.startsWith(u8, raw[i..], "https://") or std.mem.startsWith(u8, raw[i..], "http://")) {
+            while (i < raw.len and !isAsciiSpace(raw[i]) and raw[i] != ')' and raw[i] != ']') : (i += 1) {}
+            continue;
         }
         if (at_line_start) {
             while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t' or raw[i] == '#' or raw[i] == '>')) {
@@ -609,7 +673,7 @@ test "Splitter flushes long comma-less first sentence after 6 words" {
     try std.testing.expectEqualStrings("du système d'exploitation.", chunks.items[1].text);
 }
 
-test "WordFeeder flushes micro-clauses (4-8 words or punctuation) for natural liaisons" {
+test "WordFeeder flushes micro-clauses (4-8 words or punctuation) and preserves French liaisons" {
     const gpa = std.testing.allocator;
     var wf: WordFeeder = .{};
     defer wf.deinit(gpa);
@@ -619,18 +683,31 @@ test "WordFeeder flushes micro-clauses (4-8 words or punctuation) for natural li
         chunks.deinit(gpa);
     }
 
+    // "est" (word 4) and "le" (word 5) are French proclitics/liaison words -> deferred to "cœur" (word 6).
     try wf.pushDelta(gpa, "Le noyau Linux est le cœur du système d'exploitation moderne.", &chunks);
     try std.testing.expect(chunks.items.len >= 1);
-    try std.testing.expectEqualStrings("Le noyau Linux est", chunks.items[0].text);
+    try std.testing.expectEqualStrings("Le noyau Linux est le cœur", chunks.items[0].text);
     try wf.finish(gpa, &chunks);
     try std.testing.expect(chunks.items[chunks.items.len - 1].src_end == "Le noyau Linux est le cœur du système d'exploitation moderne.".len);
+
+    // Explicit liaison test: "les" at word 4 must stay attached to "experts".
+    var wf2: WordFeeder = .{};
+    defer wf2.deinit(gpa);
+    var c2: std.ArrayList(SpeechChunk) = .empty;
+    defer {
+        for (c2.items) |*c| c.deinit(gpa);
+        c2.deinit(gpa);
+    }
+    try wf2.pushDelta(gpa, "Voici comment charger les experts rapidement en mémoire.", &c2);
+    try std.testing.expect(c2.items.len >= 1);
+    try std.testing.expectEqualStrings("Voici comment charger les experts", c2.items[0].text);
 }
 
-test "cleanForSpeech strips markdown and mood tags" {
+test "cleanForSpeech strips markdown, code fences, links, bare URLs and mood tags" {
     const gpa = std.testing.allocator;
-    const s = try cleanForSpeech(gpa, "[mood: cheerful] **Salut** `tau` !\n- Point un\n");
+    const s = try cleanForSpeech(gpa, "[mood: cheerful] **Salut** `tau` !\n- Point un\nVoir [la doc](https://example.com/a) et https://foo.bar/baz ```zig\nconst x = 1;\n``` ok.");
     defer gpa.free(s);
-    try std.testing.expectEqualStrings("Salut tau ! Point un", s);
+    try std.testing.expectEqualStrings("Salut tau ! Point un Voir la doc et ok.", s);
 }
 
 test "HeardMapper interpolates playback time on valid UTF-8 boundaries" {
