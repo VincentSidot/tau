@@ -1,7 +1,7 @@
 ---
 id: 1
 title: Fix TaskManager pthread leak, bound daemon entries/events, replace sleep poll with Condition & add unit tests
-status: OPEN
+status: CLOSED
 priority: high
 area: core
 target: daemon-hardening
@@ -32,3 +32,4 @@ Audit of `src/core/tasks.zig` (`440` lines, currently `0` unit tests) identified
 ## Log
 
 - 2026-12-15 created (OPEN)
+- 2026-12-15 closed (CLOSED): Reaped finished worker threads promptly via `reapFinished()`, bounded completed entries (256) and `EventRing` (256) with shared ref-counted `TaskEntry` (zero duplicate summary/error copies) and `u64` ID map, replaced 5 ms sleep polling in `waitUntilDone` with `std.Io.Condition`, fixed `SpawnFailed` double-free, and added leak-checked unit tests (>500 tasks + running-never-evicted + cancel/error paths).
