@@ -1,7 +1,7 @@
 ---
 id: 15
 title: "tau imagine Palier 4: Lightweight Web UI wired directly to tau daemon (SSE feed, wipe diff, DAG fork, Ideogram bbox canvas & VRAM bars)"
-status: OPEN
+status: CLOSED
 priority: medium
 area: ui
 target: tau-imagine

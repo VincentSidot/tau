@@ -888,5 +888,6 @@ test "daemon client_tools HTTP+SSE: collision 400, live /tool_result + 409/404, 
 test {
     _ = routes;
     _ = client_tools;
+    _ = @import("imagine_routes.zig");
     _ = @import("qa_test.zig");
 }

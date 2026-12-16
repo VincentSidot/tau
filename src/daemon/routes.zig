@@ -6,6 +6,7 @@ const store = @import("store");
 const core = @import("core");
 const daemon_mod = @import("root.zig");
 const audio_routes = @import("audio_routes.zig");
+const imagine_routes = @import("imagine_routes.zig");
 
 const log = std.log.scoped(.routes);
 const Allocator = std.mem.Allocator;
@@ -40,6 +41,11 @@ pub fn dispatch(
     const path = try ra.dupe(u8, raw_path);
     const query = try ra.dupe(u8, raw_query);
     const method = req.head.method;
+
+    if (method == .GET and (std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, "/imagine"))) {
+        try imagine_routes.handleUi(req);
+        return;
+    }
 
     if (method == .GET and std.mem.eql(u8, path, "/health")) {
         d.mu.lockUncancelable(d.io);
@@ -210,6 +216,10 @@ pub fn dispatch(
             }
             if (method == .GET and std.mem.eql(u8, action, "events")) {
                 try handleSessionEvents(d, req, sid, query);
+                return;
+            }
+            if (std.mem.eql(u8, action, "artifacts") or std.mem.startsWith(u8, action, "artifacts/")) {
+                try imagine_routes.handleArtifacts(d, req, method, sid, action, query);
                 return;
             }
         } else if (rest.len > 0) {

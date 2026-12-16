@@ -1,0 +1,380 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>tau imagine — Multimodal Art-Director Studio</title>
+<style>
+:root{--bg:#0d1017;--panel:#151a24;--panel2:#1b2230;--border:#273145;--text:#e6edf7;--dim:#8b9bb4;--accent:#7aa2f7;--green:#9ece6a;--amber:#e0af68;--red:#f7768e;--mag:#bb9af7;--cyan:#2ac3de}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,sans-serif;height:100vh;display:flex;flex-direction:column;overflow:hidden}
+header{display:flex;align-items:center;gap:14px;padding:8px 14px;background:var(--panel);border-bottom:1px solid var(--border);flex-wrap:wrap}
+.brand{font-weight:700;letter-spacing:.3px;color:var(--accent);font-size:15px}
+.caps{display:flex;gap:6px;flex-wrap:wrap}
+.badge{font-size:11px;padding:2px 7px;border-radius:999px;background:var(--panel2);border:1px solid var(--border);color:var(--dim)}
+.badge.on{color:var(--green);border-color:#2e4a35}
+.vram-wrap{margin-left:auto;display:flex;gap:14px;align-items:center;font-size:11px;color:var(--dim)}
+.bar-box{display:flex;flex-direction:column;gap:2px;min-width:190px}
+.bar{height:8px;background:#0a0d12;border:1px solid var(--border);border-radius:4px;overflow:hidden;display:flex;position:relative}
+.seg{height:100%;transition:width .25s}
+main{flex:1;display:grid;grid-template-columns:300px 1fr 270px;min-height:0}
+aside,section{overflow-y:auto;padding:12px}
+.left{background:var(--panel);border-right:1px solid var(--border);display:flex;flex-direction:column;gap:10px}
+.right{background:var(--panel);border-left:1px solid var(--border);display:flex;flex-direction:column;gap:10px}
+.center{display:flex;flex-direction:column;min-height:0;padding:0}
+.tabs{display:flex;gap:4px;padding:8px 12px 0;background:var(--panel);border-bottom:1px solid var(--border)}
+.tab{padding:6px 12px;border:1px solid transparent;border-bottom:none;border-radius:6px 6px 0 0;background:transparent;color:var(--dim);cursor:pointer;font-size:13px}
+.tab.active{background:var(--bg);color:var(--text);border-color:var(--border)}
+.stage{flex:1;overflow-y:auto;padding:14px}
+label{font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.4px;display:block;margin-bottom:4px}
+textarea,select,input[type=text]{width:100%;background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:8px;font:inherit}
+textarea{resize:vertical;min-height:84px}
+button{background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:7px 11px;cursor:pointer;font:inherit}
+button:hover{border-color:var(--accent)}
+button.primary{background:var(--accent);color:#0a0d12;border-color:var(--accent);font-weight:600}
+button.danger{border-color:var(--red);color:var(--red)}
+.row{display:flex;gap:6px;align-items:center}
+.dropzone{border:1px dashed var(--border);border-radius:8px;padding:12px;text-align:center;color:var(--dim);font-size:12px;cursor:pointer}
+.dropzone.over{border-color:var(--accent);color:var(--text);background:#1b2538}
+.feed-item{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:10px;margin-bottom:10px}
+.feed-item pre{margin:6px 0 0;white-space:pre-wrap;font-size:12px;color:var(--dim);max-height:180px;overflow:auto}
+.gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:10px;margin-top:10px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:8px;overflow:hidden;display:flex;flex-direction:column}
+.card img{width:100%;aspect-ratio:1/1;object-fit:contain;background:#090b10;cursor:pointer}
+.card .meta{padding:8px;font-size:11px;color:var(--dim);display:flex;flex-direction:column;gap:6px}
+.card .actions{display:flex;gap:4px;flex-wrap:wrap}
+.card .actions button{padding:3px 7px;font-size:11px}
+.wipe-stage{position:relative;max-width:760px;margin:0 auto;user-select:none;background:#090b10;border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.wipe-stage img{display:block;width:100%;height:auto}
+.wipe-top{position:absolute;inset:0;overflow:hidden}
+.wipe-line{position:absolute;top:0;bottom:0;width:2px;background:var(--accent);pointer-events:none}
+.bbox-wrap{position:relative;max-width:680px;margin:0 auto;background:#090b10;border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.bbox-wrap img{display:block;width:100%;height:auto}
+.bbox-rect{position:absolute;border:2px solid var(--cyan);background:rgba(42,195,222,.12);cursor:move;font-size:11px;color:#fff;text-shadow:0 1px 2px #000;padding:2px 4px}
+.bbox-rect.text{border-color:var(--amber);background:rgba(224,175,104,.16)}
+.bbox-handle{position:absolute;right:-5px;bottom:-5px;width:10px;height:10px;background:var(--accent);border-radius:2px;cursor:nwse-resize}
+.thumb-list{display:flex;flex-wrap:wrap;gap:6px}
+.thumb{width:64px;height:64px;object-fit:cover;border-radius:6px;border:1px solid var(--border)}
+details summary{cursor:pointer;color:var(--dim);font-size:12px}
+</style>
+</head>
+<body>
+<header>
+  <span class="brand">tau imagine</span>
+  <div class="caps" id="caps"></div>
+  <div class="vram-wrap">
+    <div class="bar-box">
+      <div class="row" style="justify-content:space-between"><span>VRAM</span><span id="vram-txt">--</span></div>
+      <div class="bar" id="vram-bar"></div>
+    </div>
+    <div class="bar-box">
+      <div class="row" style="justify-content:space-between"><span>RAM</span><span id="ram-txt">--</span></div>
+      <div class="bar" id="ram-bar"></div>
+    </div>
+  </div>
+</header>
+
+<main>
+  <aside class="left">
+    <div class="row">
+      <button id="btn-new" style="flex:1">+ New Session</button>
+      <select id="sess-select" style="flex:1.4"></select>
+    </div>
+    <div>
+      <label>Mode & Model</label>
+      <div class="row">
+        <select id="mode-sel" style="flex:1">
+          <option value="generate">Generate</option>
+          <option value="edit">Edit / Multi-Ref</option>
+        </select>
+        <select id="model-sel" style="flex:1.3">
+          <option value="auto">auto</option>
+        </select>
+      </div>
+    </div>
+    <div>
+      <label>Art Direction Brief</label>
+      <textarea id="prompt-in" placeholder="Describe the image or edit..."></textarea>
+    </div>
+    <div class="dropzone" id="dropzone">Drop base / reference PNG here (or click)</div>
+    <input type="file" id="file-in" accept="image/*" hidden />
+    <div class="row">
+      <button class="primary" id="btn-run" style="flex:1">Run Director</button>
+      <button class="danger" id="btn-stop">Stop</button>
+    </div>
+    <div id="status-line" style="font-size:12px;color:var(--dim)">Ready.</div>
+  </aside>
+
+  <section class="center">
+    <div class="tabs">
+      <button class="tab active" data-tab="feed">Live Feed & Gallery</button>
+      <button class="tab" data-tab="wipe">Wipe Comparator</button>
+      <button class="tab" data-tab="bbox">Ideogram BBox Canvas</button>
+    </div>
+    <div class="stage" id="tab-feed">
+      <div id="feed"></div>
+      <div class="gallery" id="gallery"></div>
+    </div>
+    <div class="stage" id="tab-wipe" hidden>
+      <div class="row" style="max-width:760px;margin:0 auto 10px">
+        <select id="wipe-a"></select>
+        <span>vs</span>
+        <select id="wipe-b"></select>
+        <input type="range" id="wipe-slider" min="0" max="100" value="50" style="flex:1" />
+      </div>
+      <div class="wipe-stage" id="wipe-stage">
+        <img id="wipe-img-b" alt="B" />
+        <div class="wipe-top" id="wipe-top"><img id="wipe-img-a" alt="A" /></div>
+        <div class="wipe-line" id="wipe-line"></div>
+      </div>
+    </div>
+    <div class="stage" id="tab-bbox" hidden>
+      <div class="row" style="max-width:680px;margin:0 auto 10px;flex-wrap:wrap">
+        <select id="bbox-bg" style="flex:1"></select>
+        <button id="bbox-add-obj">+ Obj Box</button>
+        <button id="bbox-add-txt">+ Text Box</button>
+        <button class="primary" id="bbox-rerender">Re-render (same seed)</button>
+      </div>
+      <div class="bbox-wrap" id="bbox-canvas">
+        <img id="bbox-img" alt="Canvas" />
+      </div>
+      <div style="max-width:680px;margin:10px auto">
+        <label>Ideogram 4.6 JSON Layout Prompt (0-1000 [y0,x0,y1,x1])</label>
+        <textarea id="bbox-json" style="font-family:monospace;font-size:12px;min-height:130px"></textarea>
+      </div>
+    </div>
+  </section>
+
+  <aside class="right">
+    <div>
+      <label>Session References</label>
+      <div class="thumb-list" id="refs-list"></div>
+    </div>
+    <div>
+      <label>Quick Steering</label>
+      <div class="row">
+        <input type="text" id="steer-in" placeholder="e.g. warmer light, fix sign..." />
+        <button id="btn-steer">Send</button>
+      </div>
+    </div>
+    <div>
+      <label>Session DAG</label>
+      <div class="row">
+        <button id="btn-fork" style="flex:1">Fork Branch</button>
+        <button id="btn-compact" style="flex:1">Compact</button>
+      </div>
+    </div>
+  </aside>
+</main>
+
+<script>
+const $ = s => document.querySelector(s);
+let sid = null, artifacts = {refs:[], iters:[], base:false, final:false}, bboxDoc = {
+  aspect_ratio: "1:1", high_level_description: "",
+  compositional_deconstruction: { background: "", elements: [
+    { type: "obj", bbox: [180, 180, 820, 820], desc: "main subject" },
+    { type: "text", bbox: [40, 120, 140, 880], text: "TITLE", desc: "bold sans-serif, centered" }
+  ]}
+};
+
+document.querySelectorAll('.tab').forEach(b => b.onclick = () => {
+  document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
+  b.classList.add('active');
+  ['feed','wipe','bbox'].forEach(t => $('#tab-'+t).hidden = b.dataset.tab !== t);
+  if (b.dataset.tab === 'bbox') renderBBoxOverlay();
+});
+
+async function loadCaps() {
+  try {
+    const c = await (await fetch('/capabilities')).json();
+    const el = $('#caps'); el.innerHTML = '';
+    const add = (txt, on) => { const s = document.createElement('span'); s.className = 'badge'+(on?' on':''); s.textContent = txt; el.appendChild(s); };
+    add('Vision', !!(c.llm && c.llm.vision));
+    add('VQAScore', !!(c.vision && c.vision.vqa_score));
+    const sel = $('#model-sel'); sel.innerHTML = '<option value="auto">auto</option>';
+    for (const m of (c.image && c.image.models) || []) {
+      add(m.id + (m.prompt_format === 'json_bbox' ? ' [JSON]' : m.supports_rgba ? ' [RGBA]' : ''), true);
+      const o = document.createElement('option'); o.value = m.id; o.textContent = m.id; sel.appendChild(o);
+    }
+  } catch {}
+}
+
+async function pollTelemetry() {
+  try {
+    const t = await (await fetch('/llm/telemetry')).json();
+    if (!t.ok) return;
+    const vt = Math.max(1, t.vram_total_mib || 24576);
+    const aux = (t.img_vram_mib||0)+(t.vision_vram_mib||0)+(t.stt_vram_mib||0)+(t.tts_vram_mib||0)+(t.jev_vram_mib||0);
+    const core = Math.max(0, (t.vram_used_mib||0)-(t.moe_vram_mib||0)-(t.kv_vram_mib||0)-aux);
+    $('#vram-txt').textContent = `${(t.vram_used_mib/1024).toFixed(1)}/${(vt/1024).toFixed(0)} GiB` + (t.img_vram_mib ? ` · img ${(t.img_vram_mib/1024).toFixed(1)}G` : '');
+    $('#vram-bar').innerHTML = [
+      [core, '#7aa2f7'], [t.moe_vram_mib||0, '#9ece6a'], [t.kv_vram_mib||0, '#e0af68'], [aux, '#bb9af7']
+    ].map(([v,c]) => `<div class="seg" style="width:${Math.min(100, v*100/vt)}%;background:${c}"></div>`).join('');
+    const rt = Math.max(1, t.ram_total_mib || 1);
+    $('#ram-txt').textContent = `${(t.ram_used_mib/1024).toFixed(1)}/${(rt/1024).toFixed(0)} GiB`;
+    $('#ram-bar').innerHTML = `<div class="seg" style="width:${Math.min(100,(t.ram_used_mib||0)*100/rt)}%;background:#2ac3de"></div>`;
+  } catch {}
+}
+
+async function loadSessions() {
+  const r = await (await fetch('/sessions')).json();
+  const sel = $('#sess-select'); sel.innerHTML = '';
+  for (const s of r.sessions || []) {
+    const o = document.createElement('option'); o.value = s.id; o.textContent = `${s.id} (${s.node_count})`; sel.appendChild(o);
+  }
+  if (!sid && sel.options.length) sid = sel.options[0].value;
+  if (sid) { sel.value = sid; await refreshArtifacts(); }
+}
+
+async function createSession() {
+  const mode = $('#mode-sel').value, model = $('#model-sel').value;
+  const sys = `You are tau imagine, a multimodal Art Director. Mode: ${mode}. Model: ${model}. Plan a Canonical Scene Spec + DSG checklist, use generate_image/edit_image/inspect_region/compare_images/audit_image/refine_image/finish_imagine.`;
+  const r = await (await fetch('/sessions', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({cwd:'.', system:sys})})).json();
+  sid = r.id; $('#feed').innerHTML = ''; await loadSessions();
+}
+
+async function refreshArtifacts() {
+  if (!sid) return;
+  artifacts = await (await fetch(`/sessions/${sid}/artifacts`)).json();
+  const g = $('#gallery'); g.innerHTML = '';
+  const opts = [];
+  if (artifacts.base) opts.push({label:'source 0 (base)', url:`/sessions/${sid}/artifacts/base.png`});
+  for (const it of artifacts.iters || []) {
+    const url = `/sessions/${sid}/artifacts/iters/${it.file}`;
+    opts.push({label:`iter ${it.n}`, url});
+    const card = document.createElement('div'); card.className = 'card';
+    card.innerHTML = `<img src="${url}?t=${Date.now()}" /><div class="meta"><b>Iteration ${it.n}</b><div class="actions">
+      <button onclick="openWipe('${url}')">Wipe</button>
+      <button onclick="openBBox('${url}')">BBox</button>
+      <button onclick="steer('Refine iteration ${it.n} via refine_image')">Refine</button>
+      <a href="${url}" download="${it.file}"><button>DL</button></a></div></div>`;
+    g.appendChild(card);
+  }
+  if (artifacts.final) opts.push({label:'final.png', url:`/sessions/${sid}/artifacts/final.png`});
+  for (const selId of ['#wipe-a','#wipe-b','#bbox-bg']) {
+    const s = $(selId); const prev = s.value; s.innerHTML = '';
+    for (const o of opts) { const el = document.createElement('option'); el.value = o.url; el.textContent = o.label; s.appendChild(el); }
+    if (prev) s.value = prev;
+  }
+  if (opts.length >= 2) { $('#wipe-a').value = opts[0].url; $('#wipe-b').value = opts[opts.length-1].url; syncWipe(); }
+  const rl = $('#refs-list'); rl.innerHTML = '';
+  for (const rf of artifacts.refs || []) {
+    const im = document.createElement('img'); im.className = 'thumb'; im.title = rf;
+    im.src = `/sessions/${sid}/artifacts/refs/${rf}`; rl.appendChild(im);
+  }
+}
+
+function syncWipe() {
+  const a = $('#wipe-a').value, b = $('#wipe-b').value, p = $('#wipe-slider').value;
+  if (a) $('#wipe-img-a').src = a;
+  if (b) $('#wipe-img-b').src = b;
+  $('#wipe-top').style.clipPath = `inset(0 ${100-p}% 0 0)`;
+  $('#wipe-line').style.left = p + '%';
+}
+$('#wipe-a').onchange = $('#wipe-b').onchange = $('#wipe-slider').oninput = syncWipe;
+function openWipe(url) { $('#wipe-b').value = url; syncWipe(); document.querySelector('[data-tab="wipe"]').click(); }
+function openBBox(url) { $('#bbox-bg').value = url; $('#bbox-img').src = url; document.querySelector('[data-tab="bbox"]').click(); }
+
+function renderBBoxOverlay() {
+  const c = $('#bbox-canvas');
+  c.querySelectorAll('.bbox-rect').forEach(n => n.remove());
+  if ($('#bbox-bg').value) $('#bbox-img').src = $('#bbox-bg').value;
+  const elems = (bboxDoc.compositional_deconstruction && bboxDoc.compositional_deconstruction.elements) || [];
+  elems.forEach((el, idx) => {
+    const [y0,x0,y1,x1] = el.bbox;
+    const d = document.createElement('div');
+    d.className = 'bbox-rect' + (el.type === 'text' ? ' text' : '');
+    d.style.top = (y0/10)+'%'; d.style.left = (x0/10)+'%';
+    d.style.height = ((y1-y0)/10)+'%'; d.style.width = ((x1-x0)/10)+'%';
+    d.textContent = el.type === 'text' ? `"${el.text||''}"` : `#${idx} ${el.desc||''}`.slice(0,28);
+    const h = document.createElement('div'); h.className = 'bbox-handle'; d.appendChild(h);
+    d.onmousedown = e => {
+      e.preventDefault(); const rect = c.getBoundingClientRect(), resize = e.target === h;
+      const sx = e.clientX, sy = e.clientY, orig = [...el.bbox];
+      const onMove = ev => {
+        const dx = Math.round((ev.clientX - sx) / rect.width * 1000);
+        const dy = Math.round((ev.clientY - sy) / rect.height * 1000);
+        if (resize) {
+          el.bbox[2] = Math.max(orig[0]+20, Math.min(1000, orig[2]+dy));
+          el.bbox[3] = Math.max(orig[1]+20, Math.min(1000, orig[3]+dx));
+        } else {
+          const bw = orig[3]-orig[1], bh = orig[2]-orig[0];
+          el.bbox[0] = Math.max(0, Math.min(1000-bh, orig[0]+dy));
+          el.bbox[1] = Math.max(0, Math.min(1000-bw, orig[1]+dx));
+          el.bbox[2] = el.bbox[0]+bh; el.bbox[3] = el.bbox[1]+bw;
+        }
+        renderBBoxOverlay();
+      };
+      const onUp = () => { window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp); };
+      window.addEventListener('mousemove', onMove); window.addEventListener('mouseup', onUp);
+    };
+    c.appendChild(d);
+  });
+  $('#bbox-json').value = JSON.stringify(bboxDoc, null, 2);
+}
+$('#bbox-json').onchange = () => { try { bboxDoc = JSON.parse($('#bbox-json').value); renderBBoxOverlay(); } catch {} };
+$('#bbox-add-obj').onclick = () => { bboxDoc.compositional_deconstruction.elements.push({type:'obj',bbox:[300,300,650,650],desc:'new object'}); renderBBoxOverlay(); };
+$('#bbox-add-txt').onclick = () => { bboxDoc.compositional_deconstruction.elements.push({type:'text',bbox:[820,150,920,850],text:'CAPTION',desc:'clean sans'}); renderBBoxOverlay(); };
+$('#bbox-rerender').onclick = () => steer(`Re-render with ideogram-4.6 using this exact JSON bbox prompt (keep previous seed):\n${$('#bbox-json').value}`);
+
+async function runTurn(text) {
+  if (!text.trim()) return;
+  if (!sid) await createSession();
+  $('#status-line').textContent = 'Running director...';
+  const box = document.createElement('div'); box.className = 'feed-item';
+  box.innerHTML = `<div><b>Turn</b></div><details><summary>Reasoning</summary><pre class="r"></pre></details><div class="c" style="margin-top:6px;white-space:pre-wrap"></div><pre class="t"></pre>`;
+  $('#feed').prepend(box);
+  const res = await fetch(`/sessions/${sid}/turns`, {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({content: text, max_steps: 16})
+  });
+  const reader = res.body.getReader(), dec = new TextDecoder();
+  let buf = '';
+  while (true) {
+    const {value, done} = await reader.read(); if (done) break;
+    buf += dec.decode(value, {stream:true});
+    const lines = buf.split('\n'); buf = lines.pop() || '';
+    for (const ln of lines) {
+      if (!ln.startsWith('data: ')) continue;
+      try {
+        const ev = JSON.parse(ln.slice(6));
+        if (ev.type === 'reasoning') box.querySelector('.r').textContent += ev.text || '';
+        else if (ev.type === 'delta') box.querySelector('.c').textContent += ev.text || '';
+        else if (ev.type === 'tool_start') box.querySelector('.t').textContent += `▶ ${ev.name}\n`;
+        else if (ev.type === 'tool_end') { box.querySelector('.t').textContent += `✓ ${ev.name} (${ev.exit_code})\n`; refreshArtifacts(); }
+        else if (ev.type === 'error') $('#status-line').textContent = 'Error: ' + (ev.message || '');
+      } catch {}
+    }
+  }
+  $('#status-line').textContent = 'Done.';
+  await refreshArtifacts();
+}
+function steer(msg) { runTurn(msg); }
+
+$('#btn-new').onclick = createSession;
+$('#sess-select').onchange = async e => { sid = e.target.value; await refreshArtifacts(); };
+$('#btn-run').onclick = () => runTurn($('#prompt-in').value);
+$('#btn-steer').onclick = () => { const v = $('#steer-in').value; $('#steer-in').value = ''; runTurn(v); };
+$('#btn-stop').onclick = () => sid && fetch(`/sessions/${sid}/cancel`, {method:'POST'});
+$('#btn-fork').onclick = async () => { if (!sid) return; await fetch(`/sessions/${sid}/fork`, {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'}); $('#status-line').textContent = 'Forked branch.'; };
+$('#btn-compact').onclick = async () => { if (!sid) return; await fetch(`/sessions/${sid}/compact`, {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'}); $('#status-line').textContent = 'Compacted.'; };
+
+async function uploadFile(file) {
+  if (!sid) await createSession();
+  const kind = $('#mode-sel').value === 'edit' && !artifacts.base ? 'base' : 'ref';
+  const buf = await file.arrayBuffer();
+  await fetch(`/sessions/${sid}/artifacts/upload?kind=${kind}`, {method:'POST', headers:{'Content-Type':'application/octet-stream'}, body:buf});
+  $('#status-line').textContent = `Uploaded ${kind}: ${file.name}`;
+  await refreshArtifacts();
+}
+const dz = $('#dropzone');
+dz.onclick = () => $('#file-in').click();
+$('#file-in').onchange = e => e.target.files[0] && uploadFile(e.target.files[0]);
+dz.ondragover = e => { e.preventDefault(); dz.classList.add('over'); };
+dz.ondragleave = () => dz.classList.remove('over');
+dz.ondrop = e => { e.preventDefault(); dz.classList.remove('over'); if (e.dataTransfer.files[0]) uploadFile(e.dataTransfer.files[0]); };
+
+loadCaps(); loadSessions(); pollTelemetry(); setInterval(pollTelemetry, 1000);
+</script>
+</body>
+</html>
