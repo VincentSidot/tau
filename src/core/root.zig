@@ -16,6 +16,8 @@ pub const tasks_mod = @import("tasks.zig");
 const TaskManager = tasks_mod.TaskManager;
 /// Ephemeral Read-Distill-Drop and background exploration helpers.
 pub const explore = @import("explore.zig");
+/// Native `tau imagine` image tool executor (`generate_image`, `edit_image`, `inspect_region`, `compare_images`).
+pub const image_tools_mod = @import("image_tools.zig");
 
 const log = std.log.scoped(.core);
 const Allocator = std.mem.Allocator;
@@ -296,7 +298,21 @@ pub const Engine = struct {
         });
         errdefer gpa.free(last_head);
 
-        const schemas = try self.buildToolSchemas(gpa, &cfg, &mcp_bridge, owned_refs.refs.client_tools);
+        var caps: llm.image_api.CapabilitiesInfo = .{};
+        defer caps.deinit(gpa);
+        if (client.fetchCapabilities(gpa)) |raw_caps| {
+            defer gpa.free(raw_caps);
+            caps = try llm.image_api.parseCapabilities(gpa, raw_caps);
+        }
+        var img_ctx: image_tools_mod.ImageToolContext = .{
+            .io = self.tools_reg.io,
+            .store_dir = self.store.dir_path,
+            .session_id = session_id,
+            .caps = &caps,
+        };
+        defer img_ctx.deinit(gpa);
+
+        const schemas = try self.buildToolSchemasWithOptions(gpa, &cfg, &mcp_bridge, owned_refs.refs.client_tools, caps.image_enabled);
         defer gpa.free(schemas);
 
         const max_steps: u32 = @min(req.max_steps orelse 16, 64);
@@ -492,6 +508,8 @@ pub const Engine = struct {
                     try self.tasks.execMessageTask(gpa, tc.arguments)
                 else if (std.mem.eql(u8, tc.name, "cancel_task"))
                     try self.tasks.execCancelTask(gpa, tc.arguments)
+                else if (tools.image.isImageTool(tc.name) and caps.image_enabled)
+                    try image_tools_mod.execute(gpa, &img_ctx, client, tc.name, tc.arguments)
                 else if (mcp_bridge.hasTool(tc.name))
                     try mcp_bridge.call(gpa, tc.name, tc.arguments)
                 else
@@ -501,12 +519,14 @@ pub const Engine = struct {
                     only_delegate_ok = false;
                 }
 
+                const tr_imgs: []const []const u8 = @ptrCast(tr.images);
                 const tool_node_id = try self.store.appendNodeOnBranch(session_id, target_branch, null, .{
                     .id = "",
                     .kind = .tool,
                     .call_id = tc.id,
                     .tool_name = tc.name,
                     .content = tr.output,
+                    .images = tr_imgs,
                     .exit_code = tr.exit_code,
                 });
                 gpa.free(last_head);
@@ -815,6 +835,18 @@ pub const Engine = struct {
         bridge: *const McpBridge,
         client_tools: []const protocol.ClientToolDef,
     ) Allocator.Error![]llm.ToolSchema {
+        return self.buildToolSchemasWithOptions(gpa, cfg, bridge, client_tools, false);
+    }
+
+    /// Assembles combined OpenAI tool schemas, optionally including native `tau imagine` tools (`tau#12`).
+    pub fn buildToolSchemasWithOptions(
+        self: *const Engine,
+        gpa: Allocator,
+        cfg: *const tools.config.LoadedConfig,
+        bridge: *const McpBridge,
+        client_tools: []const protocol.ClientToolDef,
+        include_image_tools: bool,
+    ) Allocator.Error![]llm.ToolSchema {
         const defs = self.tools_reg.definitions();
         var list: std.ArrayList(llm.ToolSchema) = .empty;
         errdefer list.deinit(gpa);
@@ -825,6 +857,16 @@ pub const Engine = struct {
                 .description = d.description,
                 .parameters_json = d.parameters_json,
             });
+        }
+        if (include_image_tools) {
+            for (tools.image.image_tool_defs) |d| {
+                if (cfg.findTool(d.name) != null) continue;
+                try list.append(gpa, .{
+                    .name = d.name,
+                    .description = d.description,
+                    .parameters_json = d.parameters_json,
+                });
+            }
         }
         for (cfg.tools) |ct| {
             try list.append(gpa, .{
@@ -900,5 +942,6 @@ test {
     _ = mcp_bridge_mod;
     _ = tasks_mod;
     _ = explore;
+    _ = image_tools_mod;
     _ = @import("tests.zig");
 }

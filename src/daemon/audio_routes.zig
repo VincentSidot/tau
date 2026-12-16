@@ -364,3 +364,19 @@ pub fn handleLlmTelemetry(
     ) catch "{\"ok\":false}\n";
     try req.respond(body, .{ .status = .ok, .extra_headers = &json_headers });
 }
+
+/// Proxies `GET /v1/capabilities` from upstream `neutrino-serve` (`tau#12`).
+pub fn handleCapabilities(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    const raw = d.http_llm.proxyCapabilities(d.gpa) catch {
+        try req.respond("{\"image\":{\"enabled\":false,\"models\":[]},\"audio\":{\"stt\":false,\"tts\":false,\"jev\":false},\"vision\":{\"vqa_score\":false}}\n", .{
+            .status = .ok,
+            .extra_headers = &json_headers,
+        });
+        return;
+    };
+    defer d.gpa.free(raw);
+    try req.respond(raw, .{ .status = .ok, .extra_headers = &json_headers });
+}

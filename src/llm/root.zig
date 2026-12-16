@@ -5,6 +5,8 @@ const std = @import("std");
 const protocol = @import("protocol");
 /// OpenAI/neutrino SSE line parser and chunk accumulator.
 pub const sse = @import("sse.zig");
+/// Upstream `/v1/capabilities` and `/v1/images/*` HTTP helpers (`tau#12`).
+pub const image_api = @import("image_api.zig");
 
 const log = std.log.scoped(.llm);
 const Allocator = std.mem.Allocator;
@@ -67,6 +69,8 @@ pub const Client = struct {
     ) Error!CompletionResult,
     evictNamespaceFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, namespace: []const u8) bool = null,
     setVramFreeMibFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, free_mib: ?u64, auto_vram: bool) bool = null,
+    fetchCapabilitiesFn: ?*const fn (ctx: *anyopaque, gpa: Allocator) ?[]u8 = null,
+    postImageFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, is_edit: bool, json_body: []const u8) Error![]u8 = null,
 
     /// Executes a streaming chat completion.
     pub fn completeStream(
@@ -90,6 +94,18 @@ pub const Client = struct {
         if (self.setVramFreeMibFn) |f| return f(self.ctx, gpa, free_mib, auto_vram);
         return false;
     }
+
+    /// Best-effort upstream capability discovery (`GET /v1/capabilities`).
+    pub fn fetchCapabilities(self: Client, gpa: Allocator) ?[]u8 {
+        if (self.fetchCapabilitiesFn) |f| return f(self.ctx, gpa);
+        return null;
+    }
+
+    /// Submits a JSON request to `/v1/images/generations` or `/v1/images/edits`.
+    pub fn postImage(self: Client, gpa: Allocator, is_edit: bool, json_body: []const u8) Error![]u8 {
+        if (self.postImageFn) |f| return f(self.ctx, gpa, is_edit, json_body);
+        return error.HttpError;
+    }
 };
 
 /// Streaming HTTP/1.1 + SSE client targeting `neutrino-serve` (or any OpenAI server).
@@ -109,7 +125,24 @@ pub const HttpClient = struct {
             .completeStreamFn = completeStreamErased,
             .evictNamespaceFn = evictNamespaceErased,
             .setVramFreeMibFn = setVramFreeMibErased,
+            .fetchCapabilitiesFn = fetchCapabilitiesErased,
+            .postImageFn = postImageErased,
         };
+    }
+
+    fn fetchCapabilitiesErased(ctx: *anyopaque, gpa: Allocator) ?[]u8 {
+        const self: *HttpClient = @ptrCast(@alignCast(ctx));
+        return image_api.proxyCapabilities(self.io, self.base_url, gpa) catch null;
+    }
+
+    fn postImageErased(ctx: *anyopaque, gpa: Allocator, is_edit: bool, json_body: []const u8) Error![]u8 {
+        const self: *HttpClient = @ptrCast(@alignCast(ctx));
+        return image_api.postImageJson(self.io, self.base_url, gpa, is_edit, json_body);
+    }
+
+    /// Proxies `GET /v1/capabilities` to `neutrino-serve` and returns the raw JSON body.
+    pub fn proxyCapabilities(self: *HttpClient, gpa: Allocator) Error![]u8 {
+        return image_api.proxyCapabilities(self.io, self.base_url, gpa);
     }
 
     fn completeStreamErased(
@@ -943,6 +976,12 @@ test "encodeChatRequestBody honors max_context_images sliding window" {
     try std.testing.expectEqualStrings("data:image/png;base64,NEW3", latest[0].object.get("image_url").?.object.get("url").?.string);
 }
 
+/// Public wrapper around `HttpClient.readHttpBodyAlloc` for sibling `image_api.zig`.
+pub fn readHttpBodyAllocPublic(gpa: Allocator, reader: *std.Io.Reader, max_bytes: usize) Error![]u8 {
+    return HttpClient.readHttpBodyAlloc(gpa, reader, max_bytes);
+}
+
 test {
+    _ = image_api;
     _ = @import("qa_test.zig");
 }

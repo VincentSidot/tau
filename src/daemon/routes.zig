@@ -61,6 +61,11 @@ pub fn dispatch(
         return;
     }
 
+    if (method == .GET and std.mem.eql(u8, path, "/capabilities")) {
+        try audio_routes.handleCapabilities(d, req);
+        return;
+    }
+
     if (method == .GET and std.mem.eql(u8, path, "/tools")) {
         const raw_cwd = queryParam(query, "cwd") orelse "";
         const cwd = try protocol.urlDecode(ra, raw_cwd);

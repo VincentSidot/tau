@@ -5,6 +5,8 @@ const std = @import("std");
 const protocol = @import("protocol");
 /// Global + project `.tau/` configuration loader (`.zon` tools, hooks, MCP).
 pub const config = @import("config.zig");
+/// Image Artifact Store, Ideogram 4.6 JSON bbox linter, crop/compare & native image tool schemas (`tau#12`).
+pub const image = @import("image.zig");
 
 const log = std.log.scoped(.tools);
 const Allocator = std.mem.Allocator;
@@ -24,11 +26,15 @@ pub const ToolDef = struct {
 /// Result returned by executing one tool call.
 pub const ToolResult = struct {
     output: []u8,
+    /// Optional base64 `data:image/...` URIs attached directly to `.tool` DAG nodes (`tau#12`).
+    images: [][]u8 = &.{},
     exit_code: i32,
 
-    /// Releases the owned output buffer.
+    /// Releases the owned output buffer and any attached images.
     pub fn deinit(self: *ToolResult, gpa: Allocator) void {
         gpa.free(self.output);
+        for (self.images) |img| gpa.free(img);
+        if (self.images.len > 0) gpa.free(self.images);
     }
 };
 
@@ -510,4 +516,5 @@ test "Registry executes edit, read, and bash deterministically" {
 
 test {
     _ = config;
+    _ = image;
 }

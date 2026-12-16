@@ -1,7 +1,7 @@
 ---
 id: 12
 title: "tau imagine Palier 1: Capability discovery, multimodal ToolResult.images, Artifact Store & native image tools"
-status: OPEN
+status: CLOSED
 priority: high
 area: core
 target: tau-imagine
