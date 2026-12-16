@@ -36,6 +36,20 @@ pub const v2_tool_defs = [_]tools.ToolDef{
         \\{"type":"object","properties":{"sources":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string"},"description":"Two iteration/ref IDs [A, B] to merge"},"instructions":{"type":"string","description":"Explicit role-tagged merge instructions (what to take from Picture 1 vs Picture 2)"},"model":{"type":"string","description":"Optional target model (default qwen-image-2.1-turbo)"},"seed":{"type":"integer"}},"required":["sources","instructions"]}
         ,
     },
+    .{
+        .name = "lock_asset",
+        .description = "Asset Lock: pin a winning iteration/character/product as an immutable reference asset (refs/ref_locked_<label>.png) so all downstream shots preserve exact identity.",
+        .parameters_json =
+        \\{"type":"object","properties":{"source":{"type":"string","description":"Artifact ID to lock (e.g. \"2\")"},"label":{"type":"string","description":"Short alphanumeric asset name (e.g. \"hero\", \"product\")"},"notes":{"type":"string","description":"What identity traits must remain invariant"}},"required":["source","label"]}
+        ,
+    },
+    .{
+        .name = "taste_memory",
+        .description = "Read or update lightweight User Taste Memory (liked style cues and negative preferences like 'no oversaturated HDR') persisted across sessions.",
+        .parameters_json =
+        \\{"type":"object","properties":{"action":{"type":"string","enum":["read","like","dislike"]},"note":{"type":"string","description":"Style cue or negative preference to record (for like/dislike)"}},"required":["action"]}
+        ,
+    },
 };
 
 /// Returns `true` if `name` is one of the 3 `tau imagine` V2 tools.
@@ -66,6 +80,12 @@ pub fn execute(
     }
     if (std.mem.eql(u8, name, "merge_candidates")) {
         return execMergeCandidates(gpa, io, store_dir, session_id, client, arguments_json);
+    }
+    if (std.mem.eql(u8, name, "lock_asset")) {
+        return execLockAsset(gpa, io, store_dir, session_id, arguments_json);
+    }
+    if (std.mem.eql(u8, name, "taste_memory")) {
+        return execTasteMemory(gpa, io, store_dir, arguments_json);
     }
     return .{ .output = try gpa.print("error: unknown imagine v2 tool '{s}'", .{name}), .exit_code = 1 };
 }
@@ -326,6 +346,119 @@ fn execMergeCandidates(
     };
 }
 
+fn execLockAsset(
+    gpa: Allocator,
+    io: std.Io,
+    store_dir: []const u8,
+    session_id: []const u8,
+    arguments_json: []const u8,
+) Allocator.Error!tools.ToolResult {
+    const Args = struct {
+        source: []const u8,
+        label: []const u8,
+        notes: ?[]const u8 = null,
+    };
+    const parsed = std.json.parseFromSlice(Args, gpa, arguments_json, .{ .ignore_unknown_fields = true }) catch {
+        return .{ .output = try gpa.dupe(u8, "error: invalid arguments for lock_asset"), .exit_code = 2 };
+    };
+    defer parsed.deinit();
+
+    var clean_lbl: [32]u8 = undefined;
+    var clen: usize = 0;
+    for (parsed.value.label) |c| {
+        if (clen >= clean_lbl.len) break;
+        if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c == '-') {
+            clean_lbl[clen] = c;
+            clen += 1;
+        }
+    }
+    if (clen == 0) {
+        return .{ .output = try gpa.dupe(u8, "error: lock_asset label must contain alphanumeric characters"), .exit_code = 2 };
+    }
+    const lbl = clean_lbl[0..clen];
+
+    var art = tools.image.ArtifactStore.init(gpa, io, store_dir, session_id) catch |err| {
+        return .{ .output = try gpa.print("error: artifact store init failed: {t}", .{err}), .exit_code = 1 };
+    };
+    defer art.deinit(gpa);
+
+    const src_path = try art.resolveSourcePath(gpa, parsed.value.source);
+    defer gpa.free(src_path);
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, src_path, gpa, .limited(32 << 20)) catch |err| {
+        return .{ .output = try gpa.print("error: cannot read source '{s}': {t}", .{ parsed.value.source, err }), .exit_code = 2 };
+    };
+    defer gpa.free(bytes);
+
+    const ref_id = try gpa.print("ref_locked_{s}", .{lbl});
+    defer gpa.free(ref_id);
+    const dst = try gpa.print("{s}/refs/{s}.png", .{ art.root_dir, ref_id });
+    defer gpa.free(dst);
+    const f = std.Io.Dir.cwd().createFile(io, dst, .{ .truncate = true }) catch |err| {
+        return .{ .output = try gpa.print("error: cannot write locked asset: {t}", .{err}), .exit_code = 1 };
+    };
+    defer f.close(io);
+    f.writeStreamingAll(io, bytes) catch |err| {
+        return .{ .output = try gpa.print("error: write locked asset failed: {t}", .{err}), .exit_code = 1 };
+    };
+
+    return .{
+        .output = try gpa.print("locked asset '{s}' from source '{s}' (address as \"{s}\" in edit_image / merge_candidates). notes: {s}", .{
+            lbl, parsed.value.source, ref_id, parsed.value.notes orelse "(none)",
+        }),
+        .exit_code = 0,
+    };
+}
+
+fn execTasteMemory(
+    gpa: Allocator,
+    io: std.Io,
+    store_dir: []const u8,
+    arguments_json: []const u8,
+) Allocator.Error!tools.ToolResult {
+    const Args = struct {
+        action: []const u8,
+        note: ?[]const u8 = null,
+    };
+    const parsed = std.json.parseFromSlice(Args, gpa, arguments_json, .{ .ignore_unknown_fields = true }) catch {
+        return .{ .output = try gpa.dupe(u8, "error: invalid arguments for taste_memory"), .exit_code = 2 };
+    };
+    defer parsed.deinit();
+
+    const path = try gpa.print("{s}/taste_memory.jsonl", .{store_dir});
+    defer gpa.free(path);
+
+    if (std.mem.eql(u8, parsed.value.action, "read")) {
+        const existing = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(256 * 1024)) catch {
+            return .{ .output = try gpa.dupe(u8, "(taste memory is empty)"), .exit_code = 0 };
+        };
+        return .{ .output = existing, .exit_code = 0 };
+    }
+
+    const note = std.mem.trim(u8, parsed.value.note orelse "", " \t\r\n");
+    if (note.len == 0) {
+        return .{ .output = try gpa.dupe(u8, "error: taste_memory like/dislike requires non-empty 'note'"), .exit_code = 2 };
+    }
+    const kind = if (std.mem.eql(u8, parsed.value.action, "dislike")) "dislike" else "like";
+    const existing = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(256 * 1024)) catch try gpa.dupe(u8, "");
+    defer gpa.free(existing);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try out.appendSlice(gpa, existing);
+    try out.print(gpa, "{{\"kind\":\"{s}\",\"note\":", .{kind});
+    try appendJsonStr(gpa, &out, note);
+    try out.appendSlice(gpa, "}\n");
+
+    const f = std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true }) catch |err| {
+        return .{ .output = try gpa.print("error: cannot save taste memory: {t}", .{err}), .exit_code = 1 };
+    };
+    defer f.close(io);
+    f.writeStreamingAll(io, out.items) catch |err| {
+        return .{ .output = try gpa.print("error: write taste memory failed: {t}", .{err}), .exit_code = 1 };
+    };
+    return .{ .output = try gpa.print("recorded taste preference ({s}): {s}", .{ kind, note }), .exit_code = 0 };
+}
+
 fn extractFirstPngFromResp(gpa: Allocator, resp_json: []const u8) ?[]u8 {
     var rp = std.json.parseFromSlice(std.json.Value, gpa, resp_json, .{}) catch return null;
     defer rp.deinit();
@@ -395,4 +528,25 @@ test "compose_layers alpha-over composites RGBA foreground onto RGB background" 
     defer res.deinit(gpa);
     try std.testing.expectEqual(@as(i32, 0), res.exit_code);
     try std.testing.expectEqual(@as(usize, 1), res.images.len);
+
+    // lock_asset pins iter 1 as ref_locked_hero.
+    var r_lock = try execute(gpa, io, base_path, "s-v2", "qwen4", mock_client, &cancel, "lock_asset",
+        \\{"source":"1","label":"hero","notes":"keep face"}
+    );
+    defer r_lock.deinit(gpa);
+    try std.testing.expectEqual(@as(i32, 0), r_lock.exit_code);
+    try std.testing.expect(std.mem.find(u8, r_lock.output, "ref_locked_hero") != null);
+
+    // taste_memory records and reads back preferences.
+    var r_tm1 = try execute(gpa, io, base_path, "s-v2", "qwen4", mock_client, &cancel, "taste_memory",
+        \\{"action":"dislike","note":"no oversaturated HDR"}
+    );
+    defer r_tm1.deinit(gpa);
+    try std.testing.expectEqual(@as(i32, 0), r_tm1.exit_code);
+
+    var r_tm2 = try execute(gpa, io, base_path, "s-v2", "qwen4", mock_client, &cancel, "taste_memory",
+        \\{"action":"read"}
+    );
+    defer r_tm2.deinit(gpa);
+    try std.testing.expect(std.mem.find(u8, r_tm2.output, "no oversaturated HDR") != null);
 }

@@ -168,3 +168,31 @@ test "contract: StreamAccumulator decodes exact neutrino-serve SSE frame formats
     try testing.expectEqual(@as(u32, 12), res.completion_tokens);
     try testing.expectEqual(@as(u32, 48), res.cached_tokens);
 }
+
+test "encodeChatRequestBody serializes multimodal tool results, max_context_images, thinking_budget_tokens & include_entropy" {
+    const gpa = testing.allocator;
+    const img1 = [_][]const u8{"data:image/png;base64,OLD1"};
+    const img2 = [_][]const u8{"data:image/png;base64,NEW2"};
+    const nodes = [_]protocol.SessionNode{
+        .{ .id = "n1", .kind = .system, .content = "Sys" },
+        .{ .id = "n2", .kind = .tool, .call_id = "c1", .tool_name = "gen", .content = "old", .images = &img1 },
+        .{ .id = "n3", .kind = .user, .content = "now", .images = &img2 },
+    };
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try llm.encodeChatRequestBody(gpa, &out, .{
+        .model = "qwen4-35b-a3b",
+        .nodes = &nodes,
+        .reasoning_effort = "low",
+        .thinking_budget_tokens = 256,
+        .include_entropy = true,
+        .max_context_images = 1,
+    });
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
+    defer parsed.deinit();
+    try testing.expectEqual(@as(i64, 256), parsed.value.object.get("thinking_budget_tokens").?.integer);
+    try testing.expect(parsed.value.object.get("include_entropy").?.bool);
+    const msgs = parsed.value.object.get("messages").?.array.items;
+    try testing.expect(std.mem.find(u8, msgs[1].object.get("content").?.string, "[previous image omitted]") != null);
+    try testing.expectEqualStrings("data:image/png;base64,NEW2", msgs[2].object.get("content").?.array.items[0].object.get("image_url").?.object.get("url").?.string);
+}

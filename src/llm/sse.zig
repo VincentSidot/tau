@@ -43,6 +43,9 @@ pub const CompletionResult = struct {
     prompt_tokens: u32 = 0,
     completion_tokens: u32 = 0,
     cached_tokens: u32 = 0,
+    thinking_tokens: u32 = 0,
+    first_step_entropy: ?f32 = null,
+    mean_entropy: ?f32 = null,
 
     /// Owned heap copy of a tool call.
     pub const OwnedToolCall = struct {
@@ -93,6 +96,9 @@ const SseChoice = struct {
 const SseUsage = struct {
     prompt_tokens: ?i64 = null,
     completion_tokens: ?i64 = null,
+    thinking_tokens: ?i64 = null,
+    first_step_entropy: ?f64 = null,
+    mean_entropy: ?f64 = null,
 };
 
 const SseTimings = struct {
@@ -117,6 +123,9 @@ pub const StreamAccumulator = struct {
     prompt_tokens: u32 = 0,
     completion_tokens: u32 = 0,
     cached_tokens: u32 = 0,
+    thinking_tokens: u32 = 0,
+    first_step_entropy: ?f32 = null,
+    mean_entropy: ?f32 = null,
     done: bool = false,
 
     /// Creates an empty accumulator.
@@ -169,6 +178,15 @@ pub const StreamAccumulator = struct {
             }
             if (u.completion_tokens) |v| {
                 if (v >= 0) self.completion_tokens = @intCast(v);
+            }
+            if (u.thinking_tokens) |v| {
+                if (v >= 0) self.thinking_tokens = @intCast(v);
+            }
+            if (u.first_step_entropy) |v| {
+                self.first_step_entropy = @floatCast(v);
+            }
+            if (u.mean_entropy) |v| {
+                self.mean_entropy = @floatCast(v);
             }
         }
         if (frame.timings) |t| {
@@ -257,6 +275,9 @@ pub const StreamAccumulator = struct {
             .prompt_tokens = self.prompt_tokens,
             .completion_tokens = self.completion_tokens,
             .cached_tokens = self.cached_tokens,
+            .thinking_tokens = self.thinking_tokens,
+            .first_step_entropy = self.first_step_entropy,
+            .mean_entropy = self.mean_entropy,
         };
     }
 };

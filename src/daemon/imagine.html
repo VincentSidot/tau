@@ -246,7 +246,11 @@ async function refreshArtifacts() {
     card.innerHTML = `<img src="${url}?t=${Date.now()}" /><div class="meta"><b>Iteration ${it.n}</b><div class="actions">
       <button onclick="openWipe('${url}')">Wipe</button>
       <button onclick="openBBox('${url}')">BBox</button>
-      <button onclick="steer('Refine iteration ${it.n} via refine_image')">Refine</button>
+      <button onclick="steer('Call extract_layout_json on source ${it.n} so I can edit its Ideogram JSON layout')">→JSON</button>
+      <button onclick="steer('Call lock_asset on source ${it.n} with label hero')">Lock</button>
+      <button onclick="steer('Call refine_image on source ${it.n}')">Refine</button>
+      <button onclick="toggleMerge(${it.n}, this)">Merge</button>
+      <button onclick="steer('Call taste_memory action=like note=liked iteration ${it.n} style')">★</button>
       <a href="${url}" download="${it.file}"><button>DL</button></a></div></div>`;
     g.appendChild(card);
   }
@@ -350,6 +354,16 @@ async function runTurn(text) {
   await refreshArtifacts();
 }
 function steer(msg) { runTurn(msg); }
+let mergeSel = [];
+function toggleMerge(n, btn) {
+  const i = mergeSel.indexOf(n);
+  if (i >= 0) { mergeSel.splice(i, 1); btn.style.borderColor = ''; }
+  else { mergeSel.push(n); btn.style.borderColor = 'var(--amber)'; }
+  if (mergeSel.length === 2) {
+    const [a, b] = mergeSel; mergeSel = [];
+    steer(`Call merge_candidates with sources=["${a}","${b}"] combining the composition of Picture 1 (${a}) with the lighting and style of Picture 2 (${b}).`);
+  }
+}
 
 $('#btn-new').onclick = createSession;
 $('#sess-select').onchange = async e => { sid = e.target.value; await refreshArtifacts(); };

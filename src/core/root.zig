@@ -22,6 +22,8 @@ pub const image_tools_mod = @import("image_tools.zig");
 pub const imagine_mod = @import("imagine.zig");
 /// `tau imagine` V2 tools (`compose_layers`, `extract_layout_json`, `merge_candidates`).
 pub const imagine_v2_mod = @import("imagine_v2.zig");
+/// Zero-cost FR+EN `thinking=auto` router paired with `neutrino#110` soft budget & entropy (`tau#11`).
+pub const thinking_mod = @import("thinking.zig");
 
 const log = std.log.scoped(.core);
 const Allocator = std.mem.Allocator;
@@ -332,24 +334,37 @@ pub const Engine = struct {
             .onContentFn = SinkBridge.onContent,
         } else null;
 
+        var auto_thinking = thinking_mod.resolveForTurn(req.reasoning_effort, turn_content);
+        const is_auto_thinking = if (req.reasoning_effort) |re| std.mem.eql(u8, re, "auto") else false;
+
         while (steps < max_steps) : (steps += 1) {
             if (cancel_flag.load(.acquire)) return error.Cancelled;
 
             var branch = try self.store.linearizeBranch(session_id, target_branch);
             defer branch.deinit();
 
+            const step_effort: ?[]const u8 = if (auto_thinking.effort.len > 0) auto_thinking.effort else null;
             var completion = try client.completeStream(gpa, .{
                 .model = owned_refs.refs.model,
                 .nodes = branch.nodes,
                 .tools = schemas,
                 .tool_mode = req.tool_mode,
                 .allowed_tools = req.allowed_tools,
-                .reasoning_effort = req.reasoning_effort,
-                .temperature = req.temperature orelse defaultTemperatureForEffort(req.reasoning_effort),
+                .reasoning_effort = step_effort,
+                .thinking_budget_tokens = auto_thinking.budget_tokens,
+                .include_entropy = auto_thinking.include_entropy and steps == 0,
+                .temperature = req.temperature orelse defaultTemperatureForEffort(step_effort),
                 .max_context_images = req.max_context_images,
                 .cache_namespace = owned_refs.refs.neutrino_ns,
             }, delta_sink, cancel_flag);
             defer completion.deinit(gpa);
+            if (is_auto_thinking and steps == 0) {
+                if (completion.first_step_entropy) |ent| {
+                    if (ent >= thinking_mod.entropy_escalate_threshold) {
+                        auto_thinking = .{ .effort = "high", .budget_tokens = null, .include_entropy = false };
+                    }
+                }
+            }
 
             last_prompt_toks = completion.prompt_tokens;
             total_completion_toks += completion.completion_tokens;
@@ -969,5 +984,6 @@ test {
     _ = image_tools_mod;
     _ = imagine_mod;
     _ = imagine_v2_mod;
+    _ = thinking_mod;
     _ = @import("tests.zig");
 }

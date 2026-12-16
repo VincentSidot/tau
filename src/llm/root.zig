@@ -39,6 +39,8 @@ pub const ChatRequest = struct {
     tool_mode: ?[]const u8 = null,
     allowed_tools: ?[]const []const u8 = null,
     reasoning_effort: ?[]const u8 = null,
+    thinking_budget_tokens: ?u32 = null,
+    include_entropy: bool = false,
     cache_namespace: ?[]const u8 = null,
     cache_policy: ?[]const u8 = null,
     temperature: f32 = 1.0,
@@ -691,6 +693,12 @@ pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: ChatR
         try out.appendSlice(gpa, ",\"reasoning_effort\":");
         try protocol.appendJsonString(gpa, out, re);
     }
+    if (req.thinking_budget_tokens) |tb| {
+        try out.print(gpa, ",\"thinking_budget_tokens\":{d}", .{tb});
+    }
+    if (req.include_entropy) {
+        try out.appendSlice(gpa, ",\"include_entropy\":true");
+    }
     if (req.cache_namespace) |ns| {
         try out.appendSlice(gpa, ",\"cache_namespace\":");
         try protocol.appendJsonString(gpa, out, ns);
@@ -931,62 +939,6 @@ test "encodeChatRequestBody renders heard-boundary interruption on UTF-8 boundar
     // Zero heard -> before hearing any annotation.
     const m3 = msgs[3].object.get("content").?.string;
     try std.testing.expect(std.mem.find(u8, m3, "before hearing any") != null);
-}
-
-test "encodeChatRequestBody serializes multimodal tool results with image_url parts" {
-    const gpa = std.testing.allocator;
-    const imgs = [_][]const u8{"data:image/png;base64,iVBORw0KGgo="};
-    const nodes = [_]protocol.SessionNode{
-        .{ .id = "n1", .kind = .system, .content = "Sys" },
-        .{ .id = "n2", .kind = .tool, .call_id = "c1", .tool_name = "emu_step", .content = "Route 101", .images = &imgs },
-        .{ .id = "n3", .kind = .tool, .call_id = "c2", .tool_name = "read", .content = "plain text" },
-    };
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(gpa);
-    try encodeChatRequestBody(gpa, &out, .{ .model = "qwen4-35b-a3b", .nodes = &nodes });
-
-    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
-    defer parsed.deinit();
-    const msgs = parsed.value.object.get("messages").?.array.items;
-    try std.testing.expectEqual(@as(usize, 3), msgs.len);
-    const parts = msgs[1].object.get("content").?.array.items;
-    try std.testing.expectEqual(@as(usize, 2), parts.len);
-    try std.testing.expectEqualStrings("image_url", parts[0].object.get("type").?.string);
-    try std.testing.expectEqualStrings("data:image/png;base64,iVBORw0KGgo=", parts[0].object.get("image_url").?.object.get("url").?.string);
-    try std.testing.expectEqualStrings("Route 101", parts[1].object.get("text").?.string);
-    try std.testing.expectEqualStrings("plain text", msgs[2].object.get("content").?.string);
-}
-
-test "encodeChatRequestBody honors max_context_images sliding window" {
-    const gpa = std.testing.allocator;
-    const img1 = [_][]const u8{"data:image/png;base64,OLD1"};
-    const img2 = [_][]const u8{"data:image/png;base64,OLD2"};
-    const img3 = [_][]const u8{"data:image/png;base64,NEW3"};
-    const nodes = [_]protocol.SessionNode{
-        .{ .id = "n1", .kind = .system, .content = "Sys" },
-        .{ .id = "n2", .kind = .user, .content = "Turn 1", .images = &img1 },
-        .{ .id = "n3", .kind = .tool, .call_id = "c1", .tool_name = "emu", .content = "Step 1", .images = &img2 },
-        .{ .id = "n4", .kind = .user, .content = "Turn 2", .images = &img3 },
-    };
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(gpa);
-    try encodeChatRequestBody(gpa, &out, .{
-        .model = "qwen4-35b-a3b",
-        .nodes = &nodes,
-        .max_context_images = 1,
-    });
-
-    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
-    defer parsed.deinit();
-    const msgs = parsed.value.object.get("messages").?.array.items;
-    try std.testing.expectEqual(@as(usize, 4), msgs.len);
-    // Older user & tool images degraded to plain text markers.
-    try std.testing.expect(std.mem.find(u8, msgs[1].object.get("content").?.string, "[previous image omitted]") != null);
-    try std.testing.expect(std.mem.find(u8, msgs[2].object.get("content").?.string, "[previous image omitted]") != null);
-    // Newest image preserved as multimodal array.
-    const latest = msgs[3].object.get("content").?.array.items;
-    try std.testing.expectEqual(@as(usize, 2), latest.len);
-    try std.testing.expectEqualStrings("data:image/png;base64,NEW3", latest[0].object.get("image_url").?.object.get("url").?.string);
 }
 
 /// Public wrapper around `HttpClient.readHttpBodyAlloc` for sibling `image_api.zig`.
