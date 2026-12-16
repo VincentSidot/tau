@@ -154,6 +154,16 @@ pub fn postImageJson(
     return httpRequestJson(io, base_url, gpa, "POST", path, json_body, max_image_response_bytes);
 }
 
+/// Issues `POST /v1/vision/score` (1-pass `VQAScore` on resident Qwen4-35B-A3B, `neutrino#113`).
+pub fn postVisionScoreJson(
+    io: std.Io,
+    base_url: []const u8,
+    gpa: Allocator,
+    json_body: []const u8,
+) llm.Error![]u8 {
+    return httpRequestJson(io, base_url, gpa, "POST", "/v1/vision/score", json_body, 1 << 20);
+}
+
 fn httpRequestJson(
     io: std.Io,
     base_url: []const u8,

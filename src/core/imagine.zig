@@ -197,6 +197,7 @@ pub fn executeDirectorTool(
     store_dir: []const u8,
     session_id: []const u8,
     model_name: []const u8,
+    caps: *const llm.image_api.CapabilitiesInfo,
     client: llm.Client,
     cancel_flag: *const std.atomic.Value(bool),
     tracker: *DirectorTracker,
@@ -204,7 +205,7 @@ pub fn executeDirectorTool(
     arguments_json: []const u8,
 ) Allocator.Error!tools.ToolResult {
     if (std.mem.eql(u8, name, "audit_image")) {
-        return execAuditImage(gpa, io, store_dir, session_id, model_name, client, cancel_flag, tracker, arguments_json);
+        return execAuditImage(gpa, io, store_dir, session_id, model_name, caps, client, cancel_flag, tracker, arguments_json);
     }
     if (std.mem.eql(u8, name, "refine_image")) {
         return execRefineImage(gpa, io, store_dir, session_id, model_name, client, cancel_flag, arguments_json);
@@ -224,6 +225,7 @@ fn execAuditImage(
     store_dir: []const u8,
     session_id: []const u8,
     model_name: []const u8,
+    caps: *const llm.image_api.CapabilitiesInfo,
     client: llm.Client,
     cancel_flag: *const std.atomic.Value(bool),
     tracker: *DirectorTracker,
@@ -296,6 +298,26 @@ fn execAuditImage(
             try brief.appendSlice(gpa, "\nAtomic DSG Checklist (verify every item):\n");
             for (cl, 0..) |item, i| {
                 try brief.print(gpa, "{d}. {s}\n", .{ i + 1, item });
+            }
+            // Pre-score every atomic DSG clause with 1-pass native VQAScore when supported (`neutrino#113`).
+            if (caps.vision_vqa_score and imgs.items.len > 0) {
+                const candidate_uri = if (is_edit and imgs.items.len >= 2) imgs.items[1] else imgs.items[0];
+                var vqa_req: std.ArrayList(u8) = .empty;
+                defer vqa_req.deinit(gpa);
+                try vqa_req.appendSlice(gpa, "{\"image\":");
+                try appendJsonEscaped(gpa, &vqa_req, candidate_uri);
+                try vqa_req.appendSlice(gpa, ",\"clauses\":[");
+                for (cl, 0..) |item, i| {
+                    if (i > 0) try vqa_req.append(gpa, ',');
+                    try appendJsonEscaped(gpa, &vqa_req, item);
+                }
+                try vqa_req.appendSlice(gpa, "]}");
+                if (client.postVisionScore(gpa, vqa_req.items)) |vqa_resp| {
+                    defer gpa.free(vqa_resp);
+                    try brief.print(gpa, "\nObjective 1-pass VQAScore P(\"Yes\") per clause (use as calibrated evidence):\n{s}\n", .{vqa_resp});
+                } else |_| {
+                    // Best-effort: continue blind audit even if VQAScore endpoint is unavailable.
+                }
             }
         }
     }

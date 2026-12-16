@@ -299,6 +299,161 @@ fn blitScaled(dst: []u8, dst_w: u32, x_off: u32, out_w: u32, out_h: u32, src: Rg
     }
 }
 
+/// Decoded 8-bit RGBA image buffer (`[height * width * 4]`) for non-destructive RGBA layer compositing (`tau#16`).
+pub const RgbaImage = struct {
+    width: u32,
+    height: u32,
+    pixels: []u8,
+
+    /// Releases pixel buffer.
+    pub fn deinit(self: *RgbaImage, gpa: Allocator) void {
+        gpa.free(self.pixels);
+        self.* = undefined;
+    }
+};
+
+/// Decodes an 8-bit RGB, RGBA, or grayscale PNG into an `RgbaImage` (preserving alpha when present).
+pub fn decodePngRgba(gpa: Allocator, data: []const u8) Error!RgbaImage {
+    if (data.len < 33 or !std.mem.eql(u8, data[0..8], &png_sig)) return error.InvalidPng;
+
+    var pos: usize = 8;
+    var width: u32 = 0;
+    var height: u32 = 0;
+    var bit_depth: u8 = 0;
+    var color_type: u8 = 0;
+    var idat: std.ArrayList(u8) = .empty;
+    defer idat.deinit(gpa);
+
+    while (pos + 12 <= data.len) {
+        const chunk_len = std.mem.readInt(u32, data[pos..][0..4], .big);
+        const ctype = data[pos + 4 ..][0..4];
+        const body_start = pos + 8;
+        if (body_start + chunk_len + 4 > data.len) return error.InvalidPng;
+        const body = data[body_start..][0..chunk_len];
+        pos = body_start + chunk_len + 4;
+
+        if (std.mem.eql(u8, ctype, "IHDR")) {
+            if (chunk_len < 13) return error.InvalidPng;
+            width = std.mem.readInt(u32, body[0..4], .big);
+            height = std.mem.readInt(u32, body[4..8], .big);
+            bit_depth = body[8];
+            color_type = body[9];
+            if (body[12] != 0) return error.UnsupportedFormat;
+        } else if (std.mem.eql(u8, ctype, "IDAT")) {
+            try idat.appendSlice(gpa, body);
+        } else if (std.mem.eql(u8, ctype, "IEND")) {
+            break;
+        }
+    }
+
+    if (width == 0 or height == 0 or width > 8192 or height > 8192) return error.InvalidDimensions;
+    if (bit_depth != 8) return error.UnsupportedFormat;
+    const channels: usize = switch (color_type) {
+        0 => 1,
+        2 => 3,
+        6 => 4,
+        else => return error.UnsupportedFormat,
+    };
+
+    const row_bytes: usize = @as(usize, width) * channels;
+    const expected_raw: usize = @as(usize, height) * (1 + row_bytes);
+    if (expected_raw > 128 << 20) return error.InvalidDimensions;
+
+    var in_reader = std.Io.Reader.fixed(idat.items);
+    const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
+    defer gpa.free(window);
+    var decomp = std.compress.flate.Decompress.init(&in_reader, .zlib, window);
+    const raw = decomp.reader.allocRemaining(gpa, .limited(expected_raw + 64)) catch return error.InvalidPng;
+    defer gpa.free(raw);
+    if (raw.len < expected_raw) return error.InvalidPng;
+
+    const prev = try gpa.alloc(u8, row_bytes);
+    defer gpa.free(prev);
+    @memset(prev, 0);
+    const cur = try gpa.alloc(u8, row_bytes);
+    defer gpa.free(cur);
+
+    const out = try gpa.alloc(u8, @as(usize, width) * height * 4);
+    errdefer gpa.free(out);
+
+    for (0..height) |y| {
+        const src = raw[y * (1 + row_bytes) ..][0 .. 1 + row_bytes];
+        const filter = src[0];
+        const scan = src[1..];
+        for (0..row_bytes) |i| {
+            const a: u8 = if (i >= channels) cur[i - channels] else 0;
+            const b: u8 = prev[i];
+            const c: u8 = if (i >= channels) prev[i - channels] else 0;
+            cur[i] = switch (filter) {
+                0 => scan[i],
+                1 => scan[i] +% a,
+                2 => scan[i] +% b,
+                3 => scan[i] +% @as(u8, @intCast((@as(u16, a) + @as(u16, b)) >> 1)),
+                4 => scan[i] +% paeth(a, b, c),
+                else => return error.InvalidPng,
+            };
+        }
+        @memcpy(prev, cur);
+
+        const dst_row = out[y * @as(usize, width) * 4 ..];
+        for (0..width) |x| {
+            switch (channels) {
+                1 => {
+                    const g = cur[x];
+                    dst_row[x * 4 + 0] = g;
+                    dst_row[x * 4 + 1] = g;
+                    dst_row[x * 4 + 2] = g;
+                    dst_row[x * 4 + 3] = 255;
+                },
+                3 => {
+                    dst_row[x * 4 + 0] = cur[x * 3 + 0];
+                    dst_row[x * 4 + 1] = cur[x * 3 + 1];
+                    dst_row[x * 4 + 2] = cur[x * 3 + 2];
+                    dst_row[x * 4 + 3] = 255;
+                },
+                4 => {
+                    dst_row[x * 4 + 0] = cur[x * 4 + 0];
+                    dst_row[x * 4 + 1] = cur[x * 4 + 1];
+                    dst_row[x * 4 + 2] = cur[x * 4 + 2];
+                    dst_row[x * 4 + 3] = cur[x * 4 + 3];
+                },
+                else => unreachable,
+            }
+        }
+    }
+    return .{ .width = width, .height = height, .pixels = out };
+}
+
+/// Alpha-over composites an `RgbaImage` foreground onto `dst` (`RgbImage`) at normalized
+/// `0..1000` top-left position `(x_norm, y_norm)` scaled by `scale` (`0.05..2.0`, `tau#16`).
+pub fn compositeRgbaOver(dst: *RgbImage, fg: RgbaImage, x_norm: u32, y_norm: u32, scale: f32) void {
+    const s = std.math.clamp(scale, 0.05, 2.0);
+    const out_w: u32 = @max(1, @as(u32, @intFromFloat(@round(@as(f32, @floatFromInt(fg.width)) * s))));
+    const out_h: u32 = @max(1, @as(u32, @intFromFloat(@round(@as(f32, @floatFromInt(fg.height)) * s))));
+    const x0: u32 = @as(u32, @intCast((@as(u64, @min(x_norm, 1000)) * dst.width) / 1000));
+    const y0: u32 = @as(u32, @intCast((@as(u64, @min(y_norm, 1000)) * dst.height) / 1000));
+
+    for (0..out_h) |dy| {
+        const ty = y0 + @as(u32, @intCast(dy));
+        if (ty >= dst.height) break;
+        const sy: u32 = @min(fg.height - 1, @as(u32, @intCast((@as(u64, dy) * fg.height) / out_h)));
+        for (0..out_w) |dx| {
+            const tx = x0 + @as(u32, @intCast(dx));
+            if (tx >= dst.width) break;
+            const sx: u32 = @min(fg.width - 1, @as(u32, @intCast((@as(u64, dx) * fg.width) / out_w)));
+            const sp = (@as(usize, sy) * fg.width + sx) * 4;
+            const alpha: u32 = fg.pixels[sp + 3];
+            if (alpha == 0) continue;
+            const dp = (@as(usize, ty) * dst.width + tx) * 3;
+            const inv: u32 = 255 - alpha;
+            for (0..3) |c| {
+                const blended = (alpha * fg.pixels[sp + c] + inv * dst.pixels[dp + c] + 127) / 255;
+                dst.pixels[dp + c] = @intCast(blended);
+            }
+        }
+    }
+}
+
 test "PNG encode/decode round-trip, cropAndZoom, and composeSideBySide" {
     const gpa = std.testing.allocator;
     const pix = try gpa.alloc(u8, 4 * 4 * 3);

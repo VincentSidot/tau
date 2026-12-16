@@ -71,6 +71,7 @@ pub const Client = struct {
     setVramFreeMibFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, free_mib: ?u64, auto_vram: bool) bool = null,
     fetchCapabilitiesFn: ?*const fn (ctx: *anyopaque, gpa: Allocator) ?[]u8 = null,
     postImageFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, is_edit: bool, json_body: []const u8) Error![]u8 = null,
+    postVisionScoreFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, json_body: []const u8) Error![]u8 = null,
 
     /// Executes a streaming chat completion.
     pub fn completeStream(
@@ -106,6 +107,12 @@ pub const Client = struct {
         if (self.postImageFn) |f| return f(self.ctx, gpa, is_edit, json_body);
         return error.HttpError;
     }
+
+    /// Submits a 1-pass `VQAScore` request to `/v1/vision/score` (`neutrino#113`).
+    pub fn postVisionScore(self: Client, gpa: Allocator, json_body: []const u8) Error![]u8 {
+        if (self.postVisionScoreFn) |f| return f(self.ctx, gpa, json_body);
+        return error.HttpError;
+    }
 };
 
 /// Streaming HTTP/1.1 + SSE client targeting `neutrino-serve` (or any OpenAI server).
@@ -127,7 +134,13 @@ pub const HttpClient = struct {
             .setVramFreeMibFn = setVramFreeMibErased,
             .fetchCapabilitiesFn = fetchCapabilitiesErased,
             .postImageFn = postImageErased,
+            .postVisionScoreFn = postVisionScoreErased,
         };
+    }
+
+    fn postVisionScoreErased(ctx: *anyopaque, gpa: Allocator, json_body: []const u8) Error![]u8 {
+        const self: *HttpClient = @ptrCast(@alignCast(ctx));
+        return image_api.postVisionScoreJson(self.io, self.base_url, gpa, json_body);
     }
 
     fn fetchCapabilitiesErased(ctx: *anyopaque, gpa: Allocator) ?[]u8 {
