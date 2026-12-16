@@ -1,0 +1,506 @@
+//! Standalone `tau-imagine` binary — multimodal Art-Director CLI & Studio Web UI
+//! built on top of `tau daemon` (`tau#17`).
+//!
+//! Imports ONLY `protocol` and `http` (zero `neutrino` or `tau` engine internals).
+//! Registers its 13 domain tools as `client_tools` on `tau daemon` and executes
+//! them locally via `tau daemon`'s generic `/v1/images/*`, `/v1/vision/score`,
+//! `/complete`, and `/sessions/:id/artifacts*` primitives.
+
+const std = @import("std");
+const protocol = @import("protocol");
+const http = @import("http");
+const dc = @import("daemon_client.zig");
+const art = @import("artifacts.zig");
+const v1 = @import("tools_v1.zig");
+const director = @import("tools_director.zig");
+const v2 = @import("tools_v2.zig");
+const executor = @import("executor.zig");
+const studio = @import("studio.zig");
+
+const Allocator = std.mem.Allocator;
+
+/// Compile-time logging hook routed through `protocol.logging` (`TAU_LOG` / `--log-level`).
+pub const std_options: std.Options = .{
+    .log_level = .debug,
+    .logFn = protocol.logging.logFn,
+};
+
+/// Parsed `tau-imagine` command.
+pub const Command = union(enum) {
+    help,
+    version,
+    studio: struct {
+        listen: []const u8 = "127.0.0.1:7430",
+        socket: ?[]const u8 = null,
+        host: ?[]const u8 = null,
+        log_level: ?[]const u8 = null,
+    },
+    run: struct {
+        socket: ?[]const u8 = null,
+        host: ?[]const u8 = null,
+        log_level: ?[]const u8 = null,
+        session_id: ?[]const u8 = null,
+        cwd: ?[]const u8 = null,
+        request: []const u8,
+        edit_image: ?[]const u8 = null,
+        ref_image: ?[]const u8 = null,
+        model: ?[]const u8 = null,
+        max_steps: u32 = 16,
+        json: bool = false,
+    },
+};
+
+/// Errors returned while parsing `tau-imagine` CLI arguments.
+pub const ParseError = error{
+    UnknownFlag,
+    MissingValue,
+    InvalidNumber,
+};
+
+/// Parses `argv` (excluding `argv[0]`) into a `Command`.
+pub fn parseArgs(args: []const []const u8) ParseError!Command {
+    if (args.len == 0) return .help;
+    if (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h") or std.mem.eql(u8, args[0], "help")) return .help;
+    if (std.mem.eql(u8, args[0], "--version") or std.mem.eql(u8, args[0], "-V") or std.mem.eql(u8, args[0], "version")) return .version;
+
+    if (std.mem.eql(u8, args[0], "studio") or std.mem.eql(u8, args[0], "serve")) {
+        var listen: []const u8 = "127.0.0.1:7430";
+        var socket: ?[]const u8 = null;
+        var host: ?[]const u8 = null;
+        var log_level: ?[]const u8 = null;
+        var i: usize = 1;
+        while (i < args.len) : (i += 1) {
+            const f = args[i];
+            if (std.mem.eql(u8, f, "--listen")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                listen = args[i];
+            } else if (std.mem.eql(u8, f, "--socket")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                socket = args[i];
+            } else if (std.mem.eql(u8, f, "--host")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                host = args[i];
+            } else if (std.mem.eql(u8, f, "--log-level")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                log_level = args[i];
+            } else if (std.mem.eql(u8, f, "--help") or std.mem.eql(u8, f, "-h")) {
+                return .help;
+            } else {
+                return error.UnknownFlag;
+            }
+        }
+        return .{ .studio = .{ .listen = listen, .socket = socket, .host = host, .log_level = log_level } };
+    }
+
+    var socket: ?[]const u8 = null;
+    var host: ?[]const u8 = null;
+    var log_level: ?[]const u8 = null;
+    var sid: ?[]const u8 = null;
+    var cwd: ?[]const u8 = null;
+    var request: ?[]const u8 = null;
+    var edit_image: ?[]const u8 = null;
+    var ref_image: ?[]const u8 = null;
+    var model: ?[]const u8 = null;
+    var max_steps: u32 = 16;
+    var json = false;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const f = args[i];
+        if (std.mem.eql(u8, f, "--socket")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            socket = args[i];
+        } else if (std.mem.eql(u8, f, "--host")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            host = args[i];
+        } else if (std.mem.eql(u8, f, "--log-level")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            log_level = args[i];
+        } else if (std.mem.eql(u8, f, "-s") or std.mem.eql(u8, f, "--session")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            sid = args[i];
+        } else if (std.mem.eql(u8, f, "--cwd")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            cwd = args[i];
+        } else if (std.mem.eql(u8, f, "--edit")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            edit_image = args[i];
+        } else if (std.mem.eql(u8, f, "--ref")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            ref_image = args[i];
+        } else if (std.mem.eql(u8, f, "--model")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            model = args[i];
+        } else if (std.mem.eql(u8, f, "--steps") or std.mem.eql(u8, f, "--iters")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            max_steps = std.fmt.parseInt(u32, args[i], 10) catch return error.InvalidNumber;
+        } else if (std.mem.eql(u8, f, "--json")) {
+            json = true;
+        } else if (std.mem.eql(u8, f, "--help") or std.mem.eql(u8, f, "-h")) {
+            return .help;
+        } else if (std.mem.startsWith(u8, f, "-")) {
+            return error.UnknownFlag;
+        } else if (request == null) {
+            request = f;
+        } else {
+            return error.UnknownFlag;
+        }
+    }
+    return .{ .run = .{
+        .socket = socket,
+        .host = host,
+        .log_level = log_level,
+        .session_id = sid,
+        .cwd = cwd,
+        .request = request orelse return error.MissingValue,
+        .edit_image = edit_image,
+        .ref_image = ref_image,
+        .model = model,
+        .max_steps = max_steps,
+        .json = json,
+    } };
+}
+
+/// Entry point for the standalone `tau-imagine` binary.
+pub fn main(init: std.process.Init) u8 {
+    if (init.environ_map.get("TAU_LOG")) |spec| {
+        protocol.logging.configure(spec);
+    }
+    const args = init.minimal.args.toSlice(init.arena.allocator()) catch return 1;
+    const cli_args = if (args.len > 1) args[1..] else &[_][]const u8{};
+    const cmd = parseArgs(cli_args) catch |err| {
+        writeStderr(init.io, switch (err) {
+            error.UnknownFlag => "tau-imagine: unknown flag (try: tau-imagine --help)\n",
+            error.MissingValue => "tau-imagine: missing value or prompt (try: tau-imagine --help)\n",
+            error.InvalidNumber => "tau-imagine: invalid numeric flag value\n",
+        });
+        return 2;
+    };
+
+    switch (cmd) {
+        .help => {
+            writeStdout(init.io, usage_text);
+            return 0;
+        },
+        .version => {
+            var buf: [64]u8 = undefined;
+            const line = std.mem.print(&buf, "tau-imagine {s}\n", .{protocol.version}) catch "tau-imagine\n";
+            writeStdout(init.io, line);
+            return 0;
+        },
+        .studio => |st| {
+            if (st.log_level) |spec| protocol.logging.configure(spec);
+            var ep = protocol.resolveDaemonEndpoint(init.gpa, init.environ_map, st.socket, st.host) catch {
+                writeStderr(init.io, "tau-imagine: invalid --host / TAU_HOST (expected host:port)\n");
+                return 2;
+            };
+            defer ep.deinit(init.gpa);
+            const listen_hp = protocol.parseHostPort(st.listen) catch {
+                writeStderr(init.io, "tau-imagine: invalid --listen address (expected host:port)\n");
+                return 2;
+            };
+            const taste_dir = executor.defaultTasteDir(init.gpa, init.environ_map) catch return 1;
+            defer init.gpa.free(taste_dir);
+            return studio.serve(init.gpa, init.io, .{
+                .listen = listen_hp,
+                .daemon_endpoint = ep.endpoint,
+                .taste_dir = taste_dir,
+            });
+        },
+        .run => |opt| {
+            if (opt.log_level) |spec| protocol.logging.configure(spec);
+            var ep = protocol.resolveDaemonEndpoint(init.gpa, init.environ_map, opt.socket, opt.host) catch {
+                writeStderr(init.io, "tau-imagine: invalid --host / TAU_HOST (expected host:port)\n");
+                return 2;
+            };
+            defer ep.deinit(init.gpa);
+            const taste_dir = executor.defaultTasteDir(init.gpa, init.environ_map) catch return 1;
+            defer init.gpa.free(taste_dir);
+            return runCliTurn(init.gpa, init.io, ep.endpoint, taste_dir, opt);
+        },
+    }
+}
+
+fn runCliTurn(
+    gpa: Allocator,
+    io: std.Io,
+    endpoint: protocol.Endpoint,
+    taste_dir: []const u8,
+    opt: anytype,
+) u8 {
+    var http_be: dc.HttpBackend = .{ .io = io, .endpoint = endpoint };
+    var caps = http_be.fetchCapabilities(gpa) catch return 1;
+    defer caps.deinit(gpa);
+
+    const mode: []const u8 = if (opt.edit_image != null) "edit" else "generate";
+    const model_note: []const u8 = opt.model orelse "auto";
+
+    var owned_sid: ?[]u8 = null;
+    defer if (owned_sid) |s| gpa.free(s);
+
+    const sid: []const u8 = opt.session_id orelse blk: {
+        const sys = art.buildSystemPrompt(gpa, mode, opt.model) catch return 1;
+        defer gpa.free(sys);
+        const new_body = executor.buildCreateSessionBody(gpa, opt.cwd orelse ".", sys, null) catch return 1;
+        defer gpa.free(new_body);
+
+        var resp = http.requestJson(gpa, io, endpoint, "POST", "/sessions", new_body) catch {
+            writeStderr(io, "tau-imagine: failed to connect to tau daemon (start `tau daemon` first)\n");
+            return 1;
+        };
+        defer resp.deinit(gpa);
+        if (resp.status >= 400) {
+            writeStderr(io, resp.body);
+            writeStderr(io, "\n");
+            return 1;
+        }
+        var parsed = std.json.parseFromSlice(std.json.Value, gpa, resp.body, .{}) catch return 1;
+        defer parsed.deinit();
+        const id_v = if (parsed.value == .object) parsed.value.object.get("id") else null;
+        if (id_v == null or id_v.? != .string) return 1;
+        owned_sid = gpa.dupe(u8, id_v.?.string) catch return 1;
+        break :blk owned_sid.?;
+    };
+
+    var attached_uris: std.ArrayList([]u8) = .empty;
+    defer {
+        for (attached_uris.items) |u| gpa.free(u);
+        attached_uris.deinit(gpa);
+    }
+
+    var prompt_buf: std.ArrayList(u8) = .empty;
+    defer prompt_buf.deinit(gpa);
+    prompt_buf.appendSlice(gpa, opt.request) catch return 1;
+
+    if (opt.edit_image) |ep_path| {
+        if (stageUpload(gpa, io, http_be.backend(), sid, ep_path, "base.png")) |uri| {
+            attached_uris.append(gpa, uri) catch return 1;
+            prompt_buf.appendSlice(gpa, "\n[EDIT MODE: source \"0\" is the attached base.png image.]") catch return 1;
+        } else {
+            writeStderr(io, "tau-imagine: failed to read --edit image file\n");
+            return 2;
+        }
+    }
+    if (opt.ref_image) |rp_path| {
+        if (stageUpload(gpa, io, http_be.backend(), sid, rp_path, "refs/ref_r01.png")) |uri| {
+            attached_uris.append(gpa, uri) catch return 1;
+            prompt_buf.appendSlice(gpa, "\n[REFERENCE IMAGE: \"ref_r01\" is attached for ref-to-image conditioning.]") catch return 1;
+        } else {
+            writeStderr(io, "tau-imagine: failed to read --ref image file\n");
+            return 2;
+        }
+    }
+
+    if (!opt.json) {
+        var hdr_buf: [256]u8 = undefined;
+        const hdr = std.mem.print(&hdr_buf, "tau-imagine: session {s} (mode={s}, model={s})\n", .{ sid, mode, model_note }) catch "";
+        writeStdout(io, hdr);
+    }
+
+    var tool_ctx: v1.ToolContext = .{
+        .io = io,
+        .session_id = sid,
+        .taste_dir = taste_dir,
+        .caps = &caps,
+        .backend = http_be.backend(),
+    };
+    defer tool_ctx.deinit(gpa);
+
+    const imgs_const: []const []const u8 = @ptrCast(attached_uris.items);
+    const turn_body = std.json.Stringify.valueAlloc(gpa, .{
+        .content = prompt_buf.items,
+        .images = imgs_const,
+        .max_steps = opt.max_steps,
+    }, .{ .emit_null_optional_fields = false }) catch return 1;
+    defer gpa.free(turn_body);
+
+    const path = gpa.print("/sessions/{s}/turns", .{sid}) catch return 1;
+    defer gpa.free(path);
+
+    const CliHandler = struct {
+        gpa: Allocator,
+        io: std.Io,
+        http_be: *dc.HttpBackend,
+        tool_ctx: *v1.ToolContext,
+        sid: []const u8,
+        json: bool,
+        had_error: bool = false,
+
+        fn onLine(ctx_ptr: *anyopaque, json_line: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            if (self.json) {
+                writeStdout(self.io, json_line);
+                writeStdout(self.io, "\n");
+            }
+            const parsed = std.json.parseFromSlice(protocol.TurnEvent, self.gpa, json_line, .{
+                .ignore_unknown_fields = true,
+            }) catch return;
+            defer parsed.deinit();
+            const ev = parsed.value;
+            switch (ev.type) {
+                .delta => {
+                    if (!self.json) {
+                        if (ev.text) |t| writeStdout(self.io, t);
+                    }
+                },
+                .tool_call_request => {
+                    const cid = ev.call_id orelse return;
+                    const name = ev.name orelse return;
+                    const args_json = ev.arguments orelse "{}";
+                    if (!self.json) {
+                        var buf: [160]u8 = undefined;
+                        const msg = std.mem.print(&buf, "\n[tool] {s}\n", .{name}) catch "";
+                        writeStderr(self.io, msg);
+                    }
+                    var out = executor.dispatchTool(self.gpa, self.tool_ctx, name, args_json) catch {
+                        _ = self.http_be.submitToolResult(self.gpa, self.sid, .{
+                            .call_id = cid,
+                            .output = "error: internal tau-imagine tool failure",
+                            .exit_code = 1,
+                        });
+                        return;
+                    };
+                    defer out.deinit(self.gpa);
+                    const out_imgs: []const []const u8 = @ptrCast(out.images);
+                    _ = self.http_be.submitToolResult(self.gpa, self.sid, .{
+                        .call_id = cid,
+                        .output = out.output,
+                        .images = out_imgs,
+                        .exit_code = out.exit_code,
+                    });
+                },
+                .tool_end => {
+                    if (!self.json) {
+                        var buf: [160]u8 = undefined;
+                        const msg = std.mem.print(&buf, "[done] {s} (exit={d})\n", .{
+                            ev.name orelse "tool",
+                            ev.exit_code orelse 0,
+                        }) catch "";
+                        writeStderr(self.io, msg);
+                    }
+                },
+                .turn_done => {
+                    if (!self.json) writeStdout(self.io, "\n");
+                },
+                .@"error" => {
+                    self.had_error = true;
+                    if (!self.json) {
+                        writeStderr(self.io, "tau-imagine error: ");
+                        writeStderr(self.io, ev.message orelse "unknown");
+                        writeStderr(self.io, "\n");
+                    }
+                },
+                else => {},
+            }
+        }
+    };
+
+    var handler: CliHandler = .{
+        .gpa = gpa,
+        .io = io,
+        .http_be = &http_be,
+        .tool_ctx = &tool_ctx,
+        .sid = sid,
+        .json = opt.json,
+    };
+    http.postSse(gpa, io, endpoint, path, turn_body, .{
+        .ctx = &handler,
+        .onJsonLineFn = CliHandler.onLine,
+    }) catch {
+        writeStderr(io, "tau-imagine: stream failed\n");
+        return 1;
+    };
+    return if (handler.had_error) 1 else 0;
+}
+
+fn stageUpload(
+    gpa: Allocator,
+    io: std.Io,
+    backend: dc.Backend,
+    sid: []const u8,
+    src_path: []const u8,
+    rel_dst: []const u8,
+) ?[]u8 {
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, src_path, gpa, .limited(32 << 20)) catch return null;
+    defer gpa.free(raw);
+    backend.putArtifact(gpa, sid, rel_dst, raw) catch |err| {
+        std.log.scoped(.imagine).warn("best-effort artifact upload failed for {s}: {t}", .{ rel_dst, err });
+    };
+    return art.encodePngDataUri(gpa, raw) catch null;
+}
+
+fn writeStdout(io: std.Io, bytes: []const u8) void {
+    var buf: [512]u8 = undefined;
+    var w = std.Io.File.stdout().writer(io, &buf);
+    w.interface.writeAll(bytes) catch return;
+    w.interface.flush() catch return;
+}
+
+fn writeStderr(io: std.Io, bytes: []const u8) void {
+    var buf: [512]u8 = undefined;
+    var w = std.Io.File.stderr().writer(io, &buf);
+    w.interface.writeAll(bytes) catch return;
+    w.interface.flush() catch return;
+}
+
+const usage_text =
+    \\tau-imagine - multimodal Art-Director CLI & Studio Web UI powered by tau daemon
+    \\
+    \\Usage:
+    \\  tau-imagine studio [--listen <host:port>] [--socket <path> | --host <host:port>]
+    \\  tau-imagine [options] "<request>"
+    \\
+    \\Options:
+    \\  --socket <path>        Connect to tau daemon Unix socket (or TAU_SOCKET)
+    \\  --host <host:port>     Connect to tau daemon TCP endpoint (or TAU_HOST)
+    \\  -s, --session <id>     Continue an existing tau daemon session
+    \\  --cwd <dir>            Working directory for a new session
+    \\  --edit <img.png>       Stage base.png (source "0") for edit mode
+    \\  --ref <img.png>        Stage ref_r01.png for ref-to-image conditioning
+    \\  --model <id>           Preferred image model (auto|qwen-image-2.1-turbo|ideogram-4.6)
+    \\  --steps <N>            Max agent steps (default: 16)
+    \\  --json                 Emit raw NDJSON SSE events to stdout
+    \\  --log-level <spec>     Log filter (e.g. warn,imagine_studio=debug)
+    \\  -V, --version          Print version
+    \\  -h, --help             Show this help
+    \\
+;
+
+test "tau-imagine parseArgs covers studio server and CLI image generation flags" {
+    const c1 = try parseArgs(&.{ "studio", "--listen", "127.0.0.1:7430", "--host", "127.0.0.1:7420" });
+    try std.testing.expectEqualStrings("127.0.0.1:7430", c1.studio.listen);
+    try std.testing.expectEqualStrings("127.0.0.1:7420", c1.studio.host.?);
+
+    const c2 = try parseArgs(&.{ "a red mug", "--model", "ideogram-4.6", "--edit", "base.png", "--ref", "r.png", "--steps", "12", "--json" });
+    try std.testing.expectEqualStrings("a red mug", c2.run.request);
+    try std.testing.expectEqualStrings("ideogram-4.6", c2.run.model.?);
+    try std.testing.expectEqualStrings("base.png", c2.run.edit_image.?);
+    try std.testing.expectEqualStrings("r.png", c2.run.ref_image.?);
+    try std.testing.expectEqual(@as(u32, 12), c2.run.max_steps);
+    try std.testing.expect(c2.run.json);
+
+    try std.testing.expectError(error.UnknownFlag, parseArgs(&.{"--bogus"}));
+}
+
+test {
+    _ = dc;
+    _ = art;
+    _ = v1;
+    _ = director;
+    _ = v2;
+    _ = executor;
+    _ = studio;
+}

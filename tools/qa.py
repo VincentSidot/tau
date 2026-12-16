@@ -31,8 +31,7 @@ WARN_RE = re.compile(r"^warning |^x [0-9]+ warning", re.MULTILINE)
 # cannot grow further while any other file crossing 1000 L fails immediately.
 FILE_LINE_LIMIT = 1000
 RATCHET_LIMITS: Dict[str, int] = {
-    "src/daemon/routes.zig": 1050,
-    "src/voice/root.zig": 1025,
+    "apps/tau-assistant/src/root.zig": 1025,
 }
 
 
@@ -57,19 +56,22 @@ def check_file_sizes(strict: bool) -> bool:
     violations: List[Tuple[str, int, int]] = []
     warnings: List[Tuple[str, int]] = []
 
-    for root, dirs, files in os.walk("src"):
-        dirs[:] = [d for d in dirs if not d.startswith(".")]
-        for fname in sorted(files):
-            if not fname.endswith(".zig"):
-                continue
-            rel = os.path.join(root, fname).replace(os.sep, "/")
-            with open(rel, "r", encoding="utf-8", errors="replace") as fh:
-                lines = sum(1 for _ in fh)
-            limit = FILE_LINE_LIMIT if strict else RATCHET_LIMITS.get(rel, FILE_LINE_LIMIT)
-            if lines > limit:
-                violations.append((rel, lines, limit))
-            elif lines > 800:
-                warnings.append((rel, lines))
+    for base in ("src", "apps"):
+        if not os.path.isdir(base):
+            continue
+        for root, dirs, files in os.walk(base):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            for fname in sorted(files):
+                if not fname.endswith(".zig"):
+                    continue
+                rel = os.path.join(root, fname).replace(os.sep, "/")
+                with open(rel, "r", encoding="utf-8", errors="replace") as fh:
+                    lines = sum(1 for _ in fh)
+                limit = FILE_LINE_LIMIT if strict else RATCHET_LIMITS.get(rel, FILE_LINE_LIMIT)
+                if lines > limit:
+                    violations.append((rel, lines, limit))
+                elif lines > 800:
+                    warnings.append((rel, lines))
 
     elapsed = time.monotonic() - t0
     ok = len(violations) == 0
@@ -97,7 +99,8 @@ def main() -> int:
     ok &= check_file_sizes(args.strict_size)
 
     if args.full:
-        ok &= run_step("ReleaseSafe static build", ["zig", "build", "-Doptimize=ReleaseSafe"])
+        ok &= run_step("ReleaseSafe static build (tau)", ["zig", "build", "-Doptimize=ReleaseSafe"])
+        ok &= run_step("ReleaseSafe static build (apps)", ["zig", "build", "apps", "-Doptimize=ReleaseSafe"])
 
     return 0 if ok else 1
 

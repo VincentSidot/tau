@@ -1,0 +1,659 @@
+//! V1 `tau-imagine` tool handlers (`generate_image`, `edit_image`,
+//! `inspect_region`, `compare_images`) and `DirectorTracker` guardrails
+//! (duplicate `(prompt, seed, W, H)` rejection, anti-drift `edit_depth <= 2`,
+//! anti-re-zoom `IoU > 0.6`, 2-reject stop rule).
+
+const std = @import("std");
+const protocol = @import("protocol");
+const dc = @import("daemon_client.zig");
+const art = @import("artifacts.zig");
+
+const Allocator = std.mem.Allocator;
+
+/// Maximum linear edit depth before enforcing an anti-drift ancestor fork.
+pub const max_edit_depth: u32 = 2;
+
+/// Recorded metadata for one generated or edited iteration in the current session.
+pub const IterRecord = struct {
+    n: u32,
+    prompt_hash: u64,
+    seed: u64,
+    width: u32,
+    height: u32,
+    parent_source: ?u32 = null,
+    edit_depth: u32 = 0,
+    accepted: bool = false,
+};
+
+/// In-memory session guardrails for an Art-Director run.
+pub const DirectorTracker = struct {
+    iters: std.ArrayList(IterRecord) = .empty,
+    stale_reject_streak: u32 = 0,
+    last_issue_hash: u64 = 0,
+
+    /// Releases tracked iteration records.
+    pub fn deinit(self: *DirectorTracker, gpa: Allocator) void {
+        self.iters.deinit(gpa);
+    }
+
+    /// Computes a stable 64-bit hash of `(prompt, seed, width, height)` for duplicate detection.
+    pub fn signatureHash(prompt: []const u8, seed: u64, width: u32, height: u32) u64 {
+        var h = std.hash.Wyhash.init(0);
+        h.update(prompt);
+        h.update(std.mem.asBytes(&seed));
+        h.update(std.mem.asBytes(&width));
+        h.update(std.mem.asBytes(&height));
+        return h.final();
+    }
+
+    /// Returns the existing iteration number if `(prompt, seed, width, height)` was already rendered.
+    pub fn findDuplicate(self: *const DirectorTracker, prompt: []const u8, seed: u64, width: u32, height: u32) ?u32 {
+        const sig = signatureHash(prompt, seed, width, height);
+        for (self.iters.items) |it| {
+            if (it.prompt_hash == sig and it.seed == seed and it.width == width and it.height == height) {
+                return it.n;
+            }
+        }
+        return null;
+    }
+
+    /// Computes the edit depth of `parent_iter` (`0` = base image -> depth `1`; `iter N` -> `depth(N) + 1`).
+    pub fn nextEditDepth(self: *const DirectorTracker, parent_iter: ?u32) u32 {
+        const pid = parent_iter orelse return 0;
+        if (pid == 0) return 1;
+        for (self.iters.items) |it| {
+            if (it.n == pid) return it.edit_depth + 1;
+        }
+        return 1;
+    }
+
+    /// True if chaining another edit onto `parent_iter` would violate `max_edit_depth` (`<= 2`).
+    pub fn exceedsEditDepth(self: *const DirectorTracker, parent_iter: ?u32) bool {
+        return self.nextEditDepth(parent_iter) > max_edit_depth;
+    }
+
+    /// Records a newly saved iteration.
+    pub fn record(
+        self: *DirectorTracker,
+        gpa: Allocator,
+        n: u32,
+        prompt: []const u8,
+        seed: u64,
+        width: u32,
+        height: u32,
+        parent_iter: ?u32,
+    ) Allocator.Error!void {
+        const depth = self.nextEditDepth(parent_iter);
+        try self.iters.append(gpa, .{
+            .n = n,
+            .prompt_hash = signatureHash(prompt, seed, width, height),
+            .seed = seed,
+            .width = width,
+            .height = height,
+            .parent_source = parent_iter,
+            .edit_depth = depth,
+        });
+    }
+
+    /// Records an audit outcome and returns `true` when the stop-rule triggers
+    /// (2 consecutive rejects without introducing any new issue).
+    pub fn recordAudit(self: *DirectorTracker, iter_n: u32, accepted: bool, issues_text: []const u8) bool {
+        for (self.iters.items) |*it| {
+            if (it.n == iter_n) it.accepted = accepted;
+        }
+        if (accepted) {
+            self.stale_reject_streak = 0;
+            self.last_issue_hash = 0;
+            return false;
+        }
+        const h = std.hash.Wyhash.hash(0, issues_text);
+        if (h == self.last_issue_hash and h != 0) {
+            self.stale_reject_streak += 1;
+        } else {
+            self.last_issue_hash = h;
+            self.stale_reject_streak = 1;
+        }
+        return self.stale_reject_streak >= 2;
+    }
+};
+
+/// One previously inspected `(source, bbox)` recorded for anti-re-zoom (`IoU > 0.6`).
+pub const InspectRecord = struct {
+    source: []u8,
+    bbox: [4]u32,
+
+    /// Releases owned source string.
+    pub fn deinit(self: *InspectRecord, gpa: Allocator) void {
+        gpa.free(self.source);
+    }
+};
+
+/// Shared per-session execution context for all 13 `tau-imagine` `client_tools`.
+pub const ToolContext = struct {
+    io: std.Io,
+    session_id: []const u8,
+    taste_dir: []const u8,
+    caps: *const dc.CapabilitiesInfo,
+    backend: dc.Backend,
+    inspected: std.ArrayList(InspectRecord) = .empty,
+    tracker: DirectorTracker = .{},
+
+    /// Releases recorded inspection and iteration tracking history.
+    pub fn deinit(self: *ToolContext, gpa: Allocator) void {
+        for (self.inspected.items) |*r| r.deinit(gpa);
+        self.inspected.deinit(gpa);
+        self.tracker.deinit(gpa);
+    }
+};
+
+/// Dispatches `generate_image`, `edit_image`, `inspect_region`, and `compare_images`.
+pub fn execute(
+    gpa: Allocator,
+    ctx: *ToolContext,
+    name: []const u8,
+    arguments_json: []const u8,
+) Allocator.Error!art.ToolOutput {
+    if (std.mem.eql(u8, name, "generate_image")) {
+        return execGenerateOrEdit(gpa, ctx, false, arguments_json);
+    }
+    if (std.mem.eql(u8, name, "edit_image")) {
+        return execGenerateOrEdit(gpa, ctx, true, arguments_json);
+    }
+    if (std.mem.eql(u8, name, "inspect_region")) {
+        return execInspectRegion(gpa, ctx, arguments_json);
+    }
+    if (std.mem.eql(u8, name, "compare_images")) {
+        return execCompareImages(gpa, ctx, arguments_json);
+    }
+    return .{ .output = try gpa.print("error: unknown v1 image tool '{s}'", .{name}), .exit_code = 1 };
+}
+
+fn execGenerateOrEdit(
+    gpa: Allocator,
+    ctx: *ToolContext,
+    is_edit: bool,
+    arguments_json: []const u8,
+) Allocator.Error!art.ToolOutput {
+    const Args = struct {
+        prompt: []const u8,
+        model: ?[]const u8 = null,
+        sources: ?[]const []const u8 = null,
+        width: ?u32 = null,
+        height: ?u32 = null,
+        seed: ?u64 = null,
+        n: ?u32 = null,
+        steps: ?u32 = null,
+        denoise: ?f32 = null,
+        acceleration: ?[]const u8 = null,
+        rgba: ?bool = null,
+    };
+    const parsed = std.json.parseFromSlice(Args, gpa, arguments_json, .{ .ignore_unknown_fields = true }) catch {
+        return .{ .output = try gpa.dupe(u8, "error: invalid JSON arguments for image tool"), .exit_code = 2 };
+    };
+    defer parsed.deinit();
+    const args = parsed.value;
+
+    const prompt = std.mem.trim(u8, args.prompt, " \t\r\n");
+    if (prompt.len == 0) {
+        return .{ .output = try gpa.dupe(u8, "error: prompt must be non-empty"), .exit_code = 2 };
+    }
+
+    const req_w = args.width orelse 1024;
+    const req_h = args.height orelse 1024;
+    if (args.seed) |sd| {
+        if ((args.n orelse 1) == 1) {
+            if (ctx.tracker.findDuplicate(prompt, sd, req_w, req_h)) |dup_n| {
+                return .{
+                    .output = try gpa.print("error: identical (prompt, seed={d}, {d}x{d}) already rendered as iteration {d}; change prompt or seed.", .{ sd, req_w, req_h, dup_n }),
+                    .exit_code = 2,
+                };
+            }
+        }
+    }
+
+    var primary_parent_iter: ?u32 = null;
+    if (is_edit) {
+        if (args.sources) |srcs| {
+            if (srcs.len > 0) {
+                primary_parent_iter = std.fmt.parseInt(u32, srcs[0], 10) catch null;
+                if (ctx.tracker.exceedsEditDepth(primary_parent_iter)) {
+                    return .{
+                        .output = try gpa.print("error: anti-drift guard blocked chaining onto source '{s}' (edit depth > {d}). Fork back from source \"0\" or an earlier clean iteration with consolidated instructions.", .{
+                            srcs[0], max_edit_depth,
+                        }),
+                        .exit_code = 2,
+                    };
+                }
+            }
+        }
+    }
+
+    if (ctx.caps.isJsonBboxModel(args.model) or prompt[0] == '{') {
+        var lint = try art.lintIdeogramJson(gpa, prompt);
+        defer lint.deinit(gpa);
+        if (!lint.valid) {
+            return .{
+                .output = try gpa.print("error: Ideogram JSON bbox lint failed (0 ms GPU spent): {s}", .{lint.message}),
+                .exit_code = 2,
+            };
+        }
+    }
+
+    var ref_uris: std.ArrayList([]u8) = .empty;
+    defer {
+        for (ref_uris.items) |u| gpa.free(u);
+        ref_uris.deinit(gpa);
+    }
+    if (is_edit) {
+        const srcs = args.sources orelse {
+            return .{ .output = try gpa.dupe(u8, "error: edit_image requires at least one entry in 'sources'"), .exit_code = 2 };
+        };
+        if (srcs.len == 0) {
+            return .{ .output = try gpa.dupe(u8, "error: edit_image requires non-empty 'sources'"), .exit_code = 2 };
+        }
+        for (srcs) |s| {
+            const raw = art.readSourceBytes(gpa, ctx.io, ctx.backend, ctx.session_id, s) catch |err| {
+                return .{ .output = try gpa.print("error: cannot read source '{s}': {t}", .{ s, err }), .exit_code = 2 };
+            };
+            defer gpa.free(raw);
+            try ref_uris.append(gpa, try art.encodePngDataUri(gpa, raw));
+        }
+    }
+
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(gpa);
+    try body.appendSlice(gpa, "{\"prompt\":");
+    try protocol.appendJsonString(gpa, &body, prompt);
+    if (args.model) |m| {
+        if (m.len > 0) {
+            try body.appendSlice(gpa, ",\"model\":");
+            try protocol.appendJsonString(gpa, &body, m);
+        }
+    }
+    if (args.width) |w| try body.print(gpa, ",\"width\":{d}", .{w});
+    if (args.height) |h| try body.print(gpa, ",\"height\":{d}", .{h});
+    if (args.seed) |sd| try body.print(gpa, ",\"seed\":{d}", .{sd});
+    if (args.n) |n_cnt| try body.print(gpa, ",\"n\":{d}", .{n_cnt});
+    if (args.steps) |st| try body.print(gpa, ",\"steps\":{d}", .{st});
+    if (args.denoise) |dn| try body.print(gpa, ",\"denoise\":{d:.3}", .{dn});
+    if (args.rgba) |rg| try body.print(gpa, ",\"rgba\":{}", .{rg});
+    if (args.acceleration) |acc| {
+        if (std.mem.eql(u8, acc, "draft")) {
+            try body.appendSlice(gpa, ",\"dicache\":\"fast\"");
+        }
+    }
+    if (ref_uris.items.len > 0) {
+        try body.appendSlice(gpa, ",\"images\":[");
+        for (ref_uris.items, 0..) |u, idx| {
+            if (idx > 0) try body.append(gpa, ',');
+            try protocol.appendJsonString(gpa, &body, u);
+        }
+        try body.append(gpa, ']');
+    }
+    try body.append(gpa, '}');
+
+    const resp_json = ctx.backend.postImage(gpa, is_edit, body.items) catch |err| {
+        return .{ .output = try gpa.print("error: tau daemon /v1/images request failed: {t}", .{err}), .exit_code = 1 };
+    };
+    defer gpa.free(resp_json);
+
+    var resp_parsed = std.json.parseFromSlice(std.json.Value, gpa, resp_json, .{}) catch {
+        return .{ .output = try gpa.dupe(u8, "error: invalid JSON response from /v1/images"), .exit_code = 1 };
+    };
+    defer resp_parsed.deinit();
+    if (resp_parsed.value != .object) {
+        return .{ .output = try gpa.dupe(u8, "error: unexpected non-object response from /v1/images"), .exit_code = 1 };
+    }
+    const ro = resp_parsed.value.object;
+    const data_val = ro.get("data") orelse {
+        return .{ .output = try gpa.print("error: image generation error: {s}", .{resp_json[0..@min(resp_json.len, 512)]}), .exit_code = 1 };
+    };
+    if (data_val != .array or data_val.array.items.len == 0) {
+        return .{ .output = try gpa.dupe(u8, "error: empty data array from /v1/images"), .exit_code = 1 };
+    }
+
+    const model_used = if (ro.get("model")) |v| (if (v == .string) v.string else "unknown") else "unknown";
+    const out_w: i64 = if (ro.get("width")) |v| (if (v == .integer) v.integer else 0) else 0;
+    const out_h: i64 = if (ro.get("height")) |v| (if (v == .integer) v.integer else 0) else 0;
+    const top_seed: i64 = if (ro.get("seed")) |v| (if (v == .integer) v.integer else 0) else 0;
+
+    var next_iter = try art.nextArtifactIndex(gpa, ctx.backend, ctx.session_id, "iters");
+    var out_imgs: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (out_imgs.items) |im| gpa.free(im);
+        out_imgs.deinit(gpa);
+    }
+    var summary: std.ArrayList(u8) = .empty;
+    defer summary.deinit(gpa);
+
+    for (data_val.array.items, 0..) |item, idx| {
+        if (item != .object) continue;
+        const b64_v = item.object.get("b64_json") orelse continue;
+        if (b64_v != .string) continue;
+        const png_bytes = art.decodeBase64OrDataUri(gpa, b64_v.string) catch continue;
+        defer gpa.free(png_bytes);
+        const item_seed: i64 = if (item.object.get("seed")) |sv| (if (sv == .integer) sv.integer else top_seed) else top_seed;
+
+        const meta = try gpa.print("{{\"model\":\"{s}\",\"width\":{d},\"height\":{d},\"seed\":{d},\"edit\":{}}}", .{
+            model_used, out_w, out_h, item_seed, is_edit,
+        });
+        defer gpa.free(meta);
+        const iter_n = art.saveIteration(gpa, ctx.backend, ctx.session_id, next_iter, png_bytes, meta) catch |err| {
+            return .{ .output = try gpa.print("error: failed to save iteration: {t}", .{err}), .exit_code = 1 };
+        };
+        next_iter += 1;
+        try ctx.tracker.record(gpa, iter_n, prompt, if (item_seed >= 0) @intCast(item_seed) else 0, req_w, req_h, primary_parent_iter);
+        try out_imgs.append(gpa, try art.encodePngDataUri(gpa, png_bytes));
+        if (idx > 0) try summary.append(gpa, '\n');
+        try summary.print(gpa, "saved iteration {d} (iters/iter_{d:0>2}.png, model={s}, {d}x{d}, seed={d}) — image attached for visual inspection", .{
+            iter_n, iter_n, model_used, out_w, out_h, item_seed,
+        });
+    }
+
+    if (out_imgs.items.len == 0) {
+        return .{ .output = try gpa.dupe(u8, "error: no valid PNG images decoded from response"), .exit_code = 1 };
+    }
+    return .{
+        .output = try summary.toOwnedSlice(gpa),
+        .images = try out_imgs.toOwnedSlice(gpa),
+        .exit_code = 0,
+    };
+}
+
+fn execInspectRegion(
+    gpa: Allocator,
+    ctx: *ToolContext,
+    arguments_json: []const u8,
+) Allocator.Error!art.ToolOutput {
+    const Args = struct {
+        source: []const u8,
+        bbox: [4]u32,
+        question: ?[]const u8 = null,
+    };
+    const parsed = std.json.parseFromSlice(Args, gpa, arguments_json, .{ .ignore_unknown_fields = true }) catch {
+        return .{ .output = try gpa.dupe(u8, "error: inspect_region expects {\"source\":\"...\",\"bbox\":[y0,x0,y1,x1]}"), .exit_code = 2 };
+    };
+    defer parsed.deinit();
+    const args = parsed.value;
+    if (args.bbox[0] >= args.bbox[2] or args.bbox[1] >= args.bbox[3] or args.bbox[2] > 1000 or args.bbox[3] > 1000) {
+        return .{ .output = try gpa.dupe(u8, "error: bbox must be [y0,x0,y1,x1] within 0..1000 with y0<y1 and x0<x1"), .exit_code = 2 };
+    }
+
+    for (ctx.inspected.items) |prev| {
+        if (std.mem.eql(u8, prev.source, args.source) and art.bboxIoU(prev.bbox, args.bbox) > 0.6) {
+            return .{
+                .output = try gpa.print("refused: you already zoomed this region of source '{s}' (IoU > 0.6); re-inspecting yields nothing new.", .{args.source}),
+                .exit_code = 0,
+            };
+        }
+    }
+
+    const raw = art.readSourceBytes(gpa, ctx.io, ctx.backend, ctx.session_id, args.source) catch |err| {
+        return .{ .output = try gpa.print("error: cannot read source '{s}': {t}", .{ args.source, err }), .exit_code = 2 };
+    };
+    defer gpa.free(raw);
+
+    var decoded = art.png.decodePngRgb(gpa, raw) catch |err| {
+        return .{ .output = try gpa.print("error: PNG decode failed for '{s}': {t}", .{ args.source, err }), .exit_code = 2 };
+    };
+    defer decoded.deinit(gpa);
+
+    var zoomed = art.png.cropAndZoom(gpa, decoded, args.bbox, 384, 768) catch |err| {
+        return .{ .output = try gpa.print("error: crop failed: {t}", .{err}), .exit_code = 1 };
+    };
+    defer zoomed.deinit(gpa);
+
+    const out_png = art.png.encodePngRgb(gpa, zoomed) catch |err| {
+        return .{ .output = try gpa.print("error: PNG encode failed: {t}", .{err}), .exit_code = 1 };
+    };
+    defer gpa.free(out_png);
+
+    const crop_rel = art.saveDerived(gpa, ctx.backend, ctx.session_id, "inspect", out_png) catch null;
+    defer if (crop_rel) |p| gpa.free(p);
+
+    try ctx.inspected.append(gpa, .{
+        .source = try gpa.dupe(u8, args.source),
+        .bbox = args.bbox,
+    });
+
+    const imgs = try gpa.alloc([]u8, 1);
+    errdefer gpa.free(imgs);
+    imgs[0] = try art.encodePngDataUri(gpa, out_png);
+    return .{
+        .output = try gpa.print("zoomed crop of source '{s}' bbox [{d},{d},{d},{d}] ({d}x{d}) attached", .{
+            args.source, args.bbox[0], args.bbox[1], args.bbox[2], args.bbox[3], zoomed.width, zoomed.height,
+        }),
+        .images = imgs,
+        .exit_code = 0,
+    };
+}
+
+fn execCompareImages(
+    gpa: Allocator,
+    ctx: *ToolContext,
+    arguments_json: []const u8,
+) Allocator.Error!art.ToolOutput {
+    const Args = struct {
+        sources: [2][]const u8,
+        note: ?[]const u8 = null,
+    };
+    const parsed = std.json.parseFromSlice(Args, gpa, arguments_json, .{ .ignore_unknown_fields = true }) catch {
+        return .{ .output = try gpa.dupe(u8, "error: compare_images expects {\"sources\":[\"A\",\"B\"]}"), .exit_code = 2 };
+    };
+    defer parsed.deinit();
+    const srcs = parsed.value.sources;
+
+    const ra = art.readSourceBytes(gpa, ctx.io, ctx.backend, ctx.session_id, srcs[0]) catch |err| {
+        return .{ .output = try gpa.print("error: cannot read source A '{s}': {t}", .{ srcs[0], err }), .exit_code = 2 };
+    };
+    defer gpa.free(ra);
+    const rb = art.readSourceBytes(gpa, ctx.io, ctx.backend, ctx.session_id, srcs[1]) catch |err| {
+        return .{ .output = try gpa.print("error: cannot read source B '{s}': {t}", .{ srcs[1], err }), .exit_code = 2 };
+    };
+    defer gpa.free(rb);
+
+    var da = art.png.decodePngRgb(gpa, ra) catch |err| {
+        return .{ .output = try gpa.print("error: PNG decode failed for A '{s}': {t}", .{ srcs[0], err }), .exit_code = 2 };
+    };
+    defer da.deinit(gpa);
+    var db = art.png.decodePngRgb(gpa, rb) catch |err| {
+        return .{ .output = try gpa.print("error: PNG decode failed for B '{s}': {t}", .{ srcs[1], err }), .exit_code = 2 };
+    };
+    defer db.deinit(gpa);
+
+    var side = art.png.composeSideBySide(gpa, da, db, 768) catch |err| {
+        return .{ .output = try gpa.print("error: compare compose failed: {t}", .{err}), .exit_code = 1 };
+    };
+    defer side.deinit(gpa);
+
+    const out_png = art.png.encodePngRgb(gpa, side) catch |err| {
+        return .{ .output = try gpa.print("error: PNG encode failed: {t}", .{err}), .exit_code = 1 };
+    };
+    defer gpa.free(out_png);
+
+    const cmp_rel = art.saveDerived(gpa, ctx.backend, ctx.session_id, "compare", out_png) catch null;
+    defer if (cmp_rel) |p| gpa.free(p);
+
+    const imgs = try gpa.alloc([]u8, 1);
+    errdefer gpa.free(imgs);
+    imgs[0] = try art.encodePngDataUri(gpa, out_png);
+    return .{
+        .output = try gpa.print("side-by-side comparison attached: A (left) = '{s}', B (right) = '{s}' ({d}x{d})", .{
+            srcs[0], srcs[1], side.width, side.height,
+        }),
+        .images = imgs,
+        .exit_code = 0,
+    };
+}
+
+/// In-memory mock `Backend` shared by unit tests across `tools_v1`, `tools_director`, and `tools_v2`.
+pub const MockBackend = struct {
+    gpa: Allocator,
+    png_b64: []const u8 = "",
+    complete_reply: []const u8 = "{\"accepted\":true}",
+    image_calls: u32 = 0,
+    files: std.StringHashMapUnmanaged([]u8) = .empty,
+
+    /// Releases all stored in-memory artifacts.
+    pub fn deinit(self: *MockBackend) void {
+        var it = self.files.iterator();
+        while (it.next()) |e| {
+            self.gpa.free(e.key_ptr.*);
+            self.gpa.free(e.value_ptr.*);
+        }
+        self.files.deinit(self.gpa);
+    }
+
+    /// Returns a `dc.Backend` handle backed by this mock.
+    pub fn backend(self: *MockBackend) dc.Backend {
+        return .{
+            .ctx = self,
+            .postImageFn = postImageImpl,
+            .postVisionScoreFn = postVisionScoreImpl,
+            .completeFn = completeImpl,
+            .putArtifactFn = putArtifactImpl,
+            .getArtifactFn = getArtifactImpl,
+            .listArtifactsFn = listArtifactsImpl,
+        };
+    }
+
+    fn postImageImpl(ctx: *anyopaque, gpa: Allocator, _: bool, _: []const u8) dc.BackendError![]u8 {
+        const self: *MockBackend = @ptrCast(@alignCast(ctx));
+        self.image_calls += 1;
+        return try gpa.print(
+            "{{\"model\":\"qwen-image-2.1-turbo\",\"width\":4,\"height\":4,\"seed\":42,\"data\":[{{\"b64_json\":\"{s}\",\"seed\":42}}]}}",
+            .{self.png_b64},
+        );
+    }
+
+    fn postVisionScoreImpl(_: *anyopaque, gpa: Allocator, _: []const u8) dc.BackendError![]u8 {
+        return try gpa.dupe(u8, "{\"scores\":[0.98]}");
+    }
+
+    fn completeImpl(ctx: *anyopaque, gpa: Allocator, _: protocol.CompleteRequest) dc.BackendError![]u8 {
+        const self: *MockBackend = @ptrCast(@alignCast(ctx));
+        return try gpa.dupe(u8, self.complete_reply);
+    }
+
+    fn putArtifactImpl(ctx: *anyopaque, _: Allocator, _: []const u8, rel: []const u8, bytes: []const u8) dc.BackendError!void {
+        const self: *MockBackend = @ptrCast(@alignCast(ctx));
+        const val = try self.gpa.dupe(u8, bytes);
+        errdefer self.gpa.free(val);
+        if (self.files.getPtr(rel)) |existing| {
+            self.gpa.free(existing.*);
+            existing.* = val;
+            return;
+        }
+        const key = try self.gpa.dupe(u8, rel);
+        errdefer self.gpa.free(key);
+        try self.files.put(self.gpa, key, val);
+    }
+
+    fn getArtifactImpl(ctx: *anyopaque, gpa: Allocator, _: []const u8, rel: []const u8) dc.BackendError![]u8 {
+        const self: *MockBackend = @ptrCast(@alignCast(ctx));
+        const data = self.files.get(rel) orelse return error.NotFound;
+        return try gpa.dupe(u8, data);
+    }
+
+    fn listArtifactsImpl(ctx: *anyopaque, gpa: Allocator, _: []const u8) dc.BackendError![]u8 {
+        const self: *MockBackend = @ptrCast(@alignCast(ctx));
+        var iters: u32 = 0;
+        var crops: u32 = 0;
+        var it = self.files.keyIterator();
+        while (it.next()) |k| {
+            if (std.mem.startsWith(u8, k.*, "iters/") and std.mem.endsWith(u8, k.*, ".png")) iters += 1;
+            if (std.mem.startsWith(u8, k.*, "crops/") and std.mem.endsWith(u8, k.*, ".png")) crops += 1;
+        }
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(gpa);
+        try out.appendSlice(gpa, "{\"iters\":[");
+        for (0..iters) |i| {
+            if (i > 0) try out.append(gpa, ',');
+            try out.print(gpa, "{{\"n\":{d}}}", .{i + 1});
+        }
+        try out.appendSlice(gpa, "],\"crops\":[");
+        for (0..crops) |i| {
+            if (i > 0) try out.append(gpa, ',');
+            try out.print(gpa, "\"c{d}.png\"", .{i + 1});
+        }
+        try out.appendSlice(gpa, "],\"refs\":[]}");
+        return out.toOwnedSlice(gpa);
+    }
+};
+
+test "tools_v1 generate_image, Ideogram lint, inspect_region anti-re-zoom, and compare_images" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const pix = try gpa.alloc(u8, 4 * 4 * 3);
+    defer gpa.free(pix);
+    @memset(pix, 180);
+    const png_bytes = try art.png.encodePngRgb(gpa, .{ .width = 4, .height = 4, .pixels = pix });
+    defer gpa.free(png_bytes);
+    const enc_len = std.base64.standard.Encoder.calcSize(png_bytes.len);
+    const png_b64 = try gpa.alloc(u8, enc_len);
+    defer gpa.free(png_b64);
+    _ = std.base64.standard.Encoder.encode(png_b64, png_bytes);
+
+    var mock: MockBackend = .{ .gpa = gpa, .png_b64 = png_b64 };
+    defer mock.deinit();
+
+    var caps = try dc.parseCapabilities(gpa,
+        \\{"image":{"enabled":true,"default_model":"qwen-image-2.1-turbo","models":[
+        \\{"id":"qwen-image-2.1-turbo","family":"Qwen-Image-2.1","prompt_format":"natural_text","supports_rgba":true},
+        \\{"id":"ideogram-4.6","family":"Ideogram-4.6","prompt_format":"json_bbox","supports_rgba":false}
+        \\]}}
+    );
+    defer caps.deinit(gpa);
+
+    var ctx: ToolContext = .{ .io = io, .session_id = "s-img", .taste_dir = "/tmp", .caps = &caps, .backend = mock.backend() };
+    defer ctx.deinit(gpa);
+
+    var r1 = try execute(gpa, &ctx, "generate_image", "{\"prompt\":\"a red mug\"}");
+    defer r1.deinit(gpa);
+    try std.testing.expectEqual(@as(i32, 0), r1.exit_code);
+    try std.testing.expectEqual(@as(usize, 1), r1.images.len);
+    try std.testing.expectEqual(@as(u32, 1), mock.image_calls);
+
+    var r_bad = try execute(gpa, &ctx, "generate_image",
+        \\{"model":"ideogram-4.6","prompt":"{\"compositional_deconstruction\":{\"elements\":[{\"type\":\"text\",\"bbox\":[500,100,400,900],\"text\":\"BAD\"}]}}"}
+    );
+    defer r_bad.deinit(gpa);
+    try std.testing.expectEqual(@as(i32, 2), r_bad.exit_code);
+    try std.testing.expectEqual(@as(u32, 1), mock.image_calls);
+
+    var r_ins1 = try execute(gpa, &ctx, "inspect_region", "{\"source\":\"1\",\"bbox\":[0,0,500,500]}");
+    defer r_ins1.deinit(gpa);
+    try std.testing.expectEqual(@as(i32, 0), r_ins1.exit_code);
+    try std.testing.expectEqual(@as(usize, 1), r_ins1.images.len);
+
+    var r_ins2 = try execute(gpa, &ctx, "inspect_region", "{\"source\":\"1\",\"bbox\":[10,10,490,490]}");
+    defer r_ins2.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), r_ins2.images.len);
+    try std.testing.expect(std.mem.find(u8, r_ins2.output, "already zoomed") != null);
+
+    var r_cmp = try execute(gpa, &ctx, "compare_images", "{\"sources\":[\"1\",\"1\"]}");
+    defer r_cmp.deinit(gpa);
+    try std.testing.expectEqual(@as(i32, 0), r_cmp.exit_code);
+    try std.testing.expectEqual(@as(usize, 1), r_cmp.images.len);
+}
+
+test "DirectorTracker detects duplicates, enforces max edit depth <= 2, and triggers stop rule" {
+    const gpa = std.testing.allocator;
+    var tr: DirectorTracker = .{};
+    defer tr.deinit(gpa);
+
+    try tr.record(gpa, 1, "a red mug", 42, 1024, 1024, null);
+    try std.testing.expectEqual(@as(?u32, 1), tr.findDuplicate("a red mug", 42, 1024, 1024));
+    try std.testing.expectEqual(@as(?u32, null), tr.findDuplicate("a red mug", 43, 1024, 1024));
+
+    try std.testing.expect(!tr.exceedsEditDepth(0));
+    try tr.record(gpa, 2, "make warmer", 1, 1024, 1024, 0);
+    try std.testing.expect(!tr.exceedsEditDepth(2));
+    try tr.record(gpa, 3, "add steam", 2, 1024, 1024, 2);
+    try std.testing.expect(tr.exceedsEditDepth(3));
+
+    try std.testing.expect(!tr.recordAudit(2, false, "extra finger"));
+    try std.testing.expect(tr.recordAudit(3, false, "extra finger"));
+    try std.testing.expect(!tr.recordAudit(3, true, ""));
+}

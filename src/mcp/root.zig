@@ -21,6 +21,19 @@ pub const ToolInfo = struct {
     }
 };
 
+/// Multimodal response returned by `Client.callToolMultimodal`.
+pub const CallResult = struct {
+    output: []u8,
+    images: [][]u8 = &.{},
+
+    /// Releases owned text output and any `data:<mime>;base64,...` image URIs.
+    pub fn deinit(self: *CallResult, gpa: Allocator) void {
+        gpa.free(self.output);
+        for (self.images) |img| gpa.free(img);
+        if (self.images.len > 0) gpa.free(self.images);
+    }
+};
+
 /// Errors returned by the MCP stdio bridge.
 pub const Error = error{
     OutOfMemory,
@@ -154,6 +167,15 @@ pub const Client = struct {
     /// Invokes `tools/call` for `tool_name` with raw JSON object `arguments_json`
     /// and returns concatenated text content (caller frees).
     pub fn callTool(self: *Client, tool_name: []const u8, arguments_json: []const u8) Error![]u8 {
+        const res = try self.callToolMultimodal(tool_name, arguments_json);
+        for (res.images) |img| self.gpa.free(img);
+        if (res.images.len > 0) self.gpa.free(res.images);
+        return res.output;
+    }
+
+    /// Invokes `tools/call` and extracts both text blocks and MCP `type: "image"` blocks
+    /// (converted to `data:<mimeType>;base64,<data>` URIs for VLM tool nodes).
+    pub fn callToolMultimodal(self: *Client, tool_name: []const u8, arguments_json: []const u8) Error!CallResult {
         const args_slice = if (std.mem.trim(u8, arguments_json, " \t\r\n").len > 0) arguments_json else "{}";
         const name_json = try std.json.Stringify.valueAlloc(self.gpa, tool_name, .{});
         defer self.gpa.free(name_json);
@@ -182,10 +204,36 @@ pub const Client = struct {
 
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(self.gpa);
+        var imgs: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (imgs.items) |im| self.gpa.free(im);
+            imgs.deinit(self.gpa);
+        }
         if (res.object.get("content")) |cv| {
             if (cv == .array) {
                 for (cv.array.items) |part| {
                     if (part != .object) continue;
+                    const ptype = if (part.object.get("type")) |tv|
+                        (if (tv == .string) tv.string else "")
+                    else
+                        "";
+                    if (std.mem.eql(u8, ptype, "image")) {
+                        if (part.object.get("data")) |dv| {
+                            if (dv == .string and dv.string.len > 0) {
+                                const mime = if (part.object.get("mimeType")) |mv|
+                                    (if (mv == .string and mv.string.len > 0) mv.string else "image/png")
+                                else
+                                    "image/png";
+                                const uri = if (std.mem.startsWith(u8, dv.string, "data:"))
+                                    try self.gpa.dupe(u8, dv.string)
+                                else
+                                    try self.gpa.print("data:{s};base64,{s}", .{ mime, dv.string });
+                                errdefer self.gpa.free(uri);
+                                try imgs.append(self.gpa, uri);
+                            }
+                        }
+                        continue;
+                    }
                     if (part.object.get("text")) |tv| {
                         if (tv == .string and tv.string.len > 0) {
                             if (out.items.len > 0) try out.append(self.gpa, '\n');
@@ -195,7 +243,12 @@ pub const Client = struct {
                 }
             }
         }
-        return out.toOwnedSlice(self.gpa);
+        const text_owned = try out.toOwnedSlice(self.gpa);
+        errdefer self.gpa.free(text_owned);
+        return .{
+            .output = text_owned,
+            .images = try imgs.toOwnedSlice(self.gpa),
+        };
     }
 
     fn rpc(self: *Client, method: []const u8, params_json: []const u8) Error![]u8 {
@@ -307,4 +360,31 @@ test "MCP stdio Client completes initialize, tools/list, and tools/call against 
     const res = try client.callTool("search", "{\"q\":\"kv\"}");
     defer gpa.free(res);
     try std.testing.expectEqualStrings("Hit: neutrino-kv-architecture", res);
+}
+
+test "MCP callToolMultimodal extracts text and image content blocks" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const mock_script =
+        \\while IFS= read -r line; do
+        \\  case "$line" in
+        \\    *'"method":"initialize"'*)
+        \\      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05"}}\n'
+        \\      ;;
+        \\    *'"method":"tools/call"'*)
+        \\      printf '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"crop ok"},{"type":"image","mimeType":"image/png","data":"AAAA"}]}}\n'
+        \\      ;;
+        \\  esac
+        \\done
+    ;
+
+    var client = try Client.connect(gpa, io, &.{ "/bin/sh", "-c", mock_script }, "/tmp");
+    defer client.deinit();
+
+    var res = try client.callToolMultimodal("crop", "{}");
+    defer res.deinit(gpa);
+    try std.testing.expectEqualStrings("crop ok", res.output);
+    try std.testing.expectEqual(@as(usize, 1), res.images.len);
+    try std.testing.expectEqualStrings("data:image/png;base64,AAAA", res.images[0]);
 }

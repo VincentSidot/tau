@@ -5,8 +5,6 @@ const std = @import("std");
 const protocol = @import("protocol");
 /// Global + project `.tau/` configuration loader (`.zon` tools, hooks, MCP).
 pub const config = @import("config.zig");
-/// Image Artifact Store, Ideogram 4.6 JSON bbox linter, crop/compare & native image tool schemas (`tau#12`).
-pub const image = @import("image.zig");
 
 const log = std.log.scoped(.tools);
 const Allocator = std.mem.Allocator;
@@ -516,5 +514,4 @@ test "Registry executes edit, read, and bash deterministically" {
 
 test {
     _ = config;
-    _ = image;
 }

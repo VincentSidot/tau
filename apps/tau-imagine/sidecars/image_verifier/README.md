@@ -27,7 +27,7 @@ Works immediately with system `python3` if `pillow` and `numpy` are installed.
 ### Full CPU System-1 Stack (recommended venv)
 
 ```sh
-cd /home/vsidot/dev/perso/zig/tau/sidecars/image_verifier
+cd /home/vsidot/dev/perso/zig/tau/apps/tau-imagine/sidecars/image_verifier
 python3 -m venv .venv
 .venv/bin/pip install --upgrade pip
 # Install CPU-only PyTorch first (keeps 0 MiB GPU VRAM & avoids large CUDA wheels):
@@ -52,7 +52,7 @@ Copy [mcp.example.zon](mcp.example.zon) into `~/.config/tau/mcp.zon` (or merge i
             .name = "image_verifier",
             .exec = .{
                 "python3",
-                "/home/vsidot/dev/perso/zig/tau/sidecars/image_verifier/server.py",
+                "/home/vsidot/dev/perso/zig/tau/apps/tau-imagine/sidecars/image_verifier/server.py",
             },
         },
     },
@@ -68,5 +68,5 @@ tau tools --json
 ## Test
 
 ```sh
-python3 -m unittest discover -s /home/vsidot/dev/perso/zig/tau/sidecars/image_verifier -v
+python3 -m unittest discover -s /home/vsidot/dev/perso/zig/tau/apps/tau-imagine/sidecars/image_verifier -v
 ```

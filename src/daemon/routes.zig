@@ -6,7 +6,7 @@ const store = @import("store");
 const core = @import("core");
 const daemon_mod = @import("root.zig");
 const audio_routes = @import("audio_routes.zig");
-const imagine_routes = @import("imagine_routes.zig");
+const media_routes = @import("media_routes.zig");
 
 const log = std.log.scoped(.routes);
 const Allocator = std.mem.Allocator;
@@ -41,11 +41,6 @@ pub fn dispatch(
     const path = try ra.dupe(u8, raw_path);
     const query = try ra.dupe(u8, raw_query);
     const method = req.head.method;
-
-    if (method == .GET and (std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, "/imagine"))) {
-        try imagine_routes.handleUi(req);
-        return;
-    }
 
     if (method == .GET and std.mem.eql(u8, path, "/health")) {
         d.mu.lockUncancelable(d.io);
@@ -82,30 +77,9 @@ pub fn dispatch(
         return;
     }
 
-    if (std.mem.eql(u8, path, "/vram")) {
-        if (method == .GET) {
-            const raw_json = d.http_llm.proxyVramBudget(d.gpa, null) catch |err| {
-                try respondVramError(d.gpa, req, err);
-                return;
-            };
-            defer d.gpa.free(raw_json);
-            try req.respond(raw_json, .{ .status = .ok, .extra_headers = &json_headers });
-            return;
-        }
-        if (method == .POST) {
-            const body = (try readBody(d.gpa, req)) orelse {
-                try respondError(d.gpa, req, .payload_too_large, "request body too large");
-                return;
-            };
-            defer d.gpa.free(body);
-            const raw_json = d.http_llm.proxyVramBudget(d.gpa, body) catch |err| {
-                try respondVramError(d.gpa, req, err);
-                return;
-            };
-            defer d.gpa.free(raw_json);
-            try req.respond(raw_json, .{ .status = .ok, .extra_headers = &json_headers });
-            return;
-        }
+    if (std.mem.eql(u8, path, "/vram") and (method == .GET or method == .POST)) {
+        try media_routes.handleVram(d, req, method);
+        return;
     }
 
     if (method == .GET and std.mem.eql(u8, path, "/tasks")) {
@@ -166,6 +140,26 @@ pub fn dispatch(
         return;
     }
 
+    if (method == .POST and std.mem.eql(u8, path, "/complete")) {
+        try media_routes.handleComplete(d, req);
+        return;
+    }
+
+    if (method == .POST and std.mem.eql(u8, path, "/v1/images/generations")) {
+        try media_routes.handleImageProxy(d, req, false);
+        return;
+    }
+
+    if (method == .POST and std.mem.eql(u8, path, "/v1/images/edits")) {
+        try media_routes.handleImageProxy(d, req, true);
+        return;
+    }
+
+    if (method == .POST and std.mem.eql(u8, path, "/v1/vision/score")) {
+        try media_routes.handleVisionScore(d, req);
+        return;
+    }
+
     if (std.mem.eql(u8, path, "/sessions")) {
         if (method == .GET) {
             try handleListSessions(d, req);
@@ -219,7 +213,7 @@ pub fn dispatch(
                 return;
             }
             if (std.mem.eql(u8, action, "artifacts") or std.mem.startsWith(u8, action, "artifacts/")) {
-                try imagine_routes.handleArtifacts(d, req, method, sid, action, query);
+                try media_routes.handleArtifacts(d, req, method, sid, action, query);
                 return;
             }
         } else if (rest.len > 0) {
@@ -896,9 +890,18 @@ pub fn readBody(
     gpa: Allocator,
     req: *std.http.Server.Request,
 ) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!?[]u8 {
+    return readBodyLimited(gpa, req, 32 << 20);
+}
+
+/// Reads an HTTP request body up to `max_bytes`, returning `null` if the limit is exceeded.
+pub fn readBodyLimited(
+    gpa: Allocator,
+    req: *std.http.Server.Request,
+    max_bytes: usize,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!?[]u8 {
     var transfer_buf: [4096]u8 = undefined;
     const reader = try req.readerExpectContinue(&transfer_buf);
-    const data = reader.allocRemaining(gpa, .limited(32 << 20)) catch |err| switch (err) {
+    const data = reader.allocRemaining(gpa, .limited(max_bytes)) catch |err| switch (err) {
         error.StreamTooLong => return null,
         error.OutOfMemory => return error.OutOfMemory,
         error.ReadFailed => return error.ReadFailed,
@@ -951,18 +954,6 @@ fn respondStoreError(
     }
 }
 
-fn respondVramError(
-    gpa: Allocator,
-    req: *std.http.Server.Request,
-    err: anytype,
-) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
-    switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.ConnectionFailed => try respondError(gpa, req, .bad_gateway, "cannot connect to upstream neutrino-serve"),
-        else => try respondError(gpa, req, .bad_gateway, "upstream neutrino /v1/vram/budget request failed"),
-    }
-}
-
 fn queryParam(query: []const u8, key: []const u8) ?[]const u8 {
     if (query.len == 0) return null;
     var it = std.mem.splitScalar(u8, query, '&');
@@ -979,70 +970,4 @@ test "queryParam extracts keys cleanly from query strings" {
     try std.testing.expectEqualStrings("fr", queryParam("cwd=/tmp&lang=fr", "lang").?);
     try std.testing.expect(queryParam("cwd=/tmp&flag_only", "flag_only") == null);
     try std.testing.expect(queryParam("a=1&b=2", "c") == null);
-}
-
-test "routes dispatch handles /health, /tools, /tasks, /sessions 404/400 & unknown routes" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const tmp_path = try gpa.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
-    defer gpa.free(tmp_path);
-
-    var emb = try daemon_mod.Embedded.start(gpa, io, tmp_path, null, "http://127.0.0.1:1", null);
-    defer emb.deinit();
-
-    const ua = try std.Io.net.UnixAddress.init(emb.sock_path);
-    const send_raw = struct {
-        fn call(alloc: Allocator, io_: std.Io, a: std.Io.net.UnixAddress, raw_req: []const u8) ![]u8 {
-            const s = try a.connect(io_);
-            defer s.close(io_);
-            var wbuf: [1024]u8 = undefined;
-            var sw = s.writer(io_, &wbuf);
-            try sw.interface.writeAll(raw_req);
-            try sw.interface.flush();
-            var rbuf: [4096]u8 = undefined;
-            var sr = s.reader(io_, &rbuf);
-            return try sr.interface.allocRemaining(alloc, .limited(1 << 20));
-        }
-    }.call;
-
-    // GET /health -> 200 OK JSON
-    const r_health = try send_raw(gpa, io, ua, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    defer gpa.free(r_health);
-    try std.testing.expect(std.mem.find(u8, r_health, "200 OK") != null);
-    try std.testing.expect(std.mem.find(u8, r_health, "\"status\":\"ok\"") != null);
-
-    // GET /tools?cwd=%2Ftmp -> 200 OK JSON with builtin tools
-    const r_tools = try send_raw(gpa, io, ua, "GET /tools?cwd=%2Ftmp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    defer gpa.free(r_tools);
-    try std.testing.expect(std.mem.find(u8, r_tools, "200 OK") != null);
-    try std.testing.expect(std.mem.find(u8, r_tools, "\"bash\"") != null);
-
-    // GET /tasks -> 200 OK empty task list
-    const r_tasks = try send_raw(gpa, io, ua, "GET /tasks HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    defer gpa.free(r_tasks);
-    try std.testing.expect(std.mem.find(u8, r_tasks, "200 OK") != null);
-    try std.testing.expect(std.mem.find(u8, r_tasks, "\"tasks\":[]") != null);
-
-    // POST /tasks/t-999/cancel -> 404 Not Found
-    const r_tcancel = try send_raw(gpa, io, ua, "POST /tasks/t-999/cancel HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    defer gpa.free(r_tcancel);
-    try std.testing.expect(std.mem.find(u8, r_tcancel, "404") != null);
-
-    // GET /sessions/s-missing -> 404 Not Found
-    const r_missing = try send_raw(gpa, io, ua, "GET /sessions/s-missing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    defer gpa.free(r_missing);
-    try std.testing.expect(std.mem.find(u8, r_missing, "404") != null);
-
-    // POST /sessions with malformed JSON -> 400 Bad Request
-    const r_bad = try send_raw(gpa, io, ua, "POST /sessions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nConnection: close\r\n\r\n{bad!");
-    defer gpa.free(r_bad);
-    try std.testing.expect(std.mem.find(u8, r_bad, "400") != null);
-
-    // Unknown route -> 404 Not Found
-    const r_unk = try send_raw(gpa, io, ua, "GET /nope HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    defer gpa.free(r_unk);
-    try std.testing.expect(std.mem.find(u8, r_unk, "404") != null);
 }

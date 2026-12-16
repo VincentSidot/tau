@@ -1,6 +1,6 @@
 # 04 — Usage & Verification
 
-## 1. CLI Reference
+## 1. `tau` CLI Reference
 
 All subcommands support `--json` (strict JSON/NDJSON), `--socket <path>`, `--host <url>` (`TAU_HOST`), and `--log-level <spec>`. Exit codes: `0` OK, `1` runtime/LLM error, `2` bad args, `130` cancelled (`SIGINT` -> `POST /cancel`).
 
@@ -10,7 +10,7 @@ tau daemon --neutrino http://127.0.0.1:8081      # Unix socket ($XDG_RUNTIME_DIR
 tau daemon --listen 127.0.0.1:7420               # TCP listener
 tau health [--json]
 tau tools [--cwd <dir>] [--json]
-tau vram [--free-mib N | --ceiling-mib N]
+tau vram [--free <MiB> | --ceiling <MiB> | --auto | --no-auto]
 tau ls [--json]
 ```
 
@@ -33,8 +33,9 @@ tau cancel -s "$SID"
 tau rm -s "$SID"
 ```
 
-### Background Tasks, Events & Standalone
+### Interactive TUI, Background Tasks, Events & Standalone
 ```sh
+tau chat [-s "$SID"] [--reasoning auto|off|low|high] [--thoughts]
 tau tasks [-s "$SID"]
 tau task <task_id>
 tau task-cancel <task_id>
@@ -46,26 +47,29 @@ tau send --no-daemon --neutrino http://127.0.0.1:8081 -s scratch "Ping"
 
 ---
 
-## 2. Interactive Frontends
+## 2. Standalone Suite Apps (`zig build apps`)
 
-- **`tau chat [-s "$SID"] [--show-thoughts]`** — streaming ANSI REPL, `Ctrl+C` cancels active turn cleanly, slash commands (`/fork`, `/compact`, `/tree`, `/rollback`, `/tools`).
-- **`tau voice [--hands-free] [--voice amy] [--lang fr] [--speed 1.0]`** — full-duplex voice TUI (`Space` = mute/unmute; requires `neutrino-serve` built with `voice-1m` + `pw-cat`/`pacat` on Linux or `sox` on macOS):
-  - Word-in/frame-out VoXtream3 TTS (`188–229 ms` warm TTFA), `[neutral]`/`[warm]`/`[excited]`/`[calm]`/`[serious]` style tags, exact UTF-8 `heard_bytes` barge-in, Jev-Tiny semantic EOU/barge-in/mood.
+Both apps talk **exclusively** to a running `tau daemon` (`--socket`, `--host`, `TAU_SOCKET`, or `TAU_HOST`):
+
+- **`tau-assistant [--hands-free] [--voice amy] [--lang fr] [--speed 1.0] [--thinking auto|off|low|high]`** — full-duplex voice TUI (`Space` = mute/unmute; requires `neutrino-serve` built with `voice-1m` + `pw-cat`/`pacat` on Linux or `sox` on macOS):
+  - Word-in/frame-out VoXtream3 TTS (`188–229 ms` warm TTFA), `[neutral]`/`[warm]`/`[excited]`/`[calm]`/`[serious]` style tags, exact UTF-8 `heard_bytes` barge-in, Jev-Tiny semantic EOU/barge-in/mood, live VRAM/RAM/throughput telemetry bar.
   - Headless/bench flags: `--bench-text`, `--bench-wav`, `--no-play`, `--once`.
-- **`tau imagine [-s "$SID"] [--edit <base.png>] [--ref <img.png>] [--model auto|qwen-image-2.1|ideogram-4.6] [--steps N] "<request>"`** — multimodal Art-Director image generation & multi-ref editing loop (DSG checklist, SearXNG `search_reference`, blind pairwise `audit_image`, `thinking=off` `refine_image`, anti-drift DAG guard, Ideogram 4.6 JSON bbox linter).
+- **`tau-imagine [options] "<request>"`** & **`tau-imagine studio [--listen 127.0.0.1:7430]`** — multimodal Art-Director CLI & embedded Studio Web UI:
+  - Flags: `[-s "$SID"] [--edit <base.png>] [--ref <img.png>] [--model auto|qwen-image-2.1-turbo|ideogram-4.6] [--steps N] [--json]`.
+  - Registers all 13 Art-Director tools (`generate_image`, `edit_image`, `inspect_region`, `compare_images`, `search_reference`, `audit_image`, `refine_image`, `finish_imagine`, `compose_layers`, `extract_layout_json`, `merge_candidates`, `lock_asset`, `taste_memory`) as `client_tools` on `tau daemon`.
 
 ---
 
 ## 3. Verification & Test Suites
 
 ### Deterministic suite (no GPU, no network, `< 2 s`)
-Covers all 11 modules (`protocol`, `store`, `llm`, `tools`, `mcp`, `core`, `daemon`, `http`, `tui`, `voice`, `cli`): `MockLlm` loops & cancellation, `std.testing.fuzz`, `checkAllAllocationFailures` OOM checks, 40-frame 0-alloc `TuiRenderer`, malformed HTTP & 0-FD-leak daemon tests, and `tau <-> neutrino-serve` wire contracts.
+Covers all 10 core modules (`protocol`, `store`, `llm`, `tools`, `mcp`, `core`, `daemon`, `http`, `tui`, `cli`) plus both suite apps (`tau-assistant`, `tau-imagine`): mock agent loops & cancellation, `std.testing.fuzz`, `checkAllAllocationFailures` OOM checks, 40-frame 0-alloc `TuiRenderer`, malformed HTTP & 0-FD-leak daemon tests, `/complete` & artifacts `PUT`/`GET`, multimodal MCP images, and `tau <-> neutrino-serve` wire contracts.
 
 ```sh
 zig build test
-zig build check-targets    # x86_64-linux-none + aarch64-macos
+zig build check-targets    # x86_64-linux-none + aarch64-macos (tau + apps)
 zig build qa               # lint (0 warnings), doc_drift --strict, tests, cross-compile, <=1000L budget
-zig build qa-full          # + stripped ReleaseSafe static binary
+zig build qa-full          # + stripped ReleaseSafe static binaries (tau + apps)
 ```
 
 ### Live E2E smoke test (with `neutrino-serve` + `tau daemon` running)
@@ -82,9 +86,9 @@ tau tree -s "$SID" && tau rm -s "$SID"
 
 | Symptom | Cause & Fix |
 |---|---|
-| Connection refused / missing socket | `tau` never auto-starts the daemon; run `tau daemon` or pass `--no-daemon`. |
+| Connection refused / missing socket | Neither `tau` nor `tau-*` auto-starts the daemon; run `tau daemon` (or pass `--no-daemon` to `tau`). |
 | `UnknownCommand` on bare prompt | Pass explicit subcommand: `tau send -s <SID> "..."` (or `tau chat`). |
-| No audio in `tau voice` | Missing `pw-cat`/`pacat` (Linux) or `sox` (macOS), or `neutrino-serve` not built with `voice-1m`. |
+| No audio in `tau-assistant` | Missing `pw-cat`/`pacat` (Linux) or `sox` (macOS), or `neutrino-serve` not built with `voice-1m`. |
 | Tool denied unexpectedly | Check `pre_tool` hooks (`exit 2`) in `~/.config/tau/hooks.zon` / `<cwd>/.tau/hooks.zon`, or active `--allowed-tools` / `--tool-mode`. |
 | Wrong Zig compiler version | Check `zig version`; `build.zig.zon` requires `0.17.1`. |
 

@@ -8,20 +8,23 @@
 
 ## 1. Environment & Constraints
 
-- **Stack:** Pure-Zig (`0.17.1`, `build.zig.zon`), **single static binary** (`~1.1 MiB`, zero libc on Linux, zero external deps beyond `std`).
-- **Four modes in one binary:** `tau daemon` (HTTP/1.1 + SSE over Unix socket or TCP), `tau` (stateless CLI), `tau chat` (streaming REPL), `tau voice` (full-duplex voice TUI).
+- **Stack:** Pure-Zig (`0.17.1`, `build.zig.zon`), **single static binary** `tau` (zero libc on Linux, zero external deps beyond `std`) + standalone vertical suite binaries in `apps/` (`tau-assistant`, `tau-imagine`).
+- **Clear separation (`src/` never imports `apps/*`):**
+  - `tau` owns `tau daemon`, stateless scriptable CLI (`tau`), and `tau chat` — plus all generic AI & session primitives (`/sessions/*`, `client_tools`, `/complete`, `/v1/audio/*`, `/v1/images/*`, `/v1/vision/score`, `/sessions/:id/artifacts*`, `/capabilities`, `/vram`, `/llm/telemetry`).
+  - `apps/tau-assistant` and `apps/tau-imagine` are separate binaries that talk **exclusively** to `tau daemon` (never to `neutrino-serve` directly).
 - **Backend:** Built for `neutrino` (`neutrino-serve`, `http://127.0.0.1:8081` default); degrades cleanly to any standard OpenAI-compatible HTTP endpoint.
 
 ---
 
-## 2. Track A — Build & Operate `tau`
+## 2. Track A — Build & Operate `tau` + Suite Apps
 
 ```sh
-zig version                         # 0.17.1
-zig build                           # Debug -> zig-out/bin/tau
-zig build -Doptimize=ReleaseSafe    # stripped static release (~1.1 MiB)
+zig version                               # 0.17.1
+zig build                                 # Debug -> zig-out/bin/tau
+zig build -Doptimize=ReleaseSafe          # stripped static release tau
+zig build apps -Doptimize=ReleaseSafe     # standalone zig-out/bin/tau-{assistant,imagine}
 zig build -Dtarget=aarch64-macos -Doptimize=ReleaseSafe
-zig build check-targets             # x86_64-linux-none + aarch64-macos
+zig build check-targets                   # x86_64-linux-none + aarch64-macos (tau + apps)
 ```
 
 ### Daemon & CLI (`tau` never auto-starts the daemon)
@@ -51,12 +54,15 @@ Standalone (no daemon):
 tau send --no-daemon --neutrino http://127.0.0.1:8081 -s scratch "Hi"
 ```
 
-Interactive: `tau chat`, `tau voice --hands-free --voice amy` (needs `pw-cat`/`pacat` on Linux or `sox` on macOS, plus `neutrino-serve` built with `voice-1m`).
+Interactive & suite apps:
+- `tau chat` — interactive streaming terminal REPL.
+- `tau-assistant --hands-free --voice amy` — standalone voice assistant (needs `pw-cat`/`pacat` on Linux or `sox` on macOS, plus `neutrino-serve` built with `voice-1m`).
+- `tau-imagine "<request>"` / `tau-imagine studio --listen 127.0.0.1:7430` — standalone multimodal Art-Director CLI & Studio Web UI (talks only to `tau daemon`).
 
 ### Live config (merged per turn: `~/.config/tau/` + `<cwd>/.tau/`)
 - `tools/*.zon` — external executable tools (`.gpu_vram_mib` triggers automatic `neutrino` `/v1/vram/budget` handoff).
 - `hooks.zon` — `.pre_tool` (`exit 0` allow / `exit 2` deny), `.post_tool`, `.on_compact`.
-- `mcp.zon` — zero-dep JSON-RPC 2.0 MCP stdio servers.
+- `mcp.zon` — zero-dep JSON-RPC 2.0 MCP stdio servers (including multimodal `image` results; see `apps/tau-imagine/sidecars/image_verifier/`).
 
 ---
 
@@ -64,30 +70,32 @@ Interactive: `tau chat`, `tau voice --hands-free --voice amy` (needs `pw-cat`/`p
 
 Read [AGENTS.md](../AGENTS.md) and [docs/SPEC.md](SPEC.md) before modifying code.
 
-### 10-module layout (target `<= 800 L`, hard cap `<= 1,000 L` per file)
-- `src/protocol/` — shared JSON wire types (`tau <-> tau daemon`) & helpers; zero business logic.
+### Module & App Layout (target `<= 800 L`, hard cap `<= 1,000 L` per file)
+- `src/protocol/` — shared JSON wire types (`tau <-> tau daemon`), endpoint resolution & JSON helpers; zero business logic.
 - `src/store/` — append-only JSONL session trees (`~/.local/share/tau/sessions/<id>.jsonl`) + atomic `<id>.refs.json`.
 - `src/llm/` — streaming HTTP/1.1 + SSE client (`neutrino-serve` / OpenAI) + `MockClient`.
-- `src/tools/` — 4 core primitives (`read`, `edit`, `bash`, `fork_distill`) + `.zon` loader + hooks.
-- `src/mcp/` — JSON-RPC 2.0 MCP stdio client.
-- `src/core/` — pure agent loop + `TaskManager` (no HTTP, no terminal).
-- `src/daemon/` — multi-threaded HTTP/1.1 + SSE server + `client_tools` + `/v1/audio/*` relay.
-- `src/tui/` — shared pure-Zig ANSI/input/transcript renderer (`chat` + `voice`).
-- `src/voice/` — audio I/O, `StyleTagFilter`, `WordFeeder`, `hands_free` Jev-Tiny controller.
+- `src/tools/` — core host primitives (`read`, `edit`, `bash`, `fork_distill`, `delegate_async`, `task_status`, `message_task`, `cancel_task`) + `.zon` loader + hooks.
+- `src/mcp/` — JSON-RPC 2.0 MCP stdio client (text + multimodal `image` content blocks).
+- `src/core/` — pure agent loop + `TaskManager` + `thinking=auto` router (no HTTP, no terminal).
+- `src/daemon/` — multi-threaded HTTP/1.1 + SSE server + `client_tools` + `/complete`, `/v1/audio/*`, `/v1/images/*`, `/v1/vision/score`, `/sessions/:id/artifacts*`.
+- `src/tui/` — shared pure-Zig ANSI/input/transcript renderer (`tau chat` + `tau-assistant`).
 - `src/cli/` — stateless CLI (`args.zig`, `http.zig`, `render.zig`, `chat.zig`, `slash.zig`).
+- `apps/tau-assistant/` — standalone voice assistant binary (imports only `protocol`, `http`, `tui`).
+- `apps/tau-imagine/` — standalone Art-Director CLI & Studio Web UI binary (imports only `protocol`, `http`) + CPU verifier sidecar.
 
 ### Hard rules
 1. Hooks: `git config core.hooksPath .githooks`.
 2. Zero external deps (`std` only, no libc on Linux).
-3. No silent KV invalidation: position-0 system prompt is immutable; enforce restrictions via `allowed_tools` / `tool_mode` in both `core` and `neutrino`.
-4. Lint: `zig build lint` (`zlinter`) — **0 errors, 0 warnings** (`no_hidden_allocations`, `require_errdefer_dealloc`, `no_panic`, `no_global_vars`, custom `no_debug_print` & `no_sse_json_value`).
-5. Allocator & daemon hygiene: per-request `ArenaAllocator`, **0 steady-state heap allocs** in `llm/sse.zig` / `tui/` / `voice/audio.zig`, reap/detach every worker thread, bound daemon caches, `std.Io.Condition` (no sleep-poll), `std.log.scoped(.<module>)` routed away from `stderr` in TUI.
-6. Tests: deterministic `MockLlm` unit tests (`std.testing.allocator`) required for `core/`, `daemon/`, `store/`, `llm/`, `tui/`, `voice/`.
+3. Strict kernel isolation: `src/` must never import `apps/*`; `apps/*` must talk only to `tau daemon` (never directly to `neutrino-serve`).
+4. No silent KV invalidation: position-0 system prompt is immutable; enforce restrictions via `allowed_tools` / `tool_mode` in both `core` and `neutrino`.
+5. Lint: `zig build lint` (`zlinter`) — **0 errors, 0 warnings** (`no_hidden_allocations`, `require_errdefer_dealloc`, `no_panic`, `no_global_vars`, custom `no_debug_print` & `no_sse_json_value`).
+6. Allocator & daemon hygiene: per-request `ArenaAllocator`, **0 steady-state heap allocs** in `llm/sse.zig` / `tui/` / `apps/tau-assistant` audio, reap/detach every worker thread, bound daemon caches, `std.Io.Condition` (no sleep-poll), `std.log.scoped(.<module>)` routed away from `stderr` in TUI.
+7. Tests: deterministic unit tests (`std.testing.allocator`) required for `core/`, `daemon/`, `store/`, `llm/`, `tui/`, and all `apps/*`.
 
 ### Verification commands
 ```sh
 zig build fmt && zig build lint && zig build test
-zig build check-targets            # x86_64-linux-none + aarch64-macos
+zig build check-targets            # x86_64-linux-none + aarch64-macos (tau + apps)
 zig build qa                       # lint, doc_drift --strict, tests, cross-compile, <=1000L budget
-zig build qa-full                  # + stripped ReleaseSafe binary
+zig build qa-full                  # + stripped ReleaseSafe builds (tau + apps)
 ```

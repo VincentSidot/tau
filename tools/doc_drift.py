@@ -88,17 +88,25 @@ def check_zig_version(root: str, docs: dict[str, str]) -> list[str]:
 
 
 def check_src_modules(root: str, docs: dict[str, str]) -> list[str]:
-    src_dir = os.path.join(root, "src")
-    if not os.path.isdir(src_dir):
-        return []
     warns: list[str] = []
-    for entry in sorted(os.listdir(src_dir)):
-        if entry.startswith("."):
-            continue
-        if os.path.isdir(os.path.join(src_dir, entry)):
-            for doc_rel in (AGENTS_PATH, AI_ONBOARDING_PATH, ONBOARDING_DEV_PATH):
-                if f"{entry}/" not in docs.get(doc_rel, ""):
-                    warns.append(f"module 'src/{entry}/' is not documented in {doc_rel}")
+    src_dir = os.path.join(root, "src")
+    if os.path.isdir(src_dir):
+        for entry in sorted(os.listdir(src_dir)):
+            if entry.startswith("."):
+                continue
+            if os.path.isdir(os.path.join(src_dir, entry)):
+                for doc_rel in (AGENTS_PATH, AI_ONBOARDING_PATH, ONBOARDING_DEV_PATH):
+                    if f"{entry}/" not in docs.get(doc_rel, ""):
+                        warns.append(f"module 'src/{entry}/' is not documented in {doc_rel}")
+    apps_dir = os.path.join(root, "apps")
+    if os.path.isdir(apps_dir):
+        for entry in sorted(os.listdir(apps_dir)):
+            if entry.startswith("."):
+                continue
+            if os.path.isdir(os.path.join(apps_dir, entry)):
+                for doc_rel in (AGENTS_PATH, AI_ONBOARDING_PATH, ONBOARDING_DEV_PATH):
+                    if f"apps/{entry}/" not in docs.get(doc_rel, ""):
+                        warns.append(f"suite app 'apps/{entry}/' is not documented in {doc_rel}")
     return warns
 
 

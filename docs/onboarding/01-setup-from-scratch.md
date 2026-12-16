@@ -7,7 +7,7 @@
 | **OS / Arch** | Linux `x86_64` (pure static ELF, no libc) or macOS `aarch64` |
 | **Zig** | **`0.17.1`** (`build.zig.zon`) |
 | **LLM Backend** | Running `neutrino-serve` (default `http://127.0.0.1:8081`) or any OpenAI-compatible HTTP endpoint |
-| **Audio *(optional, `tau voice` only)*** | `pw-cat` (PipeWire) or `pacat` (PulseAudio) on Linux; `sox` on macOS |
+| **Audio *(optional, `tau-assistant` only)*** | `pw-cat` (PipeWire) or `pacat` (PulseAudio) on Linux; `sox` on macOS |
 
 ```sh
 zig version        # 0.17.1
@@ -19,14 +19,15 @@ zig version        # 0.17.1
 
 ```sh
 zig build test
-zig build -Doptimize=ReleaseSafe     # -> zig-out/bin/tau (~1.1 MiB stripped static binary)
+zig build -Doptimize=ReleaseSafe          # -> zig-out/bin/tau (core single static binary)
+zig build apps -Doptimize=ReleaseSafe     # -> zig-out/bin/tau-assistant, zig-out/bin/tau-imagine
 ```
 
 ---
 
 ## 3. Start `tau daemon` & Run a Session
 
-The CLI **never auto-starts** `tau daemon` (fail-fast). Launch it on the default Unix socket (`$XDG_RUNTIME_DIR/tau/taud.sock`, mode `0600`) or TCP:
+Neither `tau` nor any `tau-*` suite app auto-starts `tau daemon` (fail-fast). Launch it on the default Unix socket (`$XDG_RUNTIME_DIR/tau/taud.sock`, mode `0600`) or TCP:
 
 ```sh
 ./zig-out/bin/tau daemon --neutrino http://127.0.0.1:8081
@@ -48,6 +49,13 @@ Interactive REPL:
 
 ```sh
 tau chat
+```
+
+Standalone suite apps (connected to the same `tau daemon`):
+
+```sh
+tau-assistant --hands-free --voice amy
+tau-imagine studio --listen 127.0.0.1:7430
 ```
 
 Ephemeral in-process mode (no daemon required):

@@ -5,10 +5,8 @@ const std = @import("std");
 const protocol = @import("protocol");
 const daemon = @import("daemon");
 const http = @import("http");
-const voice = @import("voice");
 const render = @import("render.zig");
 const chat = @import("chat.zig");
-const imagine_cli = @import("imagine.zig");
 /// Pure CLI argument parser and command definitions.
 pub const args_mod = @import("args.zig");
 
@@ -73,9 +71,7 @@ pub fn run(
         .task_cancel => |opt| runTaskCancel(gpa, io, environ_map, opt.conn, opt.task_id),
         .events => |opt| runEvents(gpa, io, environ_map, opt),
         .send => |opt| runSend(gpa, io, environ_map, opt),
-        .voice => |opt| runVoice(gpa, io, environ_map, opt),
         .chat => |opt| runChat(gpa, io, environ_map, opt),
-        .imagine => |opt| runImagine(gpa, io, environ_map, opt),
     };
 }
 
@@ -709,54 +705,6 @@ fn runSend(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.M
     return if (renderer.had_error) 1 else 0;
 }
 
-fn runVoice(
-    gpa: Allocator,
-    io: std.Io,
-    environ_map: *const std.process.Environ.Map,
-    opt: anytype,
-) u8 {
-    var ep = resolveEndpoint(gpa, io, environ_map, opt.conn) orelse return 2;
-    defer ep.deinit(gpa);
-
-    var owned_cwd: ?[:0]u8 = null;
-    defer if (owned_cwd) |c| gpa.free(c);
-    const cwd = opt.cwd orelse blk: {
-        owned_cwd = std.process.currentPathAlloc(io, gpa) catch break :blk ".";
-        break :blk owned_cwd.?;
-    };
-
-    var owned_log_path: ?[]u8 = null;
-    defer if (owned_log_path) |p| gpa.free(p);
-    if (environ_map.get("XDG_CACHE_HOME")) |cache| {
-        if (cache.len > 0) {
-            owned_log_path = gpa.print("{s}/tau/voice.log", .{cache}) catch null;
-        }
-    } else if (environ_map.get("HOME")) |home| {
-        if (home.len > 0) {
-            owned_log_path = gpa.print("{s}/.cache/tau/voice.log", .{home}) catch null;
-        }
-    }
-
-    return voice.run(gpa, io, .{
-        .endpoint = ep.endpoint,
-        .session_id = opt.session_id,
-        .cwd = cwd,
-        .persona = opt.persona,
-        .voice = opt.voice,
-        .lang = opt.lang,
-        .speed = opt.speed,
-        .thinking = opt.thinking,
-        .force_toggle = opt.toggle,
-        .once = opt.once,
-        .bench_text = opt.bench_text,
-        .bench_wav = opt.bench_wav,
-        .no_play = opt.no_play,
-        .screen_vision = opt.vision,
-        .hands_free = opt.hands_free,
-        .log_path = owned_log_path,
-    });
-}
-
 fn commandLogLevel(cmd: args_mod.Command) ?[]const u8 {
     return switch (cmd) {
         .help, .version => null,
@@ -780,9 +728,7 @@ fn commandLogLevel(cmd: args_mod.Command) ?[]const u8 {
         .task_cancel => |o| o.conn.log_level,
         .events => |o| o.conn.log_level,
         .send => |o| o.conn.log_level,
-        .voice => |o| o.conn.log_level,
         .chat => |o| o.conn.log_level,
-        .imagine => |o| o.conn.log_level,
     };
 }
 
@@ -817,42 +763,6 @@ fn runChat(
     });
 }
 
-fn runImagine(
-    gpa: Allocator,
-    io: std.Io,
-    environ_map: *const std.process.Environ.Map,
-    opt: anytype,
-) u8 {
-    var ep = resolveEndpoint(gpa, io, environ_map, opt.conn) orelse return 2;
-    defer ep.deinit(gpa);
-
-    var owned_cwd: ?[:0]u8 = null;
-    defer if (owned_cwd) |c| gpa.free(c);
-    const cwd = opt.cwd orelse blk: {
-        owned_cwd = std.process.currentPathAlloc(io, gpa) catch break :blk ".";
-        break :blk owned_cwd.?;
-    };
-    var owned_sdir: ?[]u8 = null;
-    defer if (owned_sdir) |p| gpa.free(p);
-    const sdir: ?[]const u8 = opt.conn.data_dir orelse blk: {
-        owned_sdir = protocol.defaultSessionsDir(gpa, environ_map) catch null;
-        break :blk owned_sdir;
-    };
-
-    return imagine_cli.run(gpa, io, .{
-        .endpoint = ep.endpoint,
-        .sessions_dir = sdir,
-        .session_id = opt.session_id,
-        .cwd = cwd,
-        .request = opt.request,
-        .edit_image = opt.edit_image,
-        .ref_image = opt.ref_image,
-        .model = opt.model,
-        .max_steps = opt.max_steps,
-        .json = opt.conn.json,
-    });
-}
-
 const usage_text =
     \\tau - minimal neutrino-first agent harness (single static binary)
     \\
@@ -865,12 +775,14 @@ const usage_text =
     \\  tau ls       [--json]
     \\  tau send     -s <id> [-b <branch>] [--image <file>] [--tool-mode <m>] [--allowed-tools <a,b>] [--reasoning <lvl>] [--json] [<msg>]
     \\  tau chat     [-s <id>] [--cwd <dir>] [-b <branch>] [--reasoning <lvl>] [--tool-mode <m>] [--allowed-tools <a,b>] [--thoughts]
-    \\  tau voice    [-s <id>] [--voice <name>] [--lang <code>] [--speed <f>] [--thinking <lvl>] [--persona <text>] [--vision] [--toggle] [--once]
-    \\  tau imagine  [-s <id>] [--edit <img.png>] [--ref <img.png>] [--model <id>] [--steps <N>] [--json] "<request>"
     \\
     \\Standalone (in-process, no external daemon):
     \\  Add --no-daemon (or --standalone) [--neutrino <url>] [--data-dir <dir>] to any client command.
     \\  Environment: TAU_HOST=<host:port>, TAU_NEUTRINO=<url>.
+    \\
+    \\Suite apps (separate binaries built via `zig build apps` on top of `tau daemon`):
+    \\  tau-assistant  voice & hands-free assistant
+    \\  tau-imagine    multimodal Art-Director CLI & Studio Web UI
     \\
     \\  tau heard    -s <id> --bytes <N> [--node <id>] [--branch <name>] [--json]
     \\  tau tasks    [-s <id>] [--json]

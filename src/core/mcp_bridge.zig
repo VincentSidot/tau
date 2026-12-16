@@ -103,14 +103,14 @@ pub const McpBridge = struct {
         return false;
     }
 
-    /// Invokes the matching MCP tool and returns its output as a `tools.ToolResult`.
+    /// Invokes the matching MCP tool and returns its multimodal output as a `tools.ToolResult`.
     pub fn call(self: *McpBridge, gpa: Allocator, name: []const u8, arguments_json: []const u8) Allocator.Error!tools.ToolResult {
         for (self.entries.items) |e| {
             if (std.mem.eql(u8, e.exposed_name, name)) {
-                const out = self.clients.items[e.client_idx].callTool(e.remote_name, arguments_json) catch |err| {
+                const res = self.clients.items[e.client_idx].callToolMultimodal(e.remote_name, arguments_json) catch |err| {
                     return .{ .output = try gpa.print("error: mcp tool '{s}' failed: {t}", .{ name, err }), .exit_code = 1 };
                 };
-                return .{ .output = out, .exit_code = 0 };
+                return .{ .output = res.output, .images = res.images, .exit_code = 0 };
             }
         }
         return .{ .output = try gpa.print("error: unknown mcp tool '{s}'", .{name}), .exit_code = 1 };

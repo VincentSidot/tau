@@ -313,6 +313,26 @@ pub const OkResponse = struct {
     ok: bool = true,
 };
 
+/// Request body for stateless ephemeral 1-shot `POST /complete` (e.g. blind critics,
+/// classifiers, refiner prompts, layout extractors used by `tau-xxx` apps).
+pub const CompleteRequest = struct {
+    system: ?[]const u8 = null,
+    prompt: []const u8,
+    images: []const []const u8 = &.{},
+    model: ?[]const u8 = null,
+    reasoning_effort: ?[]const u8 = null,
+    temperature: ?f32 = null,
+    max_tokens: ?u32 = null,
+};
+
+/// Response body for stateless ephemeral 1-shot `POST /complete`.
+pub const CompleteResponse = struct {
+    content: []const u8,
+    reasoning: ?[]const u8 = null,
+    prompt_tokens: u32 = 0,
+    completion_tokens: u32 = 0,
+};
+
 /// Tagged JSON event streamed over SSE on `POST /sessions/:id/turns` and `GET /sessions/:id/events`.
 pub const TurnEvent = struct {
     type: EventKind,
@@ -383,6 +403,39 @@ pub fn defaultSocketPath(gpa: Allocator, environ_map: *const std.process.Environ
         }
     }
     return gpa.dupe(u8, "/tmp/tau-taud.sock");
+}
+
+/// Owned daemon `Endpoint` resolved from CLI flags and environment variables
+/// (`--socket` / `TAU_SOCKET` -> Unix socket, `--host` / `TAU_HOST` -> TCP, else default socket).
+pub const OwnedEndpoint = struct {
+    endpoint: Endpoint,
+    owned_path: ?[]u8 = null,
+
+    /// Releases any allocated default socket path.
+    pub fn deinit(self: *OwnedEndpoint, gpa: Allocator) void {
+        if (self.owned_path) |p| gpa.free(p);
+    }
+};
+
+/// Resolves a `tau daemon` endpoint for external `tau-xxx` client apps.
+pub fn resolveDaemonEndpoint(
+    gpa: Allocator,
+    environ_map: *const std.process.Environ.Map,
+    socket_opt: ?[]const u8,
+    host_opt: ?[]const u8,
+) (Allocator.Error || AddressError)!OwnedEndpoint {
+    if (socket_opt) |s| return .{ .endpoint = .{ .unix = s } };
+    if (host_opt orelse environ_map.get("TAU_HOST")) |raw_h| {
+        if (raw_h.len > 0) {
+            const hp = try parseHostPort(raw_h);
+            return .{ .endpoint = .{ .tcp = hp } };
+        }
+    }
+    if (environ_map.get("TAU_SOCKET")) |env_sock| {
+        if (env_sock.len > 0) return .{ .endpoint = .{ .unix = env_sock } };
+    }
+    const sock = try defaultSocketPath(gpa, environ_map);
+    return .{ .endpoint = .{ .unix = sock }, .owned_path = sock };
 }
 
 /// Computes the default session store directory (`$XDG_DATA_HOME/tau/sessions`

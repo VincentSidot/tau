@@ -5,14 +5,16 @@
 | Flag | Default | Effect |
 |---|---|---|
 | `-Doptimize=Debug\|ReleaseSafe\|ReleaseFast\|ReleaseSmall` | `Debug` | Optimization / safety mode (`ReleaseSafe` recommended for daily use) |
-| `-Dstrip=true\|false` | `true` for non-Debug | Strips symbols (`~1.1 MiB` static binary in `ReleaseSafe`) |
+| `-Dstrip=true\|false` | `true` for non-Debug | Strips symbols from built binaries (`tau`, `tau-assistant`, `tau-imagine`) |
 | `-Dtarget=<triple>` | native (`.abi = .none` on Linux) | Cross-compile target (`x86_64-linux-none`, `aarch64-macos`) |
 
 ```sh
-zig build -Doptimize=ReleaseSafe                            # static Linux ELF (~1.1 MiB, zero libc)
-zig build                                                   # Debug
+zig build -Doptimize=ReleaseSafe                            # core single static binary -> zig-out/bin/tau
+zig build apps -Doptimize=ReleaseSafe                       # standalone zig-out/bin/tau-{assistant,imagine}
+zig build tau-assistant -Doptimize=ReleaseSafe              # build tau-assistant only
+zig build tau-imagine -Doptimize=ReleaseSafe                # build tau-imagine only
 zig build -Dtarget=aarch64-macos -Doptimize=ReleaseSafe     # macOS arm64
-zig build check-targets                                     # verify both targets
+zig build check-targets                                     # verify Linux static + macOS builds (tau + apps)
 ```
 
 ---
@@ -51,11 +53,13 @@ Execution contract: JSON args on `stdin`, `TAU_SESSION_ID` / `TAU_CWD` in env, `
 ```
 
 ### MCP Servers (`mcp.zon`)
-Zero-dep JSON-RPC 2.0 MCP stdio servers (`initialize`, `tools/list`, server `instructions` capture, `tools/call`). Inspect merged tools anytime:
+Zero-dep JSON-RPC 2.0 MCP stdio servers (`initialize`, `tools/list`, server `instructions` capture, multimodal `tools/call` supporting both `text` and `image` content blocks). Inspect merged tools anytime:
 
 ```sh
 tau tools --cwd /path/to/project --json
 ```
+
+See [apps/tau-imagine/sidecars/image_verifier/README.md](../../apps/tau-imagine/sidecars/image_verifier/README.md) for an example 0 MiB GPU VRAM CPU verifier MCP sidecar (`verify_ocr`, `detect_regions`, `score_candidates`, `scrub_web_refs`).
 
 ---
 

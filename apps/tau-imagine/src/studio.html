@@ -344,7 +344,7 @@ async function runTurn(text) {
         const ev = JSON.parse(ln.slice(6));
         if (ev.type === 'reasoning') box.querySelector('.r').textContent += ev.text || '';
         else if (ev.type === 'delta') box.querySelector('.c').textContent += ev.text || '';
-        else if (ev.type === 'tool_start') box.querySelector('.t').textContent += `▶ ${ev.name}\n`;
+        else if (ev.type === 'tool_start' || ev.type === 'tool_call_request') box.querySelector('.t').textContent += `▶ ${ev.name}\n`;
         else if (ev.type === 'tool_end') { box.querySelector('.t').textContent += `✓ ${ev.name} (${ev.exit_code})\n`; refreshArtifacts(); }
         else if (ev.type === 'error') $('#status-line').textContent = 'Error: ' + (ev.message || '');
       } catch {}

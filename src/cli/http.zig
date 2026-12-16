@@ -193,7 +193,7 @@ fn connectEndpoint(io: std.Io, endpoint: protocol.Endpoint) ClientError!std.Io.n
     };
 }
 
-/// Executes a non-streaming HTTP/1.1 request and returns status + body.
+/// Executes a non-streaming HTTP/1.1 JSON request (up to 8 MiB response) and returns status + body.
 pub fn requestJson(
     gpa: Allocator,
     io: std.Io,
@@ -201,6 +201,35 @@ pub fn requestJson(
     method: []const u8,
     path: []const u8,
     body_opt: ?[]const u8,
+) ClientError!HttpResponse {
+    return requestRaw(gpa, io, endpoint, method, path, "application/json", body_opt, 8 << 20);
+}
+
+/// Executes a non-streaming HTTP/1.1 JSON request with an explicit `max_resp_bytes` ceiling
+/// (e.g. `64 << 20` for multi-seed `/v1/images/*` base64 PNG payloads).
+pub fn requestJsonLimited(
+    gpa: Allocator,
+    io: std.Io,
+    endpoint: protocol.Endpoint,
+    method: []const u8,
+    path: []const u8,
+    body_opt: ?[]const u8,
+    max_resp_bytes: usize,
+) ClientError!HttpResponse {
+    return requestRaw(gpa, io, endpoint, method, path, "application/json", body_opt, max_resp_bytes);
+}
+
+/// Executes a non-streaming HTTP/1.1 request with an arbitrary `content_type` and body limit
+/// (used for binary artifact uploads/downloads and large media JSON responses).
+pub fn requestRaw(
+    gpa: Allocator,
+    io: std.Io,
+    endpoint: protocol.Endpoint,
+    method: []const u8,
+    path: []const u8,
+    content_type: []const u8,
+    body_opt: ?[]const u8,
+    max_resp_bytes: usize,
 ) ClientError!HttpResponse {
     const stream = try connectEndpoint(io, endpoint);
     defer stream.close(io);
@@ -212,8 +241,8 @@ pub fn requestJson(
     const head = if (body_opt != null)
         std.mem.print(
             &hbuf,
-            "{s} {s} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
-            .{ method, path, body.len },
+            "{s} {s} HTTP/1.1\r\nHost: localhost\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+            .{ method, path, content_type, body.len },
         ) catch return error.IoFailed
     else
         std.mem.print(
@@ -228,7 +257,7 @@ pub fn requestJson(
 
     var rbuf: [8192]u8 = undefined;
     var sr = stream.reader(io, &rbuf);
-    const raw = sr.interface.allocRemaining(gpa, .limited(8 << 20)) catch |err| switch (err) {
+    const raw = sr.interface.allocRemaining(gpa, .limited(max_resp_bytes)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.IoFailed,
     };

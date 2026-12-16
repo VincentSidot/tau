@@ -1,13 +1,13 @@
 // Copy into ~/.config/tau/mcp.zon (or merge the entry into your existing `.servers` tuple).
 // If you created a dedicated venv, replace "python3" with its absolute python path, e.g.:
-//   "/home/vsidot/dev/perso/zig/tau/sidecars/image_verifier/.venv/bin/python"
+//   "/home/vsidot/dev/perso/zig/tau/apps/tau-imagine/sidecars/image_verifier/.venv/bin/python"
 .{
     .servers = .{
         .{
             .name = "image_verifier",
             .exec = .{
                 "python3",
-                "/home/vsidot/dev/perso/zig/tau/sidecars/image_verifier/server.py",
+                "/home/vsidot/dev/perso/zig/tau/apps/tau-imagine/sidecars/image_verifier/server.py",
             },
         },
     },
