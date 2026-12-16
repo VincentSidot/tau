@@ -52,6 +52,7 @@ tau send --no-daemon --neutrino http://127.0.0.1:8081 -s scratch "Ping"
 - **`tau voice [--hands-free] [--voice amy] [--lang fr] [--speed 1.0]`** — full-duplex voice TUI (`Space` = mute/unmute; requires `neutrino-serve` built with `voice-1m` + `pw-cat`/`pacat` on Linux or `sox` on macOS):
   - Word-in/frame-out VoXtream3 TTS (`188–229 ms` warm TTFA), `[neutral]`/`[warm]`/`[excited]`/`[calm]`/`[serious]` style tags, exact UTF-8 `heard_bytes` barge-in, Jev-Tiny semantic EOU/barge-in/mood.
   - Headless/bench flags: `--bench-text`, `--bench-wav`, `--no-play`, `--once`.
+- **`tau imagine [-s "$SID"] [--edit <base.png>] [--ref <img.png>] [--model auto|qwen-image-2.1|ideogram-4.6] [--steps N] "<request>"`** — multimodal Art-Director image generation & multi-ref editing loop (DSG checklist, SearXNG `search_reference`, blind pairwise `audit_image`, `thinking=off` `refine_image`, anti-drift DAG guard, Ideogram 4.6 JSON bbox linter).
 
 ---
 

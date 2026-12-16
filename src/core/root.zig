@@ -18,6 +18,8 @@ const TaskManager = tasks_mod.TaskManager;
 pub const explore = @import("explore.zig");
 /// Native `tau imagine` image tool executor (`generate_image`, `edit_image`, `inspect_region`, `compare_images`).
 pub const image_tools_mod = @import("image_tools.zig");
+/// `tau imagine` Art-Director orchestration (`audit_image`, `refine_image`, `search_reference`, `finish_imagine`).
+pub const imagine_mod = @import("imagine.zig");
 
 const log = std.log.scoped(.core);
 const Allocator = std.mem.Allocator;
@@ -510,6 +512,8 @@ pub const Engine = struct {
                     try self.tasks.execCancelTask(gpa, tc.arguments)
                 else if (tools.image.isImageTool(tc.name) and caps.image_enabled)
                     try image_tools_mod.execute(gpa, &img_ctx, client, tc.name, tc.arguments)
+                else if (imagine_mod.isDirectorTool(tc.name) and caps.image_enabled)
+                    try imagine_mod.executeDirectorTool(gpa, self.tools_reg.io, self.store.dir_path, session_id, owned_refs.refs.model, client, cancel_flag, &img_ctx.tracker, tc.name, tc.arguments)
                 else if (mcp_bridge.hasTool(tc.name))
                     try mcp_bridge.call(gpa, tc.name, tc.arguments)
                 else
@@ -867,6 +871,14 @@ pub const Engine = struct {
                     .parameters_json = d.parameters_json,
                 });
             }
+            for (imagine_mod.director_tool_defs) |d| {
+                if (cfg.findTool(d.name) != null) continue;
+                try list.append(gpa, .{
+                    .name = d.name,
+                    .description = d.description,
+                    .parameters_json = d.parameters_json,
+                });
+            }
         }
         for (cfg.tools) |ct| {
             try list.append(gpa, .{
@@ -943,5 +955,6 @@ test {
     _ = tasks_mod;
     _ = explore;
     _ = image_tools_mod;
+    _ = imagine_mod;
     _ = @import("tests.zig");
 }

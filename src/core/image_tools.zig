@@ -8,6 +8,7 @@
 const std = @import("std");
 const llm = @import("llm");
 const tools = @import("tools");
+const imagine = @import("imagine.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -22,18 +23,20 @@ pub const InspectRecord = struct {
     }
 };
 
-/// Per-turn/session state for native image tools (anti-re-zoom tracker + capabilities).
+/// Per-turn/session state for native image tools (anti-re-zoom tracker, capabilities & director guardrails).
 pub const ImageToolContext = struct {
     io: std.Io,
     store_dir: []const u8,
     session_id: []const u8,
     caps: *const llm.image_api.CapabilitiesInfo,
     inspected: std.ArrayList(InspectRecord) = .empty,
+    tracker: imagine.DirectorTracker = .{},
 
-    /// Releases recorded inspection history.
+    /// Releases recorded inspection and iteration tracking history.
     pub fn deinit(self: *ImageToolContext, gpa: Allocator) void {
         for (self.inspected.items) |*r| r.deinit(gpa);
         self.inspected.deinit(gpa);
+        self.tracker.deinit(gpa);
     }
 };
 
@@ -92,6 +95,38 @@ fn execGenerateOrEdit(
     const prompt = std.mem.trim(u8, args.prompt, " \t\r\n");
     if (prompt.len == 0) {
         return .{ .output = try gpa.dupe(u8, "error: prompt must be non-empty"), .exit_code = 2 };
+    }
+
+    // Duplicate `(prompt, seed, width, height)` rejection (`tau#13`).
+    const req_w = args.width orelse 1024;
+    const req_h = args.height orelse 1024;
+    if (args.seed) |sd| {
+        if ((args.n orelse 1) == 1) {
+            if (ctx.tracker.findDuplicate(prompt, sd, req_w, req_h)) |dup_n| {
+                return .{
+                    .output = try gpa.print("error: identical (prompt, seed={d}, {d}x{d}) already rendered as iteration {d}; change prompt or seed.", .{ sd, req_w, req_h, dup_n }),
+                    .exit_code = 2,
+                };
+            }
+        }
+    }
+
+    // Anti-drift edit-depth guard (`depth <= 2`, `tau#13`): warn/block chaining >= 3 edits linearly.
+    var primary_parent_iter: ?u32 = null;
+    if (is_edit) {
+        if (args.sources) |srcs| {
+            if (srcs.len > 0) {
+                primary_parent_iter = std.fmt.parseInt(u32, srcs[0], 10) catch null;
+                if (ctx.tracker.exceedsEditDepth(primary_parent_iter)) {
+                    return .{
+                        .output = try gpa.print("error: anti-drift guard blocked chaining onto source '{s}' (edit depth > {d}). Fork back from source \"0\" or an earlier clean iteration with consolidated instructions.", .{
+                            srcs[0], imagine.max_edit_depth,
+                        }),
+                        .exit_code = 2,
+                    };
+                }
+            }
+        }
     }
 
     // 0 ms pre-GPU static Ideogram 4.6 JSON bbox validation.
@@ -216,6 +251,7 @@ fn execGenerateOrEdit(
         const iter_n = art.saveIteration(gpa, png_bytes, meta) catch |err| {
             return .{ .output = try gpa.print("error: failed to save iteration: {t}", .{err}), .exit_code = 1 };
         };
+        try ctx.tracker.record(gpa, iter_n, prompt, if (item_seed >= 0) @intCast(item_seed) else 0, req_w, req_h, primary_parent_iter);
         try out_imgs.append(gpa, try tools.image.encodePngDataUri(gpa, png_bytes));
         if (idx > 0) try summary.append(gpa, '\n');
         try summary.print(gpa, "saved iteration {d} (iters/iter_{d:0>2}.png, model={s}, {d}x{d}, seed={d}) — image attached for visual inspection", .{

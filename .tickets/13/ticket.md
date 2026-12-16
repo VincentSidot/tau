@@ -1,7 +1,7 @@
 ---
 id: 13
 title: "tau imagine Palier 2: Art-Director loop (DSG checklist, Researcher/SearXNG, blind pairwise Auditor, Refiner & DAG anti-drift)"
-status: OPEN
+status: CLOSED
 priority: high
 area: core
 target: tau-imagine

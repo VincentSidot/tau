@@ -1,7 +1,7 @@
 ---
 id: 14
 title: "tau imagine Palier 3: CPU System-1 Image Decision & Verifier Sidecar (0 VRAM: RapidOCR, YOLOv8n, SigLIP2, DINOv2, DreamSim)"
-status: OPEN
+status: CLOSED
 priority: medium
 area: tools
 target: tau-imagine

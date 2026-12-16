@@ -152,6 +152,16 @@ pub const Command = union(enum) {
         allowed_tools_csv: ?[]const u8 = null,
         show_thoughts: bool = false,
     },
+    imagine: struct {
+        conn: ConnOpts = .{},
+        session_id: ?[]const u8 = null,
+        cwd: ?[]const u8 = null,
+        request: []const u8,
+        edit_image: ?[]const u8 = null,
+        ref_image: ?[]const u8 = null,
+        model: ?[]const u8 = null,
+        max_steps: u32 = 16,
+    },
 };
 
 /// Errors returned while parsing CLI arguments.
@@ -193,6 +203,7 @@ pub fn parseArgs(args: []const []const u8) ParseError!Command {
     if (std.mem.eql(u8, sub, "send")) return parseSendArgs(args[1..]);
     if (std.mem.eql(u8, sub, "voice")) return parseVoiceArgs(args[1..]);
     if (std.mem.eql(u8, sub, "chat")) return parseChatArgs(args[1..]);
+    if (std.mem.eql(u8, sub, "imagine")) return parseImagineArgs(args[1..]);
 
     return error.UnknownCommand;
 }
@@ -919,4 +930,68 @@ test "parseArgs covers fork, distill, compact, and --image" {
 
     const c15 = try parseArgs(&.{ "daemon", "--log-level", "debug" });
     try std.testing.expectEqualStrings("debug", c15.daemon.log_level.?);
+
+    const c16 = try parseArgs(&.{ "imagine", "a red mug", "--model", "ideogram-4.6", "--edit", "base.png", "--ref", "r.png", "--steps", "12" });
+    try std.testing.expectEqualStrings("a red mug", c16.imagine.request);
+    try std.testing.expectEqualStrings("ideogram-4.6", c16.imagine.model.?);
+    try std.testing.expectEqualStrings("base.png", c16.imagine.edit_image.?);
+    try std.testing.expectEqualStrings("r.png", c16.imagine.ref_image.?);
+    try std.testing.expectEqual(@as(u32, 12), c16.imagine.max_steps);
+}
+
+fn parseImagineArgs(rest: []const []const u8) ParseError!Command {
+    var conn: ConnOpts = .{};
+    var sid: ?[]const u8 = null;
+    var cwd: ?[]const u8 = null;
+    var request: ?[]const u8 = null;
+    var edit_image: ?[]const u8 = null;
+    var ref_image: ?[]const u8 = null;
+    var model: ?[]const u8 = null;
+    var max_steps: u32 = 16;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        if (try tryParseConnFlag(rest, &i, &conn)) continue;
+        const f = rest[i];
+        if (std.mem.eql(u8, f, "-s") or std.mem.eql(u8, f, "--session")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            sid = rest[i];
+        } else if (std.mem.eql(u8, f, "--cwd")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            cwd = rest[i];
+        } else if (std.mem.eql(u8, f, "--edit")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            edit_image = rest[i];
+        } else if (std.mem.eql(u8, f, "--ref")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            ref_image = rest[i];
+        } else if (std.mem.eql(u8, f, "--model")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            model = rest[i];
+        } else if (std.mem.eql(u8, f, "--steps") or std.mem.eql(u8, f, "--iters")) {
+            i += 1;
+            if (i >= rest.len) return error.MissingValue;
+            max_steps = std.fmt.parseInt(u32, rest[i], 10) catch return error.InvalidNumber;
+        } else if (std.mem.startsWith(u8, f, "-")) {
+            return error.UnknownFlag;
+        } else if (request == null) {
+            request = f;
+        } else {
+            return error.UnknownFlag;
+        }
+    }
+    return .{ .imagine = .{
+        .conn = conn,
+        .session_id = sid,
+        .cwd = cwd,
+        .request = request orelse return error.MissingValue,
+        .edit_image = edit_image,
+        .ref_image = ref_image,
+        .model = model,
+        .max_steps = max_steps,
+    } };
 }
