@@ -16,6 +16,8 @@ src/                             # Core single static binary (`tau`)
 ├── llm/        # Streaming HTTP/1.1 + SSE client (neutrino / OpenAI) + MockClient
 ├── tools/      # Core host primitives (read, edit, bash, fork_distill, tasks) + .zon loader + hooks
 ├── mcp/        # Zero-dep JSON-RPC 2.0 MCP stdio client (text + multimodal image blocks)
+├── lisp/       # Pure-Zig Clojure-EDN data-oriented runtime (bounded eval, linear NFA regex, ImageRef)
+├── voidfs/     # In-RAM /void/ VFS & /proc multi-agent workspace (MediaStore, ValueStore, streaming history)
 ├── core/       # Pure agent loop + TaskManager + thinking=auto router (no HTTP, no terminal)
 ├── daemon/     # Multi-threaded HTTP/1.1 + SSE server + client_tools + /complete + media/audio proxies
 ├── tui/        # Shared pure-Zig ANSI/input/transcript library (tau chat + tau-assistant)
@@ -36,8 +38,8 @@ apps/                            # Standalone suite binaries (talk ONLY to `tau 
 git config core.hooksPath .githooks   # enable pre-commit + pre-push hooks
 ```
 
-- `pre-commit`: `zig build lint` (0 warnings), `zig build test`, advisory `tools/doc_drift.py --staged`.
-- `pre-push`: `python3 tools/qa.py --fast` (`lint`, `doc_drift.py --strict`, `test`, `check-targets`, file-size budget).
+- `pre-commit`: `zig build lint` (0 warnings), `tools/ticket.py check` (blocking), `zig build test`, advisory `tools/doc_drift.py --staged`.
+- `pre-push`: `python3 tools/qa.py --fast` (`lint`, `ticket.py check`, `doc_drift.py --strict`, `test`, `check-targets`, file-size budget).
 
 ---
 
@@ -65,5 +67,5 @@ zig build qa               # fast QA (+ doc_drift --strict + cross-compile + <=1
 zig build qa-full          # + stripped ReleaseSafe static binaries (tau + apps)
 ```
 
-- Track non-trivial work in `.tickets/<id>/ticket.md` and keep `docs/STATE.md` / onboarding docs in sync (`python3 tools/doc_drift.py --strict`).
+- Track non-trivial work in `.tickets/<id>/ticket.md` via `tools/ticket.py` (`list`, `new`, `promote`, `set`, `close`, `check`) and keep `docs/STATE.md` / onboarding docs in sync (`python3 tools/doc_drift.py --strict`).
 - Commit format: `[TAG] scope: summary` (`[ADD]`, `[FIX]`, `[REFACTOR]`, `[DOC]`, `[CLEAN]`).

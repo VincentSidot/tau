@@ -6,12 +6,14 @@ Usage:
 
 Checks (--fast, default):
 1. `zig build lint` (0 errors and 0 warnings)
-2. `zig build test` (unit, fuzz corpus, OOM injection, zero-alloc, FD hygiene, neutrino contracts)
-3. `zig build check-targets` (x86_64-linux-none static + aarch64-macos cross-compile)
-4. File-size guardrail per `AGENTS.md` (target <= 800 L, split past ~1 000 L)
+2. `tools/ticket.py check`
+3. `tools/doc_drift.py --strict`
+4. `zig build test` (unit, fuzz corpus, OOM injection, zero-alloc, FD hygiene, neutrino contracts)
+5. `zig build check-targets` (x86_64-linux-none static + aarch64-macos cross-compile)
+6. File-size guardrail per `AGENTS.md` (target <= 800 L, split past ~1 000 L)
 
 Additional checks (--full):
-5. `zig build -Doptimize=ReleaseSafe` (stripped release binary)
+7. `zig build -Doptimize=ReleaseSafe` (stripped release binary)
 """
 
 from __future__ import annotations
@@ -30,9 +32,7 @@ WARN_RE = re.compile(r"^warning |^x [0-9]+ warning", re.MULTILINE)
 # Existing files already slightly past 1000 L are tracked here as ratchets so they
 # cannot grow further while any other file crossing 1000 L fails immediately.
 FILE_LINE_LIMIT = 1000
-RATCHET_LIMITS: Dict[str, int] = {
-    "apps/tau-assistant/src/root.zig": 1025,
-}
+RATCHET_LIMITS: Dict[str, int] = {}
 
 
 def run_step(label: str, cmd: List[str], fail_on_warn: bool = False) -> bool:
@@ -92,6 +92,7 @@ def main() -> int:
 
     ok = True
     ok &= run_step("zig build lint (0 warnings)", ["zig", "build", "lint"], fail_on_warn=True)
+    ok &= run_step("tools/ticket.py check", ["python3", "tools/ticket.py", "check"])
     ok &= run_step("tools/doc_drift.py --strict", ["python3", "tools/doc_drift.py", "--strict"])
     ok &= run_step("zig build test", ["zig", "build", "test"])
     if not args.no_cross:

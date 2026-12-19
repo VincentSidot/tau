@@ -4,4 +4,6 @@ zig-out-*/
 zig-pkg/
 *.sock
 .worktrees/
+__pycache__/
+*.pyc
 

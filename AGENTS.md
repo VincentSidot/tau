@@ -30,9 +30,11 @@ current milestone status. For quick agent setup/operation see
   - `src/llm/` — `neutrino-serve` HTTP/SSE client (+ OpenAI fallback) & `MockClient`.
   - `src/tools/` — core host tools (`read`, `edit`, `bash`, `fork_distill`, `delegate_async`, `task_status`, `message_task`, `cancel_task`) + `.zon` loader + hooks.
   - `src/mcp/` — zero-dep JSON-RPC 2.0 MCP stdio client (text + multimodal `image` blocks).
+  - `src/lisp/` — pure-Zig Clojure-EDN data-oriented runtime (bounded arenas, linear NFA regex, first-class `ImageRef`, 4-budget preemptible eval).
+  - `src/voidfs/` — in-RAM `/void/` VFS & `/proc`-style multi-agent workspace (`/void/manual`, `/void/self`, `/void/agents`, `/void/groups`, refcounted `MediaStore`, staleness-aware `ValueStore`, streaming `history/`).
   - `src/core/` — pure agent loop + `TaskManager` + `thinking=auto` router (`Store` + `Llm` + `Tools` -> `Events`); knows neither HTTP nor terminal.
   - `src/daemon/` — HTTP/1.1 + SSE server over Unix socket (or TCP), `client_tools`, `/complete`, `/v1/audio/*`, `/v1/images/*`, `/v1/vision/score`, `/sessions/:id/artifacts*`.
-  - `src/tui/` — shared pure-Zig terminal/ANSI/input/transcript library used by `tau chat` and `apps/tau-assistant`.
+  - `src/tui/` — shared pure-Zig `comptime` + `std.Io` TUI engine (128-bit cell diff, 2-pass intrinsic layout, Kitty keyboard & graphics, widgets) used by `tau chat` and `apps/tau-assistant`.
   - `src/cli/` — stateless CLI client, `tau chat`, and reusable `http` daemon client; never auto-starts the daemon.
   - `apps/tau-assistant/` — standalone voice & hands-free assistant binary (imports only `protocol`, `http`, `tui`).
   - `apps/tau-imagine/` — standalone Art-Director CLI & Studio Web UI binary (imports only `protocol`, `http`) + CPU System-1 MCP sidecar (`sidecars/image_verifier/`).
@@ -69,7 +71,7 @@ current milestone status. For quick agent setup/operation see
 
 ## Commands
 
-Run from repo root (`.zvm` pins Zig `0.17.1`; tickets live in `.tickets/`):
+Run from repo root (`.zvm` pins Zig `0.17.1`; tickets live in `.tickets/` and are managed with `tools/ticket.py`):
 
 ```sh
 zig build                                 # core single binary zig-out/bin/tau
@@ -81,7 +83,7 @@ zig build test                            # all unit, fuzz corpus, OOM, FD & con
 zig build lint                            # zlinter (must pass with 0 errors and 0 warnings)
 zig build fmt                             # format in place (src/ + apps/)
 zig build check-targets                   # verify x86_64-linux-none + aarch64-macos (tau + apps)
-zig build qa                              # fast QA suite (lint, doc_drift, tests, cross-compile, file-size budget)
+zig build qa                              # fast QA suite (lint, ticket check, doc_drift, tests, cross-compile, file-size budget)
 zig build qa-full                         # full QA suite (+ ReleaseSafe static builds for tau + apps)
 ```
 

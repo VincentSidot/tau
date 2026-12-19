@@ -76,6 +76,8 @@ Read [AGENTS.md](../AGENTS.md) and [docs/SPEC.md](SPEC.md) before modifying code
 - `src/llm/` — streaming HTTP/1.1 + SSE client (`neutrino-serve` / OpenAI) + `MockClient`.
 - `src/tools/` — core host primitives (`read`, `edit`, `bash`, `fork_distill`, `delegate_async`, `task_status`, `message_task`, `cancel_task`) + `.zon` loader + hooks.
 - `src/mcp/` — JSON-RPC 2.0 MCP stdio client (text + multimodal `image` content blocks).
+- `src/lisp/` — pure-Zig Clojure-EDN data-oriented runtime (bounded arenas, linear NFA regex, first-class `ImageRef`, 4-budget preemptible eval).
+- `src/voidfs/` — in-RAM `/void/` VFS & `/proc`-style multi-agent workspace (`/void/manual`, `/void/self`, `/void/agents`, `/void/groups`, refcounted `MediaStore`, staleness-aware `ValueStore`, streaming `history/`).
 - `src/core/` — pure agent loop + `TaskManager` + `thinking=auto` router (no HTTP, no terminal).
 - `src/daemon/` — multi-threaded HTTP/1.1 + SSE server + `client_tools` + `/complete`, `/v1/audio/*`, `/v1/images/*`, `/v1/vision/score`, `/sessions/:id/artifacts*`.
 - `src/tui/` — shared pure-Zig ANSI/input/transcript renderer (`tau chat` + `tau-assistant`).

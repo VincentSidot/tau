@@ -1,5 +1,6 @@
 #!/bin/sh
-# pre-commit: lint (blocking, 0 errors & 0 warnings) + unit tests (blocking).
+# pre-commit: lint (blocking, 0 errors & 0 warnings) + ticket check (blocking)
+# + unit tests (blocking) + doc-drift check (advisory).
 # Enabled per clone with: git config core.hooksPath .githooks
 # Uses `zig` from PATH; set ZIG to use another launcher or binary.
 set -u
@@ -16,6 +17,14 @@ printf '%s\n' "$lint_out"
 if [ "$lint_rc" -ne 0 ] || printf '%s\n' "$lint_out" | grep -qE '^warning |^x [0-9]+ warning'; then
     echo "pre-commit: lint reported errors or warnings -- commit aborted (bypass: git commit --no-verify)" >&2
     exit 1
+fi
+
+if command -v python3 >/dev/null 2>&1 && [ -f tools/ticket.py ]; then
+    echo "pre-commit: tools/ticket.py check (blocking on errors)"
+    if ! python3 tools/ticket.py check >/dev/null; then
+        echo "pre-commit: ticket integrity check failed -- commit aborted (bypass: git commit --no-verify)" >&2
+        exit 1
+    fi
 fi
 
 echo "pre-commit: zig build test (blocking)"
