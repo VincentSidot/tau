@@ -3,6 +3,7 @@
 //! `PendingApprovals` waiter (`std.Io.Condition`), and sandboxed `bash` elevation gate (`#26`).
 
 const std = @import("std");
+const protocol = @import("protocol");
 const llm = @import("llm");
 const tools = @import("tools");
 const core = @import("root.zig");
@@ -729,6 +730,24 @@ pub fn syncVoidPermissions(engine: *core.Engine, gpa: Allocator, session_id: []c
     const text = try engine.perms.formatPermissionsAlloc(gpa, session_id, cwd);
     defer gpa.free(text);
     try vfs.setAgentPermissions("main", text);
+}
+
+/// Refreshes `/void/self/status` RO file with live session metadata (`session_id`, `model`, `branch`, `cwd`, `guard`, `profile`).
+pub fn syncVoidStatus(
+    engine: *core.Engine,
+    gpa: Allocator,
+    session_id: []const u8,
+    refs: protocol.SessionRefs,
+    branch: []const u8,
+) Allocator.Error!void {
+    const vfs = try engine.workspaces.getOrCreate(session_id);
+    const pf = try engine.perms.statusFlags(session_id, refs.cwd);
+    const st_txt = try gpa.print(
+        "phase: running\nsession_id: {s}\nmodel: {s}\nbranch: {s}\ncwd: {s}\nprivate: {}\nguard: {s}\nprofile: {s}\nafk: {}\n",
+        .{ session_id, refs.model, branch, refs.cwd, protocol.isPrivateSessionId(session_id), pf.guard.label(), pf.profile.name(), pf.afk },
+    );
+    defer gpa.free(st_txt);
+    try vfs.setAgentStatus("main", st_txt);
 }
 
 test "callJudge parses neutrino #141 verdict and blocks ALLOW on human_only/obfuscated" {

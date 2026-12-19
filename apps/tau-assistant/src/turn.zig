@@ -582,9 +582,11 @@ fn streamTurnAndTts(
         img_arr[0] = u;
         imgs_slice = &img_arr;
     }
+    const voice_tools = [_][]const u8{ "read", "edit", "bash", "eval", "delegate_async", "task_status", "message_task", "cancel_task" };
     const req_payload: protocol.TurnRequest = .{
         .content = effective_content,
         .images = imgs_slice,
+        .allowed_tools = if (source == null) &voice_tools else null,
         .reasoning_effort = effort_str,
         .source = source,
         .task_id = task_id,

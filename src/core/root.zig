@@ -245,6 +245,7 @@ pub const Engine = struct {
         const vfs_init = try self.workspaces.getOrCreate(session_id);
         try vfs_init.setScriptDirs(owned_refs.refs.cwd, self.tools_reg.global_config_dir);
         try judge_mod.syncVoidPermissions(self, gpa, session_id, owned_refs.refs.cwd);
+        try judge_mod.syncVoidStatus(self, gpa, session_id, owned_refs.refs, target_branch);
         const turn_num = self.workspaces.bumpTurn(session_id);
 
         // Append-only MCP essential instructions injection on the first user turn
@@ -252,10 +253,23 @@ pub const Engine = struct {
         if (mcp_bridge.instructions.items.len > 0 and owned_refs.refs.next_seq == 2) {
             const inst_id = try self.store.appendNodeOnBranch(session_id, target_branch, null, .{
                 .id = "",
-                .kind = .user,
+                .kind = .system,
                 .content = mcp_bridge.instructions.items,
             });
             gpa.free(inst_id);
+        }
+
+        // Emit any runtime permission guard toggle (`disabled` on <-> off) as a genuine
+        // mid-conversation `.system` node right before this user turn (zero `n1` mutation ->
+        // 100% KV prefix hit, authentic `[SYSTEM_PROMPT]` tokens on Tekken/ChatML/Llama3).
+        if (try self.perms.consumeGuardTransitionNoticeAlloc(gpa, session_id, owned_refs.refs.cwd)) |notice| {
+            defer gpa.free(notice);
+            const sys_id = try self.store.appendNodeOnBranch(session_id, target_branch, null, .{
+                .id = "",
+                .kind = .system,
+                .content = notice,
+            });
+            gpa.free(sys_id);
         }
 
         const is_task_wakeup = if (req.source) |src| std.mem.eql(u8, src, "task") else false;
@@ -263,7 +277,7 @@ pub const Engine = struct {
         const block_redelegate = is_task_wakeup or is_progress_wakeup;
         var owned_wakeup_content: ?[]u8 = null;
         defer if (owned_wakeup_content) |wc| gpa.free(wc);
-        const base_content: []const u8 = if (is_task_wakeup and !std.mem.startsWith(u8, req.content, "[async task ")) blk: {
+        const turn_content: []const u8 = if (is_task_wakeup and !std.mem.startsWith(u8, req.content, "[async task ")) blk: {
             const tid = req.task_id orelse "task";
             const formatted = try gpa.print(
                 "[async task {s} completed — terminal result; respond directly to the user in your own voice without re-delegating this task]\n{s}",
@@ -273,15 +287,6 @@ pub const Engine = struct {
             break :blk formatted;
         } else req.content;
 
-        var owned_noticed_content: ?[]u8 = null;
-        defer if (owned_noticed_content) |nc| gpa.free(nc);
-        const turn_content: []const u8 = if (try self.perms.consumeGuardTransitionNoticeAlloc(gpa, session_id, owned_refs.refs.cwd)) |notice| blk: {
-            defer gpa.free(notice);
-            const combined = try gpa.print("{s}\n\n{s}", .{ notice, base_content });
-            owned_noticed_content = combined;
-            break :blk combined;
-        } else base_content;
-
         var last_head = try self.store.appendNodeOnBranch(session_id, target_branch, null, .{
             .id = "",
             .kind = .user,
@@ -290,7 +295,7 @@ pub const Engine = struct {
         });
         errdefer gpa.free(last_head);
 
-        const schemas = try self.buildToolSchemas(gpa, &cfg, &mcp_bridge, owned_refs.refs.client_tools);
+        const schemas = try tool_dispatch.buildToolSchemasForTurn(self, gpa, &cfg, &mcp_bridge, owned_refs.refs.client_tools, req.allowed_tools);
         defer gpa.free(schemas);
 
         const max_steps: u32 = @min(req.max_steps orelse 16, 64);

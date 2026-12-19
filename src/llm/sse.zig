@@ -262,7 +262,9 @@ pub const StreamAccumulator = struct {
             const repaired = repairMalformedToolCall(raw_name, raw_args);
             const name = try self.gpa.dupe(u8, repaired.name);
             errdefer self.gpa.free(name);
-            const args = if (repaired.arguments.len > 0)
+            const args = if (repaired.prepend_open_brace_quote)
+                try self.gpa.print("{{\"{s}", .{repaired.arguments})
+            else if (repaired.arguments.len > 0)
                 try self.gpa.dupe(u8, repaired.arguments)
             else
                 try self.gpa.dupe(u8, "{}");
@@ -294,26 +296,43 @@ pub const StreamAccumulator = struct {
 
 /// Defensively recovers malformed tool calls where a model glues JSON arguments
 /// onto the tool name (e.g. `bash{"cmd":"..."}`, `bash":{"cmd":"..."}`, `eval?call_1`)
-/// while leaving `arguments` empty or `"{}"`.
-pub fn repairMalformedToolCall(raw_name: []const u8, raw_args: []const u8) struct { name: []const u8, arguments: []const u8 } {
-    const trimmed_name = std.mem.trim(u8, raw_name, " \t\r\n");
-    const empty_args = raw_args.len == 0 or std.mem.eql(u8, raw_args, "{}");
+/// or prepends junk / drops `{"` at the start of `arguments` (`nowcall_1{"cmd":"..."}`, `cmd": "..."}`).
+pub fn repairMalformedToolCall(raw_name: []const u8, raw_args: []const u8) struct {
+    name: []const u8,
+    arguments: []const u8,
+    prepend_open_brace_quote: bool = false,
+} {
+    var name = std.mem.trim(u8, raw_name, " \t\r\n");
+    var args = std.mem.trim(u8, raw_args, " \t\r\n");
+    const empty_args = args.len == 0 or std.mem.eql(u8, args, "{}");
     if (empty_args) {
-        if (std.mem.findScalar(u8, trimmed_name, '{')) |brace| {
-            const candidate = std.mem.trimEnd(u8, trimmed_name[0..brace], " \t:\"?");
-            const json_part = std.mem.trim(u8, trimmed_name[brace..], " \t\r\n");
+        if (std.mem.findScalar(u8, name, '{')) |brace| {
+            const candidate = std.mem.trimEnd(u8, name[0..brace], " \t:\"?");
+            const json_part = std.mem.trim(u8, name[brace..], " \t\r\n");
             if (isSimpleToolIdent(candidate) and json_part.len >= 2 and json_part[json_part.len - 1] == '}') {
                 return .{ .name = candidate, .arguments = json_part };
             }
         }
     }
-    if (std.mem.findScalar(u8, trimmed_name, '?')) |q| {
-        const candidate = trimmed_name[0..q];
-        if (isSimpleToolIdent(candidate)) {
-            return .{ .name = candidate, .arguments = raw_args };
+    if (std.mem.findScalar(u8, name, '?')) |q| {
+        const candidate = name[0..q];
+        if (isSimpleToolIdent(candidate)) name = candidate;
+    }
+    if (args.len >= 2 and args[0] != '{' and args[args.len - 1] == '}') {
+        // Recover `nowcall_1{"cmd": "..."}` where an identifier/prefix precedes the JSON object.
+        if (std.mem.findScalar(u8, args, '{')) |brace| {
+            if (brace <= 32 and isSimpleToolIdent(std.mem.trimEnd(u8, args[0..brace], " \t:\"?"))) {
+                return .{ .name = name, .arguments = args[brace..] };
+            }
+        }
+        // Recover missing `{"` prefix: `cmd": "..."}` / `path": "..."}` / `code": "..."}`.
+        if (std.mem.find(u8, args, "\":")) |colon| {
+            if (colon > 0 and colon <= 32 and isSimpleToolIdent(args[0..colon])) {
+                return .{ .name = name, .arguments = args, .prepend_open_brace_quote = true };
+            }
         }
     }
-    return .{ .name = trimmed_name, .arguments = raw_args };
+    return .{ .name = name, .arguments = args };
 }
 
 fn isSimpleToolIdent(s: []const u8) bool {
@@ -448,4 +467,15 @@ test "repairMalformedToolCall recovers glued JSON arguments and trailing call su
     const r4 = repairMalformedToolCall("read", "{\"path\":\"a.zig\"}");
     try std.testing.expectEqualStrings("read", r4.name);
     try std.testing.expectEqualStrings("{\"path\":\"a.zig\"}", r4.arguments);
+    try std.testing.expect(!r4.prepend_open_brace_quote);
+
+    const r5 = repairMalformedToolCall("bash", "nowcall_1{\"cmd\": \"ls\"}");
+    try std.testing.expectEqualStrings("bash", r5.name);
+    try std.testing.expectEqualStrings("{\"cmd\": \"ls\"}", r5.arguments);
+    try std.testing.expect(!r5.prepend_open_brace_quote);
+
+    const r6 = repairMalformedToolCall("bash", "cmd\": \"pwd\"}");
+    try std.testing.expectEqualStrings("bash", r6.name);
+    try std.testing.expectEqualStrings("cmd\": \"pwd\"}", r6.arguments);
+    try std.testing.expect(r6.prepend_open_brace_quote);
 }

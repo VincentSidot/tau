@@ -640,7 +640,17 @@ pub const VoidFS = struct {
         _ = caller_id;
         const aidx = self.findAgentLocked(target_id) orelse return error.NotFound;
         const ag = &self.agents.items[aidx];
-        if (sub.len == 0 or std.mem.eql(u8, sub, "status")) return try self.gpa.dupe(u8, ag.status_text);
+        if (sub.len == 0) {
+            const pre = if (is_self) "/void/self" else try self.gpa.print("/void/agents/{s}", .{target_id});
+            defer if (!is_self) self.gpa.free(pre);
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(self.gpa);
+            try out.print(self.gpa, "{s}/status\n{s}/permissions\n{s}/env\n{s}/compaction\n", .{ pre, pre, pre, pre });
+            if (is_self) try out.print(self.gpa, "{s}/inbox\n", .{pre});
+            try out.print(self.gpa, "{s}/scratch/ ({d} files)\n{s}/media/\n{s}/history/\n", .{ pre, ag.scratch.files.items.len, pre, pre });
+            return out.toOwnedSlice(self.gpa);
+        }
+        if (std.mem.eql(u8, sub, "status")) return try self.gpa.dupe(u8, ag.status_text);
         if (std.mem.eql(u8, sub, "permissions")) return try self.gpa.dupe(u8, ag.permissions_text);
         if (std.mem.eql(u8, sub, "compaction")) return try self.gpa.dupe(u8, ag.compaction_text);
         if (std.mem.eql(u8, sub, "result")) return try self.gpa.dupe(u8, ag.result_text);

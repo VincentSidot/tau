@@ -10,6 +10,7 @@ const lisp = @import("lisp");
 const eval_bridge = @import("eval_bridge.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 
+const log = std.log.scoped(.core);
 const Allocator = std.mem.Allocator;
 const Value = lisp.Value;
 const EvalError = lisp.EvalError;
@@ -48,6 +49,20 @@ pub fn handleSys(ctx: EvalContext, aa: Allocator, name: []const u8, _: []const V
     }
     const caps = fetchCapabilities(ctx);
     var m: []const lisp.value.MapEntry = &.{};
+    m = try lisp.value.mapAssoc(aa, m, "session_id", .{ .string = try aa.dupe(u8, ctx.session_id) });
+    m = try lisp.value.mapAssoc(aa, m, "cwd", .{ .string = try aa.dupe(u8, ctx.session_cwd) });
+    m = try lisp.value.mapAssoc(aa, m, "private", .{ .bool = protocol.isPrivateSessionId(ctx.session_id) });
+    if (ctx.engine.store.loadRefs(ctx.session_id)) |*refs_const| {
+        var owned_refs = refs_const.*;
+        defer owned_refs.deinit();
+        m = try lisp.value.mapAssoc(aa, m, "model", .{ .string = try aa.dupe(u8, owned_refs.refs.model) });
+        m = try lisp.value.mapAssoc(aa, m, "branch", .{ .string = try aa.dupe(u8, owned_refs.refs.active_branch) });
+    } else |err| log.debug("sys/status refs lookup skipped: {t}", .{err});
+    if (ctx.engine.perms.statusFlags(ctx.session_id, ctx.session_cwd)) |pf| {
+        m = try lisp.value.mapAssoc(aa, m, "guard", .{ .keyword = pf.guard.label() });
+        m = try lisp.value.mapAssoc(aa, m, "profile", .{ .keyword = pf.profile.name() });
+        m = try lisp.value.mapAssoc(aa, m, "afk", .{ .bool = pf.afk });
+    } else |err| log.debug("sys/status perms lookup skipped: {t}", .{err});
     m = try lisp.value.mapAssoc(aa, m, "neutrino_native", .{ .bool = caps.neutrino_native });
     m = try lisp.value.mapAssoc(aa, m, "max_slots", .{ .int = @intCast(caps.max_slots) });
     m = try lisp.value.mapAssoc(aa, m, "max_ctx", .{ .int = @intCast(caps.max_ctx) });

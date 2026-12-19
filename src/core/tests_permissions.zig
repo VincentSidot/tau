@@ -236,4 +236,13 @@ test "file_guard #26: confines host read/edit to workspace and protects control-
     const n_off = (try eng.perms.consumeGuardTransitionNoticeAlloc(gpa, sid, root_path)).?;
     defer gpa.free(n_off);
     try std.testing.expect(std.mem.find(u8, n_off, "RE-ENABLED") != null);
+
+    // 6. Default tool schema exposes only the 4 core tools (`read`, `edit`, `bash`, `eval`),
+    //    omitting redundant top-level orchestration tools unless explicitly listed.
+    var cfg = try eng.tools_reg.loadConfig(gpa, root_path);
+    defer cfg.deinit();
+    var empty_mcp: core.mcp_bridge_mod.McpBridge = .{};
+    const default_schemas = try eng.buildToolSchemas(gpa, &cfg, &empty_mcp, &.{});
+    defer gpa.free(default_schemas);
+    try std.testing.expectEqual(@as(usize, 4), default_schemas.len);
 }

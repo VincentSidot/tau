@@ -442,6 +442,9 @@ pub const Registry = struct {
         }
         var pol = policy_in;
         pol.cwd = run_cwd;
+        if (pol.profile == .off and pol.home_dir == null) {
+            pol.home_dir = inferHostHomeFromConfigDir(self.global_config_dir);
+        }
         var res = sandbox.runShell(gpa, self.io, pol, parsed.value.cmd, timeout_ms, max_output_bytes) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
@@ -455,6 +458,17 @@ pub const Registry = struct {
         const out_owned = res.output;
         res.output = &.{};
         return .{ .output = out_owned, .exit_code = res.exit_code };
+    }
+
+    fn inferHostHomeFromConfigDir(global_config_dir: ?[]const u8) ?[]const u8 {
+        const dir = global_config_dir orelse return null;
+        const suffixes = [_][]const u8{ "/.config/tau", "/Library/Application Support/tau" };
+        for (suffixes) |suf| {
+            if (std.mem.endsWith(u8, dir, suf) and dir.len > suf.len) {
+                return dir[0 .. dir.len - suf.len];
+            }
+        }
+        return null;
     }
 
     fn execBash(self: *const Registry, gpa: Allocator, cwd: []const u8, args_json: []const u8) Allocator.Error!ToolResult {

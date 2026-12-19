@@ -140,6 +140,11 @@ pub fn executeToolGuarded(
 }
 
 /// Assembles combined OpenAI tool schemas (builtins, `.zon` custom tools, MCP, and `client_tools`).
+/// Builds the `[AVAILABLE_TOOLS]` JSON schema list for a turn (`read`, `edit`, `bash`, `eval`
+/// plus custom `.zon`, direct MCP, and `client_tools`). Legacy top-level orchestration tools
+/// (`fork_distill`, `delegate_async`, `task_status`, `message_task`, `cancel_task`) are omitted
+/// by default so multi-agent orchestration stays unified inside `eval` (`agent/*`), and are
+/// re-exposed only when explicitly named in `allowed_tools` (e.g. `tau-assistant` voice mode).
 pub fn buildToolSchemas(
     engine: *const core.Engine,
     gpa: Allocator,
@@ -147,11 +152,27 @@ pub fn buildToolSchemas(
     bridge: *const McpBridge,
     client_tools: []const protocol.ClientToolDef,
 ) Allocator.Error![]llm.ToolSchema {
+    return buildToolSchemasForTurn(engine, gpa, cfg, bridge, client_tools, null);
+}
+
+/// Turn-scoped variant of `buildToolSchemas` that re-exposes legacy top-level orchestration
+/// tools whenever explicitly listed in `allowed_tools`.
+pub fn buildToolSchemasForTurn(
+    engine: *const core.Engine,
+    gpa: Allocator,
+    cfg: *const tools.config.LoadedConfig,
+    bridge: *const McpBridge,
+    client_tools: []const protocol.ClientToolDef,
+    allowed_tools: ?[]const []const u8,
+) Allocator.Error![]llm.ToolSchema {
     const defs = engine.tools_reg.definitions();
     var list: std.ArrayList(llm.ToolSchema) = .empty;
     errdefer list.deinit(gpa);
     for (defs) |d| {
         if (cfg.findTool(d.name) != null) continue;
+        if (protocol.isReservedOrchestrationTool(d.name)) {
+            if (!explicitlyNamed(allowed_tools, d.name)) continue;
+        }
         try list.append(gpa, .{
             .name = d.name,
             .description = d.description,
@@ -181,6 +202,14 @@ pub fn buildToolSchemas(
         });
     }
     return list.toOwnedSlice(gpa);
+}
+
+fn explicitlyNamed(allowed_tools: ?[]const []const u8, name: []const u8) bool {
+    const list = allowed_tools orelse return false;
+    for (list) |item| {
+        if (std.mem.eql(u8, item, name)) return true;
+    }
+    return false;
 }
 
 /// Looks up a frontend-registered `client_tool` by name.
