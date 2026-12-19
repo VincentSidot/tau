@@ -20,6 +20,20 @@ pub const ApprovalEvent = struct {
     reason: []u8,
     judge_verdict: []u8,
 
+    /// Clones an `approval_required` `TurnEvent` into owned strings (OOM-safe).
+    pub fn fromTurnEvent(gpa: Allocator, ev: protocol.TurnEvent) Allocator.Error!ApprovalEvent {
+        const aid = try gpa.dupe(u8, ev.approval_id orelse "");
+        errdefer gpa.free(aid);
+        const cmd = try gpa.dupe(u8, ev.cmd orelse "");
+        errdefer gpa.free(cmd);
+        const needs = try gpa.dupe(u8, ev.needs orelse "");
+        errdefer gpa.free(needs);
+        const rsn = try gpa.dupe(u8, ev.reason orelse "");
+        errdefer gpa.free(rsn);
+        const jv = try gpa.dupe(u8, ev.judge_verdict orelse "");
+        return .{ .approval_id = aid, .cmd = cmd, .needs = needs, .reason = rsn, .judge_verdict = jv };
+    }
+
     /// Releases all owned strings.
     pub fn deinit(self: *ApprovalEvent, gpa: Allocator) void {
         gpa.free(self.approval_id);

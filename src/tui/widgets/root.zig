@@ -38,6 +38,8 @@ pub const attachments = @import("attachments.zig");
 pub const command_palette = @import("command_palette.zig");
 /// Centered 1-key interactive shell elevation approval modal (`1..5` + deny reason, `#26`).
 pub const approval_modal = @import("approval_modal.zig");
+/// Centered interactive LLM preset picker & hot-swap modal (`/model`, `#27`).
+pub const model_modal = @import("model_modal.zig");
 
 /// Re-exported `Editor` widget.
 pub const Editor = editor.Editor;
@@ -59,6 +61,8 @@ pub const Spinner = bars.Spinner;
 pub const UsageModal = usage_modal.UsageModal;
 /// Re-exported `ApprovalModal` popup widget (`#26`).
 pub const ApprovalModal = approval_modal.ApprovalModal;
+/// Re-exported `ModelModal` popup widget (`#27`).
+pub const ModelModal = model_modal.ModelModal;
 /// Re-exported `LiveAgentStrip` live status ticker widget.
 pub const LiveAgentStrip = agent_inspector.LiveAgentStrip;
 /// Re-exported `AgentInspector` side/stacked/zoom panel widget.

@@ -9,6 +9,7 @@ const chat = @import("chat.zig");
 const slash = @import("slash.zig");
 const render = @import("render.zig");
 const chat_agents = @import("chat_agents.zig");
+const chat_models = @import("chat_models.zig");
 const chat_perms = @import("chat_perms.zig");
 
 const Allocator = std.mem.Allocator;
@@ -29,6 +30,7 @@ pub const slash_catalog = [_]tui.widgets.select.Item{
     .{ .label = "/tree", .detail = "inspect session DAG branches" },
     .{ .label = "/rollback ", .detail = "rollback branch to node id" },
     .{ .label = "/vram", .detail = "inspect neutrino VRAM budget" },
+    .{ .label = "/model", .detail = "list, hot-swap (/model <id>), or unload active LLM" },
     .{ .label = "/void", .detail = "inspect /void/ workspace or '/void promote <path> [name]'" },
     .{ .label = "/perms", .detail = "inspect shell sandbox permissions (or '/perms revoke <cap>')" },
     .{ .label = "/afk ", .detail = "toggle AFK mode (on|off) — denies interactive elevations" },
@@ -84,6 +86,8 @@ pub const ChatEntry = struct {
     /// Chronologically ordered thought / text / tool blocks for `.assistant` entries.
     blocks: std.ArrayList(EntryBlock) = .empty,
     meta: std.ArrayList(u8) = .empty,
+    stop_warning: std.ArrayList(u8) = .empty,
+    thinking_budget_hit: bool = false,
     /// Zero or more images rendered inline inside this feed entry.
     images: std.ArrayList(EntryImage) = .empty,
 
@@ -131,6 +135,7 @@ pub const ChatEntry = struct {
         for (self.blocks.items) |*blk| blk.deinit(gpa);
         self.blocks.deinit(gpa);
         self.meta.deinit(gpa);
+        self.stop_warning.deinit(gpa);
         for (self.images.items) |*img| img.deinit(gpa);
         self.images.deinit(gpa);
     }
@@ -257,8 +262,9 @@ pub const TelemetrySnapshot = struct {
         branch: []const u8,
         streaming: bool,
     ) tui.widgets.usage_modal.TelemetryData {
+        const ms = self.modelSlice();
         return .{
-            .model = if (self.modelSlice().len > 0) self.modelSlice() else (fallback_model orelse "no-model"),
+            .model = if (std.mem.eql(u8, ms, "none")) "unloaded" else if (ms.len > 0) ms else (fallback_model orelse "unloaded"),
             .session_id = session_id,
             .branch = branch,
             .upstream_ok = self.upstream_ok,
@@ -309,8 +315,8 @@ pub const TurnUsageSnapshot = struct {
     steps: u32 = 0,
     dt_ms: u64 = 0,
     decode_tps: f64 = 0.0,
-    /// `true` on `turn_done` (accumulates into cumulative session counters).
     is_final: bool = false,
+    thinking_budget_hit: bool = false,
 };
 
 /// Async events pushed from background SSE turn / daemon workers onto `tui.App`'s `std.Io.Queue`.
@@ -320,6 +326,7 @@ pub const ChatAsyncEvent = union(enum) {
     tool_note: []u8,
     steer_applied: []u8,
     turn_meta: []u8,
+    stop_warning: []u8,
     turn_usage: TurnUsageSnapshot,
     live_progress: protocol.LiveProgress,
     telemetry: TelemetrySnapshot,
@@ -328,6 +335,8 @@ pub const ChatAsyncEvent = union(enum) {
     turn_finished: bool,
     system_note: []u8,
     approval_required: chat_perms.ApprovalEvent,
+    models_snapshot: chat_models.OwnedModelsSnapshot,
+    model_action_done: chat_models.ModelActionEvent,
 };
 
 /// Background `std.Io.concurrent` worker streaming one turn's SSE events into `queue`.
@@ -390,36 +399,7 @@ pub fn sseTurnWorker(
                     self.queue.putOneUncancelable(self.io, .{ .custom = .{ .tool_note = msg } }) catch self.gpa.free(msg);
                 },
                 .approval_required => {
-                    const aid = self.gpa.dupe(u8, ev.approval_id orelse "") catch return;
-                    const cmd = self.gpa.dupe(u8, ev.cmd orelse "") catch {
-                        self.gpa.free(aid);
-                        return;
-                    };
-                    const needs = self.gpa.dupe(u8, ev.needs orelse "") catch {
-                        self.gpa.free(aid);
-                        self.gpa.free(cmd);
-                        return;
-                    };
-                    const rsn = self.gpa.dupe(u8, ev.reason orelse "") catch {
-                        self.gpa.free(aid);
-                        self.gpa.free(cmd);
-                        self.gpa.free(needs);
-                        return;
-                    };
-                    const jv = self.gpa.dupe(u8, ev.judge_verdict orelse "") catch {
-                        self.gpa.free(aid);
-                        self.gpa.free(cmd);
-                        self.gpa.free(needs);
-                        self.gpa.free(rsn);
-                        return;
-                    };
-                    var aev: chat_perms.ApprovalEvent = .{
-                        .approval_id = aid,
-                        .cmd = cmd,
-                        .needs = needs,
-                        .reason = rsn,
-                        .judge_verdict = jv,
-                    };
+                    var aev = chat_perms.ApprovalEvent.fromTurnEvent(self.gpa, ev) catch return;
                     self.queue.putOneUncancelable(self.io, .{ .custom = .{ .approval_required = aev } }) catch aev.deinit(self.gpa);
                 },
                 .tool_end => {
@@ -447,9 +427,13 @@ pub fn sseTurnWorker(
                         .dt_ms = dt_ms,
                         .decode_tps = tps,
                         .is_final = true,
+                        .thinking_budget_hit = ev.thinking_budget_hit orelse false,
                     } } }) catch |err| {
                         log.debug("turn_usage push skipped: {t}", .{err});
                     };
+                    if (chat_render.formatStopWarningAlloc(self.gpa, ev.stop_reason, ev.loop_metrics, ev.max_steps_reached orelse false, ev.steps orelse 0) catch null) |wmsg| {
+                        self.queue.putOneUncancelable(self.io, .{ .custom = .{ .stop_warning = wmsg } }) catch self.gpa.free(wmsg);
+                    }
                     const msg = self.gpa.print(
                         "  [head={s} steps={d} prompt={d} cached={d} ({d}%) gen={d} {d}.{d}s]",
                         .{ ev.head orelse "?", ev.steps orelse 0, pt, ct, pct, gen, dt_ms / 1000, (dt_ms % 1000) / 100 },
@@ -470,10 +454,12 @@ pub fn sseTurnWorker(
                 .usage => {
                     const pt = ev.prompt_tokens orelse 0;
                     const gen = ev.completion_tokens orelse 0;
-                    if (pt > 0 or gen > 0) {
+                    const tbh = ev.thinking_budget_hit orelse false;
+                    if (pt > 0 or gen > 0 or tbh) {
                         _ = self.queue.putOneUncancelable(self.io, .{ .custom = .{ .turn_usage = .{
                             .prompt_tokens = pt,
                             .completion_tokens = gen,
+                            .thinking_budget_hit = tbh,
                         } } }) catch |err| {
                             log.debug("usage push skipped: {t}", .{err});
                         };

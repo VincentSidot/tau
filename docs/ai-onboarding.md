@@ -12,7 +12,7 @@
 - **Clear separation (`src/` never imports `apps/*`):**
   - `tau` owns `tau daemon`, stateless scriptable CLI (`tau`), and `tau chat` — plus all generic AI & session primitives (`/sessions/*`, `client_tools`, `/complete`, `/v1/audio/*`, `/v1/images/*`, `/v1/vision/score`, `/sessions/:id/artifacts*`, `/capabilities`, `/vram`, `/llm/telemetry`).
   - `apps/tau-assistant` and `apps/tau-imagine` are separate binaries that talk **exclusively** to `tau daemon` (never to `neutrino-serve` directly).
-- **Backend:** Built for `neutrino` (`neutrino-serve`, `http://127.0.0.1:8081` default); degrades cleanly to any standard OpenAI-compatible HTTP endpoint.
+- **Backend:** Built for `neutrino` (`neutrino-serve` / Unified AI Daemon, `http://127.0.0.1:13703` default); degrades cleanly to any standard OpenAI-compatible HTTP endpoint.
 
 ---
 
@@ -29,14 +29,16 @@ zig build check-targets                   # x86_64-linux-none + aarch64-macos (t
 
 ### Daemon & CLI (`tau` never auto-starts the daemon)
 ```sh
-./zig-out/bin/tau daemon --neutrino http://127.0.0.1:8081
+./zig-out/bin/tau daemon --neutrino http://127.0.0.1:13703
 # Or TCP:
-./zig-out/bin/tau daemon --listen 127.0.0.1:7420 --neutrino http://127.0.0.1:8081
+./zig-out/bin/tau daemon --listen 127.0.0.1:7420 --neutrino http://127.0.0.1:13703
 ```
 
 Scriptable workflow (all commands accept `--json`, `--socket`, `--host` / `TAU_HOST`):
 ```sh
 tau health --json
+tau models --json
+tau models use qwen4-35b-a3b
 tau tools --json
 SID=$(tau new --cwd . --quiet)
 tau send -s "$SID" "Summarize build.zig"
@@ -51,7 +53,7 @@ tau compact -s "$SID"
 
 Standalone (no daemon):
 ```sh
-tau send --no-daemon --neutrino http://127.0.0.1:8081 -s scratch "Hi"
+tau send --no-daemon --neutrino http://127.0.0.1:13703 -s scratch "Hi"
 ```
 
 Interactive & suite apps:

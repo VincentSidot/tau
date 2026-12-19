@@ -4,6 +4,7 @@ const std = @import("std");
 const protocol = @import("protocol");
 const http = @import("http");
 const chat_stream = @import("chat_stream.zig");
+const chat_render = @import("chat_render.zig");
 const chat_tui = @import("chat_tui.zig");
 
 const Allocator = std.mem.Allocator;
@@ -125,6 +126,12 @@ pub fn populateHistoryFromDetail(
                     const note = try chat_stream.formatToolNoteAlloc(gpa, tc.name, tc.arguments);
                     defer gpa.free(note);
                     try entry.appendToolLine(gpa, note);
+                }
+                if (node.thinking_budget_hit orelse false) entry.thinking_budget_hit = true;
+                if (try chat_render.formatStopWarningAlloc(gpa, node.stop_reason, node.loop_metrics, false, 0)) |wmsg| {
+                    defer gpa.free(wmsg);
+                    entry.stop_warning.clearRetainingCapacity();
+                    try entry.stop_warning.appendSlice(gpa, wmsg);
                 }
             },
             .tool => {

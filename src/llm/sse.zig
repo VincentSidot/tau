@@ -53,6 +53,9 @@ pub const CompletionResult = struct {
     thinking_tokens: u32 = 0,
     first_step_entropy: ?f32 = null,
     mean_entropy: ?f32 = null,
+    stop_reason: ?protocol.StopReason = null,
+    thinking_budget_hit: bool = false,
+    loop_metrics: ?protocol.LoopMetrics = null,
 
     /// Owned heap copy of a tool call.
     pub const OwnedToolCall = struct {
@@ -98,6 +101,15 @@ const SseDelta = struct {
 
 const SseChoice = struct {
     delta: ?SseDelta = null,
+    finish_reason: ?[]const u8 = null,
+    stop_reason: ?[]const u8 = null,
+};
+
+const SseLoopMetrics = struct {
+    window_tokens: ?i64 = null,
+    unique_ngram_ratio: ?f64 = null,
+    period_tokens: ?i64 = null,
+    mean_entropy: ?f64 = null,
 };
 
 const SseUsage = struct {
@@ -106,6 +118,8 @@ const SseUsage = struct {
     thinking_tokens: ?i64 = null,
     first_step_entropy: ?f64 = null,
     mean_entropy: ?f64 = null,
+    thinking_budget_hit: ?bool = null,
+    loop_metrics: ?SseLoopMetrics = null,
 };
 
 const SseTimings = struct {
@@ -133,6 +147,9 @@ pub const StreamAccumulator = struct {
     thinking_tokens: u32 = 0,
     first_step_entropy: ?f32 = null,
     mean_entropy: ?f32 = null,
+    stop_reason: ?protocol.StopReason = null,
+    thinking_budget_hit: bool = false,
+    loop_metrics: ?protocol.LoopMetrics = null,
     done: bool = false,
 
     /// Creates an empty accumulator.
@@ -195,6 +212,17 @@ pub const StreamAccumulator = struct {
             if (u.mean_entropy) |v| {
                 self.mean_entropy = @floatCast(v);
             }
+            if (u.thinking_budget_hit) |hit| {
+                if (hit) self.thinking_budget_hit = true;
+            }
+            if (u.loop_metrics) |lm| {
+                self.loop_metrics = .{
+                    .window_tokens = if (lm.window_tokens) |w| (if (w >= 0) @intCast(w) else 0) else 0,
+                    .unique_ngram_ratio = if (lm.unique_ngram_ratio) |r| @floatCast(r) else 0.0,
+                    .period_tokens = if (lm.period_tokens) |p| (if (p >= 0) @intCast(p) else 0) else 0,
+                    .mean_entropy = if (lm.mean_entropy) |h| @floatCast(h) else 0.0,
+                };
+            }
         }
         if (frame.timings) |t| {
             if (t.cached_tokens) |v| {
@@ -204,6 +232,17 @@ pub const StreamAccumulator = struct {
 
         const choices = frame.choices orelse return false;
         if (choices.len == 0) return false;
+        if (choices[0].stop_reason) |sr| {
+            if (protocol.StopReason.parseStopReason(sr)) |parsed_sr| {
+                self.stop_reason = parsed_sr;
+            }
+        } else if (choices[0].finish_reason) |fr| {
+            if (self.stop_reason == null) {
+                if (protocol.StopReason.parseFinishReason(fr)) |parsed_fr| {
+                    self.stop_reason = parsed_fr;
+                }
+            }
+        }
         const delta = choices[0].delta orelse return false;
 
         if (delta.reasoning_content) |rc| {
@@ -290,6 +329,9 @@ pub const StreamAccumulator = struct {
             .thinking_tokens = self.thinking_tokens,
             .first_step_entropy = self.first_step_entropy,
             .mean_entropy = self.mean_entropy,
+            .stop_reason = self.stop_reason,
+            .thinking_budget_hit = self.thinking_budget_hit,
+            .loop_metrics = self.loop_metrics,
         };
     }
 };
@@ -478,4 +520,60 @@ test "repairMalformedToolCall recovers glued JSON arguments and trailing call su
     try std.testing.expectEqualStrings("bash", r6.name);
     try std.testing.expectEqualStrings("cmd\": \"pwd\"}", r6.arguments);
     try std.testing.expect(r6.prepend_open_brace_quote);
+}
+
+test "StreamAccumulator parses Neutrino stop_reason variants, thinking_budget_hit, loop_metrics, and finish_reason fallback" {
+    const gpa = std.testing.allocator;
+
+    // 1. repetition_loop + loop_metrics + thinking_budget_hit
+    {
+        var acc = StreamAccumulator.init(gpa);
+        defer acc.deinit();
+        _ = try acc.feedLine("data: {\"choices\":[{\"delta\":{\"content\":\"looping\"}}]}", null);
+        _ = try acc.feedLine(
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\",\"stop_reason\":\"repetition_loop\"}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":512,\"thinking_budget_hit\":true,\"loop_metrics\":{\"window_tokens\":256,\"unique_ngram_ratio\":0.14,\"period_tokens\":38,\"mean_entropy\":0.012}}}",
+            null,
+        );
+        try std.testing.expect(try acc.feedLine("data: [DONE]", null));
+        var res = try acc.finish();
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(protocol.StopReason.repetition_loop, res.stop_reason.?);
+        try std.testing.expect(res.thinking_budget_hit);
+        const lm = res.loop_metrics orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u32, 256), lm.window_tokens);
+        try std.testing.expectEqual(@as(u32, 38), lm.period_tokens);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.14), lm.unique_ngram_ratio, 0.001);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.012), lm.mean_entropy, 0.001);
+    }
+
+    // 2. Graceful fallback when stop_reason is omitted (older OpenAI/Neutrino server)
+    {
+        var acc = StreamAccumulator.init(gpa);
+        defer acc.deinit();
+        _ = try acc.feedLine("data: {\"choices\":[{\"delta\":null,\"finish_reason\":\"length\"}]}", null);
+        var res = try acc.finish();
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(protocol.StopReason.max_tokens, res.stop_reason.?);
+        try std.testing.expect(!res.thinking_budget_hit);
+        try std.testing.expect(res.loop_metrics == null);
+    }
+
+    // 3. Explicit eos, stop_sequence, tool_calls, max_tokens, cancelled
+    const cases = [_]struct { raw: []const u8, want: protocol.StopReason }{
+        .{ .raw = "eos", .want = .eos },
+        .{ .raw = "stop_sequence", .want = .stop_sequence },
+        .{ .raw = "tool_calls", .want = .tool_calls },
+        .{ .raw = "max_tokens", .want = .max_tokens },
+        .{ .raw = "cancelled", .want = .cancelled },
+    };
+    for (cases) |c| {
+        var acc = StreamAccumulator.init(gpa);
+        defer acc.deinit();
+        var lbuf: [160]u8 = undefined;
+        const line = std.mem.print(&lbuf, "data: {{\"choices\":[{{\"delta\":{{}},\"stop_reason\":\"{s}\"}}]}}", .{c.raw}) catch unreachable;
+        _ = try acc.feedLine(line, null);
+        var res = try acc.finish();
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(c.want, res.stop_reason.?);
+    }
 }

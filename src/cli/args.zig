@@ -2,6 +2,10 @@
 //! every file concise and easily testable).
 
 const std = @import("std");
+const protocol = @import("protocol");
+
+/// Action selector for `tau models`.
+pub const ModelAction = enum { list, use, unload };
 
 /// Common client connection options shared across CLI subcommands.
 pub const ConnOpts = struct {
@@ -22,11 +26,17 @@ pub const Command = union(enum) {
         socket: ?[]const u8 = null,
         listen: ?[]const u8 = null,
         data_dir: ?[]const u8 = null,
-        neutrino_url: []const u8 = "http://127.0.0.1:8081",
+        neutrino_url: []const u8 = protocol.default_neutrino_url,
         default_model: []const u8 = "qwen4-35b-a3b",
         log_level: ?[]const u8 = null,
     },
     health: ConnOpts,
+    models: struct {
+        conn: ConnOpts = .{},
+        action: ModelAction = .list,
+        model_id: ?[]const u8 = null,
+        force: bool = false,
+    },
     tools: struct {
         conn: ConnOpts = .{},
         cwd: ?[]const u8 = null,
@@ -158,6 +168,7 @@ pub fn parseArgs(args: []const []const u8) ParseError!Command {
 
     if (std.mem.eql(u8, sub, "daemon")) return parseDaemonArgs(args[1..]);
     if (std.mem.eql(u8, sub, "health")) return .{ .health = try parseSimpleConn(args[1..]) };
+    if (std.mem.eql(u8, sub, "models")) return parseModelsArgs(args[1..]);
     if (std.mem.eql(u8, sub, "tools")) return parseToolsArgs(args[1..]);
     if (std.mem.eql(u8, sub, "vram")) return parseVramArgs(args[1..]);
     if (std.mem.eql(u8, sub, "ls")) return .{ .ls = try parseSimpleConn(args[1..]) };
@@ -191,7 +202,7 @@ fn parseDaemonArgs(rest: []const []const u8) ParseError!Command {
     var socket: ?[]const u8 = null;
     var listen: ?[]const u8 = null;
     var data_dir: ?[]const u8 = null;
-    var neutrino_url: []const u8 = "http://127.0.0.1:8081";
+    var neutrino_url: []const u8 = protocol.default_neutrino_url;
     var default_model: []const u8 = "qwen4-35b-a3b";
     var log_level: ?[]const u8 = null;
     var i: usize = 0;
@@ -695,6 +706,40 @@ fn parseChatArgs(rest: []const []const u8) ParseError!Command {
     } };
 }
 
+fn parseModelsArgs(rest: []const []const u8) ParseError!Command {
+    var conn: ConnOpts = .{};
+    var action: ModelAction = .list;
+    var model_id: ?[]const u8 = null;
+    var force = false;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        if (try tryParseConnFlag(rest, &i, &conn)) continue;
+        const f = rest[i];
+        if (std.mem.eql(u8, f, "--force") or std.mem.eql(u8, f, "-f")) {
+            force = true;
+        } else if (std.mem.eql(u8, f, "--help") or std.mem.eql(u8, f, "-h")) {
+            return .help;
+        } else if (std.mem.startsWith(u8, f, "-")) {
+            return error.UnknownFlag;
+        } else if (action == .list and (std.mem.eql(u8, f, "use") or std.mem.eql(u8, f, "load") or std.mem.eql(u8, f, "switch"))) {
+            action = .use;
+            model_id = try nextVal(rest, &i);
+        } else if (action == .list and std.mem.eql(u8, f, "unload")) {
+            action = .unload;
+        } else if (action == .list and (std.mem.eql(u8, f, "list") or std.mem.eql(u8, f, "ls"))) {
+            action = .list;
+        } else {
+            return error.UnknownFlag;
+        }
+    }
+    return .{ .models = .{
+        .conn = conn,
+        .action = action,
+        .model_id = model_id,
+        .force = force,
+    } };
+}
+
 test "parseArgs covers fork, distill, compact, and --image" {
     const c1 = try parseArgs(&.{ "fork", "-s", "s-1", "--name", "alt" });
     try std.testing.expectEqualStrings("alt", c1.fork.name.?);
@@ -743,6 +788,7 @@ test "parseArgs covers fork, distill, compact, and --image" {
 
     const c15 = try parseArgs(&.{ "daemon", "--log-level", "debug" });
     try std.testing.expectEqualStrings("debug", c15.daemon.log_level.?);
+    try std.testing.expectEqualStrings("http://127.0.0.1:13703", c15.daemon.neutrino_url);
 
     const c16 = try parseArgs(&.{ "chat", "--private" });
     try std.testing.expect(c16.chat.private);

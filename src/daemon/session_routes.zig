@@ -55,7 +55,14 @@ pub fn handleCreateSession(
         return;
     }
 
-    const model = parsed.model orelse d.config.default_model;
+    var cached_model_buf: [128]u8 = undefined;
+    const cached_model = d.activeModelSlice(&cached_model_buf);
+    const model = parsed.model orelse blk: {
+        if (cached_model) |cm| {
+            if (cm.len > 0 and !std.mem.eql(u8, cm, "none")) break :blk cm;
+        }
+        break :blk d.config.default_model;
+    };
     const system_prompt = parsed.system orelse parsed.persona orelse protocol.default_system_prompt;
 
     d.mu.lockUncancelable(d.io);

@@ -6,9 +6,10 @@ All subcommands support `--json` (strict JSON/NDJSON), `--socket <path>`, `--hos
 
 ### Daemon & Inspection
 ```sh
-tau daemon --neutrino http://127.0.0.1:8081      # Unix socket ($XDG_RUNTIME_DIR/tau/taud.sock)
+tau daemon --neutrino http://127.0.0.1:13703     # Unix socket ($XDG_RUNTIME_DIR/tau/taud.sock)
 tau daemon --listen 127.0.0.1:7420               # TCP listener
 tau health [--json]
+tau models [use <id> | unload] [--force] [--json]
 tau tools [--cwd <dir>] [--json]
 tau vram [--free <MiB> | --ceiling <MiB> | --auto | --no-auto]
 tau ls [--json]
@@ -42,7 +43,7 @@ tau task-cancel <task_id>
 tau events -s "$SID"
 
 # Ephemeral in-process turn (no daemon; or set TAU_NEUTRINO):
-tau send --no-daemon --neutrino http://127.0.0.1:8081 -s scratch "Ping"
+tau send --no-daemon --neutrino http://127.0.0.1:13703 -s scratch "Ping"
 ```
 
 ---

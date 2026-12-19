@@ -22,6 +22,9 @@ pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: llm.C
     if (req.thinking_budget_tokens) |tb| {
         try out.print(gpa, ",\"thinking_budget_tokens\":{d}", .{tb});
     }
+    if (req.loop_detection) |ld| {
+        try out.appendSlice(gpa, if (ld) ",\"loop_detection\":true" else ",\"loop_detection\":false");
+    }
     if (req.include_entropy) {
         try out.appendSlice(gpa, ",\"include_entropy\":true");
     }

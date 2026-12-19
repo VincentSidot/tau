@@ -314,3 +314,84 @@ test "Engine clears stale unconsumed steer inbox between turns so messages are n
     try std.testing.expectEqual(@as(u32, 2), outcome.steps);
     try std.testing.expectEqual(@as(u32, 0), watch.steer_count);
 }
+
+test "Engine persists stop_reason/loop_metrics/thinking_budget_hit, recovers truncated <tool_call> once, and flags max_steps_reached" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(abs);
+
+    var eng = try Engine.init(gpa, io, abs, abs);
+    defer eng.deinit();
+
+    const sid = try eng.store.createSession(abs, "mock-model", "You are tau.");
+    defer gpa.free(sid);
+
+    // 1. repetition_loop + thinking_budget_hit persisted on assistant node & emitted on turn_done.
+    {
+        const replies = [_]llm.MockReply{.{
+            .content = "repeating...",
+            .reasoning = "deep thought",
+            .stop_reason = .repetition_loop,
+            .thinking_budget_hit = true,
+            .loop_metrics = .{ .window_tokens = 256, .unique_ngram_ratio = 0.14, .period_tokens = 38, .mean_entropy = 0.012 },
+        }};
+        var mock: llm.MockClient = .{ .io = io, .replies = &replies };
+        const Watch = struct {
+            stop_reason: ?protocol.StopReason = null,
+            budget_hit: bool = false,
+            period: u32 = 0,
+            fn emit(ctx: *anyopaque, ev: protocol.TurnEvent) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                if (ev.type == .turn_done) {
+                    self.stop_reason = ev.stop_reason;
+                    self.budget_hit = ev.thinking_budget_hit orelse false;
+                    if (ev.loop_metrics) |lm| self.period = lm.period_tokens;
+                }
+            }
+        };
+        var watch: Watch = .{};
+        var cancel = std.atomic.Value(bool).init(false);
+        var out = try eng.runTurn(gpa, sid, .{ .content = "Run" }, mock.client(), .{ .ctx = &watch, .emitFn = Watch.emit }, &cancel);
+        defer out.deinit(gpa);
+        try std.testing.expectEqual(protocol.StopReason.repetition_loop, out.stop_reason.?);
+        try std.testing.expect(out.thinking_budget_hit);
+        try std.testing.expectEqual(@as(u32, 38), watch.period);
+        try std.testing.expect(watch.budget_hit);
+
+        var nodes = try eng.store.loadAllNodes(sid);
+        defer nodes.deinit();
+        const last = nodes.nodes[nodes.nodes.len - 1];
+        try std.testing.expectEqual(protocol.StopReason.repetition_loop, last.stop_reason.?);
+        try std.testing.expect(last.thinking_budget_hit.?);
+        try std.testing.expectEqual(@as(u32, 38), last.loop_metrics.?.period_tokens);
+    }
+
+    // 2. Truncated unclosed `<tool_call>` triggers 1 bounded recovery nudge and succeeds.
+    {
+        const replies = [_]llm.MockReply{
+            .{ .content = "Writing file...\n<tool_call><function=edit><parameter=path>x.zig", .stop_reason = .max_tokens },
+            .{ .content = "Recovered cleanly.", .stop_reason = .eos },
+        };
+        var mock: llm.MockClient = .{ .io = io, .replies = &replies };
+        var cancel = std.atomic.Value(bool).init(false);
+        var out = try eng.runTurn(gpa, sid, .{ .content = "Edit big file" }, mock.client(), null, &cancel);
+        defer out.deinit(gpa);
+        try std.testing.expectEqual(@as(u32, 2), out.steps);
+        try std.testing.expectEqual(protocol.StopReason.eos, out.stop_reason.?);
+    }
+
+    // 3. Hitting max_steps with pending tool calls sets `max_steps_reached = true`.
+    {
+        const calls = [_]protocol.ToolCall{.{ .id = "c1", .name = "bash", .arguments = "{\"cmd\":\"true\"}" }};
+        const replies = [_]llm.MockReply{.{ .tool_calls = &calls, .stop_reason = .tool_calls }};
+        var mock: llm.MockClient = .{ .io = io, .replies = &replies };
+        var cancel = std.atomic.Value(bool).init(false);
+        var out = try eng.runTurn(gpa, sid, .{ .content = "Keep running", .max_steps = 1 }, mock.client(), null, &cancel);
+        defer out.deinit(gpa);
+        try std.testing.expect(out.max_steps_reached);
+    }
+}

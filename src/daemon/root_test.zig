@@ -524,3 +524,98 @@ test "daemon --private session runs turns strictly in RAM, stays hidden from GET
     try std.testing.expect(std.mem.find(u8, del_resp, "200 OK") != null);
     try std.testing.expectError(error.SessionNotFound, d.engine.store.loadRefs(parsed_sum.value.id));
 }
+
+test "daemon model catalog & hot-swap routes: GET /models, POST /models/load (200/409/404), POST /models/unload" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_abs);
+    const sock_path = try std.Io.Dir.path.join(gpa, &.{ tmp_abs, "models.sock" });
+    defer gpa.free(sock_path);
+    const sess_dir = try std.Io.Dir.path.join(gpa, &.{ tmp_abs, "sessions" });
+    defer gpa.free(sess_dir);
+
+    var mock: llm.MockClient = .{
+        .io = io,
+        .replies = &.{},
+        .models_json =
+        \\{"data":[{"id":"qwen4-35b-a3b","architecture":"qwen4_moe","max_model_len":262144,"capabilities":{"vision":true},"status":{"value":"unloaded"}},{"id":"nemochonk-nano-95b-a7b","architecture":"nemochonk","max_model_len":131072,"capabilities":{"vision":true},"vram_mib":20480,"status":{"value":"loaded"}}]}
+        ,
+    };
+    var d = try daemon_mod.Daemon.bind(gpa, io, .{
+        .endpoint = .{ .unix = sock_path },
+        .sessions_dir = sess_dir,
+        .llm_override = mock.client(),
+    });
+    defer d.deinit();
+
+    const ua = try std.Io.net.UnixAddress.init(sock_path);
+    const ServerCtx = struct {
+        d: *daemon_mod.Daemon,
+        fn run(self: @This()) void {
+            for (0..7) |_| _ = self.d.serveOne();
+        }
+    };
+    const srv = try std.Thread.spawn(.{}, ServerCtx.run, .{ServerCtx{ .d = &d }});
+    defer srv.join();
+
+    // 1. Create a session so we can verify refs.model updates on load.
+    const create_req = try gpa.print("{{\"cwd\":\"{s}\"}}", .{tmp_abs});
+    defer gpa.free(create_req);
+    const create_resp = try test_http.postJson(gpa, io, ua, "/sessions", create_req);
+    defer gpa.free(create_resp);
+    const parsed_sum = try std.json.parseFromSlice(protocol.SessionSummary, gpa, test_http.bodyOf(create_resp).?, .{ .ignore_unknown_fields = true });
+    defer parsed_sum.deinit();
+    const sid = parsed_sum.value.id;
+
+    // 2. GET /models returns parsed presets and active_model.
+    const list_resp = try test_http.get(gpa, io, ua, "/models");
+    defer gpa.free(list_resp);
+    try std.testing.expect(std.mem.find(u8, list_resp, "200 OK") != null);
+    try std.testing.expect(std.mem.find(u8, list_resp, "\"active_model\":\"nemochonk-nano-95b-a7b\"") != null);
+    try std.testing.expect(std.mem.find(u8, list_resp, "\"id\":\"qwen4-35b-a3b\"") != null);
+
+    // 3. POST /models/load succeeds and updates session refs.model + daemon active_model.
+    const load_body = try gpa.print("{{\"model\":\"qwen4-35b-a3b\",\"session_id\":\"{s}\"}}", .{sid});
+    defer gpa.free(load_body);
+    const load_resp = try test_http.postJson(gpa, io, ua, "/models/load", load_body);
+    defer gpa.free(load_resp);
+    try std.testing.expect(std.mem.find(u8, load_resp, "200 OK") != null);
+    try std.testing.expectEqual(@as(u32, 1), mock.model_loads_seen.load(.acquire));
+    var refs = try d.engine.store.loadRefs(sid);
+    defer refs.deinit();
+    try std.testing.expectEqualStrings("qwen4-35b-a3b", refs.refs.model);
+
+    // 4. Mid-turn swap without force returns 409 Conflict.
+    var active_flag = std.atomic.Value(bool).init(false);
+    try d.registerActiveTurn(sid, &active_flag);
+    const busy_resp = try test_http.postJson(gpa, io, ua, "/models/load", "{\"model\":\"nemochonk-nano-95b-a7b\"}");
+    defer gpa.free(busy_resp);
+    try std.testing.expect(std.mem.find(u8, busy_resp, "409 Conflict") != null);
+    try std.testing.expect(!active_flag.load(.acquire));
+
+    // 5. Mid-turn swap WITH force=true cancels active turn and succeeds.
+    const force_resp = try test_http.postJson(gpa, io, ua, "/models/load", "{\"model\":\"nemochonk-nano-95b-a7b\",\"force\":true}");
+    defer gpa.free(force_resp);
+    try std.testing.expect(std.mem.find(u8, force_resp, "200 OK") != null);
+    try std.testing.expect(active_flag.load(.acquire));
+    d.unregisterActiveTurn(sid);
+
+    // 6. Unknown preset maps ModelNotFound -> 404 Not Found.
+    mock.load_model_err = error.ModelNotFound;
+    const err404_resp = try test_http.postJson(gpa, io, ua, "/models/load", "{\"model\":\"ghost-model\"}");
+    defer gpa.free(err404_resp);
+    try std.testing.expect(std.mem.find(u8, err404_resp, "404 Not Found") != null);
+    mock.load_model_err = null;
+
+    // 7. POST /models/unload succeeds and sets daemon active model to "none".
+    const unload_resp = try test_http.postJson(gpa, io, ua, "/models/unload", "{}");
+    defer gpa.free(unload_resp);
+    try std.testing.expect(std.mem.find(u8, unload_resp, "200 OK") != null);
+    try std.testing.expectEqual(@as(u32, 1), mock.model_unloads_seen.load(.acquire));
+    var abuf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("none", d.activeModelSlice(&abuf).?);
+}

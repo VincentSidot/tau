@@ -25,6 +25,12 @@ pub const MockReply = struct {
     first_step_entropy: ?f32 = null,
     /// Optional mock mean entropy reported when `include_entropy = true`.
     mean_entropy: ?f32 = null,
+    /// Optional scripted Neutrino `#156` stop reason.
+    stop_reason: ?protocol.StopReason = null,
+    /// Optional scripted thinking budget hit flag.
+    thinking_budget_hit: bool = false,
+    /// Optional scripted repetition loop diagnostics.
+    loop_metrics: ?protocol.LoopMetrics = null,
 };
 
 /// Deterministic thread-safe in-memory LLM stub for testing `core.AgentLoop` and async tasks.
@@ -44,8 +50,14 @@ pub const MockClient = struct {
     workflow_calls_seen: std.atomic.Value(u32) = .init(0),
     judge_calls_seen: std.atomic.Value(u32) = .init(0),
     fork_calls_seen: std.atomic.Value(u32) = .init(0),
+    model_loads_seen: std.atomic.Value(u32) = .init(0),
+    model_unloads_seen: std.atomic.Value(u32) = .init(0),
     /// Optional scripted JSON returned by `fetchCapabilities`.
     capabilities_json: ?[]const u8 = null,
+    /// Optional scripted JSON returned by `listModels` (`GET /v1/models`).
+    models_json: ?[]const u8 = null,
+    /// Optional forced error returned by `loadModel` (e.g. `error.ModelBusy` or `error.ModelNotFound`).
+    load_model_err: ?llm.Error = null,
     /// Optional scripted JSON returned by `postImage`.
     image_response_json: ?[]const u8 = null,
     /// Optional scripted JSON returned by `postVisionScore`.
@@ -71,6 +83,9 @@ pub const MockClient = struct {
             .mergeSessionsFn = mergeSessionsErased,
             .postVramWorkflowsFn = postVramWorkflowsErased,
             .postJudgeFn = postJudgeErased,
+            .listModelsFn = listModelsErased,
+            .loadModelFn = loadModelErased,
+            .unloadModelFn = unloadModelErased,
         };
     }
 
@@ -176,6 +191,24 @@ pub const MockClient = struct {
         return try gpa.dupe(u8, raw);
     }
 
+    fn listModelsErased(ctx: *anyopaque, gpa: Allocator) llm.Error!llm.models.OwnedModelList {
+        const self: *MockClient = @ptrCast(@alignCast(ctx));
+        const raw = self.models_json orelse
+            "{\"object\":\"list\",\"data\":[{\"id\":\"qwen4-35b-a3b\",\"architecture\":\"qwen4-moe\",\"max_model_len\":262144,\"capabilities\":{\"vision\":true},\"status\":{\"value\":\"loaded\"}}]}";
+        return llm.models.parseModelsJson(gpa, raw);
+    }
+
+    fn loadModelErased(ctx: *anyopaque, _: Allocator, _: []const u8) llm.Error!void {
+        const self: *MockClient = @ptrCast(@alignCast(ctx));
+        _ = self.model_loads_seen.fetchAdd(1, .acq_rel);
+        if (self.load_model_err) |err| return err;
+    }
+
+    fn unloadModelErased(ctx: *anyopaque, _: Allocator, _: ?[]const u8, _: bool) llm.Error!void {
+        const self: *MockClient = @ptrCast(@alignCast(ctx));
+        _ = self.model_unloads_seen.fetchAdd(1, .acq_rel);
+    }
+
     fn completeStreamErased(
         ctx: *anyopaque,
         gpa: Allocator,
@@ -249,6 +282,9 @@ pub const MockClient = struct {
             .cached_tokens = r.cached_tokens,
             .first_step_entropy = r.first_step_entropy,
             .mean_entropy = r.mean_entropy,
+            .stop_reason = r.stop_reason,
+            .thinking_budget_hit = r.thinking_budget_hit,
+            .loop_metrics = r.loop_metrics,
         };
     }
 };

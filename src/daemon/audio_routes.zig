@@ -331,7 +331,16 @@ pub fn handleLlmTelemetry(
         log.debug("llm telemetry upstream health probe failed: {t}", .{err});
     }
 
-    const active_model = if (model_len > 0) model_buf[0..model_len] else d.config.default_model;
+    if (model_len > 0) d.setActiveModel(model_buf[0..model_len]);
+    var cached_model_buf: [128]u8 = undefined;
+    const active_model = if (model_len > 0)
+        model_buf[0..model_len]
+    else if (d.activeModelSlice(&cached_model_buf)) |cm|
+        cm
+    else if (upstream_ok)
+        "none"
+    else
+        d.config.default_model;
     const active_policy = if (policy_len > 0) policy_buf[0..policy_len] else "static";
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(d.gpa);

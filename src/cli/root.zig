@@ -7,6 +7,7 @@ const daemon = @import("daemon");
 const http = @import("http");
 const render = @import("render.zig");
 const chat = @import("chat.zig");
+const chat_models = @import("chat_models.zig");
 /// Pure CLI argument parser and command definitions.
 pub const args_mod = @import("args.zig");
 
@@ -53,6 +54,7 @@ pub fn run(
         },
         .daemon => |cfg| runDaemon(gpa, io, environ_map, cfg.socket, cfg.listen, cfg.data_dir, cfg.neutrino_url, cfg.default_model),
         .health => |conn| runHealth(gpa, io, environ_map, conn),
+        .models => |opt| runModels(gpa, io, environ_map, opt),
         .tools => |opt| runTools(gpa, io, environ_map, opt.conn, opt.cwd),
         .vram => |opt| runVram(gpa, io, environ_map, opt),
         .ls => |conn| runListSessions(gpa, io, environ_map, conn),
@@ -111,7 +113,7 @@ fn resolveEndpoint(gpa: Allocator, io: std.Io, environ_map: *const std.process.E
             render.writeStderr(io, "tau: out of memory\n");
             return null;
         };
-        const neutrino_url = conn.neutrino_url orelse environ_map.get("TAU_NEUTRINO") orelse "http://127.0.0.1:8081";
+        const neutrino_url = conn.neutrino_url orelse environ_map.get("TAU_NEUTRINO") orelse protocol.default_neutrino_url;
         const emb = daemon.Embedded.start(gpa, io, sessions_dir, cfg_dir, neutrino_url, null) catch |err| {
             gpa.free(cfg_dir);
             if (owned_sessions) |p| gpa.free(p);
@@ -681,6 +683,7 @@ fn commandLogLevel(cmd: args_mod.Command) ?[]const u8 {
         .help, .version => null,
         .daemon => |d| d.log_level,
         .health => |c| c.log_level,
+        .models => |o| o.conn.log_level,
         .ls => |c| c.log_level,
         .tools => |o| o.conn.log_level,
         .vram => |o| o.conn.log_level,
@@ -701,6 +704,12 @@ fn commandLogLevel(cmd: args_mod.Command) ?[]const u8 {
         .send => |o| o.conn.log_level,
         .chat => |o| o.conn.log_level,
     };
+}
+
+fn runModels(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, opt: anytype) u8 {
+    var ep = resolveEndpoint(gpa, io, environ_map, opt.conn) orelse return 2;
+    defer ep.deinit(gpa);
+    return chat_models.runCliModels(gpa, io, ep.endpoint, opt.action, opt.model_id, null, opt.force, opt.conn.json);
 }
 
 fn runChat(
@@ -741,6 +750,7 @@ const usage_text =
     \\Usage:
     \\  tau daemon   [--socket <path> | --listen <host:port>] [--neutrino <url>] [--data-dir <dir>]
     \\  tau health   [--socket <path> | --host <host:port>] [--json]
+    \\  tau models   [use <id> | unload] [--force] [--json]
     \\  tau tools    [--cwd <dir>] [--json]
     \\  tau vram     [--free <MiB> | --ceiling <MiB> | --auto | --no-auto] [--json]
     \\  tau new      [--cwd <dir>] [--system <text>] [--persona <text>] [--model <id>] [--private|-p] [--quiet] [--json]
@@ -776,6 +786,7 @@ const usage_text =
 test {
     _ = args_mod;
     _ = chat;
+    _ = chat_models;
     _ = @import("chat_agents.zig");
     _ = @import("chat_render.zig");
     _ = @import("qa_test.zig");

@@ -10,6 +10,7 @@ const chat = @import("chat.zig");
 const slash = @import("slash.zig");
 const chat_stream = @import("chat_stream.zig");
 const chat_agents = @import("chat_agents.zig");
+const chat_models = @import("chat_models.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_tui_keys = @import("chat_tui_keys.zig");
 const chat_tui_view = @import("chat_tui_view.zig");
@@ -55,6 +56,7 @@ pub const ChatTuiModel = struct {
     last_turn_tps: f64 = 0.0,
     usage_modal_open: bool = false,
     usage_modal_rect: tui.buffer.Rect = .empty,
+    model_ui: chat_models.ModelUiState = .{},
     approval_modal: tui.widgets.ApprovalModal = .{},
     sandbox_badge: chat_perms.SandboxBadgeState = .{},
     palette: tui.widgets.CommandPalette = .{},
@@ -117,6 +119,7 @@ pub const ChatTuiModel = struct {
         self.scroll.deinit(self.gpa);
         self.autocomplete.deinit(self.gpa);
         self.math_cache.deinit(self.gpa);
+        self.model_ui.deinit();
         self.agents.deinit();
     }
 
@@ -169,14 +172,7 @@ pub const ChatTuiModel = struct {
                 if (self.enable_network and !self.telemetry_started) {
                     self.telemetry_started = true;
                     if (self.gpa.dupe(u8, self.state.session_id)) |sid_copy| {
-                        self.telemetry_future = ctx.io.concurrent(chat_stream.telemetryPollerWorker, .{
-                            self.gpa,
-                            ctx.io,
-                            self.state.endpoint,
-                            sid_copy,
-                            &self.telemetry_cancel,
-                            ctx.queue,
-                        }) catch blk: {
+                        self.telemetry_future = ctx.io.concurrent(chat_stream.telemetryPollerWorker, .{ self.gpa, ctx.io, self.state.endpoint, sid_copy, &self.telemetry_cancel, ctx.queue }) catch blk: {
                             self.gpa.free(sid_copy);
                             break :blk null;
                         };
@@ -185,7 +181,7 @@ pub const ChatTuiModel = struct {
                     }
                 }
                 if (self.scroll.tick(self.tick_count)) ctx.markDirty();
-                if (self.streaming or self.telemetry.running_tasks > 0) {
+                if (self.streaming or self.telemetry.running_tasks > 0 or self.model_ui.isLoading()) {
                     self.spinner.advance();
                     ctx.markDirty();
                 }
@@ -290,19 +286,26 @@ pub const ChatTuiModel = struct {
                 self.doc_version +%= 1;
                 ctx.markDirty();
             },
+            .stop_warning => |txt| {
+                defer self.gpa.free(txt);
+                const entry = try self.ensureActiveAssistant();
+                entry.stop_warning.clearRetainingCapacity();
+                try entry.stop_warning.appendSlice(self.gpa, txt);
+                self.setToast(.warning, txt);
+                self.doc_version +%= 1;
+                ctx.markDirty();
+            },
             .turn_usage => |u| {
                 const total = @as(u64, u.prompt_tokens) + @as(u64, u.completion_tokens);
                 if (total > 0) self.ctx_used_tokens = total;
                 if (u.decode_tps > 0.1) self.last_turn_tps = u.decode_tps;
+                if (u.thinking_budget_hit) {
+                    const entry = try self.ensureActiveAssistant();
+                    entry.thinking_budget_hit = true;
+                    self.doc_version +%= 1;
+                }
                 if (u.is_final) {
-                    self.session_stats.recordTurn(
-                        u.prompt_tokens,
-                        u.cached_tokens,
-                        u.completion_tokens,
-                        u.steps,
-                        u.dt_ms,
-                        u.decode_tps,
-                    );
+                    self.session_stats.recordTurn(u.prompt_tokens, u.cached_tokens, u.completion_tokens, u.steps, u.dt_ms, u.decode_tps);
                 }
                 ctx.markDirty();
             },
@@ -362,6 +365,14 @@ pub const ChatTuiModel = struct {
                 var aev = aev_val;
                 defer aev.deinit(self.gpa);
                 self.approval_modal.show(aev.approval_id, aev.cmd, aev.needs, aev.reason, aev.judge_verdict);
+                ctx.markDirty();
+            },
+            .models_snapshot => |snap| {
+                self.model_ui.applySnapshot(snap);
+                ctx.markDirty();
+            },
+            .model_action_done => |mev| {
+                self.model_ui.applyActionDone(self, mev);
                 ctx.markDirty();
             },
         }
@@ -694,15 +705,7 @@ pub const ChatTuiModel = struct {
         self.turn_cancel.store(false, .release);
         self.streaming = true;
 
-        self.turn_future = ctx.io.concurrent(chat_stream.sseTurnWorker, .{
-            self.gpa,
-            ctx.io,
-            self.state.endpoint,
-            path,
-            body,
-            &self.turn_cancel,
-            ctx.queue,
-        }) catch {
+        self.turn_future = ctx.io.concurrent(chat_stream.sseTurnWorker, .{ self.gpa, ctx.io, self.state.endpoint, path, body, &self.turn_cancel, ctx.queue }) catch {
             self.gpa.free(path);
             self.gpa.free(body);
             self.streaming = false;

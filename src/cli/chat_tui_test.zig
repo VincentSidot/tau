@@ -775,8 +775,8 @@ test "ChatTuiModel supports Enter steer, inline /queue anywhere, Ctrl+X p promot
     try std.testing.expect(model.entries.items.len >= 1);
     try std.testing.expectEqualStrings("next task", model.entries.items[0].text.items);
 
-    // 5. `Ctrl+Shift+P` opens top-anchored Command Palette showing keybinds and executes selected command.
-    _ = try harness.send(.{ .key = .{ .code = .{ .char = 'P' }, .mods = .{ .ctrl = true, .shift = true } } });
+    // 5. `Ctrl+P` (Ghostty-safe) opens top-anchored Command Palette showing keybinds; `Alt+P` toggles too.
+    _ = try harness.send(.{ .key = .{ .code = .{ .char = 'p' }, .mods = .{ .ctrl = true } } });
     try std.testing.expect(model.palette.open);
     var saw_palette = false;
     var saw_chord = false;
@@ -788,6 +788,6 @@ test "ChatTuiModel supports Enter steer, inline /queue anywhere, Ctrl+X p promot
     }
     try std.testing.expect(saw_palette);
     try std.testing.expect(saw_chord);
-    _ = try harness.send(.{ .key = .{ .code = .escape } });
+    _ = try harness.send(.{ .key = .{ .code = .{ .char = 'p' }, .mods = .{ .alt = true } } });
     try std.testing.expect(!model.palette.open);
 }

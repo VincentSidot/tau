@@ -51,7 +51,7 @@ pub const Config = struct {
     endpoint: protocol.Endpoint,
     sessions_dir: []const u8,
     global_config_dir: ?[]const u8 = null,
-    neutrino_url: []const u8 = "http://127.0.0.1:8081",
+    neutrino_url: []const u8 = protocol.default_neutrino_url,
     default_model: []const u8 = "qwen4-35b-a3b",
     /// Optional LLM override used by unit tests (`null` uses `HttpClient`).
     llm_override: ?llm.Client = null,
@@ -80,6 +80,8 @@ pub const Daemon = struct {
     mu: std.Io.Mutex = .init,
     turn_cond: std.Io.Condition = .init,
     active_cancels: std.StringHashMap(*std.atomic.Value(bool)),
+    active_model_buf: [128]u8 = undefined,
+    active_model_len: usize = 0,
     pending_calls: client_tools.PendingClientCalls = .{},
     stop_flag: std.atomic.Value(bool) = .init(false),
     active_workers: std.atomic.Value(u32) = .init(0),
@@ -181,6 +183,41 @@ pub const Daemon = struct {
             };
         }
         try self.active_cancels.put(sid, flag);
+    }
+
+    /// True when any session currently has an active turn running.
+    pub fn hasAnyActiveTurn(self: *Daemon) bool {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.active_cancels.count() > 0;
+    }
+
+    /// Updates the daemon's cached active LLM preset name (e.g. `"none"` or `"qwen4-35b-a3b"`).
+    pub fn setActiveModel(self: *Daemon, model: []const u8) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const n = @min(model.len, self.active_model_buf.len);
+        @memcpy(self.active_model_buf[0..n], model[0..n]);
+        self.active_model_len = n;
+    }
+
+    /// Copies the cached active model into `out` if set, or returns `null`.
+    pub fn activeModelSlice(self: *Daemon, out: *[128]u8) ?[]const u8 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.active_model_len == 0) return null;
+        @memcpy(out[0..self.active_model_len], self.active_model_buf[0..self.active_model_len]);
+        return out[0..self.active_model_len];
+    }
+
+    /// Cancels every active turn and every running background sub-agent (used on forced model swap/unload).
+    pub fn cancelAllWork(self: *Daemon) void {
+        self.cancelAllSessions();
+        var listed = self.engine.tasks.list(null) catch return;
+        defer listed.deinit();
+        for (listed.items) |t| {
+            if (t.status == .running) _ = self.engine.tasks.cancel(t.id);
+        }
     }
 
     /// True when a turn/distill/compact is currently executing on `sid`.

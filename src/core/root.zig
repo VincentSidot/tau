@@ -89,6 +89,10 @@ pub const TurnOutcome = struct {
     prompt_tokens: u32,
     completion_tokens: u32,
     cached_tokens: u32,
+    stop_reason: ?protocol.StopReason = null,
+    thinking_budget_hit: bool = false,
+    loop_metrics: ?protocol.LoopMetrics = null,
+    max_steps_reached: bool = false,
 
     /// Releases the owned `head` node ID string.
     pub fn deinit(self: *TurnOutcome, gpa: Allocator) void {
@@ -303,6 +307,7 @@ pub const Engine = struct {
         var last_prompt_toks: u32 = 0;
         var total_completion_toks: u32 = 0;
         var last_cached_toks: u32 = 0;
+        var stop_tracker: thinking_mod.TurnStopTracker = .{};
 
         var bridge: SinkBridge = .{ .sink = sink };
         const delta_sink: ?llm.DeltaSink = if (sink != null) .{
@@ -358,10 +363,12 @@ pub const Engine = struct {
                 .thinking_budget_tokens = auto_thinking.budget_tokens,
                 .include_entropy = auto_thinking.include_entropy and steps == 0,
                 .temperature = req.temperature orelse defaultTemperatureForEffort(step_effort),
+                .max_tokens = req.max_tokens orelse llm.default_max_tokens,
                 .max_context_images = req.max_context_images,
                 .cache_namespace = owned_refs.refs.neutrino_ns,
             }, delta_sink, cancel_flag);
             defer completion.deinit(gpa);
+            stop_tracker.record(&completion);
             if (is_auto_thinking and steps == 0) {
                 if (completion.first_step_entropy) |ent| {
                     if (ent >= thinking_mod.entropy_escalate_threshold) {
@@ -381,6 +388,7 @@ pub const Engine = struct {
                     .prompt_tokens = completion.prompt_tokens,
                     .completion_tokens = completion.completion_tokens,
                     .cached_tokens = completion.cached_tokens,
+                    .thinking_budget_hit = if (completion.thinking_budget_hit) true else null,
                 });
             }
 
@@ -393,11 +401,24 @@ pub const Engine = struct {
                 .content = if (completion.content.len > 0) completion.content else null,
                 .reasoning = if (completion.reasoning.len > 0) completion.reasoning else null,
                 .tool_calls = proto_calls,
+                .stop_reason = completion.stop_reason,
+                .thinking_budget_hit = if (completion.thinking_budget_hit) true else null,
+                .loop_metrics = completion.loop_metrics,
             });
             gpa.free(last_head);
             last_head = asst_id;
 
             if (completion.tool_calls.len == 0) {
+                if (stop_tracker.shouldRecoverTruncatedToolCall(completion.content, steps, max_steps)) {
+                    const nudge_id = try self.store.appendNodeOnBranch(session_id, target_branch, null, .{
+                        .id = "",
+                        .kind = .system,
+                        .content = thinking_mod.truncation_recovery_prompt,
+                    });
+                    gpa.free(nudge_id);
+                    continue;
+                }
+                stop_tracker.broke_cleanly = true;
                 steps += 1;
                 break;
             }
@@ -596,9 +617,13 @@ pub const Engine = struct {
             // Avoid a redundant second acknowledgement turn when the assistant already spoke
             // its launch announcement alongside `delegate_async`.
             if (only_delegate_ok and std.mem.trim(u8, completion.content, " \t\r\n").len > 0) {
+                stop_tracker.broke_cleanly = true;
                 steps += 1;
                 break;
             }
+        }
+        if (!stop_tracker.broke_cleanly and steps >= max_steps) {
+            stop_tracker.max_steps_reached = true;
         }
 
         if (sink) |s| {
@@ -609,6 +634,10 @@ pub const Engine = struct {
                 .prompt_tokens = last_prompt_toks,
                 .completion_tokens = total_completion_toks,
                 .cached_tokens = last_cached_toks,
+                .stop_reason = stop_tracker.stop_reason,
+                .thinking_budget_hit = if (stop_tracker.thinking_budget_hit) true else null,
+                .loop_metrics = stop_tracker.loop_metrics,
+                .max_steps_reached = if (stop_tracker.max_steps_reached) true else null,
             });
         }
 
@@ -618,6 +647,10 @@ pub const Engine = struct {
             .prompt_tokens = last_prompt_toks,
             .completion_tokens = total_completion_toks,
             .cached_tokens = last_cached_toks,
+            .stop_reason = stop_tracker.stop_reason,
+            .thinking_budget_hit = stop_tracker.thinking_budget_hit,
+            .loop_metrics = stop_tracker.loop_metrics,
+            .max_steps_reached = stop_tracker.max_steps_reached,
         };
     }
 
@@ -684,22 +717,7 @@ pub const Engine = struct {
         hooks: ?explore.ProgressHooks,
         opts: explore.ExploreOptions,
     ) Error!ExplorationResult {
-        return explore.runEphemeralExplorationOpts(
-            self,
-            gpa,
-            session_id,
-            refs,
-            goal,
-            &.{},
-            allowed_tools,
-            reasoning_effort,
-            max_steps,
-            client,
-            cancel_flag,
-            hooks,
-            null,
-            opts,
-        );
+        return explore.runEphemeralExplorationOpts(self, gpa, session_id, refs, goal, &.{}, allowed_tools, reasoning_effort, max_steps, client, cancel_flag, hooks, null, opts);
     }
 
     /// Runs an isolated `cache_policy = "ephemeral"` exploration for `TaskManager`.
@@ -716,19 +734,7 @@ pub const Engine = struct {
         cancel_flag: *const std.atomic.Value(bool),
         hooks: ?explore.ProgressHooks,
     ) Error!ExplorationResult {
-        return self.runBackgroundExplorationOpts(
-            gpa,
-            session_id,
-            refs,
-            goal,
-            allowed_tools,
-            reasoning_effort,
-            max_steps,
-            client,
-            cancel_flag,
-            hooks,
-            .{},
-        );
+        return self.runBackgroundExplorationOpts(gpa, session_id, refs, goal, allowed_tools, reasoning_effort, max_steps, client, cancel_flag, hooks, .{});
     }
 
     /// Assembles combined OpenAI tool schemas (builtins, `.zon` custom tools, MCP, and `client_tools`).
@@ -747,14 +753,8 @@ pub const Engine = struct {
 /// and `allowed_tools` policy (defense-in-depth independent of server-side logit masking).
 pub const isToolAllowed = tool_dispatch.isToolAllowed;
 
-/// Recommended default sampling temperature: `1.0` for thinking turns (prevents
-/// Qwen3/Qwen4 greedy `<think>` repetition loops) and `0.7` for non-thinking turns.
-pub fn defaultTemperatureForEffort(reasoning_effort: ?[]const u8) f32 {
-    if (reasoning_effort) |re| {
-        if (std.mem.eql(u8, re, "off") or std.mem.eql(u8, re, "none")) return 0.7;
-    }
-    return 1.0;
-}
+/// Recommended default sampling temperature (`1.0` for thinking turns, `0.7` for non-thinking turns).
+pub const defaultTemperatureForEffort = thinking_mod.defaultTemperatureForEffort;
 
 const SinkBridge = struct {
     sink: ?EventSink,

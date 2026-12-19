@@ -11,11 +11,20 @@ pub const wire = @import("wire.zig");
 pub const fmt = @import("fmt.zig");
 /// Minimal zero-allocation PNG signature and `IHDR` dimension parser.
 pub const png_meta = @import("png_meta.zig");
+/// Generation stop diagnostics (`StopReason`, `LoopMetrics`, `#30`).
+pub const stop = @import("stop.zig");
+/// Granular termination reason (`Neutrino #156` / `tau #30`).
+pub const StopReason = stop.StopReason;
+/// Repetition loop detector metrics (`Neutrino #156` / `tau #30`).
+pub const LoopMetrics = stop.LoopMetrics;
 
 const Allocator = std.mem.Allocator;
 
 /// Current semantic version of `tau`.
 pub const version: []const u8 = "0.2.0";
+
+/// Default Neutrino Unified AI Daemon URL (`neutrino.service`, `#27`).
+pub const default_neutrino_url: []const u8 = "http://127.0.0.1:13703";
 
 /// Default position-0 system prompt (immutable for a session's lifetime so KV stays 100% cached).
 pub const default_system_prompt: []const u8 =
@@ -108,8 +117,10 @@ pub const SessionNode = struct {
     /// Optional byte offset heard by the user on an interrupted assistant reply
     /// (persisted via append-only `.heard` nodes and applied during linearization).
     heard_bytes: ?usize = null,
-    /// Target assistant node ID referenced by a `.heard` annotation node.
     target_node_id: ?[]const u8 = null,
+    stop_reason: ?StopReason = null,
+    thinking_budget_hit: ?bool = null,
+    loop_metrics: ?LoopMetrics = null,
 };
 
 /// Named branch pointer stored inside `<id>.refs.json`.
@@ -214,6 +225,7 @@ pub const TurnRequest = struct {
     reasoning_effort: ?[]const u8 = null,
     temperature: ?f32 = null,
     max_steps: ?u32 = null,
+    max_tokens: ?u32 = null,
     /// Optional sliding window capping how many recent images are serialized to the LLM
     /// (`null` = keep all; `K` = keep only the `K` newest images, replacing older ones
     /// with a short text placeholder while keeping `.jsonl` lossless on disk).
@@ -244,6 +256,7 @@ pub const DistillRequest = struct {
     reasoning_effort: ?[]const u8 = null,
     temperature: ?f32 = null,
     max_steps: ?u32 = null,
+    max_tokens: ?u32 = null,
 };
 
 /// Response body for `POST /sessions/:id/distill`.
@@ -453,6 +466,10 @@ pub const TurnEvent = struct {
     needs: ?[]const u8 = null,
     reason: ?[]const u8 = null,
     judge_verdict: ?[]const u8 = null,
+    stop_reason: ?StopReason = null,
+    thinking_budget_hit: ?bool = null,
+    loop_metrics: ?LoopMetrics = null,
+    max_steps_reached: ?bool = null,
 };
 
 /// Discriminator for `TurnEvent` SSE payloads.
@@ -485,6 +502,62 @@ pub const PermissionsUpdateRequest = struct {
     afk: ?bool = null,
     guard: ?[]const u8 = null,
     revoke: ?[]const u8 = null,
+};
+
+/// Residency state of one configured model preset on Neutrino Unified AI Daemon (`#27`).
+pub const ModelStatus = enum {
+    loaded,
+    loading,
+    unloaded,
+
+    /// Returns short lowercase display label.
+    pub fn label(self: ModelStatus) []const u8 {
+        return @tagName(self);
+    }
+
+    /// Parses `"loaded"`, `"loading"`, or `"unloaded"` (defaults to `.unloaded`).
+    pub fn parse(raw: []const u8) ModelStatus {
+        if (std.mem.eql(u8, raw, "loaded")) return .loaded;
+        if (std.mem.eql(u8, raw, "loading")) return .loading;
+        return .unloaded;
+    }
+};
+
+/// One configured LLM preset entry returned by `GET /models` (`#27`).
+pub const ModelInfo = struct {
+    id: []const u8,
+    architecture: []const u8 = "",
+    max_model_len: u64 = 0,
+    vision: bool = false,
+    status: ModelStatus = .unloaded,
+    vram_mib: u64 = 0,
+    description: []const u8 = "",
+};
+
+/// Response payload for `GET /models` (`#27`).
+pub const ModelsListResponse = struct {
+    active_model: []const u8 = "none",
+    models: []const ModelInfo = &.{},
+};
+
+/// Request payload for `POST /models/load` (`#27`).
+pub const ModelLoadRequest = struct {
+    model: []const u8,
+    session_id: ?[]const u8 = null,
+    force: bool = false,
+};
+
+/// Request payload for `POST /models/unload` (`#27`).
+pub const ModelUnloadRequest = struct {
+    model: ?[]const u8 = null,
+    force: bool = false,
+};
+
+/// Response payload for `POST /models/load` and `POST /models/unload` (`#27`).
+pub const ModelActionResponse = struct {
+    success: bool = true,
+    model: []const u8 = "none",
+    message: []const u8 = "",
 };
 
 /// Errors returned when parsing transport addresses.
@@ -722,4 +795,5 @@ test {
     _ = wire;
     _ = fmt;
     _ = png_meta;
+    _ = stop;
 }

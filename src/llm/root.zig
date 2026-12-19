@@ -14,6 +14,8 @@ pub const image_api = @import("image_api.zig");
 pub const encode = @import("encode.zig");
 /// Control, telemetry, VRAM budget, and audio proxy helpers.
 pub const proxy = @import("proxy.zig");
+/// Neutrino Unified AI Daemon model catalog and hot-swap lifecycle helpers (`#27`).
+pub const models = @import("models.zig");
 
 const log = std.log.scoped(.llm);
 const Allocator = std.mem.Allocator;
@@ -56,6 +58,9 @@ pub const ToolSchema = struct {
     parameters_json: []const u8,
 };
 
+/// Default maximum output tokens requested per LLM step (`32k`, paired with Neutrino `#156` loop detection).
+pub const default_max_tokens: u32 = 32768;
+
 /// Chat completion request submitted by `core.AgentLoop`.
 pub const ChatRequest = struct {
     model: []const u8,
@@ -65,6 +70,8 @@ pub const ChatRequest = struct {
     allowed_tools: ?[]const []const u8 = null,
     reasoning_effort: ?[]const u8 = null,
     thinking_budget_tokens: ?u32 = null,
+    /// Enable Neutrino `#156` hybrid n-gram + logit-entropy repetition loop detector (`null` = omit).
+    loop_detection: ?bool = true,
     include_entropy: bool = false,
     /// Opt-in training-free LaTER latent exploration steps (`neutrino#99`).
     latent_steps: ?u32 = null,
@@ -79,7 +86,7 @@ pub const ChatRequest = struct {
     cache_namespace: ?[]const u8 = null,
     cache_policy: ?[]const u8 = null,
     temperature: f32 = 1.0,
-    max_tokens: u32 = 4096,
+    max_tokens: u32 = default_max_tokens,
     max_context_images: ?u32 = null,
 };
 
@@ -89,6 +96,9 @@ pub const Error = error{
     InvalidUrl,
     ConnectionFailed,
     HttpError,
+    ModelUnloaded,
+    ModelBusy,
+    ModelNotFound,
     Cancelled,
     IoFailed,
     NoMockReply,
@@ -115,6 +125,9 @@ pub const Client = struct {
     mergeSessionsFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, session_ids: []const u64, separator: ?[]const u8) Error!u64 = null,
     postVramWorkflowsFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, json_body: []const u8) Error![]u8 = null,
     postJudgeFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, json_body: []const u8) Error![]u8 = null,
+    listModelsFn: ?*const fn (ctx: *anyopaque, gpa: Allocator) Error!models.OwnedModelList = null,
+    loadModelFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, model_id: []const u8) Error!void = null,
+    unloadModelFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, model_opt: ?[]const u8, force: bool) Error!void = null,
 
     /// Executes a streaming chat completion.
     pub fn completeStream(
@@ -193,6 +206,24 @@ pub const Client = struct {
         if (self.postJudgeFn) |f| return f(self.ctx, gpa, json_body);
         return error.HttpError;
     }
+
+    /// Lists configured model presets (`GET /v1/models`, zero autoload, `#27`).
+    pub fn listModels(self: Client, gpa: Allocator) Error!models.OwnedModelList {
+        if (self.listModelsFn) |f| return f(self.ctx, gpa);
+        return .{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    }
+
+    /// Hot-swaps the active LLM preset (`POST /v1/models/load`, `#27`).
+    pub fn loadModel(self: Client, gpa: Allocator, model_id: []const u8) Error!void {
+        if (self.loadModelFn) |f| return f(self.ctx, gpa, model_id);
+        return error.HttpError;
+    }
+
+    /// Unloads the active LLM to reclaim VRAM (`POST /v1/models/unload`, `#27`).
+    pub fn unloadModel(self: Client, gpa: Allocator, model_opt: ?[]const u8, force: bool) Error!void {
+        if (self.unloadModelFn) |f| return f(self.ctx, gpa, model_opt, force);
+        return error.HttpError;
+    }
 };
 
 /// Streaming HTTP/1.1 + SSE client targeting `neutrino-serve` (or any OpenAI server).
@@ -203,7 +234,7 @@ pub const HttpClient = struct {
     /// Callback invoked for each raw audio chunk streamed by `proxyAudioSpeechStream`.
     pub const AudioChunkCallback = proxy.AudioChunkCallback;
 
-    /// Creates an HTTP client targeting `base_url` (e.g. `"http://127.0.0.1:8081"`).
+    /// Creates an HTTP client targeting `base_url` (e.g. `"http://127.0.0.1:13703"`).
     pub fn init(io: std.Io, base_url: []const u8) HttpClient {
         return .{ .io = io, .base_url = base_url };
     }
@@ -224,6 +255,9 @@ pub const HttpClient = struct {
             .mergeSessionsFn = mergeSessionsErased,
             .postVramWorkflowsFn = postVramWorkflowsErased,
             .postJudgeFn = postJudgeErased,
+            .listModelsFn = listModelsErased,
+            .loadModelFn = loadModelErased,
+            .unloadModelFn = unloadModelErased,
         };
     }
 
@@ -255,6 +289,21 @@ pub const HttpClient = struct {
     fn postJudgeErased(ctx: *anyopaque, gpa: Allocator, json_body: []const u8) Error![]u8 {
         const self: *HttpClient = @ptrCast(@alignCast(ctx));
         return image_api.postJudgeJson(self.io, self.base_url, gpa, json_body);
+    }
+
+    fn listModelsErased(ctx: *anyopaque, gpa: Allocator) Error!models.OwnedModelList {
+        const self: *HttpClient = @ptrCast(@alignCast(ctx));
+        return models.listModels(self.io, self.base_url, gpa);
+    }
+
+    fn loadModelErased(ctx: *anyopaque, gpa: Allocator, model_id: []const u8) Error!void {
+        const self: *HttpClient = @ptrCast(@alignCast(ctx));
+        return models.loadModel(self.io, self.base_url, gpa, model_id);
+    }
+
+    fn unloadModelErased(ctx: *anyopaque, gpa: Allocator, model_opt: ?[]const u8, force: bool) Error!void {
+        const self: *HttpClient = @ptrCast(@alignCast(ctx));
+        return models.unloadModel(self.io, self.base_url, gpa, model_opt, force);
     }
 
     fn postVisionScoreErased(ctx: *anyopaque, gpa: Allocator, json_body: []const u8) Error![]u8 {
@@ -431,6 +480,9 @@ pub const HttpClient = struct {
             } else {
                 log.warn("upstream LLM HTTP {d}", .{status});
             }
+            if (status == 503) return error.ModelUnloaded;
+            if (status == 409) return error.ModelBusy;
+            if (status == 404) return error.ModelNotFound;
             return error.HttpError;
         }
 
@@ -529,5 +581,6 @@ test {
     _ = live_metrics;
     _ = image_api;
     _ = encode;
+    _ = models;
     _ = @import("qa_test.zig");
 }

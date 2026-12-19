@@ -8,6 +8,7 @@ const audio_routes = @import("audio_routes.zig");
 const media_routes = @import("media_routes.zig");
 const session_routes = @import("session_routes.zig");
 const turn_routes = @import("turn_routes.zig");
+const model_routes = @import("model_routes.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -131,6 +132,21 @@ pub fn dispatch(
             try respondError(d.gpa, req, .not_found, "task not found");
             return;
         }
+    }
+
+    if (method == .GET and std.mem.eql(u8, path, "/models")) {
+        try model_routes.handleListModels(d, req);
+        return;
+    }
+
+    if (method == .POST and std.mem.eql(u8, path, "/models/load")) {
+        try model_routes.handleLoadModel(d, req);
+        return;
+    }
+
+    if (method == .POST and std.mem.eql(u8, path, "/models/unload")) {
+        try model_routes.handleUnloadModel(d, req);
+        return;
     }
 
     if (method == .POST and std.mem.eql(u8, path, "/v1/audio/transcriptions")) {

@@ -582,8 +582,9 @@ pub fn handleSlashTui(
     switch (cmd) {
         .quit => ctx.quit(),
         .help => try model.pushSystem(
-            "Commands: /usage, /agents (Alt+A), /thoughts, /reasoning <off|low|medium|high|auto>, /tools, /allow <csv|all|none>, /image <path> [prompt], /fork [name], /branch [name], /distill <task>, /compact [instr], /tree, /rollback <node>, /vram, /tasks, /new, /quit",
+            "Commands: /model [<id>|unload], /usage, /agents (Alt+A), /thoughts, /reasoning <off|low|medium|high|auto>, /tools, /allow <csv|all|none>, /image <path> [prompt], /fork [name], /branch [name], /distill <task>, /compact [instr], /tree, /rollback <node>, /vram, /tasks, /new, /quit",
         ),
+        .model => |arg_opt| model.model_ui.handleSlash(model, arg_opt, ctx),
         .usage => {
             model.autocomplete_open = false;
             model.usage_modal_open = true;

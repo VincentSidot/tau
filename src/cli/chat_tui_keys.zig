@@ -66,6 +66,7 @@ pub const palette_commands = [_]tui.widgets.command_palette.PaletteItem{
     .{ .id = "cancel_turn", .label = "Cancel active turn", .description = "Stop current generation/prefill", .keybind = "Esc / Ctrl+X k" },
     .{ .id = "toggle_agents", .label = "Toggle Agent Inspector", .description = "Inspect live sub-agents & steering", .keybind = "Alt+A / Ctrl+X a" },
     .{ .id = "open_usage", .label = "Session usage & VRAM telemetry", .description = "Open live token, cache, and VRAM modal", .keybind = "/usage / Ctrl+X u" },
+    .{ .id = "open_models", .label = "Switch or unload LLM model", .description = "List Neutrino presets, hot-swap, or unload VRAM", .keybind = "/model / Ctrl+X l" },
     .{ .id = "inspect_void", .label = "Inspect /void/ workspace", .description = "Show RAM scratch files, scripts, and groups", .keybind = "/void" },
     .{ .id = "inspect_perms", .label = "Inspect sandbox permissions", .description = "Show 3-scope grants, guard policy & AFK state", .keybind = "/perms" },
     .{ .id = "toggle_afk", .label = "Toggle AFK mode", .description = "Auto-deny interactive elevations while away", .keybind = "/afk" },
@@ -162,8 +163,13 @@ pub fn handleKey(
         }
     }
 
-    // 1. VS Code-style Command Palette (`Ctrl+Shift+P`) has top priority when open.
-    if (k.code == .char and k.mods.ctrl and k.mods.shift and !k.mods.alt and (k.code.char == 'p' or k.code.char == 'P')) {
+    // 0b. Interactive `/model` picker modal takes priority when open.
+    if (self.model_ui.handleKey(self, k, ctx)) return;
+
+    // 1. VS Code-style Command Palette (`Ctrl+P` / `Alt+P` / `Ctrl+Shift+P`) has top priority when open.
+    const is_palette_key = k.code == .char and (k.code.char == 'p' or k.code.char == 'P') and
+        ((k.mods.ctrl and !k.mods.alt) or (k.mods.alt and !k.mods.ctrl and !k.mods.shift));
+    if (is_palette_key) {
         self.leader_pending = false;
         if (self.palette.open) {
             self.palette.close();
@@ -194,7 +200,7 @@ pub fn handleKey(
     }
     if (k.code == .char and k.mods.ctrl and !k.mods.alt and !k.mods.shift and (k.code.char == 'x' or k.code.char == 'X')) {
         self.leader_pending = true;
-        self.setToast(.info, "^X: s send-now · p promote · q clear · e edit · a agents · u usage · : palette");
+        self.setToast(.info, "^X: s send-now · p promote · q clear · e edit · a agents · l model · u usage · : palette");
         ctx.markDirty();
         return;
     }
@@ -449,13 +455,14 @@ fn handleLeaderSecondKey(
             }
         },
         'a' => self.toggleAgentsPanel(ctx),
+        'l' => try executePaletteCommand(self, "open_models", ctx),
         'u' => try executePaletteCommand(self, "open_usage", ctx),
         't' => try executePaletteCommand(self, "toggle_thoughts", ctx),
         'g' => try executePaletteCommand(self, "cycle_guard", ctx),
         'r' => try self.cycleReasoning(),
         'm' => try executePaletteCommand(self, "cycle_math", ctx),
         ':', ' ' => self.openCommandPalette(),
-        else => self.setToast(.info, "unknown ^X chord (press Ctrl+Shift+P for commands)"),
+        else => self.setToast(.info, "unknown ^X chord (press Ctrl+P for commands)"),
     }
 }
 
@@ -482,6 +489,8 @@ pub fn executePaletteCommand(
         self.toggleAgentsPanel(ctx);
     } else if (std.mem.eql(u8, cmd_id, "open_usage")) {
         try chat_agents.handleSlashTui(self, .{ .usage = {} }, ctx);
+    } else if (std.mem.eql(u8, cmd_id, "open_models")) {
+        try chat_agents.handleSlashTui(self, .{ .model = null }, ctx);
     } else if (std.mem.eql(u8, cmd_id, "inspect_void")) {
         try chat_agents.handleSlashTui(self, .{ .void_cmd = null }, ctx);
     } else if (std.mem.eql(u8, cmd_id, "inspect_perms")) {

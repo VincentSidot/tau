@@ -113,6 +113,28 @@ pub fn decodeChunkedBody(gpa: Allocator, raw: []const u8) error{ OutOfMemory, Ma
     return out.toOwnedSlice(gpa);
 }
 
+/// Reads an HTTP/1.1 `Transfer-Encoding: chunked` stream from `reader` into an owned slice.
+pub fn readChunkedStreamAlloc(gpa: Allocator, reader: *std.Io.Reader, max_bytes: usize) HttpBodyError![]u8 {
+    var line_buf: [1024]u8 = undefined;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    while (true) {
+        const sz_line = readLineBuf(reader, &line_buf) catch return error.IoFailed;
+        const chunk_len = switch (parseChunkSizeLine(sz_line)) {
+            .empty => continue,
+            .invalid => return error.HttpError,
+            .size => |n| n,
+        };
+        if (chunk_len == 0) break;
+        if (out.items.len + chunk_len > max_bytes) return error.IoFailed;
+        const start = out.items.len;
+        try out.resize(gpa, start + chunk_len);
+        reader.readSliceAll(out.items[start .. start + chunk_len]) catch return error.IoFailed;
+        _ = readLineBuf(reader, &line_buf) catch break;
+    }
+    return out.toOwnedSlice(gpa);
+}
+
 /// Reads an HTTP/1.1 response from `reader` (status line, headers, and Content-Length /
 /// chunked / connection-close body bounded by `max_bytes`). Returns `error.HttpError`
 /// on non-2xx status codes.
@@ -142,23 +164,7 @@ pub fn readHttpBodyAlloc(gpa: Allocator, reader: *std.Io.Reader, max_bytes: usiz
         return out;
     }
     if (is_chunked) {
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(gpa);
-        while (true) {
-            const sz_line = readLineBuf(reader, &line_buf) catch return error.IoFailed;
-            const chunk_len = switch (parseChunkSizeLine(sz_line)) {
-                .empty => continue,
-                .invalid => return error.HttpError,
-                .size => |n| n,
-            };
-            if (chunk_len == 0) break;
-            if (out.items.len + chunk_len > max_bytes) return error.IoFailed;
-            const start = out.items.len;
-            try out.resize(gpa, start + chunk_len);
-            reader.readSliceAll(out.items[start .. start + chunk_len]) catch return error.IoFailed;
-            _ = readLineBuf(reader, &line_buf) catch break;
-        }
-        return out.toOwnedSlice(gpa);
+        return readChunkedStreamAlloc(gpa, reader, max_bytes);
     }
     return reader.allocRemaining(gpa, .limited(max_bytes)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

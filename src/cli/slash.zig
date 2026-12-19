@@ -7,6 +7,7 @@ const http = @import("http");
 const tui = @import("tui");
 const render = @import("render.zig");
 const chat = @import("chat.zig");
+const chat_models = @import("chat_models.zig");
 
 const ansi = tui.ansi;
 const ChatState = chat.ChatState;
@@ -30,6 +31,7 @@ pub const SlashCommand = union(enum) {
     tree,
     rollback: ?[]const u8,
     vram: ?[]const u8,
+    model: ?[]const u8,
     void_cmd: ?[]const u8,
     perms: ?[]const u8,
     afk: ?[]const u8,
@@ -66,6 +68,7 @@ pub fn parseSlashCommand(line: []const u8) ?SlashCommand {
     if (std.mem.eql(u8, cmd, "tree")) return .tree;
     if (std.mem.eql(u8, cmd, "rollback")) return .{ .rollback = arg };
     if (std.mem.eql(u8, cmd, "vram")) return .{ .vram = arg };
+    if (std.mem.eql(u8, cmd, "model") or std.mem.eql(u8, cmd, "models")) return .{ .model = arg };
     if (std.mem.eql(u8, cmd, "void")) return .{ .void_cmd = arg };
     if (std.mem.eql(u8, cmd, "perms") or std.mem.eql(u8, cmd, "permissions")) return .{ .perms = arg };
     if (std.mem.eql(u8, cmd, "afk")) return .{ .afk = arg };
@@ -110,6 +113,7 @@ pub fn handleSlash(st: *ChatState, cmd: SlashCommand) bool {
         .tree => handleTree(st),
         .rollback => |node_opt| handleRollback(st, node_opt),
         .vram => |arg_opt| handleVram(st, arg_opt),
+        .model => |arg_opt| handleModelRepl(st, arg_opt),
         .void_cmd => |arg_opt| handleVoidRepl(st, arg_opt),
         .perms => |arg_opt| handlePermsRepl(st, arg_opt),
         .afk => |arg_opt| handlePermsRepl(st, arg_opt),
@@ -137,6 +141,14 @@ fn handleUsageRepl(st: *ChatState) void {
     defer resp.deinit(st.gpa);
     render.writeStdout(st.io, resp.body);
     render.writeStdout(st.io, "\n");
+}
+
+fn handleModelRepl(st: *ChatState, arg_opt: ?[]const u8) void {
+    switch (chat_models.parseModelSlashArg(arg_opt)) {
+        .open_picker => _ = chat_models.runCliModels(st.gpa, st.io, st.endpoint, .list, null, st.session_id, false, false),
+        .load => |l| _ = chat_models.runCliModels(st.gpa, st.io, st.endpoint, .use, l.model, st.session_id, l.force, false),
+        .unload => |u| _ = chat_models.runCliModels(st.gpa, st.io, st.endpoint, .unload, null, st.session_id, u.force, false),
+    }
 }
 
 fn handleVoidRepl(st: *ChatState, arg_opt: ?[]const u8) void {
@@ -498,6 +510,7 @@ const chat_help_text =
     \\  /tree                      show session node tree
     \\  /rollback <node_id>        rewind branch head to a previous node
     \\  /vram [ceiling_mib]        inspect VRAM or adjust ceiling
+    \\  /model [<id>|unload]       list Neutrino presets, hot-swap model, or unload VRAM
     \\  /usage                     open session token, cache & dynamic VRAM popup
     \\  /agents                    toggle live agent inspector (Alt+A)
     \\  /tasks                     list async delegate_async tasks
@@ -539,4 +552,11 @@ test "parseSlashCommand parses all core commands" {
 
     const unk = parseSlashCommand("/bogus 123").?;
     try std.testing.expectEqualStrings("bogus", unk.unknown);
+
+    const m0 = parseSlashCommand("/model").?;
+    try std.testing.expect(m0.model == null);
+    const m1 = parseSlashCommand("/model qwen4-35b-a3b").?;
+    try std.testing.expectEqualStrings("qwen4-35b-a3b", m1.model.?);
+    const m2 = parseSlashCommand("/models unload --force").?;
+    try std.testing.expectEqualStrings("unload --force", m2.model.?);
 }

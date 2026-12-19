@@ -513,6 +513,17 @@ pub const Store = struct {
         };
     }
 
+    /// Updates the session's active `model` ID atomically in `.refs.json` (or RAM for `--private`).
+    pub fn setSessionModel(self: *Store, session_id: []const u8, model: []const u8) Error!void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        var owned_refs = try self.loadRefsLocked(session_id);
+        defer owned_refs.deinit();
+        var next_refs = owned_refs.refs;
+        next_refs.model = model;
+        try self.writeRefsLocked(session_id, next_refs);
+    }
+
     /// Moves the active branch's `head` pointer to `target_node_id` without deleting history.
     pub fn rollback(self: *Store, session_id: []const u8, target_node_id: []const u8) Error!void {
         self.mu.lockUncancelable(self.io);

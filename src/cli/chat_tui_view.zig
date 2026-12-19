@@ -4,6 +4,7 @@
 const std = @import("std");
 const tui = @import("tui");
 const chat_stream = @import("chat_stream.zig");
+const chat_render = @import("chat_render.zig");
 const chat_tui = @import("chat_tui.zig");
 const chat_tui_keys = @import("chat_tui_keys.zig");
 
@@ -49,12 +50,13 @@ pub fn renderView(self: *const chat_tui.ChatTuiModel, surf: tui.buffer.Surface, 
     var status_bufs: chat_stream.StatusBarBuffers = .{};
     var sb_badge_buf: [48]u8 = undefined;
     const sb_badge = self.sandbox_badge.formatBadge(&sb_badge_buf);
-    const status = chat_stream.formatStatusBar(
+    const status = chat_render.formatStatusBarWithLoading(
         &status_bufs,
         size_class,
         full.w,
         &self.telemetry,
-        self.state.model,
+        self.model_ui.activeModelSlice() orelse self.state.model,
+        self.model_ui.loadingSlice(),
         self.ctx_used_tokens,
         self.last_turn_tps,
         self.streaming,
@@ -165,9 +167,9 @@ pub fn renderView(self: *const chat_tui.ChatTuiModel, surf: tui.buffer.Surface, 
     if (!rects.live.isEmpty()) live_strip.render(surf.sub(rects.live), theme);
     mut_self.editor.busy_spinner = if (self.streaming) self.spinner.glyph() else null;
     mut_self.editor.placeholder = if (self.streaming)
-        "Steer next step (Enter) · /queue · Shift+Enter newline · Ctrl+X s send now · Ctrl+Shift+P"
+        "Steer next step (Enter) · /queue · Shift+Enter newline · Ctrl+X s send now · Ctrl+P"
     else
-        "Message tau… (Enter send, Shift+Enter newline, Ctrl+V paste, Ctrl+Shift+P commands)";
+        "Message tau… (Enter send, Shift+Enter newline, Ctrl+V paste, Ctrl+P commands)";
     if (!rects.input.isEmpty()) self.editor.render(surf.sub(rects.input), theme);
     if (!rects.status.isEmpty()) status.render(surf.sub(rects.status), theme);
 
@@ -179,12 +181,20 @@ pub fn renderView(self: *const chat_tui.ChatTuiModel, surf: tui.buffer.Surface, 
         return;
     }
 
-    // Top-of-screen VS Code-style Command Palette (`Ctrl+Shift+P`) overlays everything when open.
+    // Top-of-screen VS Code-style Command Palette (`Ctrl+P` / `Alt+P`) overlays everything when open.
     if (self.palette.open) {
         const prect = self.palette.computeRect(full);
         if (!prect.isEmpty()) {
             self.palette.render(surf.sub(prect), theme);
         }
+        return;
+    }
+
+    // Centered interactive `/model` preset picker modal.
+    if (self.model_ui.modal.open) {
+        const mh = self.model_ui.modal.measure(avail);
+        const mrect = tui.layout.centeredModal(full, mh.preferred.w, mh.preferred.h);
+        if (!mrect.isEmpty()) self.model_ui.modal.render(surf.sub(mrect), theme);
         return;
     }
 

@@ -36,16 +36,56 @@ pub fn formatStatusBar(
     legend: []const u8,
     sandbox_badge: []const u8,
 ) tui.widgets.StatusBar {
+    return formatStatusBarWithLoading(
+        bufs,
+        size_class,
+        avail_w,
+        telemetry,
+        fallback_model,
+        "",
+        ctx_used_tokens,
+        last_turn_tps,
+        streaming,
+        spinner_glyph,
+        active_phase,
+        reasoning_effort,
+        show_thoughts,
+        math_mode,
+        legend,
+        sandbox_badge,
+    );
+}
+
+/// Formats the bottom status bar with an optional live `loading_model` hot-swap indicator (`#27`).
+pub fn formatStatusBarWithLoading(
+    bufs: *StatusBarBuffers,
+    size_class: tui.layout.SizeClass,
+    avail_w: u16,
+    telemetry: *const TelemetrySnapshot,
+    fallback_model: ?[]const u8,
+    loading_model: []const u8,
+    ctx_used_tokens: u64,
+    last_turn_tps: f64,
+    streaming: bool,
+    spinner_glyph: u21,
+    active_phase: protocol.TaskPhase,
+    reasoning_effort: ?[]const u8,
+    show_thoughts: bool,
+    math_mode: tui.widgets.math_png.MathRenderMode,
+    legend: []const u8,
+    sandbox_badge: []const u8,
+) tui.widgets.StatusBar {
     const raw_model = if (telemetry.modelSlice().len > 0)
         telemetry.modelSlice()
     else
-        fallback_model orelse "no-model";
+        fallback_model orelse "none";
+    const is_unloaded = raw_model.len == 0 or std.mem.eql(u8, raw_model, "none");
     const model_cap: usize = switch (size_class) {
         .compact => 14,
         .medium => 18,
         .wide => 26,
     };
-    const model = clipModelName(raw_model, model_cap);
+    const model = if (is_unloaded) "unloaded" else clipModelName(raw_model, model_cap);
 
     const used_toks: u64 = if (ctx_used_tokens > 0) ctx_used_tokens else telemetry.kv_used_tokens;
     var used_b: [20]u8 = undefined;
@@ -57,8 +97,9 @@ pub fn formatStatusBar(
     const main_busy: u32 = if (streaming) 1 else 0;
     const agents: u32 = @max(telemetry.running_tasks + main_busy, telemetry.active_slots);
 
+    const show_spin = streaming or loading_model.len > 0;
     var sp_buf: [5]u8 = undefined;
-    const sp_prefix: []const u8 = if (streaming) blk: {
+    const sp_prefix: []const u8 = if (show_spin) blk: {
         const n = std.unicode.utf8Encode(spinner_glyph, sp_buf[0..4]) catch 0;
         if (n > 0) {
             sp_buf[n] = ' ';
@@ -67,7 +108,18 @@ pub fn formatStatusBar(
         break :blk "";
     } else "";
 
-    const left = if (size_class == .compact)
+    const left = if (loading_model.len > 0) blk: {
+        const lm = clipModelName(loading_model, model_cap);
+        break :blk if (std.mem.eql(u8, loading_model, "unloading"))
+            (std.mem.print(&bufs.left, "{s}unloading model…", .{sp_prefix}) catch "unloading…")
+        else
+            (std.mem.print(&bufs.left, "{s}loading {s}…", .{ sp_prefix, lm }) catch lm);
+    } else if (is_unloaded and telemetry.max_ctx == 0) blk: {
+        break :blk if (size_class == .compact)
+            (std.mem.print(&bufs.left, "unloaded {s}{s} a:{d}", .{ sp_prefix, active_phase.shortLabel(), agents }) catch "unloaded")
+        else
+            (std.mem.print(&bufs.left, "model: unloaded · (/model) · {s}[{s}] agents:{d}", .{ sp_prefix, active_phase.label(), agents }) catch "model: unloaded");
+    } else if (size_class == .compact)
         std.mem.print(&bufs.left, "{s} {s}/{s} {d:.0}t/s {s}{s} a:{d}", .{
             model, used_s, max_s, tps, sp_prefix, active_phase.shortLabel(), agents,
         }) catch model
@@ -199,9 +251,10 @@ pub fn rebuildTranscript(
                             const body = std.mem.trim(u8, blk.body.items, "\r\n");
                             if (std.mem.trim(u8, body, " \t\r\n").len == 0) continue;
                             if (prev_kind != null and prev_kind.? != .thought) try scroll.pushBlank(gpa);
-                            var hdr_buf: [72]u8 = undefined;
+                            var hdr_buf: [112]u8 = undefined;
                             const arrow: []const u8 = if (show_thoughts) "▾" else "▸";
-                            const hdr = std.mem.print(&hdr_buf, "  {s} thoughts ({d} bytes, Ctrl+T to toggle)", .{ arrow, blk.body.items.len }) catch "  ▸ thoughts";
+                            const budget_s: []const u8 = if (entry.thinking_budget_hit) " · thought budget reached" else "";
+                            const hdr = std.mem.print(&hdr_buf, "  {s} thoughts ({d} bytes{s}, Ctrl+T to toggle)", .{ arrow, blk.body.items.len, budget_s }) catch "  ▸ thoughts";
                             try scroll.pushLine(gpa, hdr, theme.muted);
                             if (show_thoughts) {
                                 try scroll.pushWrapped(gpa, body, max_w, "    ", theme.thought);
@@ -257,6 +310,9 @@ pub fn rebuildTranscript(
                     );
                 }
                 try appendEntryImages(gpa, scroll, entry.images.items, max_w, cell_metrics, kitty_on, &placement_seq);
+                if (entry.stop_warning.items.len > 0) {
+                    try scroll.pushWrapped(gpa, entry.stop_warning.items, max_w, "  ", theme.warning);
+                }
                 if (entry.meta.items.len > 0) {
                     try scroll.pushLine(gpa, entry.meta.items, theme.muted);
                 }
@@ -432,4 +488,102 @@ test "rebuildTranscript preserves chronological thought/text/tool interleaving a
     const i_final = find_idx(lines.items, "Final answer.", i_eval + 1) orelse return error.TestUnexpectedResult;
     try std.testing.expect(i_th1 < i_txt1 and i_txt1 < i_read and i_read < i_th2 and i_th2 < i_txt2 and i_txt2 < i_eval and i_eval < i_final);
     try std.testing.expect(find_idx(lines.items, "First commentary.Second commentary.", 0) == null);
+}
+
+test "formatStatusBarWithLoading handles unloaded daemon (max_ctx=0) and live hot-swap indicator" {
+    var bufs: StatusBarBuffers = .{};
+    var snap: TelemetrySnapshot = .{};
+    snap.setModel("none");
+    snap.max_ctx = 0;
+
+    const bar_unloaded = formatStatusBarWithLoading(
+        &bufs,
+        .wide,
+        140,
+        &snap,
+        null,
+        "",
+        0,
+        0.0,
+        false,
+        '⠋',
+        .idle,
+        null,
+        false,
+        .png_hd,
+        "",
+        "",
+    );
+    try std.testing.expect(std.mem.find(u8, bar_unloaded.left, "model: unloaded") != null);
+
+    const bar_loading = formatStatusBarWithLoading(
+        &bufs,
+        .wide,
+        140,
+        &snap,
+        null,
+        "qwen4-35b-a3b",
+        0,
+        0.0,
+        false,
+        '⠋',
+        .idle,
+        null,
+        false,
+        .png_hd,
+        "",
+        "",
+    );
+    try std.testing.expect(std.mem.find(u8, bar_loading.left, "loading qwen4-35b-a3b…") != null);
+}
+
+/// Formats an inline warning badge for abnormal turn termination (`#30`):
+/// `repetition_loop`, `max_tokens` truncation, or `max_steps_reached`.
+pub fn formatStopWarningAlloc(
+    gpa: Allocator,
+    stop_reason: ?protocol.StopReason,
+    loop_metrics: ?protocol.LoopMetrics,
+    max_steps_reached: bool,
+    steps: u32,
+) Allocator.Error!?[]u8 {
+    if (stop_reason) |sr| switch (sr) {
+        .repetition_loop => {
+            if (loop_metrics) |lm| {
+                const pct: u32 = @intFromFloat(@round(@max(@as(f32, 0.0), @min(@as(f32, 1.0), lm.unique_ngram_ratio)) * 100.0));
+                return try gpa.print(
+                    "⚠ Stopped repetition loop (period={d} tok, unique 8-grams={d}%, H={d:.3})",
+                    .{ lm.period_tokens, pct, lm.mean_entropy },
+                );
+            }
+            return try gpa.dupe(u8, "⚠ Stopped repetition loop");
+        },
+        .max_tokens => return try gpa.dupe(u8, "⚠ Output truncated at max_tokens — reply may be incomplete"),
+        else => {},
+    };
+    if (max_steps_reached) {
+        return try gpa.print("⚠ Paused at max_steps ({d}) — send a message to continue", .{steps});
+    }
+    return null;
+}
+
+test "formatStopWarningAlloc formats repetition_loop, max_tokens, and max_steps warnings" {
+    const gpa = std.testing.allocator;
+    const w_loop = (try formatStopWarningAlloc(gpa, .repetition_loop, .{
+        .window_tokens = 256,
+        .unique_ngram_ratio = 0.14,
+        .period_tokens = 38,
+        .mean_entropy = 0.012,
+    }, false, 1)).?;
+    defer gpa.free(w_loop);
+    try std.testing.expectEqualStrings("⚠ Stopped repetition loop (period=38 tok, unique 8-grams=14%, H=0.012)", w_loop);
+
+    const w_trunc = (try formatStopWarningAlloc(gpa, .max_tokens, null, false, 1)).?;
+    defer gpa.free(w_trunc);
+    try std.testing.expect(std.mem.find(u8, w_trunc, "Output truncated at max_tokens") != null);
+
+    const w_steps = (try formatStopWarningAlloc(gpa, .tool_calls, null, true, 16)).?;
+    defer gpa.free(w_steps);
+    try std.testing.expect(std.mem.find(u8, w_steps, "Paused at max_steps (16)") != null);
+
+    try std.testing.expect((try formatStopWarningAlloc(gpa, .eos, null, false, 1)) == null);
 }

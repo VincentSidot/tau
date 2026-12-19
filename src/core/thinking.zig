@@ -3,6 +3,60 @@
 //! uncertainty escalation.
 
 const std = @import("std");
+const protocol = @import("protocol");
+const llm = @import("llm");
+
+/// Recommended default sampling temperature: `1.0` for thinking turns (prevents
+/// Qwen3/Qwen4 greedy `<think>` repetition loops) and `0.7` for non-thinking turns.
+pub fn defaultTemperatureForEffort(reasoning_effort: ?[]const u8) f32 {
+    if (reasoning_effort) |re| {
+        if (std.mem.eql(u8, re, "off") or std.mem.eql(u8, re, "none")) return 0.7;
+    }
+    return 1.0;
+}
+
+/// System recovery nudge injected once when a turn truncates at `max_tokens` mid-`<tool_call>`.
+pub const truncation_recovery_prompt: []const u8 =
+    "Your previous output hit max_tokens before closing a tool call. Re-emit the tool call in smaller chunks or summarize your progress clearly.";
+
+/// Returns `true` when truncated plain text contains an unclosed `<tool_call>` or `<function=` tag.
+pub fn hasUnclosedToolCall(content: []const u8) bool {
+    if (std.mem.findLast(u8, content, "<tool_call>")) |open_idx| {
+        const close_idx = std.mem.findLast(u8, content, "</tool_call>");
+        if (close_idx == null or close_idx.? < open_idx) return true;
+    }
+    if (std.mem.findLast(u8, content, "<function=")) |open_idx| {
+        const close_idx = std.mem.findLast(u8, content, "</function>");
+        if (close_idx == null or close_idx.? < open_idx) return true;
+    }
+    return false;
+}
+
+/// Tracks generation termination diagnostics (`#30`) across multi-step agent turns.
+pub const TurnStopTracker = struct {
+    stop_reason: ?protocol.StopReason = null,
+    thinking_budget_hit: bool = false,
+    loop_metrics: ?protocol.LoopMetrics = null,
+    truncation_retries: u8 = 0,
+    max_steps_reached: bool = false,
+    broke_cleanly: bool = false,
+
+    /// Updates state from one step's `CompletionResult`.
+    pub fn record(self: *TurnStopTracker, comp: *const llm.CompletionResult) void {
+        self.stop_reason = comp.stop_reason;
+        if (comp.thinking_budget_hit) self.thinking_budget_hit = true;
+        if (comp.loop_metrics != null) self.loop_metrics = comp.loop_metrics;
+    }
+
+    /// Returns `true` at most once when `max_tokens` cut an unclosed tool call and room remains.
+    pub fn shouldRecoverTruncatedToolCall(self: *TurnStopTracker, content: []const u8, steps: u32, max_steps: u32) bool {
+        if (self.stop_reason != .max_tokens) return false;
+        if (self.truncation_retries >= 1 or steps + 1 >= max_steps) return false;
+        if (!hasUnclosedToolCall(content)) return false;
+        self.truncation_retries += 1;
+        return true;
+    }
+};
 
 /// Resolved reasoning effort + optional soft thinking token cap for one turn.
 pub const ThinkingDecision = struct {
@@ -112,4 +166,10 @@ test "routeAuto classifies FR+EN acks, lookups, and complex engineering prompts"
     const d_high = routeAuto("Debug the deadlock in src/serve/vram_arbiter.zig");
     try std.testing.expectEqualStrings("high", d_high.effort);
     try std.testing.expectEqual(@as(?u32, null), d_high.budget_tokens);
+}
+
+test "hasUnclosedToolCall detects truncated XML tool calls and ignores closed ones" {
+    try std.testing.expect(hasUnclosedToolCall("Applying patch...\n<tool_call><function=edit><parameter=path>a.zig"));
+    try std.testing.expect(!hasUnclosedToolCall("<tool_call><function=edit></function></tool_call>"));
+    try std.testing.expect(!hasUnclosedToolCall("Normal truncated prose without tags."));
 }

@@ -237,6 +237,9 @@ pub fn handleTurn(
         const msg = switch (err) {
             error.Cancelled => "turn cancelled",
             error.ConnectionFailed => "cannot connect to upstream neutrino-serve",
+            error.ModelUnloaded => "no model loaded on neutrino (503) — run /model <id> or tau models use <id>",
+            error.ModelBusy => "model swap blocked by an active request (409) — wait or retry with --force",
+            error.ModelNotFound => "model preset not found on neutrino (404) — run /model to list presets",
             error.HttpError => "upstream LLM returned an HTTP error",
             error.InvalidUrl => "invalid upstream neutrino URL",
             error.SessionNotFound => "session not found",
