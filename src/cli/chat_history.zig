@@ -1,0 +1,159 @@
+//! Session transcript history loading & branch linearization for `tau chat`.
+
+const std = @import("std");
+const protocol = @import("protocol");
+const http = @import("http");
+const chat_stream = @import("chat_stream.zig");
+const chat_tui = @import("chat_tui.zig");
+
+const Allocator = std.mem.Allocator;
+
+/// Fetches `GET /sessions/<sid>` and populates `entries` with the linearized history of `branch`
+/// (used when resuming `tau chat -s <id>`, switching branches, or rolling back).
+pub fn loadSessionHistory(
+    gpa: Allocator,
+    io: std.Io,
+    endpoint: protocol.Endpoint,
+    session_id: []const u8,
+    branch: []const u8,
+    entries: *std.ArrayList(chat_stream.ChatEntry),
+) Allocator.Error!bool {
+    const path = try gpa.print("/sessions/{s}", .{session_id});
+    defer gpa.free(path);
+    var resp = http.requestJson(gpa, io, endpoint, "GET", path, null) catch return false;
+    defer resp.deinit(gpa);
+    if (resp.status != 200) return false;
+    const parsed = std.json.parseFromSlice(protocol.SessionDetailResponse, gpa, resp.body, .{ .ignore_unknown_fields = true }) catch return false;
+    defer parsed.deinit();
+    try populateHistoryFromDetail(gpa, parsed.value, branch, entries);
+    return true;
+}
+
+/// Linearizes `branch` from `detail.nodes` (walking `parent` pointers from branch head to root)
+/// and appends reconstructed user/assistant/thought/tool entries into `entries`.
+pub fn populateHistoryFromDetail(
+    gpa: Allocator,
+    detail: protocol.SessionDetailResponse,
+    branch: []const u8,
+    entries: *std.ArrayList(chat_stream.ChatEntry),
+) Allocator.Error!void {
+    if (detail.nodes.len == 0) return;
+
+    var by_id: std.StringHashMapUnmanaged(usize) = .empty;
+    defer by_id.deinit(gpa);
+    try by_id.ensureTotalCapacity(gpa, @intCast(detail.nodes.len));
+    for (detail.nodes, 0..) |node, idx| {
+        by_id.putAssumeCapacity(node.id, idx);
+    }
+
+    var head_id: []const u8 = detail.summary.head;
+    for (detail.branches) |br| {
+        if (std.mem.eql(u8, br.name, branch)) {
+            head_id = br.head;
+            break;
+        }
+    }
+
+    var chain: std.ArrayList(usize) = .empty;
+    defer chain.deinit(gpa);
+    var cur_opt: ?[]const u8 = head_id;
+    var guard: usize = 0;
+    while (cur_opt) |cid| : (guard += 1) {
+        if (guard > detail.nodes.len) break;
+        const idx = by_id.get(cid) orelse break;
+        try chain.append(gpa, idx);
+        const node = detail.nodes[idx];
+        if (node.kind == .compact) break;
+        cur_opt = node.parent;
+    }
+    std.mem.reverse(usize, chain.items);
+
+    var prev_was_asst_turn = false;
+    for (chain.items) |idx| {
+        const node = detail.nodes[idx];
+        switch (node.kind) {
+            .meta, .system, .heard => {},
+            .compact => {
+                prev_was_asst_turn = false;
+                if (node.content) |txt| {
+                    var e: chat_stream.ChatEntry = .{ .role = .system };
+                    errdefer e.deinit(gpa);
+                    try e.text.print(gpa, "[compacted context]\n{s}", .{txt});
+                    try entries.append(gpa, e);
+                }
+            },
+            .user => {
+                prev_was_asst_turn = false;
+                var e: chat_stream.ChatEntry = .{ .role = .user };
+                errdefer e.deinit(gpa);
+                if (node.content) |txt| try e.text.appendSlice(gpa, txt);
+                if (node.images.len > 0 and std.mem.find(u8, e.text.items, "[Image") == null) {
+                    if (e.text.items.len > 0) try e.text.append(gpa, ' ');
+                    try e.text.print(gpa, "[{d} image(s) attached]", .{node.images.len});
+                }
+                if (e.text.items.len > 0) {
+                    try entries.append(gpa, e);
+                } else {
+                    e.deinit(gpa);
+                }
+            },
+            .assistant => {
+                const entry = if (prev_was_asst_turn and entries.items.len > 0 and entries.items[entries.items.len - 1].role == .assistant)
+                    &entries.items[entries.items.len - 1]
+                else blk: {
+                    try entries.append(gpa, .{ .role = .assistant });
+                    break :blk &entries.items[entries.items.len - 1];
+                };
+                prev_was_asst_turn = true;
+                if (node.reasoning) |r| {
+                    if (r.len > 0) {
+                        if (entry.blocks.items.len > 0 and entry.blocks.items[entry.blocks.items.len - 1].kind == .thought) {
+                            try entry.appendThought(gpa, "\n");
+                        }
+                        try entry.appendThought(gpa, r);
+                    }
+                }
+                if (node.content) |c| {
+                    if (std.mem.trim(u8, c, " \t\r\n").len > 0) {
+                        if (entry.blocks.items.len > 0 and entry.blocks.items[entry.blocks.items.len - 1].kind == .text) {
+                            try entry.appendText(gpa, "\n\n");
+                        }
+                        try entry.appendText(gpa, c);
+                    }
+                }
+                for (node.tool_calls) |tc| {
+                    const note = try chat_stream.formatToolNoteAlloc(gpa, tc.name, tc.arguments);
+                    defer gpa.free(note);
+                    try entry.appendToolLine(gpa, note);
+                }
+            },
+            .tool => {
+                if (entries.items.len > 0 and entries.items[entries.items.len - 1].role == .assistant) {
+                    const entry = &entries.items[entries.items.len - 1];
+                    const code = node.exit_code orelse 0;
+                    const icon = if (code == 0) "✓" else "✗";
+                    var line_buf: [160]u8 = undefined;
+                    const line = std.mem.print(&line_buf, "{s} {s} (exit={d})", .{ icon, node.tool_name orelse "?", code }) catch "✓ tool";
+                    try entry.appendToolLine(gpa, line);
+                }
+                prev_was_asst_turn = true;
+            },
+        }
+    }
+}
+
+/// Reloads the active session branch history into `model.entries` in-place.
+pub fn reloadSessionHistory(model: *chat_tui.ChatTuiModel) void {
+    var fresh: std.ArrayList(chat_stream.ChatEntry) = .empty;
+    const ok = loadSessionHistory(model.gpa, model.state.io, model.state.endpoint, model.state.session_id, model.state.branch, &fresh) catch false;
+    if (!ok) {
+        for (fresh.items) |*e| e.deinit(model.gpa);
+        fresh.deinit(model.gpa);
+        return;
+    }
+    for (model.entries.items) |*e| e.deinit(model.gpa);
+    model.entries.deinit(model.gpa);
+    model.entries = fresh;
+    model.scroll.scrollToBottom();
+    model.doc_version +%= 1;
+}

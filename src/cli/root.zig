@@ -418,18 +418,42 @@ fn runShow(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.M
     return 0;
 }
 
-fn runFork(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, conn: ConnOpts, sid: []const u8, name: ?[]const u8) u8 {
+fn execJsonCmd(
+    gpa: Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    conn: ConnOpts,
+    method: []const u8,
+    path: []const u8,
+    body: ?[]const u8,
+    always_print: bool,
+) u8 {
     var ep = resolveEndpoint(gpa, io, environ_map, conn) orelse return 2;
     defer ep.deinit(gpa);
+    var resp = http.requestJson(gpa, io, ep.endpoint, method, path, body) catch |err| return reportClientError(io, err);
+    defer resp.deinit(gpa);
+    if (always_print or conn.json or resp.status != 200) {
+        render.writeStdout(io, resp.body);
+        render.writeStdout(io, "\n");
+    }
+    return if (resp.status == 200) 0 else 1;
+}
+
+fn splitCsvList(gpa: Allocator, csv: []const u8, out: *std.ArrayList([]const u8)) bool {
+    var it = std.mem.splitScalar(u8, csv, ',');
+    while (it.next()) |item| {
+        const t = std.mem.trim(u8, item, " \t");
+        if (t.len > 0) out.append(gpa, t) catch return false;
+    }
+    return true;
+}
+
+fn runFork(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, conn: ConnOpts, sid: []const u8, name: ?[]const u8) u8 {
     const path = gpa.print("/sessions/{s}/fork", .{sid}) catch return 1;
     defer gpa.free(path);
     const body = std.json.Stringify.valueAlloc(gpa, protocol.ForkRequest{ .name = name }, .{ .emit_null_optional_fields = false }) catch return 1;
     defer gpa.free(body);
-    var resp = http.requestJson(gpa, io, ep.endpoint, "POST", path, body) catch |err| return reportClientError(io, err);
-    defer resp.deinit(gpa);
-    render.writeStdout(io, resp.body);
-    render.writeStdout(io, "\n");
-    return if (resp.status == 200) 0 else 1;
+    return execJsonCmd(gpa, io, environ_map, conn, "POST", path, body, true);
 }
 
 fn runDistill(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, opt: anytype) u8 {
@@ -452,11 +476,7 @@ fn runDistill(gpa: Allocator, io: std.Io, environ_map: *const std.process.Enviro
     var allowed_list: std.ArrayList([]const u8) = .empty;
     defer allowed_list.deinit(gpa);
     if (opt.allowed_tools_csv) |csv| {
-        var it = std.mem.splitScalar(u8, csv, ',');
-        while (it.next()) |item| {
-            const t = std.mem.trim(u8, item, " \t");
-            if (t.len > 0) allowed_list.append(gpa, t) catch return 1;
-        }
+        if (!splitCsvList(gpa, csv, &allowed_list)) return 1;
     }
 
     const body = std.json.Stringify.valueAlloc(gpa, protocol.DistillRequest{
@@ -488,64 +508,34 @@ fn runDistill(gpa: Allocator, io: std.Io, environ_map: *const std.process.Enviro
 }
 
 fn runCompact(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, conn: ConnOpts, sid: []const u8, instructions: ?[]const u8) u8 {
-    var ep = resolveEndpoint(gpa, io, environ_map, conn) orelse return 2;
-    defer ep.deinit(gpa);
     const path = gpa.print("/sessions/{s}/compact", .{sid}) catch return 1;
     defer gpa.free(path);
     const body = std.json.Stringify.valueAlloc(gpa, protocol.CompactRequest{ .instructions = instructions }, .{ .emit_null_optional_fields = false }) catch return 1;
     defer gpa.free(body);
-    var resp = http.requestJson(gpa, io, ep.endpoint, "POST", path, body) catch |err| return reportClientError(io, err);
-    defer resp.deinit(gpa);
-    render.writeStdout(io, resp.body);
-    render.writeStdout(io, "\n");
-    return if (resp.status == 200) 0 else 1;
+    return execJsonCmd(gpa, io, environ_map, conn, "POST", path, body, true);
 }
 
 fn runRollback(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, conn: ConnOpts, sid: []const u8, node_id: []const u8) u8 {
-    var ep = resolveEndpoint(gpa, io, environ_map, conn) orelse return 2;
-    defer ep.deinit(gpa);
     const path = gpa.print("/sessions/{s}/rollback", .{sid}) catch return 1;
     defer gpa.free(path);
     const body = std.json.Stringify.valueAlloc(gpa, protocol.RollbackRequest{ .node_id = node_id }, .{}) catch return 1;
     defer gpa.free(body);
-    var resp = http.requestJson(gpa, io, ep.endpoint, "POST", path, body) catch |err| return reportClientError(io, err);
-    defer resp.deinit(gpa);
-    render.writeStdout(io, resp.body);
-    render.writeStdout(io, "\n");
-    return if (resp.status == 200) 0 else 1;
+    return execJsonCmd(gpa, io, environ_map, conn, "POST", path, body, true);
 }
 
 fn runDelete(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, conn: ConnOpts, sid: []const u8) u8 {
-    var ep = resolveEndpoint(gpa, io, environ_map, conn) orelse return 2;
-    defer ep.deinit(gpa);
     const path = gpa.print("/sessions/{s}", .{sid}) catch return 1;
     defer gpa.free(path);
-    var resp = http.requestJson(gpa, io, ep.endpoint, "DELETE", path, null) catch |err| return reportClientError(io, err);
-    defer resp.deinit(gpa);
-    if (conn.json or resp.status != 200) {
-        render.writeStdout(io, resp.body);
-        render.writeStdout(io, "\n");
-    }
-    return if (resp.status == 200) 0 else 1;
+    return execJsonCmd(gpa, io, environ_map, conn, "DELETE", path, null, false);
 }
 
 fn runCancel(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, conn: ConnOpts, sid: []const u8) u8 {
-    var ep = resolveEndpoint(gpa, io, environ_map, conn) orelse return 2;
-    defer ep.deinit(gpa);
     const path = gpa.print("/sessions/{s}/cancel", .{sid}) catch return 1;
     defer gpa.free(path);
-    var resp = http.requestJson(gpa, io, ep.endpoint, "POST", path, "{}") catch |err| return reportClientError(io, err);
-    defer resp.deinit(gpa);
-    if (conn.json or resp.status != 200) {
-        render.writeStdout(io, resp.body);
-        render.writeStdout(io, "\n");
-    }
-    return if (resp.status == 200) 0 else 1;
+    return execJsonCmd(gpa, io, environ_map, conn, "POST", path, "{}", false);
 }
 
 fn runHeard(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, opt: anytype) u8 {
-    var ep = resolveEndpoint(gpa, io, environ_map, opt.conn) orelse return 2;
-    defer ep.deinit(gpa);
     const path = gpa.print("/sessions/{s}/heard", .{opt.session_id}) catch return 1;
     defer gpa.free(path);
     const body = std.json.Stringify.valueAlloc(gpa, protocol.HeardRequest{
@@ -554,11 +544,7 @@ fn runHeard(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.
         .branch = opt.branch,
     }, .{ .emit_null_optional_fields = false }) catch return 1;
     defer gpa.free(body);
-    var resp = http.requestJson(gpa, io, ep.endpoint, "PATCH", path, body) catch |err| return reportClientError(io, err);
-    defer resp.deinit(gpa);
-    render.writeStdout(io, resp.body);
-    render.writeStdout(io, "\n");
-    return if (resp.status == 200) 0 else 1;
+    return execJsonCmd(gpa, io, environ_map, opt.conn, "PATCH", path, body, true);
 }
 
 fn runTasks(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, conn: ConnOpts, sid_opt: ?[]const u8) u8 {
@@ -593,27 +579,15 @@ fn runTasks(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.
 }
 
 fn runTaskShow(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, conn: ConnOpts, tid: []const u8) u8 {
-    var ep = resolveEndpoint(gpa, io, environ_map, conn) orelse return 2;
-    defer ep.deinit(gpa);
     const path = gpa.print("/tasks/{s}", .{tid}) catch return 1;
     defer gpa.free(path);
-    var resp = http.requestJson(gpa, io, ep.endpoint, "GET", path, null) catch |err| return reportClientError(io, err);
-    defer resp.deinit(gpa);
-    render.writeStdout(io, resp.body);
-    render.writeStdout(io, "\n");
-    return if (resp.status == 200) 0 else 1;
+    return execJsonCmd(gpa, io, environ_map, conn, "GET", path, null, true);
 }
 
 fn runTaskCancel(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, conn: ConnOpts, tid: []const u8) u8 {
-    var ep = resolveEndpoint(gpa, io, environ_map, conn) orelse return 2;
-    defer ep.deinit(gpa);
     const path = gpa.print("/tasks/{s}/cancel", .{tid}) catch return 1;
     defer gpa.free(path);
-    var resp = http.requestJson(gpa, io, ep.endpoint, "POST", path, "{}") catch |err| return reportClientError(io, err);
-    defer resp.deinit(gpa);
-    render.writeStdout(io, resp.body);
-    render.writeStdout(io, "\n");
-    return if (resp.status == 200) 0 else 1;
+    return execJsonCmd(gpa, io, environ_map, conn, "POST", path, "{}", true);
 }
 
 fn runEvents(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, opt: anytype) u8 {
@@ -676,11 +650,7 @@ fn runSend(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.M
     var allowed_list: std.ArrayList([]const u8) = .empty;
     defer allowed_list.deinit(gpa);
     if (opt.allowed_tools_csv) |csv| {
-        var it = std.mem.splitScalar(u8, csv, ',');
-        while (it.next()) |item| {
-            const t = std.mem.trim(u8, item, " \t");
-            if (t.len > 0) allowed_list.append(gpa, t) catch return 1;
-        }
+        if (!splitCsvList(gpa, csv, &allowed_list)) return 1;
     }
 
     const body = std.json.Stringify.valueAlloc(gpa, protocol.TurnRequest{
@@ -804,5 +774,6 @@ const usage_text =
 test {
     _ = args_mod;
     _ = chat;
+    _ = @import("chat_render.zig");
     _ = @import("qa_test.zig");
 }

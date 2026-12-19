@@ -195,19 +195,8 @@ pub fn main(init: std.process.Init) u8 {
     });
 }
 
-fn writeStdout(io: std.Io, bytes: []const u8) void {
-    var buf: [512]u8 = undefined;
-    var w = std.Io.File.stdout().writer(io, &buf);
-    w.interface.writeAll(bytes) catch return;
-    w.interface.flush() catch return;
-}
-
-fn writeStderr(io: std.Io, bytes: []const u8) void {
-    var buf: [512]u8 = undefined;
-    var w = std.Io.File.stderr().writer(io, &buf);
-    w.interface.writeAll(bytes) catch return;
-    w.interface.flush() catch return;
-}
+const writeStdout = protocol.wire.writeStdout;
+const writeStderr = protocol.wire.writeStderr;
 
 const usage_text =
     \\tau-assistant - voice & hands-free assistant powered by tau daemon

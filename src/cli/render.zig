@@ -6,20 +6,10 @@ const protocol = @import("protocol");
 const Allocator = std.mem.Allocator;
 
 /// Writes `bytes` to stdout (flushed).
-pub fn writeStdout(io: std.Io, bytes: []const u8) void {
-    var buf: [4096]u8 = undefined;
-    var w = std.Io.File.stdout().writer(io, &buf);
-    w.interface.writeAll(bytes) catch return;
-    w.interface.flush() catch return;
-}
+pub const writeStdout = protocol.wire.writeStdout;
 
 /// Writes `bytes` to stderr (flushed).
-pub fn writeStderr(io: std.Io, bytes: []const u8) void {
-    var buf: [1024]u8 = undefined;
-    var w = std.Io.File.stderr().writer(io, &buf);
-    w.interface.writeAll(bytes) catch return;
-    w.interface.flush() catch return;
-}
+pub const writeStderr = protocol.wire.writeStderr;
 
 /// Reads a local PNG/JPEG/BMP image file and encodes it as a `data:<mime>;base64,...` URI.
 pub fn encodeImageFileToDataUri(gpa: Allocator, io: std.Io, path: []const u8) error{ OutOfMemory, ReadFailed }![]u8 {
@@ -144,7 +134,7 @@ pub const SseRenderer = struct {
                 const msg = std.mem.print(&buf, "[tool:{s}] {s}\n", .{ ev.name orelse "?", ev.arguments orelse "" }) catch "[tool]\n";
                 writeStderr(self.io, msg);
             },
-            .usage => {},
+            .progress, .steer_applied, .approval_required, .usage => {},
             .tool_end => {
                 var buf: [128]u8 = undefined;
                 const msg = std.mem.print(&buf, "[tool:{s} exit={d}]\n", .{ ev.name orelse "?", ev.exit_code orelse 0 }) catch "[tool done]\n";

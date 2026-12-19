@@ -8,6 +8,8 @@ const protocol = @import("protocol");
 const http = @import("http");
 const tui = @import("tui");
 const render = @import("render.zig");
+/// Raw-mode interactive TUI frontend for `tau chat`.
+pub const chat_tui = @import("chat_tui.zig");
 /// Interactive slash command parser and handlers.
 pub const slash = @import("slash.zig");
 /// Re-exported parsed slash command type.
@@ -120,13 +122,24 @@ pub const ChatState = struct {
     }
 };
 
-/// Launches the interactive `tau chat` REPL and returns a POSIX exit code.
+/// Launches the interactive `tau chat` frontend (raw-mode TUI on a TTY,
+/// line-oriented REPL fallback when piped) and returns a POSIX exit code.
 pub fn run(gpa: Allocator, io: std.Io, opts: ChatOptions) u8 {
-    sigint_guard.install();
-
     var state = initState(gpa, io, opts) orelse return 1;
     defer state.deinit();
 
+    const is_tty = std.Io.File.stdin().isTty(io) catch false;
+    if (is_tty) {
+        const rc = chat_tui.runInteractive(&state);
+        var buf: [160]u8 = undefined;
+        const bye = std.mem.print(&buf, "{s}resume with: tau chat -s {s}{s}\n", .{
+            ansi.dim, state.session_id, ansi.reset,
+        }) catch "\n";
+        render.writeStdout(io, bye);
+        return rc;
+    }
+
+    sigint_guard.install();
     printBanner(&state);
 
     var line_buf: std.ArrayList(u8) = .empty;
@@ -459,7 +472,7 @@ const ChatSseRenderer = struct {
                 }) catch "[tool]\n";
                 render.writeStdout(self.io, msg);
             },
-            .usage => {},
+            .progress, .steer_applied, .approval_required, .usage => {},
             .tool_end => {
                 const code = ev.exit_code orelse 0;
                 const col = if (code == 0) ansi.green else ansi.red;
@@ -783,4 +796,5 @@ pub fn reportErr(io: std.Io, err: http.ClientError) void {
 
 test {
     _ = slash;
+    _ = chat_tui;
 }

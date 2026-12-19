@@ -22,12 +22,13 @@ pub const turn = @import("turn.zig");
 pub const hands_free = @import("hands_free.zig");
 /// Headless one-shot / TTFA benchmark modes and daemon HTTP helpers.
 pub const headless = @import("headless.zig");
+/// Interactive `tui.app.App` model & key handler for `tau-assistant`.
+pub const tui_loop = @import("tui_loop.zig");
 
 const TtsJob = tts_worker.TtsJob;
 const TurnCtx = turn.TurnCtx;
 const createVoiceSession = headless.createVoiceSession;
 const sendDaemonCancelAndHeard = headless.sendDaemonCancelAndHeard;
-const writeErr = headless.writeErr;
 
 const log = std.log.scoped(.voice);
 const Allocator = std.mem.Allocator;
@@ -42,8 +43,10 @@ pub const default_voice_persona: []const u8 =
     \\Si une capture d'écran est jointe, elle montre l'écran actuel de l'utilisateur en direct (avec son curseur).
 ;
 
-const available_voices = [_][]const u8{ "amy", "gaspard", "jm" };
-const thinking_levels = [_][]const u8{ "off", "low", "high" };
+/// Built-in TTS voice cycle list.
+pub const available_voices = [_][]const u8{ "amy", "gaspard", "jm" };
+/// Built-in reasoning effort cycle list.
+pub const thinking_levels = [_][]const u8{ "off", "low", "high" };
 
 /// Startup options for `tau voice`.
 pub const VoiceOptions = struct {
@@ -238,7 +241,8 @@ pub const VoiceApp = struct {
         self.jev_status_len = n;
     }
 
-    fn toggleHandsFreeMute(self: *VoiceApp) void {
+    /// Toggles microphone mute while in hands-free mode.
+    pub fn toggleHandsFreeMute(self: *VoiceApp) void {
         const next_muted = !self.mic_muted.load(.acquire);
         self.mic_muted.store(next_muted, .release);
         self.mic_mu.lockUncancelable(self.io);
@@ -482,7 +486,7 @@ pub const VoiceApp = struct {
             }
             self.mu.unlock(self.io);
             if (deferred) |note| {
-                self.launchTaskWakeupTurn("task", note);
+                self.launchWakeupTurn("task", "task", note);
             }
             return;
         }
@@ -517,13 +521,13 @@ pub const VoiceApp = struct {
         return bundled;
     }
 
-    /// Spawns a main-model wakeup turn (`source="task"`) owning `note_owned` (`#76`).
-    fn launchTaskWakeupTurn(self: *VoiceApp, tid: []const u8, note_owned: []u8) void {
+    /// Spawns a main-model wakeup turn (`source` = `"task"` or `"task_progress"`) owning `note_owned` (`#76`).
+    pub fn launchWakeupTurn(self: *VoiceApp, source: []const u8, tid: []const u8, note_owned: []u8) void {
         const empty_wav = self.gpa.alloc(u8, 0) catch {
             self.gpa.free(note_owned);
             return;
         };
-        const src_dup = self.gpa.dupe(u8, "task") catch {
+        const src_dup = self.gpa.dupe(u8, source) catch {
             self.gpa.free(empty_wav);
             self.gpa.free(note_owned);
             return;
@@ -634,10 +638,11 @@ pub const VoiceApp = struct {
             "[async task {s} ({s}) completed — terminal result; announce naturally in your own voice and pivot/resume if you were interrupted, without re-delegating]\n{s}",
             .{ tid, status, summary },
         ) catch return;
-        self.launchTaskWakeupTurn(tid, wakeup_body);
+        self.launchWakeupTurn("task", tid, wakeup_body);
     }
 
-    fn replayLastAssistant(self: *VoiceApp) void {
+    /// Replays the most recent assistant message via TTS.
+    pub fn replayLastAssistant(self: *VoiceApp) void {
         self.mu.lockUncancelable(self.io);
         var last_idx: ?usize = null;
         var i = self.items.items.len;
@@ -682,7 +687,8 @@ pub const VoiceApp = struct {
         }, nowNs(self.io), false);
     }
 
-    fn resetNewSession(self: *VoiceApp) void {
+    /// Resets the conversation to a fresh daemon session.
+    pub fn resetNewSession(self: *VoiceApp) void {
         self.interruptActive();
         const new_sid = createVoiceSession(self.gpa, self.io, self.endpoint, self.cwd, self.persona) catch {
             self.mu.lockUncancelable(self.io);
@@ -701,312 +707,19 @@ pub const VoiceApp = struct {
         self.setNoticeLocked("new session");
         self.mu.unlock(self.io);
     }
-
-    fn render(self: *VoiceApp, kitty_seen: bool) void {
-        var vu: u32 = 0;
-        var rec_ms: u64 = 0;
-        if (self.recorder) |r| {
-            vu = r.vuMilli();
-            rec_ms = r.durationMs();
-        } else if (self.hands_free.load(.acquire)) {
-            self.mic_mu.lockUncancelable(self.io);
-            if (self.continuous_mic) |m| {
-                const vs = m.snapshot();
-                vu = vs.vu_milli;
-                rec_ms = vs.speech_ms;
-            }
-            self.mic_mu.unlock(self.io);
-        }
-
-        self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
-
-        const snap: tui.ViewSnapshot = .{
-            .session_id = self.session_id,
-            .state = self.state,
-            .ptt_hold_mode = kitty_seen and !self.force_toggle,
-            .voice_name = self.currentVoiceLocked(),
-            .lang = self.lang,
-            .speed = self.speed,
-            .thinking = self.currentThinkingLocked(),
-            .show_thoughts = self.show_thoughts,
-            .show_mem_bars = self.show_mem_bars,
-            .screen_vision = self.screen_vision,
-            .hands_free = self.hands_free.load(.acquire),
-            .mic_muted = self.mic_muted.load(.acquire),
-            .eou_holding = self.eou_holding,
-            .jev_status = self.jev_status_buf[0..self.jev_status_len],
-            .vu_milli = vu,
-            .rec_ms = rec_ms,
-            .active_tasks = self.active_tasks,
-            .telemetry = self.llm_telemetry,
-            .notice = self.notice_buf[0..self.notice_len],
-            .scroll_offset = self.scroll_offset,
-            .items = self.items.items,
-        };
-        self.renderer.renderFrame(snap) catch |err| {
-            log.warn("tui render failed: {t}", .{err});
-        };
-    }
 };
-
-fn openTuiLogFile(io: std.Io, path_opt: ?[]const u8) ?std.Io.File {
-    const path = path_opt orelse return null;
-    if (std.Io.Dir.path.dirname(path)) |dir| {
-        std.Io.Dir.cwd().createDirPath(io, dir) catch return null;
-    }
-    return std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true }) catch null;
-}
 
 /// Runs the interactive `tau voice` TUI (or `--once` headless one-shot mode) and
 /// returns a POSIX exit code (`0` OK, `1` runtime error).
-pub fn run(gpa: Allocator, io: std.Io, opts: VoiceOptions) u8 {
-    // 1. Verify `tau daemon` is reachable before entering alt-screen.
-    var health = http.requestJson(gpa, io, opts.endpoint, "GET", "/health", null) catch {
-        writeErr("tau voice: daemon is not running (start with: tau daemon)\n");
-        return 1;
-    };
-    defer health.deinit(gpa);
-    if (health.status != 200) {
-        writeErr("tau voice: daemon /health returned non-200\n");
-        return 1;
-    }
-
-    // 2. Resume explicit `-s <id>` or create a fresh voice-persona session on `tau daemon`.
-    const sid = if (opts.session_id) |existing|
-        gpa.dupe(u8, existing) catch return 1
-    else
-        createVoiceSession(gpa, io, opts.endpoint, opts.cwd, opts.persona orelse default_voice_persona) catch {
-            writeErr("tau voice: failed to create voice session on tau daemon\n");
-            return 1;
-        };
-
-    if (opts.bench_text != null or opts.bench_wav != null) {
-        return headless.runBench(gpa, io, opts, sid);
-    }
-
-    if (opts.once) {
-        return headless.runOnce(gpa, io, opts, sid);
-    }
-
-    const tui_log_file: ?std.Io.File = openTuiLogFile(io, opts.log_path);
-    defer if (tui_log_file) |f| f.close(io);
-    if (tui_log_file) |f| {
-        protocol.logging.enterTuiMode(f.handle);
-    }
-
-    var term = tui.Terminal.enter() catch {
-        protocol.logging.leaveTuiMode();
-        gpa.free(sid);
-        writeErr("tau voice: stdout/stdin is not a TTY (use --once for headless mode)\n");
-        return 1;
-    };
-    defer term.deinit();
-
-    var app = VoiceApp.init(gpa, io, opts, sid);
-    defer app.deinit();
-
-    app.tts_thread = std.Thread.spawn(.{}, tts_worker.ttsWorkerMain, .{&app}) catch {
-        writeErr("tau voice: failed to start TTS worker thread\n");
-        return 1;
-    };
-    app.events_thread = std.Thread.spawn(.{}, turn.eventsWorkerMain, .{&app}) catch null;
-    app.stats_thread = std.Thread.spawn(.{}, turn.statsWorkerMain, .{&app}) catch null;
-    app.hands_free_thread = std.Thread.spawn(.{}, hands_free.handsFreeWorkerMain, .{&app}) catch null;
-    app.triggerTtsWarmAsync();
-
-    app.render(term.kitty_seen);
-
-    while (!app.quit_flag.load(.acquire)) {
-        const raw_key = term.pollKey(33); // ~30 fps UI refresh for VU meter & streaming text
-        const key_opt = if (raw_key) |dk| tui.mapKey(dk) else null;
-        if (key_opt) |key| {
-            switch (key) {
-                .quit => {
-                    app.quit_flag.store(true, .release);
-                    break;
-                },
-                .space_press => {
-                    if (app.hands_free.load(.acquire)) {
-                        app.toggleHandsFreeMute();
-                    } else if (app.force_toggle) {
-                        if (app.recorder != null) app.stopRecordingAndSubmit() else app.startRecording();
-                    } else {
-                        app.startRecording();
-                    }
-                },
-                .space_release => {
-                    if (!app.hands_free.load(.acquire) and !app.force_toggle and app.recorder != null) {
-                        app.stopRecordingAndSubmit();
-                    }
-                },
-                .space_legacy => {
-                    if (app.hands_free.load(.acquire)) {
-                        app.toggleHandsFreeMute();
-                    } else if (app.recorder != null) {
-                        app.stopRecordingAndSubmit();
-                    } else {
-                        app.startRecording();
-                    }
-                },
-                .cycle_thinking => {
-                    app.mu.lockUncancelable(io);
-                    app.thinking_idx = (app.thinking_idx + 1) % thinking_levels.len;
-                    var nbuf: [48]u8 = undefined;
-                    const msg = std.mem.print(&nbuf, "thinking: {s}", .{app.currentThinkingLocked()}) catch "thinking updated";
-                    app.setNoticeLocked(msg);
-                    app.mu.unlock(io);
-                },
-                .speed_up => {
-                    app.mu.lockUncancelable(io);
-                    app.speed = @min(1.5, @round((app.speed + 0.1) * 10.0) / 10.0);
-                    var nbuf: [48]u8 = undefined;
-                    const msg = std.mem.print(&nbuf, "speed: {d:.1}x", .{app.speed}) catch "speed updated";
-                    app.setNoticeLocked(msg);
-                    app.mu.unlock(io);
-                },
-                .speed_down => {
-                    app.mu.lockUncancelable(io);
-                    app.speed = @max(0.5, @round((app.speed - 0.1) * 10.0) / 10.0);
-                    var nbuf: [48]u8 = undefined;
-                    const msg = std.mem.print(&nbuf, "speed: {d:.1}x", .{app.speed}) catch "speed updated";
-                    app.setNoticeLocked(msg);
-                    app.mu.unlock(io);
-                },
-                .cycle_voice => {
-                    app.mu.lockUncancelable(io);
-                    app.custom_voice = null;
-                    app.voice_idx = (app.voice_idx + 1) % available_voices.len;
-                    var nbuf: [48]u8 = undefined;
-                    const msg = std.mem.print(&nbuf, "voice: {s}", .{app.currentVoiceLocked()}) catch "voice updated";
-                    app.setNoticeLocked(msg);
-                    app.mu.unlock(io);
-                },
-                .toggle_screen => {
-                    app.mu.lockUncancelable(io);
-                    app.screen_vision = !app.screen_vision;
-                    app.setNoticeLocked(if (app.screen_vision) "live desktop vision: ON" else "live desktop vision: OFF");
-                    app.mu.unlock(io);
-                },
-                .toggle_hands_free => {
-                    const next = !app.hands_free.load(.acquire);
-                    app.hands_free.store(next, .release);
-                    app.mic_muted.store(false, .release);
-                    app.mu.lockUncancelable(io);
-                    if (!next and app.hf_recording) {
-                        app.hf_recording = false;
-                        app.eou_holding = false;
-                        if (app.state == .recording) app.state = .idle;
-                    }
-                    app.setNoticeLocked(if (next) "hands-free: ON ([SPACE] mute)" else "hands-free: OFF (PTT)");
-                    app.mu.unlock(io);
-                },
-                .toggle_thoughts => {
-                    app.mu.lockUncancelable(io);
-                    app.show_thoughts = !app.show_thoughts;
-                    app.setNoticeLocked(if (app.show_thoughts) "thoughts: shown" else "thoughts: hidden");
-                    app.mu.unlock(io);
-                },
-                .toggle_mem_bars => {
-                    app.mu.lockUncancelable(io);
-                    app.show_mem_bars = !app.show_mem_bars;
-                    app.setNoticeLocked(if (app.show_mem_bars) "mem bars: ON" else "mem bars: OFF");
-                    app.mu.unlock(io);
-                },
-                .replay => app.replayLastAssistant(),
-                .clear_session => app.resetNewSession(),
-                .scroll_up => {
-                    app.mu.lockUncancelable(io);
-                    app.scroll_offset += 3;
-                    app.mu.unlock(io);
-                },
-                .scroll_down => {
-                    app.mu.lockUncancelable(io);
-                    app.scroll_offset = if (app.scroll_offset >= 3) app.scroll_offset - 3 else 0;
-                    app.mu.unlock(io);
-                },
-            }
-        }
-        app.render(term.kitty_seen);
-    }
-
-    return 0;
-}
+pub const run = tui_loop.run;
 
 /// Returns current monotonic `awake` clock timestamp in nanoseconds.
-pub fn nowNs(io: std.Io) i96 {
-    return std.Io.Clock.awake.now(io).nanoseconds;
-}
+pub const nowNs = audio.nowNs;
 
 /// Returns elapsed milliseconds since `start_ns` (clamped at 0).
 pub fn elapsedMs(io: std.Io, start_ns: i96) u64 {
     const now = nowNs(io);
     return if (now > start_ns) @intCast(@divTrunc(now - start_ns, std.time.ns_per_ms)) else 0;
-}
-
-test "VoiceApp recording deferral buffers task_done and bundles onto user utterance (#76)" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const sid = try gpa.dupe(u8, "s-test-rec");
-    var app = VoiceApp.init(gpa, io, .{
-        .endpoint = .{ .unix = "/tmp/nonexistent-tau-test.sock" },
-        .no_play = true,
-    }, sid);
-    defer app.deinit();
-
-    // Simulate user actively holding [SPACE] (`state == .recording`).
-    app.state = .recording;
-    app.active_tasks = 1;
-    app.handleTaskDone("t-7", "done", "Le build passe enfin.");
-
-    // Recording must NOT be interrupted; task note is buffered for bundling.
-    try std.testing.expectEqual(tui.VoiceState.recording, app.state);
-    try std.testing.expectEqual(@as(u32, 0), app.active_tasks);
-    try std.testing.expect(app.pending_task_notes.items.len > 0);
-    try std.testing.expect(app.turn_thread == null);
-
-    // When user finishes speaking, pending task notes bundle ahead of the utterance and clear.
-    const bundled = app.drainAndBundlePendingTasks("Quoi de neuf sur le build ?").?;
-    defer gpa.free(bundled);
-    try std.testing.expect(std.mem.find(u8, bundled, "[async task t-7 (done) completed") != null);
-    try std.testing.expect(std.mem.find(u8, bundled, "Le build passe enfin.") != null);
-    try std.testing.expect(std.mem.find(u8, bundled, "[user utterance]\nQuoi de neuf sur le build ?") != null);
-    try std.testing.expectEqual(@as(usize, 0), app.pending_task_notes.items.len);
-}
-
-test "VoiceApp speaking self-interrupt records exact heard_bytes cut on active assistant item (#76)" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const sid = try gpa.dupe(u8, "s-test-cut");
-    var app = VoiceApp.init(gpa, io, .{
-        .endpoint = .{ .unix = "/tmp/nonexistent-tau-test.sock" },
-        .no_play = true,
-    }, sid);
-    defer app.deinit();
-
-    var it: tui.TranscriptItem = .{ .role = .assistant };
-    const full = "Bonjour, je vérifie la configuration de ton serveur maintenant.";
-    try it.text.appendSlice(gpa, full);
-    try app.items.append(gpa, it);
-    app.active_assistant_idx = 0;
-    app.state = .speaking;
-
-    // Record two spoken spans (0..25 bytes = 0..1000ms, 25..full.len = 1000..2500ms).
-    try app.heard_mapper.record(gpa, .{ .src_start = 0, .src_end = 25, .audio_start_ms = 0, .audio_end_ms = 1000 });
-    try app.heard_mapper.record(gpa, .{ .src_start = 25, .src_end = full.len, .audio_start_ms = 1000, .audio_end_ms = 2500 });
-
-    // Verify HeardMapper lands on a valid UTF-8 boundary strictly before end when cut at 1000ms.
-    const hb = app.heard_mapper.heardBytesAt(full, 1000);
-    try std.testing.expect(hb > 0 and hb < full.len);
-    try std.testing.expect((full[hb] & 0xC0) != 0x80);
-
-    // Calling interruptActive increments epoch, sets turn_cancel, and marks cut_bytes cleanly.
-    const ep_before = app.epoch.load(.acquire);
-    app.interruptActive();
-    try std.testing.expectEqual(ep_before + 1, app.epoch.load(.acquire));
-    try std.testing.expect(app.turn_cancel.load(.acquire));
-    try std.testing.expect(app.items.items[0].cut_bytes != null);
-    try std.testing.expect(app.items.items[0].cut_bytes.? < full.len);
 }
 
 test {
@@ -1017,4 +730,6 @@ test {
     _ = tts_worker;
     _ = turn;
     _ = hands_free;
+    _ = tui_loop;
+    _ = @import("root_test.zig");
 }

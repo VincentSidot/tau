@@ -3,6 +3,7 @@
 //! Zero external dependencies; cross-compiles cleanly on Linux & macOS.
 
 const std = @import("std");
+const protocol = @import("protocol");
 const Allocator = std.mem.Allocator;
 
 /// Decoded 8-bit RGB image buffer (`[height * width * 3]`).
@@ -26,11 +27,11 @@ pub const Error = error{
     OutOfMemory,
 };
 
-const png_sig = [8]u8{ 137, 80, 78, 71, 13, 10, 26, 10 };
+const png_sig = protocol.png_meta.signature;
 
 /// Decodes an 8-bit RGB or RGBA (or grayscale) PNG into an `RgbImage`.
 pub fn decodePngRgb(gpa: Allocator, data: []const u8) Error!RgbImage {
-    if (data.len < 33 or !std.mem.eql(u8, data[0..8], &png_sig)) return error.InvalidPng;
+    if (data.len < 33 or !protocol.png_meta.hasSignature(data)) return error.InvalidPng;
 
     var pos: usize = 8;
     var width: u32 = 0;
@@ -314,7 +315,7 @@ pub const RgbaImage = struct {
 
 /// Decodes an 8-bit RGB, RGBA, or grayscale PNG into an `RgbaImage` (preserving alpha when present).
 pub fn decodePngRgba(gpa: Allocator, data: []const u8) Error!RgbaImage {
-    if (data.len < 33 or !std.mem.eql(u8, data[0..8], &png_sig)) return error.InvalidPng;
+    if (data.len < 33 or !protocol.png_meta.hasSignature(data)) return error.InvalidPng;
 
     var pos: usize = 8;
     var width: u32 = 0;

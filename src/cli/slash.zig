@@ -30,6 +30,12 @@ pub const SlashCommand = union(enum) {
     tree,
     rollback: ?[]const u8,
     vram: ?[]const u8,
+    void_cmd: ?[]const u8,
+    perms: ?[]const u8,
+    afk: ?[]const u8,
+    guard: ?[]const u8,
+    usage,
+    agents,
     tasks,
     new_session,
     unknown: []const u8,
@@ -60,6 +66,12 @@ pub fn parseSlashCommand(line: []const u8) ?SlashCommand {
     if (std.mem.eql(u8, cmd, "tree")) return .tree;
     if (std.mem.eql(u8, cmd, "rollback")) return .{ .rollback = arg };
     if (std.mem.eql(u8, cmd, "vram")) return .{ .vram = arg };
+    if (std.mem.eql(u8, cmd, "void")) return .{ .void_cmd = arg };
+    if (std.mem.eql(u8, cmd, "perms") or std.mem.eql(u8, cmd, "permissions")) return .{ .perms = arg };
+    if (std.mem.eql(u8, cmd, "afk")) return .{ .afk = arg };
+    if (std.mem.eql(u8, cmd, "guard")) return .{ .guard = arg };
+    if (std.mem.eql(u8, cmd, "usage") or std.mem.eql(u8, cmd, "stats")) return .usage;
+    if (std.mem.eql(u8, cmd, "agents") or std.mem.eql(u8, cmd, "agent")) return .agents;
     if (std.mem.eql(u8, cmd, "tasks")) return .tasks;
     if (std.mem.eql(u8, cmd, "new")) return .new_session;
     if (std.mem.eql(u8, cmd, "image") or std.mem.eql(u8, cmd, "img")) {
@@ -98,6 +110,12 @@ pub fn handleSlash(st: *ChatState, cmd: SlashCommand) bool {
         .tree => handleTree(st),
         .rollback => |node_opt| handleRollback(st, node_opt),
         .vram => |arg_opt| handleVram(st, arg_opt),
+        .void_cmd => |arg_opt| handleVoidRepl(st, arg_opt),
+        .perms => |arg_opt| handlePermsRepl(st, arg_opt),
+        .afk => |arg_opt| handlePermsRepl(st, arg_opt),
+        .guard => |arg_opt| handlePermsRepl(st, arg_opt),
+        .usage => handleUsageRepl(st),
+        .agents => handleTasks(st),
         .tasks => handleTasks(st),
         .new_session => handleNewSession(st),
         .unknown => |name| {
@@ -109,6 +127,42 @@ pub fn handleSlash(st: *ChatState, cmd: SlashCommand) bool {
         },
     }
     return true;
+}
+
+fn handleUsageRepl(st: *ChatState) void {
+    var resp = http.requestJson(st.gpa, st.io, st.endpoint, "GET", "/llm/telemetry", null) catch |err| {
+        chat.reportErr(st.io, err);
+        return;
+    };
+    defer resp.deinit(st.gpa);
+    render.writeStdout(st.io, resp.body);
+    render.writeStdout(st.io, "\n");
+}
+
+fn handleVoidRepl(st: *ChatState, arg_opt: ?[]const u8) void {
+    _ = arg_opt;
+    const path = st.gpa.print("/sessions/{s}/void", .{st.session_id}) catch return;
+    defer st.gpa.free(path);
+    var resp = http.requestJson(st.gpa, st.io, st.endpoint, "GET", path, null) catch |err| {
+        chat.reportErr(st.io, err);
+        return;
+    };
+    defer resp.deinit(st.gpa);
+    render.writeStdout(st.io, resp.body);
+    render.writeStdout(st.io, "\n");
+}
+
+fn handlePermsRepl(st: *ChatState, arg_opt: ?[]const u8) void {
+    _ = arg_opt;
+    const path = st.gpa.print("/sessions/{s}/permissions", .{st.session_id}) catch return;
+    defer st.gpa.free(path);
+    var resp = http.requestJson(st.gpa, st.io, st.endpoint, "GET", path, null) catch |err| {
+        chat.reportErr(st.io, err);
+        return;
+    };
+    defer resp.deinit(st.gpa);
+    render.writeStdout(st.io, resp.body);
+    render.writeStdout(st.io, "\n");
 }
 
 fn handleThoughts(st: *ChatState) void {
@@ -444,6 +498,8 @@ const chat_help_text =
     \\  /tree                      show session node tree
     \\  /rollback <node_id>        rewind branch head to a previous node
     \\  /vram [ceiling_mib]        inspect VRAM or adjust ceiling
+    \\  /usage                     open session token, cache & dynamic VRAM popup
+    \\  /agents                    toggle live agent inspector (Alt+A)
     \\  /tasks                     list async delegate_async tasks
     \\  /new                       start a fresh session
     \\  /quit                      exit (session stays alive in daemon)
@@ -457,6 +513,9 @@ test "parseSlashCommand parses all core commands" {
     try std.testing.expectEqual(SlashCommand.help, parseSlashCommand("/help").?);
     try std.testing.expectEqual(SlashCommand.quit, parseSlashCommand("  /q  ").?);
     try std.testing.expectEqual(SlashCommand.thoughts, parseSlashCommand("/thoughts").?);
+    try std.testing.expectEqual(SlashCommand.usage, parseSlashCommand("/usage").?);
+    try std.testing.expectEqual(SlashCommand.usage, parseSlashCommand("/stats").?);
+    try std.testing.expectEqual(SlashCommand.agents, parseSlashCommand("/agents").?);
 
     const r = parseSlashCommand("/reasoning off").?;
     try std.testing.expectEqualStrings("off", r.reasoning.?);

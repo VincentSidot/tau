@@ -179,6 +179,12 @@ pub fn parseArgs(args: []const []const u8) ParseError!Command {
     return error.UnknownCommand;
 }
 
+fn nextVal(rest: []const []const u8, idx: *usize) ParseError![]const u8 {
+    idx.* += 1;
+    if (idx.* >= rest.len) return error.MissingValue;
+    return rest[idx.*];
+}
+
 fn parseDaemonArgs(rest: []const []const u8) ParseError!Command {
     var socket: ?[]const u8 = null;
     var listen: ?[]const u8 = null;
@@ -190,29 +196,17 @@ fn parseDaemonArgs(rest: []const []const u8) ParseError!Command {
     while (i < rest.len) : (i += 1) {
         const f = rest[i];
         if (std.mem.eql(u8, f, "--socket")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            socket = rest[i];
+            socket = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--listen")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            listen = rest[i];
+            listen = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--data-dir")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            data_dir = rest[i];
+            data_dir = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--neutrino")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            neutrino_url = rest[i];
+            neutrino_url = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--model")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            default_model = rest[i];
+            default_model = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--log-level")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            log_level = rest[i];
+            log_level = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--help") or std.mem.eql(u8, f, "-h")) {
             return .help;
         } else {
@@ -232,15 +226,11 @@ fn parseDaemonArgs(rest: []const []const u8) ParseError!Command {
 fn tryParseConnFlag(args: []const []const u8, idx: *usize, conn: *ConnOpts) ParseError!bool {
     const f = args[idx.*];
     if (std.mem.eql(u8, f, "--socket")) {
-        idx.* += 1;
-        if (idx.* >= args.len) return error.MissingValue;
-        conn.socket = args[idx.*];
+        conn.socket = try nextVal(args, idx);
         return true;
     }
     if (std.mem.eql(u8, f, "--host")) {
-        idx.* += 1;
-        if (idx.* >= args.len) return error.MissingValue;
-        conn.host = args[idx.*];
+        conn.host = try nextVal(args, idx);
         return true;
     }
     if (std.mem.eql(u8, f, "--no-daemon") or std.mem.eql(u8, f, "--standalone")) {
@@ -248,21 +238,15 @@ fn tryParseConnFlag(args: []const []const u8, idx: *usize, conn: *ConnOpts) Pars
         return true;
     }
     if (std.mem.eql(u8, f, "--neutrino")) {
-        idx.* += 1;
-        if (idx.* >= args.len) return error.MissingValue;
-        conn.neutrino_url = args[idx.*];
+        conn.neutrino_url = try nextVal(args, idx);
         return true;
     }
     if (std.mem.eql(u8, f, "--data-dir")) {
-        idx.* += 1;
-        if (idx.* >= args.len) return error.MissingValue;
-        conn.data_dir = args[idx.*];
+        conn.data_dir = try nextVal(args, idx);
         return true;
     }
     if (std.mem.eql(u8, f, "--log-level")) {
-        idx.* += 1;
-        if (idx.* >= args.len) return error.MissingValue;
-        conn.log_level = args[idx.*];
+        conn.log_level = try nextVal(args, idx);
         return true;
     }
     if (std.mem.eql(u8, f, "--json")) {
@@ -294,21 +278,13 @@ fn parseNewArgs(rest: []const []const u8) ParseError!Command {
         if (try tryParseConnFlag(rest, &i, &conn)) continue;
         const f = rest[i];
         if (std.mem.eql(u8, f, "--cwd")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            cwd = rest[i];
+            cwd = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--system")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            system = rest[i];
+            system = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--persona")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            persona = rest[i];
+            persona = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--model")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            model = rest[i];
+            model = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--quiet") or std.mem.eql(u8, f, "-q")) {
             quiet = true;
         } else {
@@ -380,21 +356,13 @@ fn parseDistillArgs(rest: []const []const u8) ParseError!Command {
         if (try tryParseConnFlag(rest, &i, &conn)) continue;
         const f = rest[i];
         if (std.mem.eql(u8, f, "-s") or std.mem.eql(u8, f, "--session")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            sid = rest[i];
+            sid = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--image")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            image_path = rest[i];
+            image_path = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--allowed-tools")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            allowed_csv = rest[i];
+            allowed_csv = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--reasoning")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            reasoning = rest[i];
+            reasoning = try nextVal(rest, &i);
         } else if (f.len > 0 and f[0] != '-' and task == null) {
             task = f;
         } else {
@@ -518,33 +486,19 @@ fn parseSendArgs(rest: []const []const u8) ParseError!Command {
         if (try tryParseConnFlag(rest, &i, &conn)) continue;
         const f = rest[i];
         if (std.mem.eql(u8, f, "-s") or std.mem.eql(u8, f, "--session")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            sid = rest[i];
+            sid = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--branch") or std.mem.eql(u8, f, "-b")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            branch = rest[i];
+            branch = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--image")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            image_path = rest[i];
+            image_path = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--tool-mode")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            tool_mode = rest[i];
+            tool_mode = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--allowed-tools")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            allowed_tools_csv = rest[i];
+            allowed_tools_csv = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--reasoning")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            reasoning_effort = rest[i];
+            reasoning_effort = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--max-steps")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            max_steps = std.fmt.parseInt(u32, rest[i], 10) catch return error.InvalidNumber;
+            max_steps = std.fmt.parseInt(u32, try nextVal(rest, &i), 10) catch return error.InvalidNumber;
         } else if (f.len > 0 and f[0] != '-' and message == null) {
             message = f;
         } else {
@@ -692,41 +646,23 @@ fn parseChatArgs(rest: []const []const u8) ParseError!Command {
         if (try tryParseConnFlag(rest, &i, &conn)) continue;
         const f = rest[i];
         if (std.mem.eql(u8, f, "-s") or std.mem.eql(u8, f, "--session")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            sid = rest[i];
+            sid = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--cwd")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            cwd = rest[i];
+            cwd = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "-b") or std.mem.eql(u8, f, "--branch")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            branch = rest[i];
+            branch = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--system")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            system = rest[i];
+            system = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--persona")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            persona = rest[i];
+            persona = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--model")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            model = rest[i];
+            model = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--reasoning") or std.mem.eql(u8, f, "--thinking")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            reasoning = rest[i];
+            reasoning = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--tool-mode")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            tool_mode = rest[i];
+            tool_mode = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--allowed-tools")) {
-            i += 1;
-            if (i >= rest.len) return error.MissingValue;
-            allowed_tools_csv = rest[i];
+            allowed_tools_csv = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--thoughts")) {
             show_thoughts = true;
         } else if (std.mem.eql(u8, f, "--help") or std.mem.eql(u8, f, "-h")) {
