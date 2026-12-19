@@ -35,7 +35,7 @@ tau rm -s "$SID"
 
 ### Interactive TUI, Background Tasks, Events & Standalone
 ```sh
-tau chat [-s "$SID"] [--reasoning auto|off|low|high] [--thoughts]
+tau chat [-s "$SID"] [--private|-p] [--reasoning auto|off|low|high] [--thoughts]
 tau tasks [-s "$SID"]
 tau task <task_id>
 tau task-cancel <task_id>

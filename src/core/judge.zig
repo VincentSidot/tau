@@ -466,6 +466,19 @@ pub const SessionPermPool = struct {
         return e.set.buildSandboxPolicy(aa, cwd, tmp_dir, extra_needs);
     }
 
+    /// Removes and frees any cached permission entry for `session_id` (e.g. on session delete).
+    pub fn remove(self: *SessionPermPool, session_id: []const u8) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        for (self.entries.items, 0..) |e, i| {
+            if (std.mem.eql(u8, e.session_id, session_id)) {
+                var removed = self.entries.swapRemove(i);
+                removed.deinit(self.gpa);
+                return;
+            }
+        }
+    }
+
     fn ensureLocked(self: *SessionPermPool, session_id: []const u8, cwd: []const u8) Allocator.Error!*SessionPermEntry {
         for (self.entries.items) |*e| {
             if (std.mem.eql(u8, e.session_id, session_id)) return e;

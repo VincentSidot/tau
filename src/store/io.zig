@@ -17,19 +17,8 @@ pub fn refsPath(gpa: Allocator, dir_path: []const u8, sid: []const u8) Allocator
     return gpa.print("{s}/{s}.refs.json", .{ dir_path, sid });
 }
 
-/// Loads and parses `<dir_path>/<session_id>.refs.json`.
-pub fn loadRefsFile(gpa: Allocator, io: std.Io, dir_path: []const u8, session_id: []const u8) store.Error!store.OwnedRefs {
-    try validateSessionId(session_id);
-    const path = refsPath(gpa, dir_path, session_id) catch return error.OutOfMemory;
-    defer gpa.free(path);
-
-    const raw = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20)) catch |err| switch (err) {
-        error.FileNotFound => return error.SessionNotFound,
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.IoFailed,
-    };
-    defer gpa.free(raw);
-
+/// Parses a `.refs.json` payload into an arena-owned `OwnedRefs`.
+pub fn parseRefsJson(gpa: Allocator, raw: []const u8) store.Error!store.OwnedRefs {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
     const parsed = std.json.parseFromSliceLeaky(protocol.SessionRefs, arena.allocator(), raw, .{
@@ -42,19 +31,8 @@ pub fn loadRefsFile(gpa: Allocator, io: std.Io, dir_path: []const u8, session_id
     return .{ .arena = arena, .refs = parsed };
 }
 
-/// Loads and parses all JSONL nodes from `<dir_path>/<session_id>.jsonl`.
-pub fn loadAllNodesFile(gpa: Allocator, io: std.Io, dir_path: []const u8, session_id: []const u8) store.Error!store.OwnedNodes {
-    try validateSessionId(session_id);
-    const path = jsonlPath(gpa, dir_path, session_id) catch return error.OutOfMemory;
-    defer gpa.free(path);
-
-    const raw = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20)) catch |err| switch (err) {
-        error.FileNotFound => return error.SessionNotFound,
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.IoFailed,
-    };
-    defer gpa.free(raw);
-
+/// Parses a JSONL session stream into an arena-owned `OwnedNodes`.
+pub fn parseNodesJsonl(gpa: Allocator, raw: []const u8) store.Error!store.OwnedNodes {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
@@ -76,6 +54,36 @@ pub fn loadAllNodesFile(gpa: Allocator, io: std.Io, dir_path: []const u8, sessio
     }
     const slice = list.toOwnedSlice(a) catch return error.OutOfMemory;
     return .{ .arena = arena, .nodes = slice };
+}
+
+/// Loads and parses `<dir_path>/<session_id>.refs.json`.
+pub fn loadRefsFile(gpa: Allocator, io: std.Io, dir_path: []const u8, session_id: []const u8) store.Error!store.OwnedRefs {
+    try validateSessionId(session_id);
+    const path = refsPath(gpa, dir_path, session_id) catch return error.OutOfMemory;
+    defer gpa.free(path);
+
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => return error.SessionNotFound,
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.IoFailed,
+    };
+    defer gpa.free(raw);
+    return parseRefsJson(gpa, raw);
+}
+
+/// Loads and parses all JSONL nodes from `<dir_path>/<session_id>.jsonl`.
+pub fn loadAllNodesFile(gpa: Allocator, io: std.Io, dir_path: []const u8, session_id: []const u8) store.Error!store.OwnedNodes {
+    try validateSessionId(session_id);
+    const path = jsonlPath(gpa, dir_path, session_id) catch return error.OutOfMemory;
+    defer gpa.free(path);
+
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20)) catch |err| switch (err) {
+        error.FileNotFound => return error.SessionNotFound,
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.IoFailed,
+    };
+    defer gpa.free(raw);
+    return parseNodesJsonl(gpa, raw);
 }
 
 /// Appends one `SessionNode` as a single JSONL line to `<dir_path>/<sid>.jsonl`.

@@ -34,6 +34,7 @@ pub const ChatOptions = struct {
     tool_mode: ?[]const u8 = null,
     allowed_tools_csv: ?[]const u8 = null,
     show_thoughts: bool = false,
+    private: bool = false,
 };
 
 /// Signal-safe `SIGINT` flag so `Ctrl+C` cancels an active turn without killing `tau chat`.
@@ -79,6 +80,7 @@ pub const ChatState = struct {
     allowed_tools_csv: ?[]u8 = null,
     staged_image: ?[]u8 = null,
     show_thoughts: bool = false,
+    private: bool = false,
     event_cursor: u64 = 0,
 
     /// Releases all owned session/option strings.
@@ -131,17 +133,11 @@ pub fn run(gpa: Allocator, io: std.Io, opts: ChatOptions) u8 {
     const is_tty = std.Io.File.stdin().isTty(io) catch false;
     if (is_tty) {
         const rc = chat_tui.runInteractive(&state);
-        var buf: [160]u8 = undefined;
-        const bye = std.mem.print(&buf, "{s}resume with: tau chat -s {s}{s}\n", .{
-            ansi.dim, state.session_id, ansi.reset,
-        }) catch "\n";
-        render.writeStdout(io, bye);
+        finishSession(&state);
         return rc;
     }
-
     sigint_guard.install();
     printBanner(&state);
-
     var line_buf: std.ArrayList(u8) = .empty;
     defer line_buf.deinit(gpa);
 
@@ -174,12 +170,25 @@ pub fn run(gpa: Allocator, io: std.Io, opts: ChatOptions) u8 {
         sendTurn(&state, msg, null);
     }
 
-    var buf: [160]u8 = undefined;
-    const bye = std.mem.print(&buf, "{s}resume with: tau chat -s {s}{s}\n", .{
-        ansi.dim, state.session_id, ansi.reset,
-    }) catch "\n";
-    render.writeStdout(io, bye);
+    finishSession(&state);
     return 0;
+}
+
+fn finishSession(st: *const ChatState) void {
+    if (st.private or protocol.isPrivateSessionId(st.session_id)) {
+        var path_buf: [128]u8 = undefined;
+        if (std.mem.print(&path_buf, "/sessions/{s}", .{st.session_id})) |path| {
+            if (http.requestJson(st.gpa, st.io, st.endpoint, "DELETE", path, null)) |*r_const| {
+                var r = r_const.*;
+                r.deinit(st.gpa);
+            } else |err| log.debug("private session cleanup skipped: {t}", .{err});
+        } else |err| log.debug("private session path format skipped: {t}", .{err});
+        render.writeStdout(st.io, ansi.dim ++ "private session discarded (nothing saved)" ++ ansi.reset ++ "\n");
+        return;
+    }
+    var buf: [160]u8 = undefined;
+    const bye = std.mem.print(&buf, "{s}resume with: tau chat -s {s}{s}\n", .{ ansi.dim, st.session_id, ansi.reset }) catch "\n";
+    render.writeStdout(st.io, bye);
 }
 
 fn initState(gpa: Allocator, io: std.Io, opts: ChatOptions) ?ChatState {
@@ -215,7 +224,7 @@ fn initState(gpa: Allocator, io: std.Io, opts: ChatOptions) ?ChatState {
         resumed_nodes = parsed.value.summary.node_count;
         resumed = true;
     } else {
-        const created = createSession(gpa, io, opts.endpoint, opts.cwd, opts.system, opts.persona, opts.model) orelse return null;
+        const created = createSession(gpa, io, opts.endpoint, opts.cwd, opts.system, opts.persona, opts.model, opts.private) orelse return null;
         sid = created.id;
         branch = if (opts.branch) |b| blk: {
             gpa.free(created.branch);
@@ -237,6 +246,7 @@ fn initState(gpa: Allocator, io: std.Io, opts: ChatOptions) ?ChatState {
         .session_id = sid,
         .branch = branch,
         .show_thoughts = opts.show_thoughts,
+        .private = opts.private or protocol.isPrivateSessionId(sid),
     };
     st.setOwnedOpt(&st.reasoning, opts.reasoning) catch {
         st.deinit();
@@ -275,12 +285,14 @@ pub fn createSession(
     system: ?[]const u8,
     persona: ?[]const u8,
     model: ?[]const u8,
+    private: bool,
 ) ?CreatedSession {
     const body = std.json.Stringify.valueAlloc(gpa, protocol.CreateSessionRequest{
         .cwd = cwd,
         .system = system,
         .persona = persona,
         .model = model,
+        .private = private,
     }, .{ .emit_null_optional_fields = false }) catch return null;
     defer gpa.free(body);
 
@@ -312,23 +324,10 @@ fn printBanner(st: *const ChatState) void {
     var buf: [512]u8 = undefined;
     const r_lbl = st.reasoning orelse "default";
     const t_lbl = if (st.tool_mode) |m| m else if (st.allowed_tools_csv) |a| a else "all";
-    const line = std.mem.print(
-        &buf,
-        "{s}{s}tau chat{s} · session={s} · branch={s} · cwd={s}\n{s}reasoning={s} · tools={s} · thoughts={s} · /help for commands · Ctrl+C cancels turn · Ctrl+D quits{s}\n\n",
-        .{
-            ansi.bold,
-            ansi.cyan,
-            ansi.reset,
-            st.session_id,
-            st.branch,
-            st.cwd,
-            ansi.dim,
-            r_lbl,
-            t_lbl,
-            if (st.show_thoughts) "on" else "off",
-            ansi.reset,
-        },
-    ) catch "tau chat\n\n";
+    const priv = if (st.private) " · PRIVATE" else "";
+    const line = std.mem.print(&buf, "{s}{s}tau chat{s} · session={s}{s} · branch={s} · cwd={s}\n{s}reasoning={s} · tools={s} · thoughts={s} · /help · Ctrl+C cancel · Ctrl+D quit{s}\n\n", .{
+        ansi.bold, ansi.cyan, ansi.reset, st.session_id, priv, st.branch, st.cwd, ansi.dim, r_lbl, t_lbl, if (st.show_thoughts) "on" else "off", ansi.reset,
+    }) catch "tau chat\n\n";
     render.writeStdout(st.io, line);
 }
 

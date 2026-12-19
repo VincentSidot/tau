@@ -141,6 +141,10 @@ pub fn renderHeader(
     x += surf.putText(x, 0, " [", theme.muted);
     x += surf.putText(x, 0, branch, theme.accent_soft);
     x += surf.putText(x, 0, "]", theme.muted);
+    if (protocol.isPrivateSessionId(session_id)) {
+        x += surf.putText(x, 0, " · ", theme.muted);
+        x += surf.putText(x, 0, "PRIVATE", theme.warning.merge(.{ .attrs = .{ .bold = true } }));
+    }
 
     if (streaming) {
         x += surf.putText(x, 0, "  ", theme.muted);

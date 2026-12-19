@@ -167,7 +167,14 @@ pub const SessionSummary = struct {
     branch: []const u8 = "main",
     node_count: u32,
     created_ts: i64,
+    /// When `true`, session lives strictly in daemon RAM (`--private`) with zero disk persistence.
+    private: bool = false,
 };
+
+/// Returns `true` when `session_id` identifies a RAM-only `--private` session (`p-...`).
+pub fn isPrivateSessionId(session_id: []const u8) bool {
+    return std.mem.startsWith(u8, session_id, "p-");
+}
 
 /// Response returned by `GET /sessions`.
 pub const SessionsListResponse = struct {
@@ -188,6 +195,8 @@ pub const CreateSessionRequest = struct {
     /// Optional voice/assistant persona system prompt alias (used when `system` is omitted).
     persona: ?[]const u8 = null,
     model: ?[]const u8 = null,
+    /// When `true`, creates an ephemeral RAM-only session (no `.jsonl`, `.refs.json`, or audit logs).
+    private: bool = false,
 };
 
 /// Request body for `POST /sessions/:id/turns`.

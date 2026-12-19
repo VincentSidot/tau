@@ -4,6 +4,7 @@
 const std = @import("std");
 const protocol = @import("protocol");
 const cache_mod = @import("cache.zig");
+const mem_mod = @import("mem.zig");
 const store_io = @import("io.zig");
 
 const log = std.log.scoped(.store);
@@ -80,6 +81,7 @@ pub const Store = struct {
     id_counter: u64 = 0,
     mu: std.Io.Mutex = .init,
     cache: cache_mod.LinearCache = .{},
+    mem: mem_mod.MemStore = .{},
     cache_hits: u64 = 0,
     cache_misses: u64 = 0,
 
@@ -95,6 +97,7 @@ pub const Store = struct {
     pub fn deinit(self: *Store) void {
         self.mu.lockUncancelable(self.io);
         self.cache.deinit(self.gpa);
+        self.mem.deinit(self.gpa);
         self.mu.unlock(self.io);
         self.gpa.free(self.dir_path);
     }
@@ -130,17 +133,37 @@ pub const Store = struct {
         system_prompt: []const u8,
         client_tools: []const protocol.ClientToolDef,
     ) Error![]u8 {
+        return self.createSessionOpts(cwd, model, system_prompt, client_tools, false);
+    }
+
+    /// Creates a new session — persisted on disk (`s-...`) or strictly RAM-only (`p-...`, zero disk I/O) when `private == true`.
+    pub fn createSessionOpts(
+        self: *Store,
+        cwd: []const u8,
+        model: []const u8,
+        system_prompt: []const u8,
+        client_tools: []const protocol.ClientToolDef,
+        private: bool,
+    ) Error![]u8 {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         const now_s: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(self.io, .real).toNanoseconds(), std.time.ns_per_s));
         self.id_counter += 1;
-        const sid = self.gpa.print("s-{x}-{d}", .{ @as(u64, @bitCast(now_s)), self.id_counter }) catch return error.OutOfMemory;
+        const prefix: []const u8 = if (private) "p" else "s";
+        const sid = self.gpa.print("{s}-{x}-{d}", .{ prefix, @as(u64, @bitCast(now_s)), self.id_counter }) catch return error.OutOfMemory;
         errdefer self.gpa.free(sid);
 
         const ns = self.gpa.print("tau-{s}-0", .{sid}) catch return error.OutOfMemory;
         defer self.gpa.free(ns);
 
-        try store_io.appendJsonLine(self.gpa, self.io, self.dir_path, sid, .{
+        if (private) {
+            try self.mem.create(self.gpa, sid);
+        }
+        errdefer if (private) {
+            _ = self.mem.delete(self.gpa, sid);
+        };
+
+        try self.appendJsonLineLocked(sid, .{
             .id = "n0",
             .parent = null,
             .ts = now_s,
@@ -149,7 +172,7 @@ pub const Store = struct {
             .model = model,
             .neutrino_ns = ns,
         }, true);
-        try store_io.appendJsonLine(self.gpa, self.io, self.dir_path, sid, .{
+        try self.appendJsonLineLocked(sid, .{
             .id = "n1",
             .parent = "n0",
             .ts = now_s,
@@ -158,7 +181,7 @@ pub const Store = struct {
         }, false);
 
         const init_branches = [_]protocol.BranchRef{.{ .name = "main", .head = "n1" }};
-        try store_io.writeRefsAtomic(self.gpa, self.io, self.dir_path, sid, .{
+        try self.writeRefsLocked(sid, .{
             .head = "n1",
             .pinned = "n1",
             .active_branch = "main",
@@ -171,6 +194,34 @@ pub const Store = struct {
             .client_tools = client_tools,
         });
         return sid;
+    }
+
+    fn loadRefsLocked(self: *Store, session_id: []const u8) Error!OwnedRefs {
+        if (protocol.isPrivateSessionId(session_id)) {
+            return self.mem.loadRefs(self.gpa, session_id);
+        }
+        return store_io.loadRefsFile(self.gpa, self.io, self.dir_path, session_id);
+    }
+
+    fn loadAllNodesLocked(self: *Store, session_id: []const u8) Error!OwnedNodes {
+        if (protocol.isPrivateSessionId(session_id)) {
+            return self.mem.loadAllNodes(self.gpa, session_id);
+        }
+        return store_io.loadAllNodesFile(self.gpa, self.io, self.dir_path, session_id);
+    }
+
+    fn appendJsonLineLocked(self: *Store, session_id: []const u8, node: protocol.SessionNode, create_new: bool) Error!void {
+        if (protocol.isPrivateSessionId(session_id)) {
+            return self.mem.appendNode(self.gpa, session_id, node);
+        }
+        return store_io.appendJsonLine(self.gpa, self.io, self.dir_path, session_id, node, create_new);
+    }
+
+    fn writeRefsLocked(self: *Store, session_id: []const u8, refs: protocol.SessionRefs) Error!void {
+        if (protocol.isPrivateSessionId(session_id)) {
+            return self.mem.writeRefs(self.gpa, session_id, refs);
+        }
+        return store_io.writeRefsAtomic(self.gpa, self.io, self.dir_path, session_id, refs);
     }
 
     /// Appends a new node as a child of the active branch head, updating refs atomically.
@@ -192,7 +243,7 @@ pub const Store = struct {
     ) Error![]u8 {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        var owned_refs = try store_io.loadRefsFile(self.gpa, self.io, self.dir_path, session_id);
+        var owned_refs = try self.loadRefsLocked(session_id);
         defer owned_refs.deinit();
 
         const target_branch = branch_opt orelse owned_refs.refs.active_branch;
@@ -207,7 +258,7 @@ pub const Store = struct {
         node.id = node_id;
         node.parent = parent_opt orelse base_head;
         node.ts = if (template.ts != 0) template.ts else now_s;
-        try store_io.appendJsonLine(self.gpa, self.io, self.dir_path, session_id, node, false);
+        try self.appendJsonLineLocked(session_id, node, false);
 
         const updated_branches = try store_io.upsertBranchSlice(self.gpa, owned_refs.refs.branches, target_branch, node_id);
         defer self.gpa.free(updated_branches);
@@ -217,7 +268,7 @@ pub const Store = struct {
         next_refs.head = node_id;
         next_refs.branches = updated_branches;
         next_refs.next_seq += 1;
-        try store_io.writeRefsAtomic(self.gpa, self.io, self.dir_path, session_id, next_refs);
+        try self.writeRefsLocked(session_id, next_refs);
         self.cache.invalidate(self.gpa, session_id);
         return node_id;
     }
@@ -227,7 +278,7 @@ pub const Store = struct {
     pub fn forkBranch(self: *Store, session_id: []const u8, name_opt: ?[]const u8) Error![]u8 {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        var owned_refs = try store_io.loadRefsFile(self.gpa, self.io, self.dir_path, session_id);
+        var owned_refs = try self.loadRefsLocked(session_id);
         defer owned_refs.deinit();
 
         const bname = if (name_opt) |raw| blk: {
@@ -244,7 +295,7 @@ pub const Store = struct {
         var next_refs = owned_refs.refs;
         next_refs.active_branch = bname;
         next_refs.branches = updated;
-        try store_io.writeRefsAtomic(self.gpa, self.io, self.dir_path, session_id, next_refs);
+        try self.writeRefsLocked(session_id, next_refs);
         self.cache.invalidate(self.gpa, session_id);
         return bname;
     }
@@ -258,7 +309,7 @@ pub const Store = struct {
     ) Error!struct { node_id: []u8, old_ns: []u8, new_ns: []u8 } {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        var owned_refs = try store_io.loadRefsFile(self.gpa, self.io, self.dir_path, session_id);
+        var owned_refs = try self.loadRefsLocked(session_id);
         defer owned_refs.deinit();
 
         const old_ns = self.gpa.dupe(u8, owned_refs.refs.neutrino_ns) catch return error.OutOfMemory;
@@ -270,7 +321,7 @@ pub const Store = struct {
         const node_id = self.gpa.print("n{d}", .{owned_refs.refs.next_seq}) catch return error.OutOfMemory;
         errdefer self.gpa.free(node_id);
 
-        try store_io.appendJsonLine(self.gpa, self.io, self.dir_path, session_id, .{
+        try self.appendJsonLineLocked(session_id, .{
             .id = node_id,
             .parent = owned_refs.refs.pinned,
             .ts = now_s,
@@ -287,23 +338,23 @@ pub const Store = struct {
         next_refs.branches = updated;
         next_refs.neutrino_ns = new_ns;
         next_refs.next_seq += 1;
-        try store_io.writeRefsAtomic(self.gpa, self.io, self.dir_path, session_id, next_refs);
+        try self.writeRefsLocked(session_id, next_refs);
         self.cache.invalidate(self.gpa, session_id);
         return .{ .node_id = node_id, .old_ns = old_ns, .new_ns = new_ns };
     }
 
-    /// Reads `<session_id>.refs.json` (thread-safe).
+    /// Reads `<session_id>.refs.json` (or RAM buffer for `--private` sessions; thread-safe).
     pub fn loadRefs(self: *Store, session_id: []const u8) Error!OwnedRefs {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        return store_io.loadRefsFile(self.gpa, self.io, self.dir_path, session_id);
+        return self.loadRefsLocked(session_id);
     }
 
-    /// Loads every node from `<session_id>.jsonl` in append order (thread-safe).
+    /// Loads every node from `<session_id>.jsonl` (or RAM buffer for `--private` sessions; thread-safe).
     pub fn loadAllNodes(self: *Store, session_id: []const u8) Error!OwnedNodes {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        return store_io.loadAllNodesFile(self.gpa, self.io, self.dir_path, session_id);
+        return self.loadAllNodesLocked(session_id);
     }
 
     /// Walks parent pointers from `refs.head` back to root in chronological order.
@@ -315,7 +366,7 @@ pub const Store = struct {
     pub fn linearizeBranch(self: *Store, session_id: []const u8, branch_opt: ?[]const u8) Error!OwnedNodes {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        var owned_refs = try store_io.loadRefsFile(self.gpa, self.io, self.dir_path, session_id);
+        var owned_refs = try self.loadRefsLocked(session_id);
         defer owned_refs.deinit();
         const start_head = if (branch_opt) |b|
             store_io.findBranchHead(owned_refs.refs, b) orelse return error.BranchNotFound
@@ -328,7 +379,7 @@ pub const Store = struct {
         }
         self.cache_misses += 1;
 
-        var all = try store_io.loadAllNodesFile(self.gpa, self.io, self.dir_path, session_id);
+        var all = try self.loadAllNodesLocked(session_id);
         errdefer all.deinit();
 
         const a = all.arena.allocator();
@@ -388,7 +439,7 @@ pub const Store = struct {
     ) Error!HeardRecord {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        var owned_refs = try store_io.loadRefsFile(self.gpa, self.io, self.dir_path, session_id);
+        var owned_refs = try self.loadRefsLocked(session_id);
         defer owned_refs.deinit();
 
         const target_branch = branch_opt orelse owned_refs.refs.active_branch;
@@ -397,7 +448,7 @@ pub const Store = struct {
         else
             owned_refs.refs.head;
 
-        var all = try store_io.loadAllNodesFile(self.gpa, self.io, self.dir_path, session_id);
+        var all = try self.loadAllNodesLocked(session_id);
         defer all.deinit();
 
         const a = all.arena.allocator();
@@ -434,7 +485,7 @@ pub const Store = struct {
         const ann_id = self.gpa.print("n{d}", .{owned_refs.refs.next_seq}) catch return error.OutOfMemory;
         defer self.gpa.free(ann_id);
 
-        try store_io.appendJsonLine(self.gpa, self.io, self.dir_path, session_id, .{
+        try self.appendJsonLineLocked(session_id, .{
             .id = ann_id,
             .parent = start_head,
             .ts = now_s,
@@ -451,7 +502,7 @@ pub const Store = struct {
         next_refs.head = ann_id;
         next_refs.branches = updated_branches;
         next_refs.next_seq += 1;
-        try store_io.writeRefsAtomic(self.gpa, self.io, self.dir_path, session_id, next_refs);
+        try self.writeRefsLocked(session_id, next_refs);
         self.cache.invalidate(self.gpa, session_id);
 
         return .{
@@ -466,9 +517,9 @@ pub const Store = struct {
     pub fn rollback(self: *Store, session_id: []const u8, target_node_id: []const u8) Error!void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        var owned_refs = try store_io.loadRefsFile(self.gpa, self.io, self.dir_path, session_id);
+        var owned_refs = try self.loadRefsLocked(session_id);
         defer owned_refs.deinit();
-        var all = try store_io.loadAllNodesFile(self.gpa, self.io, self.dir_path, session_id);
+        var all = try self.loadAllNodesLocked(session_id);
         defer all.deinit();
 
         var found = false;
@@ -486,7 +537,7 @@ pub const Store = struct {
         var next_refs = owned_refs.refs;
         next_refs.head = target_node_id;
         next_refs.branches = updated;
-        try store_io.writeRefsAtomic(self.gpa, self.io, self.dir_path, session_id, next_refs);
+        try self.writeRefsLocked(session_id, next_refs);
         self.cache.invalidate(self.gpa, session_id);
     }
 
@@ -530,11 +581,16 @@ pub const Store = struct {
         return .{ .arena = arena, .items = slice };
     }
 
-    /// Removes both `<session_id>.jsonl` and `<session_id>.refs.json`.
+    /// Removes `<session_id>` from RAM (if `--private`) or deletes both `<session_id>.jsonl` and `<session_id>.refs.json`.
     pub fn deleteSession(self: *Store, session_id: []const u8) Error!void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         try store_io.validateSessionId(session_id);
+        if (protocol.isPrivateSessionId(session_id)) {
+            if (!self.mem.delete(self.gpa, session_id)) return error.SessionNotFound;
+            self.cache.invalidate(self.gpa, session_id);
+            return;
+        }
         const rpath = store_io.refsPath(self.gpa, self.dir_path, session_id) catch return error.OutOfMemory;
         defer self.gpa.free(rpath);
         const jpath = store_io.jsonlPath(self.gpa, self.dir_path, session_id) catch return error.OutOfMemory;
@@ -675,6 +731,49 @@ test "Store bounded LRU cache hits on repeat reads, invalidates on mutations & e
     try std.testing.expectEqual(@as(u64, 2), st.cache_hits);
 
     try st.deleteSession(sids[9]);
+}
+
+test "Store --private sessions live strictly in RAM with zero disk files and vanish on delete" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try gpa.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(tmp_path);
+
+    var st = try Store.init(gpa, io, tmp_path);
+    defer st.deinit();
+
+    const sid = try st.createSessionOpts(tmp_path, "mock-model", "You are tau.", &.{}, true);
+    defer gpa.free(sid);
+    try std.testing.expect(protocol.isPrivateSessionId(sid));
+
+    const n2 = try st.appendNode(sid, .{ .id = "", .kind = .user, .content = "secret prompt" });
+    defer gpa.free(n2);
+    const bname = try st.forkBranch(sid, "alt");
+    defer gpa.free(bname);
+    const n3 = try st.appendNodeOnBranch(sid, "alt", null, .{ .id = "", .kind = .assistant, .content = "secret reply" });
+    defer gpa.free(n3);
+
+    var lin = try st.linearizeBranch(sid, "alt");
+    defer lin.deinit();
+    try std.testing.expectEqual(@as(usize, 4), lin.nodes.len);
+    try std.testing.expectEqualStrings("secret reply", lin.nodes[3].content.?);
+
+    // Zero files written on disk and hidden from `listSessions()` / `count()`.
+    try std.testing.expectEqual(@as(u32, 0), st.count());
+    var listed = try st.listSessions();
+    defer listed.deinit();
+    try std.testing.expectEqual(@as(usize, 0), listed.items.len);
+
+    var dir = try std.Io.Dir.cwd().openDir(io, tmp_path, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    try std.testing.expect((try it.next(io)) == null);
+
+    try st.deleteSession(sid);
+    try std.testing.expectError(error.SessionNotFound, st.loadRefs(sid));
 }
 
 test {

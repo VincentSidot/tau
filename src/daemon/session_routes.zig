@@ -59,7 +59,7 @@ pub fn handleCreateSession(
     const system_prompt = parsed.system orelse parsed.persona orelse protocol.default_system_prompt;
 
     d.mu.lockUncancelable(d.io);
-    const sid = d.engine.store.createSessionWithClientTools(parsed.cwd, model, system_prompt, parsed.client_tools) catch |err| {
+    const sid = d.engine.store.createSessionOpts(parsed.cwd, model, system_prompt, parsed.client_tools, parsed.private) catch |err| {
         d.mu.unlock(d.io);
         try routes.respondStoreError(d.gpa, req, err);
         return;
@@ -81,6 +81,7 @@ pub fn handleCreateSession(
         .branch = refs.refs.active_branch,
         .node_count = refs.refs.next_seq,
         .created_ts = refs.refs.created_ts,
+        .private = protocol.isPrivateSessionId(sid),
     };
     try routes.respondJson(d.gpa, req, .created, summary);
 }
@@ -116,6 +117,7 @@ pub fn handleGetSession(
             .branch = refs.refs.active_branch,
             .node_count = refs.refs.next_seq,
             .created_ts = refs.refs.created_ts,
+            .private = protocol.isPrivateSessionId(sid),
         },
         .branches = refs.refs.branches,
         .nodes = nodes.nodes,
@@ -145,6 +147,8 @@ pub fn handleDeleteSession(
         try routes.respondStoreError(d.gpa, req, err);
         return;
     };
+    d.engine.workspaces.remove(sid);
+    d.engine.perms.remove(sid);
     _ = d.activeLlmClient().evictNamespace(d.gpa, old_ns);
     try routes.respondJson(d.gpa, req, .ok, protocol.OkResponse{});
 }

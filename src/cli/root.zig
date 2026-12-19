@@ -56,7 +56,7 @@ pub fn run(
         .tools => |opt| runTools(gpa, io, environ_map, opt.conn, opt.cwd),
         .vram => |opt| runVram(gpa, io, environ_map, opt),
         .ls => |conn| runListSessions(gpa, io, environ_map, conn),
-        .new_session => |opt| runNewSession(gpa, io, environ_map, opt.conn, opt.cwd, opt.system, opt.persona, opt.model, opt.quiet),
+        .new_session => |opt| runNewSession(gpa, io, environ_map, opt.conn, opt.cwd, opt.system, opt.persona, opt.model, opt.quiet, opt.private),
         .tree => |opt| runTree(gpa, io, environ_map, opt.conn, opt.session_id),
         .show => |opt| runShow(gpa, io, environ_map, opt.conn, opt.session_id, opt.node_id),
         .fork => |opt| runFork(gpa, io, environ_map, opt.conn, opt.session_id, opt.name),
@@ -306,7 +306,7 @@ fn runVram(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.M
     return if (resp.status == 200) 0 else 1;
 }
 
-fn runNewSession(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, conn: ConnOpts, cwd_opt: ?[]const u8, system_opt: ?[]const u8, persona_opt: ?[]const u8, model_opt: ?[]const u8, quiet: bool) u8 {
+fn runNewSession(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, conn: ConnOpts, cwd_opt: ?[]const u8, system_opt: ?[]const u8, persona_opt: ?[]const u8, model_opt: ?[]const u8, quiet: bool, private: bool) u8 {
     var ep = resolveEndpoint(gpa, io, environ_map, conn) orelse return 2;
     defer ep.deinit(gpa);
 
@@ -325,6 +325,7 @@ fn runNewSession(gpa: Allocator, io: std.Io, environ_map: *const std.process.Env
         .system = system_opt,
         .persona = persona_opt,
         .model = model_opt,
+        .private = private,
     }, .{ .emit_null_optional_fields = false }) catch return 1;
     defer gpa.free(body);
 
@@ -730,6 +731,7 @@ fn runChat(
         .tool_mode = opt.tool_mode,
         .allowed_tools_csv = opt.allowed_tools_csv,
         .show_thoughts = opt.show_thoughts,
+        .private = opt.private,
     });
 }
 
@@ -741,10 +743,10 @@ const usage_text =
     \\  tau health   [--socket <path> | --host <host:port>] [--json]
     \\  tau tools    [--cwd <dir>] [--json]
     \\  tau vram     [--free <MiB> | --ceiling <MiB> | --auto | --no-auto] [--json]
-    \\  tau new      [--cwd <dir>] [--system <text>] [--persona <text>] [--model <id>] [--quiet] [--json]
+    \\  tau new      [--cwd <dir>] [--system <text>] [--persona <text>] [--model <id>] [--private|-p] [--quiet] [--json]
     \\  tau ls       [--json]
     \\  tau send     -s <id> [-b <branch>] [--image <file>] [--tool-mode <m>] [--allowed-tools <a,b>] [--reasoning <lvl>] [--json] [<msg>]
-    \\  tau chat     [-s <id>] [--cwd <dir>] [-b <branch>] [--reasoning <lvl>] [--tool-mode <m>] [--allowed-tools <a,b>] [--thoughts]
+    \\  tau chat     [-s <id>] [--cwd <dir>] [-b <branch>] [--private|-p] [--reasoning <lvl>] [--tool-mode <m>] [--allowed-tools <a,b>] [--thoughts]
     \\
     \\Standalone (in-process, no external daemon):
     \\  Add --no-daemon (or --standalone) [--neutrino <url>] [--data-dir <dir>] to any client command.

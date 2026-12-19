@@ -454,3 +454,73 @@ test "Daemon.registerActiveTurn returns SessionBusy while running, and hands off
     t.join();
     d.unregisterActiveTurn("s-handoff");
 }
+
+test "daemon --private session runs turns strictly in RAM, stays hidden from GET /sessions, and evicts on DELETE" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_abs);
+    const sock_path = try std.Io.Dir.path.join(gpa, &.{ tmp_abs, "priv.sock" });
+    defer gpa.free(sock_path);
+    const sess_dir = try std.Io.Dir.path.join(gpa, &.{ tmp_abs, "sessions" });
+    defer gpa.free(sess_dir);
+
+    const replies = [_]llm.MockReply{.{ .content = "Private reply." }};
+    var mock: llm.MockClient = .{ .io = io, .replies = &replies };
+    var d = try daemon_mod.Daemon.bind(gpa, io, .{
+        .endpoint = .{ .unix = sock_path },
+        .sessions_dir = sess_dir,
+        .neutrino_url = "http://127.0.0.1:8081",
+        .llm_override = mock.client(),
+    });
+    defer d.deinit();
+
+    const ua = try std.Io.net.UnixAddress.init(sock_path);
+    const ServerCtx = struct {
+        d: *daemon_mod.Daemon,
+        fn run(self: @This()) void {
+            for (0..4) |_| _ = self.d.serveOne();
+        }
+    };
+    const srv = try std.Thread.spawn(.{}, ServerCtx.run, .{ServerCtx{ .d = &d }});
+    defer srv.join();
+
+    // 1. POST /sessions with `"private": true` -> returns `p-...` with `"private":true`.
+    const create_req = try gpa.print("{{\"cwd\":\"{s}\",\"private\":true}}", .{tmp_abs});
+    defer gpa.free(create_req);
+    const create_resp = try test_http.postJson(gpa, io, ua, "/sessions", create_req);
+    defer gpa.free(create_resp);
+    const create_body = test_http.bodyOf(create_resp) orelse return error.TestUnexpectedResult;
+    const parsed_sum = try std.json.parseFromSlice(protocol.SessionSummary, gpa, create_body, .{ .ignore_unknown_fields = true });
+    defer parsed_sum.deinit();
+    try std.testing.expect(protocol.isPrivateSessionId(parsed_sum.value.id));
+    try std.testing.expect(parsed_sum.value.private);
+
+    // 2. GET /sessions omits private sessions and zero files exist on disk.
+    const ls_resp = try test_http.get(gpa, io, ua, "/sessions");
+    defer gpa.free(ls_resp);
+    try std.testing.expect(std.mem.find(u8, ls_resp, parsed_sum.value.id) == null);
+
+    // 3. Turn works normally in RAM.
+    const turn_path = try gpa.print("/sessions/{s}/turns", .{parsed_sum.value.id});
+    defer gpa.free(turn_path);
+    const turn_resp = try test_http.postJson(gpa, io, ua, turn_path, "{\"content\":\"Hello private\"}");
+    defer gpa.free(turn_resp);
+    try std.testing.expect(std.mem.find(u8, turn_resp, "Private reply.") != null);
+
+    var sdir = try std.Io.Dir.cwd().openDir(io, sess_dir, .{ .iterate = true });
+    defer sdir.close(io);
+    var sit = sdir.iterate();
+    try std.testing.expect((try sit.next(io)) == null);
+
+    // 4. DELETE /sessions/:id removes RAM session and evicts KV namespace.
+    const del_path = try gpa.print("/sessions/{s}", .{parsed_sum.value.id});
+    defer gpa.free(del_path);
+    const del_resp = try test_http.request(gpa, io, ua, "DELETE", del_path, null, null);
+    defer gpa.free(del_resp);
+    try std.testing.expect(std.mem.find(u8, del_resp, "200 OK") != null);
+    try std.testing.expectError(error.SessionNotFound, d.engine.store.loadRefs(parsed_sum.value.id));
+}

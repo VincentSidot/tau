@@ -266,6 +266,7 @@ pub const ParsedCreateSession = struct {
     system: ?[]const u8 = null,
     persona: ?[]const u8 = null,
     model: ?[]const u8 = null,
+    private: bool = false,
     client_tools: []protocol.ClientToolDef = &.{},
 
     /// Releases all parsed strings and tool definitions.
@@ -303,6 +304,11 @@ pub fn parseCreateSessionPayload(gpa: Allocator, body: []const u8) error{ Invali
     };
     if (obj.get("model")) |v| switch (v) {
         .string => |s| res.model = s,
+        .null => {},
+        else => return error.InvalidJson,
+    };
+    if (obj.get("private")) |v| switch (v) {
+        .bool => |b| res.private = b,
         .null => {},
         else => return error.InvalidJson,
     };

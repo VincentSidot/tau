@@ -4,6 +4,7 @@
 //! local `approvals.jsonl` audit logger (`#26`, `docs/RFC-shell-sandbox.md`).
 
 const std = @import("std");
+const protocol = @import("protocol");
 const sandbox = @import("sandbox.zig");
 
 const log = std.log.scoped(.tools);
@@ -350,8 +351,9 @@ pub const ApprovalLogEntry = struct {
 };
 
 /// Appends one JSONL audit entry to `<log_dir>/approvals.jsonl` (best-effort, non-fatal).
+/// Skips disk logging entirely for `--private` (`p-...`) sessions.
 pub fn appendApprovalLog(gpa: Allocator, io: std.Io, log_dir: []const u8, entry: ApprovalLogEntry) void {
-    if (log_dir.len == 0) return;
+    if (log_dir.len == 0 or protocol.isPrivateSessionId(entry.session_id)) return;
     std.Io.Dir.cwd().createDirPath(io, log_dir) catch return;
     const path = gpa.print("{s}/approvals.jsonl", .{log_dir}) catch return;
     defer gpa.free(path);
@@ -468,6 +470,19 @@ test "PermissionSet loads 3 scopes, matches capabilities, protects control plane
     try std.testing.expectEqual(NeedDecision.allowed, ps.evaluateNeed("net:github.com"));
     try std.testing.expect(ps.revokeSession(gpa, "net"));
     try std.testing.expectEqual(NeedDecision.needs_approval, ps.evaluateNeed("net:github.com"));
+
+    // `--private` sessions (`p-...`) must never write to `approvals.jsonl`.
+    appendApprovalLog(gpa, io, gdir, .{
+        .ts = 1,
+        .session_id = "p-123-1",
+        .cmd = "echo secret",
+        .needs = &.{"net"},
+        .decision = "allow_once",
+        .decider = "user",
+    });
+    const priv_log_path = try gpa.print("{s}/approvals.jsonl", .{gdir});
+    defer gpa.free(priv_log_path);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().openFile(io, priv_log_path, .{}));
 
     try std.testing.expect(try ps.grantProject(gpa, io, pdir, "fs:rw:/tmp/work"));
     var reloaded = try PermissionSet.loadMerged(gpa, io, gdir, pdir);

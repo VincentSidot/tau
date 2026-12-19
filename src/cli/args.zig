@@ -45,6 +45,7 @@ pub const Command = union(enum) {
         persona: ?[]const u8 = null,
         model: ?[]const u8 = null,
         quiet: bool = false,
+        private: bool = false,
     },
     tree: struct {
         conn: ConnOpts = .{},
@@ -134,6 +135,7 @@ pub const Command = union(enum) {
         tool_mode: ?[]const u8 = null,
         allowed_tools_csv: ?[]const u8 = null,
         show_thoughts: bool = false,
+        private: bool = false,
     },
 };
 
@@ -273,6 +275,7 @@ fn parseNewArgs(rest: []const []const u8) ParseError!Command {
     var persona: ?[]const u8 = null;
     var model: ?[]const u8 = null;
     var quiet = false;
+    var private = false;
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
         if (try tryParseConnFlag(rest, &i, &conn)) continue;
@@ -287,11 +290,13 @@ fn parseNewArgs(rest: []const []const u8) ParseError!Command {
             model = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--quiet") or std.mem.eql(u8, f, "-q")) {
             quiet = true;
+        } else if (std.mem.eql(u8, f, "--private") or std.mem.eql(u8, f, "-p")) {
+            private = true;
         } else {
             return error.UnknownFlag;
         }
     }
-    return .{ .new_session = .{ .conn = conn, .cwd = cwd, .system = system, .persona = persona, .model = model, .quiet = quiet } };
+    return .{ .new_session = .{ .conn = conn, .cwd = cwd, .system = system, .persona = persona, .model = model, .quiet = quiet, .private = private } };
 }
 
 fn parseSessionOnlyArgs(rest: []const []const u8, kind: enum { tree, rm, cancel }) ParseError!Command {
@@ -640,6 +645,7 @@ fn parseChatArgs(rest: []const []const u8) ParseError!Command {
     var tool_mode: ?[]const u8 = null;
     var allowed_tools_csv: ?[]const u8 = null;
     var show_thoughts = false;
+    var private = false;
 
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
@@ -665,6 +671,8 @@ fn parseChatArgs(rest: []const []const u8) ParseError!Command {
             allowed_tools_csv = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--thoughts")) {
             show_thoughts = true;
+        } else if (std.mem.eql(u8, f, "--private") or std.mem.eql(u8, f, "-p")) {
+            private = true;
         } else if (std.mem.eql(u8, f, "--help") or std.mem.eql(u8, f, "-h")) {
             return .help;
         } else {
@@ -683,6 +691,7 @@ fn parseChatArgs(rest: []const []const u8) ParseError!Command {
         .tool_mode = tool_mode,
         .allowed_tools_csv = allowed_tools_csv,
         .show_thoughts = show_thoughts,
+        .private = private,
     } };
 }
 
@@ -734,4 +743,12 @@ test "parseArgs covers fork, distill, compact, and --image" {
 
     const c15 = try parseArgs(&.{ "daemon", "--log-level", "debug" });
     try std.testing.expectEqualStrings("debug", c15.daemon.log_level.?);
+
+    const c16 = try parseArgs(&.{ "chat", "--private" });
+    try std.testing.expect(c16.chat.private);
+    const c17 = try parseArgs(&.{ "chat", "-p" });
+    try std.testing.expect(c17.chat.private);
+    const c18 = try parseArgs(&.{ "new", "-p", "--quiet" });
+    try std.testing.expect(c18.new_session.private);
+    try std.testing.expect(c18.new_session.quiet);
 }

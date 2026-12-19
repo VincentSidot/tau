@@ -603,7 +603,7 @@ pub fn execDaemonSlash(
 ) Allocator.Error!DaemonSlashOutcome {
     switch (cmd) {
         .new_session => {
-            if (chat.createSession(gpa, io, st.endpoint, st.cwd, st.system, st.persona, st.model)) |created| {
+            if (chat.createSession(gpa, io, st.endpoint, st.cwd, st.system, st.persona, st.model, st.private)) |created| {
                 defer gpa.free(created.id);
                 defer gpa.free(created.branch);
                 try st.setSession(created.id, created.branch);
