@@ -1,0 +1,266 @@
+//! Tool schema assembly, `client_tools` validation, allow-list enforcement,
+//! and hook/VRAM-guarded host tool execution for `core.Engine`.
+
+const std = @import("std");
+const protocol = @import("protocol");
+const llm = @import("llm");
+const tools = @import("tools");
+const voidfs = @import("voidfs");
+const core = @import("root.zig");
+const McpBridge = core.mcp_bridge_mod.McpBridge;
+
+const Allocator = std.mem.Allocator;
+
+/// Arena-owned list of merged core + custom `.zon` tool summaries.
+pub const OwnedToolSummaries = struct {
+    arena: std.heap.ArenaAllocator,
+    items: []protocol.ToolSummary,
+};
+
+/// Returns merged core + custom `.zon` tool summaries for `cwd` (caller owns arena).
+pub fn listToolsForCwd(
+    engine: *const core.Engine,
+    gpa: Allocator,
+    cwd: []const u8,
+) Allocator.Error!OwnedToolSummaries {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    var cfg = try engine.tools_reg.loadConfig(gpa, cwd);
+    defer cfg.deinit();
+
+    var list: std.ArrayList(protocol.ToolSummary) = .empty;
+    errdefer list.deinit(a);
+    for (tools.core_tools) |ct| {
+        if (cfg.findTool(ct.name) != null) continue;
+        try list.append(a, ct);
+    }
+    for (cfg.tools) |custom| {
+        try list.append(a, .{
+            .name = try a.dupe(u8, custom.name),
+            .description = try a.dupe(u8, custom.description),
+            .source = "custom.zon",
+            .gpu_vram_mib = custom.gpu_vram_mib,
+        });
+    }
+    return .{ .arena = arena, .items = try list.toOwnedSlice(a) };
+}
+
+/// Validates frontend `client_tools` definitions against reserved orchestration
+/// builtins, built-in host tools, custom `.zon` tools, and duplicates.
+/// Returns `null` when valid, or an allocated human-readable error message (caller frees).
+pub fn validateClientTools(
+    engine: *const core.Engine,
+    gpa: Allocator,
+    cwd: []const u8,
+    client_tools: []const protocol.ClientToolDef,
+) Allocator.Error!?[]u8 {
+    if (client_tools.len == 0) return null;
+    var cfg = engine.tools_reg.loadConfig(gpa, cwd) catch return null;
+    defer cfg.deinit();
+    const host_defs = engine.tools_reg.definitions();
+
+    for (client_tools, 0..) |ct, i| {
+        if (ct.name.len == 0 or ct.name.len > 64) {
+            return try gpa.dupe(u8, "client_tool name must be 1..64 characters");
+        }
+        for (ct.name) |c| {
+            const ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
+                (c >= '0' and c <= '9') or c == '_' or c == '-';
+            if (!ok) {
+                return try gpa.print("client_tool '{s}' contains invalid characters", .{ct.name});
+            }
+        }
+        if (protocol.isReservedOrchestrationTool(ct.name)) {
+            return try gpa.print("client_tool '{s}' cannot shadow reserved orchestration builtin", .{ct.name});
+        }
+        for (host_defs) |hd| {
+            if (std.mem.eql(u8, hd.name, ct.name)) {
+                return try gpa.print("client_tool '{s}' collides with host tool", .{ct.name});
+            }
+        }
+        if (cfg.findTool(ct.name) != null) {
+            return try gpa.print("client_tool '{s}' collides with configured custom tool", .{ct.name});
+        }
+        for (client_tools[0..i]) |prev| {
+            if (std.mem.eql(u8, prev.name, ct.name)) {
+                return try gpa.print("duplicate client_tool name '{s}'", .{ct.name});
+            }
+        }
+    }
+    return null;
+}
+
+/// Executes a host or custom `.zon` tool guarded by `pre_tool` deny hooks,
+/// automatic GPU VRAM handoff, and `post_tool` notify hooks.
+pub fn executeToolGuarded(
+    engine: *core.Engine,
+    gpa: Allocator,
+    cfg: *const tools.config.LoadedConfig,
+    session_id: []const u8,
+    session_cwd: []const u8,
+    name: []const u8,
+    arguments_json: []const u8,
+    client: llm.Client,
+) Allocator.Error!tools.ToolResult {
+    if (try engine.tools_reg.checkPreToolHooks(gpa, cfg, session_id, session_cwd, name, arguments_json)) |reason| {
+        return .{ .output = reason, .exit_code = 2 };
+    }
+
+    const need_vram: u64 = if (cfg.findTool(name)) |spec| spec.gpu_vram_mib else 0;
+    var vram_handed_off = false;
+    if (need_vram > 0) {
+        vram_handed_off = client.setVramFreeMib(gpa, need_vram, false);
+    }
+    defer if (vram_handed_off) {
+        _ = client.setVramFreeMib(gpa, null, true);
+    };
+
+    const tr = if (try tryExecVoidTool(engine, gpa, session_id, name, arguments_json)) |vtr|
+        vtr
+    else blk: {
+        const host_tr = try engine.tools_reg.executeWithConfig(gpa, cfg, session_cwd, name, arguments_json);
+        if (host_tr.exit_code == 0) notifyStalenessAfterHostTool(engine, gpa, session_id, name, arguments_json);
+        break :blk host_tr;
+    };
+
+    if (cfg.post_tool_hooks.len > 0) {
+        const post_body = try std.json.Stringify.valueAlloc(gpa, .{
+            .hook = "post_tool",
+            .session_id = session_id,
+            .cwd = session_cwd,
+            .tool = name,
+            .exit_code = tr.exit_code,
+        }, .{});
+        defer gpa.free(post_body);
+        try engine.tools_reg.runNotifyHooks(gpa, cfg.post_tool_hooks, session_cwd, post_body);
+    }
+    return tr;
+}
+
+/// Assembles combined OpenAI tool schemas (builtins, `.zon` custom tools, MCP, and `client_tools`).
+pub fn buildToolSchemas(
+    engine: *const core.Engine,
+    gpa: Allocator,
+    cfg: *const tools.config.LoadedConfig,
+    bridge: *const McpBridge,
+    client_tools: []const protocol.ClientToolDef,
+) Allocator.Error![]llm.ToolSchema {
+    const defs = engine.tools_reg.definitions();
+    var list: std.ArrayList(llm.ToolSchema) = .empty;
+    errdefer list.deinit(gpa);
+    for (defs) |d| {
+        if (cfg.findTool(d.name) != null) continue;
+        try list.append(gpa, .{
+            .name = d.name,
+            .description = d.description,
+            .parameters_json = d.parameters_json,
+        });
+    }
+    for (cfg.tools) |ct| {
+        try list.append(gpa, .{
+            .name = ct.name,
+            .description = ct.description,
+            .parameters_json = ct.parameters,
+        });
+    }
+    for (bridge.entries.items) |entry| {
+        if (entry.mode == .eval) continue;
+        try list.append(gpa, .{
+            .name = entry.exposed_name,
+            .description = entry.description,
+            .parameters_json = entry.schema_json,
+        });
+    }
+    for (client_tools) |ct| {
+        try list.append(gpa, .{
+            .name = ct.name,
+            .description = ct.description,
+            .parameters_json = ct.parameters_json,
+        });
+    }
+    return list.toOwnedSlice(gpa);
+}
+
+/// Looks up a frontend-registered `client_tool` by name.
+pub fn findClientTool(client_tools: []const protocol.ClientToolDef, name: []const u8) ?protocol.ClientToolDef {
+    for (client_tools) |ct| {
+        if (std.mem.eql(u8, ct.name, name)) return ct;
+    }
+    return null;
+}
+
+/// Returns true iff `name` is permitted to execute under the turn's `tool_mode`
+/// and `allowed_tools` policy (defense-in-depth independent of server-side logit masking).
+pub fn isToolAllowed(tool_mode: ?[]const u8, allowed_tools: ?[]const []const u8, name: []const u8) bool {
+    if (tool_mode) |tm| {
+        if (std.mem.eql(u8, tm, "none")) return false;
+    }
+    if (allowed_tools) |list| {
+        for (list) |allowed| {
+            if (std.mem.eql(u8, allowed, name)) return true;
+        }
+        return false;
+    }
+    return true;
+}
+
+fn tryExecVoidTool(
+    engine: *core.Engine,
+    gpa: Allocator,
+    session_id: []const u8,
+    name: []const u8,
+    arguments_json: []const u8,
+) Allocator.Error!?tools.ToolResult {
+    if (std.mem.eql(u8, name, "read")) {
+        const ReadArgs = struct { path: []const u8, offset: ?usize = null, limit: ?usize = null };
+        const parsed = std.json.parseFromSlice(ReadArgs, gpa, arguments_json, .{ .ignore_unknown_fields = true }) catch return null;
+        defer parsed.deinit();
+        if (!voidfs.isVoidPath(parsed.value.path)) return null;
+        const vfs = try engine.workspaces.getOrCreate(session_id);
+        const now_ms: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(engine.tools_reg.io, .real).toNanoseconds(), std.time.ns_per_ms));
+        const end_line: ?usize = if (parsed.value.offset != null or parsed.value.limit != null)
+            @max(@as(usize, 1), parsed.value.offset orelse 1) + @max(@as(usize, 1), parsed.value.limit orelse 200) - 1
+        else
+            null;
+        const txt = vfs.readAlloc("main", parsed.value.path, parsed.value.offset, end_line, now_ms) catch |err| {
+            return .{ .output = try gpa.print("error: cannot read '{s}': {t} (hint: read \"/void\" or \"/void/manual/void\")", .{ parsed.value.path, err }), .exit_code = 1 };
+        };
+        return .{ .output = txt, .exit_code = 0 };
+    }
+    if (std.mem.eql(u8, name, "edit")) {
+        const EditArgs = struct { path: []const u8, old_text: []const u8, new_text: []const u8 };
+        const parsed = std.json.parseFromSlice(EditArgs, gpa, arguments_json, .{ .ignore_unknown_fields = true }) catch return null;
+        defer parsed.deinit();
+        if (!voidfs.isVoidPath(parsed.value.path)) return null;
+        const vfs = try engine.workspaces.getOrCreate(session_id);
+        var w = vfs.editAlloc("main", parsed.value.path, parsed.value.old_text, parsed.value.new_text) catch |err| {
+            return .{ .output = try gpa.print("error: cannot edit '{s}': {t} (writable: /void/self/scratch/*, /void/agents/<id>/inbox, /void/groups/<gid>/board|shared/*)", .{ parsed.value.path, err }), .exit_code = 1 };
+        };
+        defer w.deinit(gpa);
+        return .{
+            .output = try gpa.print("wrote {d} bytes to {s} (rev={d})", .{ w.bytes, w.normalized_path, w.rev }),
+            .exit_code = 0,
+        };
+    }
+    return null;
+}
+
+fn notifyStalenessAfterHostTool(
+    engine: *core.Engine,
+    gpa: Allocator,
+    session_id: []const u8,
+    name: []const u8,
+    arguments_json: []const u8,
+) void {
+    const vfs = engine.workspaces.getOrCreate(session_id) catch return;
+    if (std.mem.eql(u8, name, "edit")) {
+        const PathOnly = struct { path: []const u8 };
+        const parsed = std.json.parseFromSlice(PathOnly, gpa, arguments_json, .{ .ignore_unknown_fields = true }) catch return;
+        defer parsed.deinit();
+        vfs.notifyFileModified(parsed.value.path);
+    } else if (std.mem.eql(u8, name, "bash")) {
+        vfs.notifyPostBash();
+    }
+}

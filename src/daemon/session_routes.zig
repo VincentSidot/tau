@@ -1,0 +1,676 @@
+//! Session CRUD, branching, rollback, distillation, compaction, cancellation,
+//! heard-boundary, and SSE event handlers for `tau daemon`.
+
+const std = @import("std");
+const protocol = @import("protocol");
+const core = @import("core");
+const daemon_mod = @import("root.zig");
+const routes = @import("routes.zig");
+const turn_routes = @import("turn_routes.zig");
+
+const log = std.log.scoped(.routes);
+const Allocator = std.mem.Allocator;
+
+/// Handles `GET /sessions`.
+pub fn handleListSessions(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    d.mu.lockUncancelable(d.io);
+    var list = d.engine.store.listSessions() catch |err| {
+        d.mu.unlock(d.io);
+        try routes.respondStoreError(d.gpa, req, err);
+        return;
+    };
+    d.mu.unlock(d.io);
+    defer list.deinit();
+
+    const payload: protocol.SessionsListResponse = .{ .sessions = list.items };
+    try routes.respondJson(d.gpa, req, .ok, payload);
+}
+
+/// Handles `POST /sessions`.
+pub fn handleCreateSession(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    const body = (try routes.readBody(d.gpa, req)) orelse {
+        try routes.respondError(d.gpa, req, .payload_too_large, "request body too large");
+        return;
+    };
+    defer d.gpa.free(body);
+
+    var parsed = daemon_mod.client_tools.parseCreateSessionPayload(d.gpa, body) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidJson => {
+            try routes.respondError(d.gpa, req, .bad_request, "invalid JSON payload");
+            return;
+        },
+    };
+    defer parsed.deinit();
+
+    if (try d.engine.validateClientTools(d.gpa, parsed.cwd, parsed.client_tools)) |reason| {
+        defer d.gpa.free(reason);
+        try routes.respondError(d.gpa, req, .bad_request, reason);
+        return;
+    }
+
+    const model = parsed.model orelse d.config.default_model;
+    const system_prompt = parsed.system orelse parsed.persona orelse protocol.default_system_prompt;
+
+    d.mu.lockUncancelable(d.io);
+    const sid = d.engine.store.createSessionWithClientTools(parsed.cwd, model, system_prompt, parsed.client_tools) catch |err| {
+        d.mu.unlock(d.io);
+        try routes.respondStoreError(d.gpa, req, err);
+        return;
+    };
+    defer d.gpa.free(sid);
+    var refs = d.engine.store.loadRefs(sid) catch |err| {
+        d.mu.unlock(d.io);
+        try routes.respondStoreError(d.gpa, req, err);
+        return;
+    };
+    d.mu.unlock(d.io);
+    defer refs.deinit();
+
+    const summary: protocol.SessionSummary = .{
+        .id = sid,
+        .cwd = refs.refs.cwd,
+        .model = refs.refs.model,
+        .head = refs.refs.head,
+        .branch = refs.refs.active_branch,
+        .node_count = refs.refs.next_seq,
+        .created_ts = refs.refs.created_ts,
+    };
+    try routes.respondJson(d.gpa, req, .created, summary);
+}
+
+/// Handles `GET /sessions/:id`.
+pub fn handleGetSession(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    d.mu.lockUncancelable(d.io);
+    var refs = d.engine.store.loadRefs(sid) catch |err| {
+        d.mu.unlock(d.io);
+        try routes.respondStoreError(d.gpa, req, err);
+        return;
+    };
+    var nodes = d.engine.store.loadAllNodes(sid) catch |err| {
+        d.mu.unlock(d.io);
+        refs.deinit();
+        try routes.respondStoreError(d.gpa, req, err);
+        return;
+    };
+    d.mu.unlock(d.io);
+    defer refs.deinit();
+    defer nodes.deinit();
+
+    const payload: protocol.SessionDetailResponse = .{
+        .summary = .{
+            .id = sid,
+            .cwd = refs.refs.cwd,
+            .model = refs.refs.model,
+            .head = refs.refs.head,
+            .branch = refs.refs.active_branch,
+            .node_count = refs.refs.next_seq,
+            .created_ts = refs.refs.created_ts,
+        },
+        .branches = refs.refs.branches,
+        .nodes = nodes.nodes,
+    };
+    try routes.respondJson(d.gpa, req, .ok, payload);
+}
+
+/// Handles `DELETE /sessions/:id`.
+pub fn handleDeleteSession(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    if (d.isSessionBusy(sid)) {
+        try routes.respondError(d.gpa, req, .conflict, "session is busy");
+        return;
+    }
+    var refs = d.engine.store.loadRefs(sid) catch |err| {
+        try routes.respondStoreError(d.gpa, req, err);
+        return;
+    };
+    defer refs.deinit();
+    const old_ns = try d.gpa.dupe(u8, refs.refs.neutrino_ns);
+    defer d.gpa.free(old_ns);
+
+    d.engine.store.deleteSession(sid) catch |err| {
+        try routes.respondStoreError(d.gpa, req, err);
+        return;
+    };
+    _ = d.activeLlmClient().evictNamespace(d.gpa, old_ns);
+    try routes.respondJson(d.gpa, req, .ok, protocol.OkResponse{});
+}
+
+/// Handles `POST /sessions/:id/rollback`.
+pub fn handleRollback(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    if (d.isSessionBusy(sid)) {
+        try routes.respondError(d.gpa, req, .conflict, "session is busy");
+        return;
+    }
+    const body = (try routes.readBody(d.gpa, req)) orelse {
+        try routes.respondError(d.gpa, req, .payload_too_large, "request body too large");
+        return;
+    };
+    defer d.gpa.free(body);
+
+    const parsed = std.json.parseFromSlice(protocol.RollbackRequest, d.gpa, body, .{
+        .ignore_unknown_fields = true,
+    }) catch {
+        try routes.respondError(d.gpa, req, .bad_request, "invalid JSON payload");
+        return;
+    };
+    defer parsed.deinit();
+
+    d.engine.store.rollback(sid, parsed.value.node_id) catch |err| {
+        try routes.respondStoreError(d.gpa, req, err);
+        return;
+    };
+
+    try routes.respondJson(d.gpa, req, .ok, protocol.RollbackResponse{
+        .id = sid,
+        .head = parsed.value.node_id,
+    });
+}
+
+/// Handles `POST /sessions/:id/steer` (queues a live user steering message into `/void/agents/main/inbox`).
+pub fn handleSteer(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    const body = (try routes.readBody(d.gpa, req)) orelse {
+        try routes.respondError(d.gpa, req, .payload_too_large, "request body too large");
+        return;
+    };
+    defer d.gpa.free(body);
+
+    const parsed = std.json.parseFromSlice(protocol.MessageTaskRequest, d.gpa, body, .{
+        .ignore_unknown_fields = true,
+    }) catch {
+        try routes.respondError(d.gpa, req, .bad_request, "invalid JSON payload");
+        return;
+    };
+    defer parsed.deinit();
+
+    const trimmed = std.mem.trim(u8, parsed.value.message, " \t\r\n");
+    if (trimmed.len == 0) {
+        try routes.respondError(d.gpa, req, .bad_request, "message must not be empty");
+        return;
+    }
+
+    // Ignore late-arriving steer requests once no turn is active so they never leak into the next turn.
+    if (!d.isSessionBusy(sid)) {
+        try routes.respondJson(d.gpa, req, .ok, protocol.OkResponse{});
+        return;
+    }
+
+    const vfs = try d.engine.workspaces.getOrCreate(sid);
+    var w = vfs.editAlloc("user", "/void/agents/main/inbox", "", trimmed) catch |err| {
+        log.warn("steer inbox write failed for {s}: {t}", .{ sid, err });
+        try routes.respondError(d.gpa, req, .internal_server_error, "failed to queue steer message");
+        return;
+    };
+    defer w.deinit(d.gpa);
+    try routes.respondJson(d.gpa, req, .ok, protocol.OkResponse{});
+}
+
+/// Handles `POST /sessions/:id/cancel` (with optional barge-in `heard_bytes` payload).
+pub fn handleCancel(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    d.cancelSession(sid);
+    if (d.engine.workspaces.getExisting(sid)) |vfs| {
+        const dropped = vfs.drainAgentInbox(d.gpa, "main") catch null;
+        if (dropped) |buf| d.gpa.free(buf);
+    }
+    // Optional body with `{ "heard_bytes": N, "node_id"?: "..." }` records voice barge-in boundary in one RTT.
+    if (try routes.readBody(d.gpa, req)) |body| {
+        defer d.gpa.free(body);
+        const trimmed = std.mem.trim(u8, body, " \t\r\n");
+        if (trimmed.len > 2 and std.mem.find(u8, trimmed, "heard_bytes") != null) {
+            if (std.json.parseFromSlice(protocol.HeardRequest, d.gpa, trimmed, .{ .ignore_unknown_fields = true })) |parsed| {
+                defer parsed.deinit();
+                var rec = d.engine.store.recordHeard(sid, parsed.value.branch, parsed.value.node_id, parsed.value.heard_bytes) catch |err| {
+                    log.warn("cancel heard_bytes ignored for {s}: {t}", .{ sid, err });
+                    try routes.respondJson(d.gpa, req, .ok, protocol.OkResponse{});
+                    return;
+                };
+                defer rec.deinit(d.gpa);
+            } else |err| {
+                log.warn("cancel body ignored for {s}: {t}", .{ sid, err });
+            }
+        }
+    }
+    try routes.respondJson(d.gpa, req, .ok, protocol.OkResponse{});
+}
+
+/// Handles `PATCH /sessions/:id/heard`.
+pub fn handleHeard(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    const body = (try routes.readBody(d.gpa, req)) orelse {
+        try routes.respondError(d.gpa, req, .payload_too_large, "request body too large");
+        return;
+    };
+    defer d.gpa.free(body);
+
+    const parsed = std.json.parseFromSlice(protocol.HeardRequest, d.gpa, body, .{
+        .ignore_unknown_fields = true,
+    }) catch {
+        try routes.respondError(d.gpa, req, .bad_request, "invalid JSON payload");
+        return;
+    };
+    defer parsed.deinit();
+
+    var rec = d.engine.store.recordHeard(sid, parsed.value.branch, parsed.value.node_id, parsed.value.heard_bytes) catch |err| {
+        try routes.respondStoreError(d.gpa, req, err);
+        return;
+    };
+    defer rec.deinit(d.gpa);
+
+    try routes.respondJson(d.gpa, req, .ok, protocol.HeardResponse{
+        .id = sid,
+        .node_id = rec.node_id,
+        .heard_bytes = rec.heard_bytes,
+        .content_bytes = rec.content_bytes,
+        .truncated = rec.truncated,
+    });
+}
+
+/// Handles `GET /sessions/:id/events` (SSE stream of async task progress/completion events).
+pub fn handleSessionEvents(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+    query: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    var check_refs = d.engine.store.loadRefs(sid) catch |err| {
+        try routes.respondStoreError(d.gpa, req, err);
+        return;
+    };
+    check_refs.deinit();
+
+    var cursor: u64 = 0;
+    if (routes.queryParam(query, "after")) |raw_after| {
+        cursor = std.fmt.parseInt(u64, raw_after, 10) catch 0;
+    }
+    const wait_ms: u64 = if (routes.queryParam(query, "wait_ms")) |raw_w|
+        @min(std.fmt.parseInt(u64, raw_w, 10) catch 5000, 60_000)
+    else
+        5000;
+
+    var stream_buf: [4096]u8 = undefined;
+    var bw = try req.respondStreaming(&stream_buf, .{
+        .respond_options = .{
+            .status = .ok,
+            .extra_headers = &routes.sse_headers,
+        },
+    });
+    var dummy_cancel = std.atomic.Value(bool).init(false);
+    var emitter: turn_routes.SseEmitter = .{ .gpa = d.gpa, .io = d.io, .bw = &bw, .cancel_flag = &dummy_cancel };
+
+    var waited: u64 = 0;
+    while (!emitter.failed) {
+        var batch = try d.engine.tasks.collectEvents(sid, cursor);
+        defer batch.deinit();
+        cursor = batch.last_seq;
+        for (batch.events) |ev| {
+            turn_routes.SseEmitter.emit(&emitter, ev);
+        }
+        if (batch.events.len > 0 or waited >= wait_ms) break;
+        const step = @min(@as(u64, 15), wait_ms - waited);
+        d.io.sleep(.fromMilliseconds(@intCast(step)), .awake) catch break;
+        waited += step;
+    }
+
+    if (!emitter.failed) {
+        bw.end() catch |err| {
+            log.warn("failed ending events SSE response: {t}", .{err});
+        };
+    }
+}
+
+/// Handles `POST /sessions/:id/fork`.
+pub fn handleFork(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    const body = (try routes.readBody(d.gpa, req)) orelse {
+        try routes.respondError(d.gpa, req, .payload_too_large, "request body too large");
+        return;
+    };
+    defer d.gpa.free(body);
+
+    var name_opt: ?[]const u8 = null;
+    var parsed_opt: ?std.json.Parsed(protocol.ForkRequest) = null;
+    defer if (parsed_opt) |p| p.deinit();
+    if (std.mem.trim(u8, body, " \t\r\n").len > 0) {
+        const p = std.json.parseFromSlice(protocol.ForkRequest, d.gpa, body, .{ .ignore_unknown_fields = true }) catch {
+            try routes.respondError(d.gpa, req, .bad_request, "invalid JSON payload");
+            return;
+        };
+        parsed_opt = p;
+        name_opt = p.value.name;
+    }
+
+    d.mu.lockUncancelable(d.io);
+    const bname = d.engine.store.forkBranch(sid, name_opt) catch |err| {
+        d.mu.unlock(d.io);
+        try routes.respondStoreError(d.gpa, req, err);
+        return;
+    };
+    defer d.gpa.free(bname);
+    var refs = d.engine.store.loadRefs(sid) catch |err| {
+        d.mu.unlock(d.io);
+        try routes.respondStoreError(d.gpa, req, err);
+        return;
+    };
+    d.mu.unlock(d.io);
+    defer refs.deinit();
+
+    try routes.respondJson(d.gpa, req, .ok, protocol.ForkResponse{
+        .id = sid,
+        .branch = bname,
+        .head = refs.refs.head,
+    });
+}
+
+/// Handles `POST /sessions/:id/distill`.
+pub fn handleDistill(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    const body = (try routes.readBody(d.gpa, req)) orelse {
+        try routes.respondError(d.gpa, req, .payload_too_large, "request body too large");
+        return;
+    };
+    defer d.gpa.free(body);
+
+    const parsed = std.json.parseFromSlice(protocol.DistillRequest, d.gpa, body, .{ .ignore_unknown_fields = true }) catch {
+        try routes.respondError(d.gpa, req, .bad_request, "invalid JSON payload");
+        return;
+    };
+    defer parsed.deinit();
+
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    d.registerActiveTurn(sid, &cancel_flag) catch |err| switch (err) {
+        error.SessionBusy => {
+            try routes.respondError(d.gpa, req, .conflict, "session is busy");
+            return;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    defer d.unregisterActiveTurn(sid);
+
+    var outcome = d.engine.runDistill(d.gpa, sid, parsed.value, d.activeLlmClient(), &cancel_flag) catch |err| {
+        switch (err) {
+            error.SessionNotFound => try routes.respondError(d.gpa, req, .not_found, "session not found"),
+            error.ConnectionFailed => try routes.respondError(d.gpa, req, .bad_gateway, "cannot connect to upstream neutrino-serve"),
+            error.OutOfMemory => return error.OutOfMemory,
+            else => try routes.respondError(d.gpa, req, .internal_server_error, "distill failed"),
+        }
+        return;
+    };
+    defer outcome.deinit(d.gpa);
+
+    try routes.respondJson(d.gpa, req, .ok, protocol.DistillResponse{
+        .id = sid,
+        .head = outcome.head,
+        .steps = outcome.steps,
+        .summary = outcome.summary,
+    });
+}
+
+/// Handles `POST /sessions/:id/compact`.
+pub fn handleCompact(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    const body = (try routes.readBody(d.gpa, req)) orelse {
+        try routes.respondError(d.gpa, req, .payload_too_large, "request body too large");
+        return;
+    };
+    defer d.gpa.free(body);
+
+    var req_val: protocol.CompactRequest = .{};
+    var parsed_opt: ?std.json.Parsed(protocol.CompactRequest) = null;
+    defer if (parsed_opt) |p| p.deinit();
+    if (std.mem.trim(u8, body, " \t\r\n").len > 0) {
+        const p = std.json.parseFromSlice(protocol.CompactRequest, d.gpa, body, .{ .ignore_unknown_fields = true }) catch {
+            try routes.respondError(d.gpa, req, .bad_request, "invalid JSON payload");
+            return;
+        };
+        parsed_opt = p;
+        req_val = p.value;
+    }
+
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    d.registerActiveTurn(sid, &cancel_flag) catch |err| switch (err) {
+        error.SessionBusy => {
+            try routes.respondError(d.gpa, req, .conflict, "session is busy");
+            return;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    defer d.unregisterActiveTurn(sid);
+
+    var outcome = d.engine.runCompact(d.gpa, sid, req_val, d.activeLlmClient(), &cancel_flag) catch |err| {
+        switch (err) {
+            error.SessionNotFound => try routes.respondError(d.gpa, req, .not_found, "session not found"),
+            error.ConnectionFailed => try routes.respondError(d.gpa, req, .bad_gateway, "cannot connect to upstream neutrino-serve"),
+            error.OutOfMemory => return error.OutOfMemory,
+            else => try routes.respondError(d.gpa, req, .internal_server_error, "compact failed"),
+        }
+        return;
+    };
+    defer outcome.deinit(d.gpa);
+
+    try routes.respondJson(d.gpa, req, .ok, protocol.CompactResponse{
+        .id = sid,
+        .head = outcome.head,
+        .old_namespace = outcome.old_namespace,
+        .new_namespace = outcome.new_namespace,
+        .evicted_cache = outcome.evicted_cache,
+        .summary = outcome.summary,
+    });
+}
+
+/// Handles `GET /sessions/:id/void`: returns `/void/` overview, scratch/scripts/groups
+/// listings, and RAM/binding/staleness telemetry for `/void` and `/usage` (`#24`).
+pub fn handleGetVoid(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    var owned_refs = d.engine.store.loadRefs(sid) catch |err| {
+        try routes.respondStoreError(d.gpa, req, err);
+        return;
+    };
+    defer owned_refs.deinit();
+
+    const vfs = try d.engine.workspaces.getOrCreate(sid);
+    try vfs.setScriptDirs(owned_refs.refs.cwd, d.config.global_config_dir);
+    const now_ms: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(d.io, .real).toNanoseconds(), std.time.ns_per_ms));
+
+    const summary = vfs.readAlloc("main", "/void", null, null, now_ms) catch try d.gpa.dupe(u8, "");
+    defer d.gpa.free(summary);
+    const scratch = vfs.readAlloc("main", "/void/self/scratch", null, null, now_ms) catch try d.gpa.dupe(u8, "");
+    defer d.gpa.free(scratch);
+    const scripts_ls = vfs.readAlloc("main", "/void/scripts", null, null, now_ms) catch try d.gpa.dupe(u8, "");
+    defer d.gpa.free(scripts_ls);
+    const groups_ls = vfs.readAlloc("main", "/void/groups", null, null, now_ms) catch try d.gpa.dupe(u8, "");
+    defer d.gpa.free(groups_ls);
+    const st = vfs.statsSnapshot("main", now_ms);
+
+    try routes.respondJson(d.gpa, req, .ok, .{
+        .session_id = sid,
+        .summary = summary,
+        .scratch = scratch,
+        .scripts = scripts_ls,
+        .groups = groups_ls,
+        .stats = .{
+            .scratch_files = st.scratch_files,
+            .scratch_bytes = st.scratch_bytes,
+            .value_bindings = st.value_bindings,
+            .value_bytes = st.value_bytes,
+            .stale_bindings = st.stale_bindings,
+            .media_blobs = st.media_blobs,
+            .media_bytes = st.media_bytes,
+            .agent_count = st.agent_count,
+            .group_count = st.group_count,
+        },
+    });
+}
+
+/// Handles `POST /sessions/:id/void/promote`: persists a `/void/self/scratch/` script
+/// into `<session_cwd>/.tau/scripts/<name>.clj` (`#24`).
+pub fn handleVoidPromote(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    const body = (try routes.readBody(d.gpa, req)) orelse {
+        try routes.respondError(d.gpa, req, .payload_too_large, "request body too large");
+        return;
+    };
+    defer d.gpa.free(body);
+
+    const PromoteReq = struct {
+        scratch_path: []const u8,
+        name: ?[]const u8 = null,
+    };
+    const parsed = std.json.parseFromSlice(PromoteReq, d.gpa, body, .{ .ignore_unknown_fields = true }) catch {
+        try routes.respondError(d.gpa, req, .bad_request, "invalid JSON payload (expected scratch_path)");
+        return;
+    };
+    defer parsed.deinit();
+
+    var owned_refs = d.engine.store.loadRefs(sid) catch |err| {
+        try routes.respondStoreError(d.gpa, req, err);
+        return;
+    };
+    defer owned_refs.deinit();
+
+    const vfs = try d.engine.workspaces.getOrCreate(sid);
+    try vfs.setScriptDirs(owned_refs.refs.cwd, d.config.global_config_dir);
+
+    const raw_src = parsed.value.scratch_path;
+    const base_name = parsed.value.name orelse blk: {
+        const slash = std.mem.findScalarLast(u8, raw_src, '/');
+        break :blk if (slash) |idx| raw_src[idx + 1 ..] else raw_src;
+    };
+    const dest = vfs.promoteScratch("main", raw_src, base_name) catch |err| {
+        const msg = switch (err) {
+            error.NotFound => "scratch file not found",
+            error.InvalidPath => "invalid scratch or target script name",
+            else => "failed to write promoted script",
+        };
+        try routes.respondError(d.gpa, req, .bad_request, msg);
+        return;
+    };
+    defer d.gpa.free(dest);
+
+    try routes.respondJson(d.gpa, req, .ok, .{
+        .ok = true,
+        .path = dest,
+    });
+}
+
+/// Handles `POST /sessions/:id/approve`: resolves a pending `approval_required` elevation prompt (`#26`).
+pub fn handleApprove(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    _ = sid;
+    const body = (try routes.readBody(d.gpa, req)) orelse {
+        try routes.respondError(d.gpa, req, .payload_too_large, "request body too large");
+        return;
+    };
+    defer d.gpa.free(body);
+
+    const parsed = std.json.parseFromSlice(protocol.ApproveRequest, d.gpa, body, .{ .ignore_unknown_fields = true }) catch {
+        try routes.respondError(d.gpa, req, .bad_request, "invalid JSON payload (expected approval_id & decision)");
+        return;
+    };
+    defer parsed.deinit();
+
+    const dec = core.judge_mod.ApprovalDecision.parse(parsed.value.decision) orelse {
+        try routes.respondError(d.gpa, req, .bad_request, "invalid decision (expected allow_once|allow_session|allow_project|deny)");
+        return;
+    };
+    const found = try d.engine.approvals.resolve(parsed.value.approval_id, dec, parsed.value.reason);
+    if (!found) {
+        try routes.respondError(d.gpa, req, .not_found, "approval request not found or already resolved");
+        return;
+    }
+    try routes.respondJson(d.gpa, req, .ok, protocol.OkResponse{});
+}
+
+/// Handles `GET /sessions/:id/permissions` and `POST /sessions/:id/permissions` (`#26`):
+/// inspects or updates AFK mode, guard policy (`ask|auto|strict`), or revokes a RAM session grant.
+pub fn handlePermissions(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+    method: std.http.Method,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    var owned_refs = d.engine.store.loadRefs(sid) catch |err| {
+        try routes.respondStoreError(d.gpa, req, err);
+        return;
+    };
+    defer owned_refs.deinit();
+
+    if (method == .POST) {
+        const body = (try routes.readBody(d.gpa, req)) orelse {
+            try routes.respondError(d.gpa, req, .payload_too_large, "request body too large");
+            return;
+        };
+        defer d.gpa.free(body);
+        const parsed = std.json.parseFromSlice(protocol.PermissionsUpdateRequest, d.gpa, body, .{ .ignore_unknown_fields = true }) catch {
+            try routes.respondError(d.gpa, req, .bad_request, "invalid JSON payload");
+            return;
+        };
+        defer parsed.deinit();
+        var guard_opt: ?@import("tools").permissions.GuardMode = null;
+        if (parsed.value.guard) |gs| {
+            guard_opt = @import("tools").permissions.GuardMode.parse(gs) orelse {
+                try routes.respondError(d.gpa, req, .bad_request, "invalid guard mode (expected ask|auto|strict|disabled)");
+                return;
+            };
+        }
+        try d.engine.perms.updateSettings(sid, owned_refs.refs.cwd, parsed.value.afk, guard_opt, parsed.value.revoke);
+    }
+
+    try core.judge_mod.syncVoidPermissions(&d.engine, d.gpa, sid, owned_refs.refs.cwd);
+    const flags = try d.engine.perms.statusFlags(sid, owned_refs.refs.cwd);
+    const text = try d.engine.perms.formatPermissionsAlloc(d.gpa, sid, owned_refs.refs.cwd);
+    defer d.gpa.free(text);
+
+    try routes.respondJson(d.gpa, req, .ok, .{
+        .session_id = sid,
+        .profile = flags.profile.name(),
+        .guard = flags.guard.label(),
+        .afk = flags.afk,
+        .text = text,
+    });
+}

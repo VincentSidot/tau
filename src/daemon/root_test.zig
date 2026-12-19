@@ -1,0 +1,456 @@
+//! End-to-end HTTP/1.1 + SSE unit tests for `daemon.Daemon` and `daemon.Embedded`.
+
+const std = @import("std");
+const protocol = @import("protocol");
+const llm = @import("llm");
+const daemon_mod = @import("root.zig");
+const test_http = @import("test_http.zig");
+
+const log = std.log.scoped(.daemon);
+const Allocator = std.mem.Allocator;
+const Daemon = daemon_mod.Daemon;
+const Embedded = daemon_mod.Embedded;
+
+test "daemon serves session create, SSE turn over MockClient, and health over Unix socket" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const sock_path = "/tmp/tau-m1-daemon-test.sock";
+    const store_dir = "/tmp/tau-m1-daemon-store";
+    try std.Io.Dir.cwd().deleteTree(io, store_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, store_dir) catch |err| {
+        log.warn("cleanup failed: {t}", .{err});
+    };
+
+    const replies = [_]llm.MockReply{.{ .content = "Hello from mock daemon!" }};
+    var mock: llm.MockClient = .{ .replies = &replies };
+
+    var d = try Daemon.bind(gpa, io, .{
+        .endpoint = .{ .unix = sock_path },
+        .sessions_dir = store_dir,
+        .llm_override = mock.client(),
+    });
+    defer d.deinit();
+
+    const srv_thread = try std.Thread.spawn(.{}, struct {
+        fn run(daemon: *Daemon) void {
+            _ = daemon.serveOne(); // POST /sessions
+            _ = daemon.serveOne(); // POST /sessions/:id/turns
+        }
+    }.run, .{&d});
+
+    const ua = try std.Io.net.UnixAddress.init(sock_path);
+
+    // 1. Create session
+    const create_raw = try test_http.postJson(gpa, io, ua, "/sessions", "{\"cwd\":\"/tmp\"}");
+    defer gpa.free(create_raw);
+    const create_body = test_http.bodyOf(create_raw) orelse return error.TestUnexpectedResult;
+    const parsed = try std.json.parseFromSlice(protocol.SessionSummary, gpa, create_body, .{});
+    defer parsed.deinit();
+    const sid_owned = try gpa.dupe(u8, parsed.value.id);
+    defer gpa.free(sid_owned);
+
+    // 2. Run SSE turn on created session
+    const turn_path = try gpa.print("/sessions/{s}/turns", .{sid_owned});
+    defer gpa.free(turn_path);
+    const turn_raw = try test_http.postJson(gpa, io, ua, turn_path, "{\"content\":\"Ping\"}");
+    defer gpa.free(turn_raw);
+    try std.testing.expect(std.mem.find(u8, turn_raw, "Hello from mock daemon!") != null);
+    try std.testing.expect(std.mem.find(u8, turn_raw, "\"type\":\"turn_done\"") != null);
+
+    srv_thread.join();
+}
+
+test "daemon supports PATCH /sessions/:id/heard, GET /tasks, and GET /sessions/:id/events" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const sock_path = "/tmp/tau-voice-daemon-test.sock";
+    const store_dir = "/tmp/tau-voice-daemon-store";
+    try std.Io.Dir.cwd().deleteTree(io, store_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, store_dir) catch |err| {
+        log.warn("cleanup failed: {t}", .{err});
+    };
+
+    const delegate_calls = [_]protocol.ToolCall{.{
+        .id = "c_del",
+        .name = "delegate_async",
+        .arguments = "{\"goal\":\"Check status\"}",
+    }};
+    const replies = [_]llm.MockReply{
+        .{ .tool_calls = &delegate_calls, .match_reasoning = "none" },
+        .{ .content = "Bonjour voici la longue reponse vocale.", .match_reasoning = "none" },
+        .{ .content = "Status green.", .match_reasoning = "high" },
+    };
+    var mock: llm.MockClient = .{ .replies = &replies, .io = io };
+
+    var d = try Daemon.bind(gpa, io, .{
+        .endpoint = .{ .unix = sock_path },
+        .sessions_dir = store_dir,
+        .llm_override = mock.client(),
+    });
+    defer d.deinit();
+
+    const srv_thread = try std.Thread.spawn(.{}, struct {
+        fn run(daemon: *Daemon) void {
+            _ = daemon.serveOne(); // POST /sessions (persona)
+            _ = daemon.serveOne(); // POST /sessions/:id/turns
+            _ = daemon.serveOne(); // PATCH /sessions/:id/heard
+            _ = daemon.serveOne(); // GET /tasks
+            _ = daemon.serveOne(); // GET /sessions/:id/events
+        }
+    }.run, .{&d});
+
+    const ua = try std.Io.net.UnixAddress.init(sock_path);
+
+    // 1. Create session with `persona`
+    const create_raw = try test_http.postJson(gpa, io, ua, "/sessions", "{\"cwd\":\"/tmp\",\"persona\":\"Tu es Jarvis.\"}");
+    defer gpa.free(create_raw);
+    const parsed_sum = try std.json.parseFromSlice(
+        protocol.SessionSummary,
+        gpa,
+        test_http.bodyOf(create_raw) orelse return error.TestUnexpectedResult,
+        .{},
+    );
+    defer parsed_sum.deinit();
+    const sid_owned = try gpa.dupe(u8, parsed_sum.value.id);
+    defer gpa.free(sid_owned);
+
+    // 2. Run turn that spawns delegate_async
+    {
+        const path = try gpa.print("/sessions/{s}/turns", .{sid_owned});
+        defer gpa.free(path);
+        const raw = try test_http.postJson(gpa, io, ua, path, "{\"content\":\"Check\",\"reasoning_effort\":\"none\"}");
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.find(u8, raw, "\"type\":\"turn_done\"") != null);
+    }
+
+    // 3. PATCH /sessions/:id/heard
+    {
+        const path = try gpa.print("/sessions/{s}/heard", .{sid_owned});
+        defer gpa.free(path);
+        const raw = try test_http.request(gpa, io, ua, "PATCH", path, "application/json", "{\"heard_bytes\":13}");
+        defer gpa.free(raw);
+        const parsed = try std.json.parseFromSlice(
+            protocol.HeardResponse,
+            gpa,
+            test_http.bodyOf(raw) orelse return error.TestUnexpectedResult,
+            .{},
+        );
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(usize, 13), parsed.value.heard_bytes);
+        try std.testing.expect(parsed.value.truncated);
+    }
+
+    try std.testing.expect(d.engine.tasks.waitUntilDone("t-1", 2000));
+
+    // 4. GET /tasks
+    {
+        const raw = try test_http.get(gpa, io, ua, "/tasks");
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.find(u8, raw, "Status green.") != null);
+    }
+
+    // 5. GET /sessions/:id/events?wait_ms=100
+    {
+        const path = try gpa.print("/sessions/{s}/events?wait_ms=100", .{sid_owned});
+        defer gpa.free(path);
+        const raw = try test_http.get(gpa, io, ua, path);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.find(u8, raw, "\"type\":\"task_done\"") != null);
+        try std.testing.expect(std.mem.find(u8, raw, "Status green.") != null);
+    }
+
+    srv_thread.join();
+}
+
+test "Daemon relays /v1/audio/transcriptions and streaming /v1/audio/speech to upstream neutrino" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const up_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var up_srv = try up_addr.listen(io, .{ .reuse_address = true });
+    defer up_srv.deinit(io);
+    const up_port = up_srv.socket.address.getPort();
+    const up_url = try gpa.print("http://127.0.0.1:{d}", .{up_port});
+    defer gpa.free(up_url);
+
+    const up_thread = try std.Thread.spawn(.{}, struct {
+        fn drainReqHead(sr: *std.Io.Reader) void {
+            var tail: [4]u8 = .{ 0, 0, 0, 0 };
+            var n: usize = 0;
+            while (n < 4096) : (n += 1) {
+                const b = sr.takeByte() catch return;
+                tail[0] = tail[1];
+                tail[1] = tail[2];
+                tail[2] = tail[3];
+                tail[3] = b;
+                if (std.mem.eql(u8, &tail, "\r\n\r\n")) return;
+            }
+        }
+
+        fn serveReply(srv: *std.Io.net.Server, io_inst: std.Io, resp: []const u8) void {
+            if (srv.accept(io_inst)) |s| {
+                defer s.close(io_inst);
+                var rbuf: [2048]u8 = undefined;
+                var sr = s.reader(io_inst, &rbuf);
+                drainReqHead(&sr.interface);
+                var wbuf: [512]u8 = undefined;
+                var sw = s.writer(io_inst, &wbuf);
+                sw.interface.writeAll(resp) catch return;
+                sw.interface.flush() catch return;
+            } else |err| {
+                log.warn("mock upstream accept failed: {t}", .{err});
+            }
+        }
+
+        fn run(srv: *std.Io.net.Server, io_inst: std.Io) void {
+            serveReply(srv, io_inst, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 23\r\nConnection: close\r\n\r\n{\"text\":\"Bonjour tau!\"}");
+            serveReply(srv, io_inst, "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nABCD\r\n4\r\nEFGH\r\n0\r\n\r\n");
+            const body_dec = "{\"preset\":\"eou\",\"probability\":0.91,\"noul_logit\":2.3,\"elapsed_ms\":9.7}";
+            var resp_buf: [256]u8 = undefined;
+            const resp = std.mem.print(
+                &resp_buf,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                .{ body_dec.len, body_dec },
+            ) catch return;
+            serveReply(srv, io_inst, resp);
+        }
+    }.run, .{ &up_srv, io });
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base_dir = try std.Io.Dir.realPathFileAlloc(tmp.dir, io, ".", gpa);
+    defer gpa.free(base_dir);
+    // Keep Unix socket path short (< 108 bytes sun_path limit even inside deeply nested worktrees).
+    const sock_path = "/tmp/tau-audio-relay-test.sock";
+    const store_dir = try gpa.print("{s}/sessions", .{base_dir});
+    defer gpa.free(store_dir);
+
+    var d = try Daemon.bind(gpa, io, .{
+        .endpoint = .{ .unix = sock_path },
+        .sessions_dir = store_dir,
+        .neutrino_url = up_url,
+    });
+    defer d.deinit();
+
+    const d_thread = try std.Thread.spawn(.{}, struct {
+        fn run(daemon: *Daemon) void {
+            _ = daemon.serveOne(); // /v1/audio/transcriptions?mood=true
+            _ = daemon.serveOne(); // /v1/audio/speech
+            _ = daemon.serveOne(); // /v1/audio/decide?preset=eou
+        }
+    }.run, .{&d});
+
+    const ua = try std.Io.net.UnixAddress.init(sock_path);
+    const wav_stub = "RIFF\x00\x00\x00\x00WAVE";
+
+    // 1. POST /v1/audio/transcriptions?mood=true
+    {
+        const raw = try test_http.request(gpa, io, ua, "POST", "/v1/audio/transcriptions?mood=true", "audio/wav", wav_stub);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.find(u8, raw, "Bonjour tau!") != null);
+    }
+
+    // 2. POST /v1/audio/speech (streaming PCM relay)
+    {
+        const raw = try test_http.postJson(gpa, io, ua, "/v1/audio/speech", "{\"input\":\"Salut\",\"response_format\":\"pcm\"}");
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.find(u8, raw, "audio/pcm") != null);
+        try std.testing.expect(std.mem.find(u8, raw, "ABCD") != null);
+        try std.testing.expect(std.mem.find(u8, raw, "EFGH") != null);
+    }
+
+    // 3. POST /v1/audio/decide?preset=eou
+    {
+        const raw = try test_http.request(gpa, io, ua, "POST", "/v1/audio/decide?preset=eou", "audio/wav", wav_stub);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.find(u8, raw, "\"preset\":\"eou\"") != null);
+        try std.testing.expect(std.mem.find(u8, raw, "\"probability\":0.91") != null);
+    }
+
+    d_thread.join();
+    up_thread.join();
+}
+
+test "Embedded starts ephemeral in-process daemon, serves /health, and cleans up socket" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const store_dir = "/tmp/tau-embedded-test-store";
+    try std.Io.Dir.cwd().deleteTree(io, store_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, store_dir) catch {};
+
+    const replies = [_]llm.MockReply{.{ .content = "ok" }};
+    var mock: llm.MockClient = .{ .replies = &replies };
+
+    var emb = try Embedded.start(gpa, io, store_dir, null, "http://127.0.0.1:8081", mock.client());
+    const sock_copy = try gpa.dupe(u8, emb.socketPath());
+    defer gpa.free(sock_copy);
+
+    {
+        const ua = try std.Io.net.UnixAddress.init(emb.socketPath());
+        const resp = try test_http.get(gpa, io, ua, "/health");
+        defer gpa.free(resp);
+        try std.testing.expect(std.mem.find(u8, resp, "200 OK") != null);
+        try std.testing.expect(std.mem.find(u8, resp, "\"status\":\"ok\"") != null);
+    }
+
+    emb.deinit();
+
+    const stat_res = std.Io.Dir.cwd().statFile(io, sock_copy, .{});
+    try std.testing.expectError(error.FileNotFound, stat_res);
+}
+
+test "daemon client_tools HTTP+SSE: collision 400, live /tool_result + 409/404, and timeout 124" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const store_dir = "/tmp/tau-client-tools-daemon-store";
+    try std.Io.Dir.cwd().deleteTree(io, store_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, store_dir) catch |err| {
+        log.warn("cleanup failed: {t}", .{err});
+    };
+
+    const call_emu = [_]protocol.ToolCall{.{ .id = "call_emu_1", .name = "emu_step", .arguments = "{\"buttons\":[\"A\"]}" }};
+    const call_slow = [_]protocol.ToolCall{.{ .id = "call_slow_1", .name = "fast_timeout", .arguments = "{}" }};
+    const replies = [_]llm.MockReply{
+        .{ .tool_calls = &call_emu },
+        .{ .content = "Emulator stepped!" },
+        .{ .tool_calls = &call_slow },
+        .{ .content = "Handled timeout." },
+    };
+    var mock: llm.MockClient = .{ .replies = &replies };
+
+    var emb = try Embedded.start(gpa, io, store_dir, null, "http://127.0.0.1:8081", mock.client());
+    defer emb.deinit();
+
+    const ua = try std.Io.net.UnixAddress.init(emb.socketPath());
+
+    // 1. Collisions with host tool (`bash`) and reserved builtin (`delegate_async`) return 400.
+    {
+        const r1 = try test_http.postJson(gpa, io, ua, "/sessions", "{\"cwd\":\"/tmp\",\"client_tools\":[{\"name\":\"bash\",\"description\":\"x\"}]}");
+        defer gpa.free(r1);
+        try std.testing.expect(std.mem.find(u8, r1, "400 Bad Request") != null);
+
+        const r2 = try test_http.postJson(gpa, io, ua, "/sessions", "{\"cwd\":\"/tmp\",\"client_tools\":[{\"name\":\"delegate_async\",\"description\":\"x\"}]}");
+        defer gpa.free(r2);
+        try std.testing.expect(std.mem.find(u8, r2, "400 Bad Request") != null);
+    }
+
+    // 2. Create session with object `parameters`, `timeout_ms: 0`, and `timeout_ms: 60`.
+    const create_body =
+        \\{"cwd":"/tmp","client_tools":[
+        \\  {"name":"emu_step","description":"Step GBA","parameters":{"type":"object","properties":{"buttons":{"type":"array"}}},"timeout_ms":0},
+        \\  {"name":"fast_timeout","description":"Times out","timeout_ms":60}
+        \\]}
+    ;
+    const create_resp = try test_http.postJson(gpa, io, ua, "/sessions", create_body);
+    defer gpa.free(create_resp);
+    try std.testing.expect(std.mem.find(u8, create_resp, "201 Created") != null);
+    const parsed_sum = try std.json.parseFromSlice(
+        protocol.SessionSummary,
+        gpa,
+        test_http.bodyOf(create_resp).?,
+        .{ .ignore_unknown_fields = true },
+    );
+    defer parsed_sum.deinit();
+    const sid = parsed_sum.value.id;
+
+    // 3. Unknown call_id on /tool_result returns 404.
+    const tr_path = try gpa.print("/sessions/{s}/tool_result", .{sid});
+    defer gpa.free(tr_path);
+    {
+        const r404 = try test_http.postJson(gpa, io, ua, tr_path, "{\"call_id\":\"nope\",\"output\":\"x\"}");
+        defer gpa.free(r404);
+        try std.testing.expect(std.mem.find(u8, r404, "404 Not Found") != null);
+    }
+
+    // 4. Live turn: frontend posts /tool_result while SSE turn waits on timeout_ms=0.
+    const turn_path = try gpa.print("/sessions/{s}/turns", .{sid});
+    defer gpa.free(turn_path);
+    const Responder = struct {
+        alloc: Allocator,
+        io_inst: std.Io,
+        addr: std.Io.net.UnixAddress,
+        path: []const u8,
+        got_200: bool = false,
+
+        fn run(self: *@This()) void {
+            var attempts: u32 = 0;
+            while (attempts < 40) : (attempts += 1) {
+                self.io_inst.sleep(.fromMilliseconds(15), .awake) catch break;
+                const resp = test_http.postJson(
+                    self.alloc,
+                    self.io_inst,
+                    self.addr,
+                    self.path,
+                    "{\"call_id\":\"call_emu_1\",\"output\":\"Route 101\",\"images\":[\"data:image/png;base64,AAAA\"],\"exit_code\":0}",
+                ) catch continue;
+                defer self.alloc.free(resp);
+                if (std.mem.find(u8, resp, "200 OK") != null) {
+                    self.got_200 = true;
+                    break;
+                }
+            }
+        }
+    };
+    var responder: Responder = .{ .alloc = gpa, .io_inst = io, .addr = ua, .path = tr_path };
+    const r_thread = try std.Thread.spawn(.{}, Responder.run, .{&responder});
+    const turn1_sse = try test_http.postJson(gpa, io, ua, turn_path, "{\"content\":\"Press A\"}");
+    defer gpa.free(turn1_sse);
+    r_thread.join();
+
+    try std.testing.expect(responder.got_200);
+    try std.testing.expect(std.mem.find(u8, turn1_sse, "\"type\":\"tool_call_request\"") != null);
+    try std.testing.expect(std.mem.find(u8, turn1_sse, "\"call_id\":\"call_emu_1\"") != null);
+    try std.testing.expect(std.mem.find(u8, turn1_sse, "\"timeout_ms\":0") != null);
+    try std.testing.expect(std.mem.find(u8, turn1_sse, "\"type\":\"tool_end\"") != null);
+    try std.testing.expect(std.mem.find(u8, turn1_sse, "Emulator stepped!") != null);
+
+    // 5. Timeout test: fast_timeout (60 ms) resolves synthetically with exit_code 124.
+    const turn2_sse = try test_http.postJson(gpa, io, ua, turn_path, "{\"content\":\"Run slow tool\"}");
+    defer gpa.free(turn2_sse);
+    try std.testing.expect(std.mem.find(u8, turn2_sse, "\"call_id\":\"call_slow_1\"") != null);
+    try std.testing.expect(std.mem.find(u8, turn2_sse, "\"exit_code\":124") != null);
+    try std.testing.expect(std.mem.find(u8, turn2_sse, "Handled timeout.") != null);
+}
+
+test "Daemon.registerActiveTurn returns SessionBusy while running, and hands off cleanly when cancelling" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_abs);
+    const sock_path = try std.Io.Dir.path.join(gpa, &.{ tmp_abs, "handoff.sock" });
+    defer gpa.free(sock_path);
+    const sess_dir = try std.Io.Dir.path.join(gpa, &.{ tmp_abs, "sessions" });
+    defer gpa.free(sess_dir);
+
+    var d = try daemon_mod.Daemon.bind(gpa, io, .{
+        .endpoint = .{ .unix = sock_path },
+        .sessions_dir = sess_dir,
+        .neutrino_url = "http://127.0.0.1:8081",
+    });
+    defer d.deinit();
+
+    var flag1 = std.atomic.Value(bool).init(false);
+    var flag2 = std.atomic.Value(bool).init(false);
+    try d.registerActiveTurn("s-handoff", &flag1);
+
+    // 1. Non-cancelled active turn rejects immediately with SessionBusy.
+    try std.testing.expectError(error.SessionBusy, d.registerActiveTurn("s-handoff", &flag2));
+
+    // 2. Once marked cancelling, a concurrent send-now waits on `turn_cond` and takes over cleanly.
+    flag1.store(true, .release);
+    const Unwinder = struct {
+        d: *daemon_mod.Daemon,
+        io_inst: std.Io,
+        fn run(self: @This()) void {
+            self.io_inst.sleep(.fromMilliseconds(30), .awake) catch {};
+            self.d.unregisterActiveTurn("s-handoff");
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Unwinder.run, .{Unwinder{ .d = &d, .io_inst = io }});
+    try d.registerActiveTurn("s-handoff", &flag2);
+    t.join();
+    d.unregisterActiveTurn("s-handoff");
+}

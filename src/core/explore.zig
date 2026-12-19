@@ -17,13 +17,16 @@ pub const ProgressHooks = struct {
     onActivityFn: *const fn (ctx: *anyopaque, step: u32, tool_calls: u32, activity: []const u8, push_recent: bool) void,
     onReportFn: *const fn (ctx: *anyopaque, message: []const u8, notify_parent: bool) void,
     drainInboxFn: *const fn (ctx: *anyopaque, gpa: Allocator) Allocator.Error![][]u8,
+    /// Optional live phase + bounded trace callback (reasoning, generation, and tool call streams).
+    onTraceFn: ?*const fn (ctx: *anyopaque, phase: protocol.TaskPhase, text: []const u8, reset: bool) void = null,
+    /// When `false` (inline `fork_distill`), streams live telemetry & steering without exposing `report_progress`.
+    enable_report_progress: bool = true,
 };
 
-/// Level-1 per-step adaptive reasoning policy for multi-step sub-agent loops:
-/// never drops thinking to `"off"` when base effort is enabled (preventing vocal-persona
-/// leakage), keeps mechanical collection turns fast at `"low"`, and uses `"high"` for
-/// initial planning (step 0 when base is `"high"`), tool errors, loops, parent messages,
-/// synthesis, or explicit sub-agent escalation requests.
+/// Returns the branch-constant `reasoning_effort` for every step of a multi-step
+/// sub-agent exploration so models that encode `reasoning_effort` at position 0
+/// (e.g. `nemochonk*` / Mistral 5) never suffer silent KV prefix invalidation
+/// mid-branch.
 pub fn stepReasoningEffort(
     base_effort: ?[]const u8,
     step: u32,
@@ -32,18 +35,34 @@ pub fn stepReasoningEffort(
     is_synthesis: bool,
     escalated: bool,
 ) ?[]const u8 {
-    const base = base_effort orelse return if (escalated or last_had_error) "low" else null;
-    if (std.mem.eql(u8, base, "off") or std.mem.eql(u8, base, "none")) {
-        return if (escalated or last_had_error) "low" else base;
-    }
-    if (std.mem.eql(u8, base, "high")) {
-        if (step == 0 or last_had_error or has_parent_msg or is_synthesis or escalated) return "high";
-        return "low";
-    }
-    // `"low"` / `"adaptive"`: stay at `"low"` for normal steps (never `"off"`), escalate to `"high"` on error/escalation.
-    if (escalated or last_had_error) return "high";
-    return "low";
+    _ = step;
+    _ = last_had_error;
+    _ = has_parent_msg;
+    _ = is_synthesis;
+    _ = escalated;
+    return base_effort;
 }
+
+/// Optional neutrino-native execution overrides for multi-agent explorations (`#23`).
+pub const ExploreOptions = struct {
+    /// When `true` (`agent/fork`), inherits the linearized parent conversation prefix.
+    /// When `false` (`agent/spawn`), starts cleanly with system prompt + task only.
+    inherit_history: bool = true,
+    /// Optional explicit `cache_namespace` override (e.g. `"grp:<gid>"`).
+    cache_namespace: ?[]const u8 = null,
+    /// Optional client request id forwarded as `X-Request-Id` for targeted cancel.
+    request_id: ?[]const u8 = null,
+    /// Optional explicit token cap inside `<think>` (`thinking_budget_tokens`).
+    thinking_budget_tokens: ?u32 = null,
+    /// Optional LaTER latent exploration steps (`neutrino#99`).
+    latent_steps: ?u32 = null,
+    /// Optional step-0 entropy telemetry request (`neutrino#110`).
+    include_entropy: bool = false,
+    /// Optional OpenAI `response_format` JSON schema constraint (`neutrino#143`).
+    response_format_json: ?[]const u8 = null,
+    /// Optional tool mode override (e.g. `"none"` for pure structured `agent/pmap` workers).
+    tool_mode: ?[]const u8 = null,
+};
 
 /// Runs a disposable `cache_policy = "ephemeral"` sub-exploration (used by both
 /// inline `fork_distill` and background `TaskManager` workers) and returns the
@@ -61,6 +80,42 @@ pub fn runEphemeralExploration(
     client: llm.Client,
     cancel_flag: *const std.atomic.Value(bool),
     hooks: ?ProgressHooks,
+    progress_sink: ?llm.DeltaSink,
+) core.Error!core.ExplorationResult {
+    return runEphemeralExplorationOpts(
+        engine,
+        gpa,
+        session_id,
+        refs,
+        task,
+        images,
+        allowed_tools,
+        reasoning_effort,
+        max_steps,
+        client,
+        cancel_flag,
+        hooks,
+        progress_sink,
+        .{},
+    );
+}
+
+/// Extended variant of `runEphemeralExploration` accepting `ExploreOptions` (`#23`).
+pub fn runEphemeralExplorationOpts(
+    engine: *core.Engine,
+    gpa: Allocator,
+    session_id: []const u8,
+    refs: protocol.SessionRefs,
+    task: []const u8,
+    images: []const []const u8,
+    allowed_tools: ?[]const []const u8,
+    reasoning_effort: ?[]const u8,
+    max_steps: u32,
+    client: llm.Client,
+    cancel_flag: *const std.atomic.Value(bool),
+    hooks: ?ProgressHooks,
+    progress_sink: ?llm.DeltaSink,
+    opts: ExploreOptions,
 ) core.Error!core.ExplorationResult {
     var base = try engine.store.linearizeHead(session_id);
     defer base.deinit();
@@ -71,13 +126,24 @@ pub fn runEphemeralExploration(
 
     var scratch_nodes: std.ArrayList(protocol.SessionNode) = .empty;
     errdefer scratch_nodes.deinit(a);
-    try scratch_nodes.appendSlice(a, base.nodes);
-    // Drop any trailing unresolved `assistant(tool_calls)` (e.g. when `delegate_async`
-    // or `fork_distill` runs before the parent appends its `.tool` result node) so the
-    // chat template never sees an orphan tool_call followed by `.user`.
-    sanitizeTrailingOrphanToolCalls(&scratch_nodes);
+    if (opts.inherit_history) {
+        try scratch_nodes.appendSlice(a, base.nodes);
+        // Drop any trailing unresolved `assistant(tool_calls)` (e.g. when `delegate_async`
+        // or `fork_distill` runs before the parent appends its `.tool` result) so the
+        // chat template never sees an orphan tool_call followed by `.user`.
+        sanitizeTrailingOrphanToolCalls(&scratch_nodes);
+    } else {
+        // Clean spawn: keep position-0 system prompt (`n1`) only for KV stability.
+        for (base.nodes) |node| {
+            if (node.kind == .system) {
+                try scratch_nodes.append(a, node);
+                break;
+            }
+        }
+    }
 
-    const progress_rule: []const u8 = if (hooks != null)
+    const want_report_progress = if (hooks) |h| h.enable_report_progress else false;
+    const progress_rule: []const u8 = if (want_report_progress)
         "\n- You also have `report_progress(message, notify_parent?, escalate_thinking?)`: ONLY use it for a brief 1-sentence mid-flight status update while you still have more work to do, or to answer a `[MESSAGE FROM PARENT AGENT]` right away (`notify_parent=true`). NEVER call `report_progress` when you are already ready to give your final summary — just return your final answer directly."
     else
         "";
@@ -110,7 +176,7 @@ pub fn runEphemeralExploration(
     var schemas_list: std.ArrayList(llm.ToolSchema) = .empty;
     errdefer schemas_list.deinit(a);
     try schemas_list.appendSlice(a, base_schemas);
-    if (hooks != null) {
+    if (want_report_progress) {
         const rp = tools.sub_agent_report_progress_def;
         try schemas_list.append(a, .{
             .name = rp.name,
@@ -125,7 +191,7 @@ pub fn runEphemeralExploration(
     var allowed_list: std.ArrayList([]const u8) = .empty;
     errdefer allowed_list.deinit(a);
     try allowed_list.appendSlice(a, raw_allowed);
-    if (hooks != null) {
+    if (want_report_progress) {
         try allowed_list.append(a, "report_progress");
     }
     const eff_allowed = allowed_list.items;
@@ -138,6 +204,12 @@ pub fn runEphemeralExploration(
     var has_parent_msg = false;
     var escalated = false;
     var prev_tool_sig: []const u8 = "";
+    var first_step_entropy: ?f32 = null;
+    var mean_entropy: ?f32 = null;
+    var total_prompt_tokens: u32 = 0;
+    var total_completion_tokens: u32 = 0;
+    var total_cached_tokens: u32 = 0;
+    const eff_ns = opts.cache_namespace orelse refs.neutrino_ns;
 
     while (steps < max_steps) : (steps += 1) {
         if (cancel_flag.load(.acquire)) return error.Cancelled;
@@ -160,17 +232,59 @@ pub fn runEphemeralExploration(
             h.onActivityFn(h.ctx, steps + 1, tool_calls_executed, act, false);
         }
 
+        const TraceBridge = struct {
+            h: ?ProgressHooks = null,
+            prog: ?llm.DeltaSink = null,
+            fn onReasoning(raw: *anyopaque, text: []const u8) void {
+                const self_b: *@This() = @ptrCast(@alignCast(raw));
+                if (self_b.h) |hh| if (hh.onTraceFn) |cb| cb(hh.ctx, .thinking, text, false);
+            }
+            fn onContent(raw: *anyopaque, text: []const u8) void {
+                const self_b: *@This() = @ptrCast(@alignCast(raw));
+                if (self_b.h) |hh| if (hh.onTraceFn) |cb| cb(hh.ctx, .generating, text, false);
+            }
+            fn onProgress(raw: *anyopaque, p: protocol.LiveProgress) void {
+                const self_b: *@This() = @ptrCast(@alignCast(raw));
+                if (self_b.prog) |ps| ps.onProgress(p);
+            }
+        };
+        const has_trace = if (hooks) |h| h.onTraceFn != null else false;
+        const has_prog = if (progress_sink) |ps| ps.onProgressFn != null else false;
+        var tb: TraceBridge = .{ .h = hooks, .prog = progress_sink };
+        const sink: ?llm.DeltaSink = if (has_trace or has_prog) .{
+            .ctx = &tb,
+            .onReasoningFn = TraceBridge.onReasoning,
+            .onContentFn = TraceBridge.onContent,
+            .onProgressFn = if (has_prog) TraceBridge.onProgress else null,
+        } else null;
+        if (hooks) |h| {
+            if (h.onTraceFn) |cb| cb(h.ctx, .thinking, "", true);
+        }
+
         var comp = try client.completeStream(gpa, .{
             .model = refs.model,
             .nodes = scratch_nodes.items,
             .tools = schemas_list.items,
+            .tool_mode = opts.tool_mode,
             .allowed_tools = eff_allowed,
             .reasoning_effort = eff_step,
+            .thinking_budget_tokens = opts.thinking_budget_tokens,
+            .include_entropy = opts.include_entropy,
+            .latent_steps = opts.latent_steps,
+            .response_format_json = opts.response_format_json,
+            .request_id = opts.request_id,
             .temperature = core.defaultTemperatureForEffort(eff_step),
-            .cache_namespace = refs.neutrino_ns,
+            .cache_namespace = eff_ns,
             .cache_policy = "ephemeral",
-        }, null, cancel_flag);
+        }, sink, cancel_flag);
         defer comp.deinit(gpa);
+        total_prompt_tokens +|= comp.prompt_tokens;
+        total_completion_tokens +|= comp.completion_tokens;
+        total_cached_tokens +|= comp.cached_tokens;
+        if (first_step_entropy == null and comp.first_step_entropy != null) {
+            first_step_entropy = comp.first_step_entropy;
+        }
+        if (comp.mean_entropy != null) mean_entropy = comp.mean_entropy;
 
         const content_copy = if (comp.content.len > 0) try a.dupe(u8, comp.content) else null;
         if (content_copy) |c| {
@@ -244,6 +358,7 @@ pub fn runEphemeralExploration(
                 const arg_clip = tc.arguments[0..@min(tc.arguments.len, 96)];
                 const act = std.mem.print(&abuf, "{s}({s})", .{ tc.name, arg_clip }) catch tc.name;
                 h.onActivityFn(h.ctx, steps + 1, tool_calls_executed + 1, act, true);
+                if (h.onTraceFn) |cb| cb(h.ctx, .tool_call, act, true);
             }
             const cur_sig = try a.print("{s}:{s}", .{ tc.name, tc.arguments });
             if (prev_tool_sig.len > 0 and std.mem.eql(u8, prev_tool_sig, cur_sig)) {
@@ -253,6 +368,14 @@ pub fn runEphemeralExploration(
 
             var tr = try engine.executeToolGuarded(gpa, &cfg, session_id, refs.cwd, tc.name, tc.arguments, client);
             defer tr.deinit(gpa);
+            if (hooks) |h| {
+                if (h.onTraceFn) |cb| {
+                    if (tr.output.len > 0) {
+                        cb(h.ctx, .tool_call, "\n", false);
+                        cb(h.ctx, .tool_call, tr.output[0..@min(tr.output.len, 512)], false);
+                    }
+                }
+            }
             tool_calls_executed += 1;
             if (tr.exit_code != 0) last_had_error = true;
             try scratch_nodes.append(a, .{
@@ -285,11 +408,17 @@ pub fn runEphemeralExploration(
             .tool_mode = "none",
             .allowed_tools = &.{},
             .reasoning_effort = synth_eff,
+            .thinking_budget_tokens = opts.thinking_budget_tokens,
+            .response_format_json = opts.response_format_json,
+            .request_id = opts.request_id,
             .temperature = core.defaultTemperatureForEffort(synth_eff),
-            .cache_namespace = refs.neutrino_ns,
+            .cache_namespace = eff_ns,
             .cache_policy = "ephemeral",
         }, null, cancel_flag);
         defer synth.deinit(gpa);
+        total_prompt_tokens +|= synth.prompt_tokens;
+        total_completion_tokens +|= synth.completion_tokens;
+        total_cached_tokens +|= synth.cached_tokens;
         steps += 1;
         if (std.mem.trim(u8, synth.content, " \t\r\n").len > 0) {
             final_text = try a.dupe(u8, synth.content);
@@ -302,6 +431,11 @@ pub fn runEphemeralExploration(
         .summary = try gpa.dupe(u8, final_text),
         .steps = steps,
         .tool_calls_executed = tool_calls_executed,
+        .first_step_entropy = first_step_entropy,
+        .mean_entropy = mean_entropy,
+        .prompt_tokens = total_prompt_tokens,
+        .completion_tokens = total_completion_tokens,
+        .cached_tokens = total_cached_tokens,
     };
 }
 
@@ -494,29 +628,16 @@ test "runEphemeralExploration strips orphan trailing tool_calls, grounds prompt 
         step_idx: u32 = 0,
 
         fn client(self: *@This()) llm.Client {
-            return .{
-                .ctx = self,
-                .completeStreamFn = completeErased,
-                .evictNamespaceFn = noopEvict,
-                .setVramFreeMibFn = noopVram,
-            };
+            return llm.mock.callbackClient(@This(), self, complete);
         }
 
-        fn noopEvict(_: *anyopaque, _: Allocator, _: []const u8) bool {
-            return true;
-        }
-        fn noopVram(_: *anyopaque, _: Allocator, _: ?u64, _: bool) bool {
-            return true;
-        }
-
-        fn completeErased(
-            ctx: *anyopaque,
+        fn complete(
+            self: *@This(),
             alloc: Allocator,
             req: llm.ChatRequest,
             _: ?llm.DeltaSink,
             _: *const std.atomic.Value(bool),
         ) llm.Error!llm.CompletionResult {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
             for (req.nodes, 0..) |node, i| {
                 if (node.kind == .assistant and node.tool_calls.len > 0) {
                     if (i + 1 < req.nodes.len and req.nodes[i + 1].kind != .tool) {
@@ -535,24 +656,10 @@ test "runEphemeralExploration strips orphan trailing tool_calls, grounds prompt 
                 }
                 if (@abs(req.temperature - 1.0) < 0.001) self.saw_temp_one = true;
                 self.step_idx += 1;
-                const calls = try alloc.alloc(llm.CompletionResult.OwnedToolCall, 1);
-                calls[0] = .{
-                    .id = try alloc.dupe(u8, "tc_verify"),
-                    .name = try alloc.dupe(u8, "bash"),
-                    .arguments = try alloc.dupe(u8, "{\"cmd\":\"echo verified_vad\"}"),
-                };
-                return .{
-                    .content = try alloc.dupe(u8, ""),
-                    .reasoning = try alloc.dupe(u8, ""),
-                    .tool_calls = calls,
-                };
+                return llm.mock.singleToolCallResult(alloc, "tc_verify", "bash", "{\"cmd\":\"echo verified_vad\"}");
             }
             self.step_idx += 1;
-            return .{
-                .content = try alloc.dupe(u8, "Verified: verified_vad"),
-                .reasoning = try alloc.dupe(u8, ""),
-                .tool_calls = try alloc.alloc(llm.CompletionResult.OwnedToolCall, 0),
-            };
+            return llm.mock.textResult(alloc, "Verified: verified_vad");
         }
     };
 
@@ -589,4 +696,63 @@ test "runEphemeralExploration strips orphan trailing tool_calls, grounds prompt 
     defer task_info.deinit();
     try std.testing.expectEqual(@as(u32, 1), task_info.info.tool_calls_executed);
     try std.testing.expect(!inspector2.saw_orphan_before_user);
+}
+
+test "runEphemeralExploration keeps reasoning_effort constant across tool errors and synthesis" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try gpa.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(tmp_path);
+
+    var eng = try core.Engine.init(gpa, io, tmp_path, tmp_path);
+    defer eng.deinit();
+
+    const sid = try eng.store.createSession(tmp_path, "nemochonk-nano-95b-a7b", "You are tau.");
+    defer gpa.free(sid);
+    var refs = try eng.store.loadRefs(sid);
+    defer refs.deinit();
+
+    const EffortRecorder = struct {
+        expected: ?[]const u8,
+        mismatch: bool = false,
+        calls: u32 = 0,
+
+        fn client(self: *@This()) llm.Client {
+            return llm.mock.callbackClient(@This(), self, complete);
+        }
+
+        fn complete(
+            self: *@This(),
+            alloc: Allocator,
+            req: llm.ChatRequest,
+            _: ?llm.DeltaSink,
+            _: *const std.atomic.Value(bool),
+        ) llm.Error!llm.CompletionResult {
+            const matches = if (self.expected) |exp|
+                if (req.reasoning_effort) |got| std.mem.eql(u8, exp, got) else false
+            else
+                req.reasoning_effort == null;
+            if (!matches) self.mismatch = true;
+            const step_n = self.calls;
+            self.calls += 1;
+            if (step_n < 2) {
+                return llm.mock.singleToolCallResult(alloc, if (step_n == 0) "c_err_0" else "c_err_1", "bash", "{\"cmd\":\"exit 1\"}");
+            }
+            return llm.mock.textResult(alloc, "Constant-effort summary.");
+        }
+    };
+
+    var cancel = std.atomic.Value(bool).init(false);
+    const cases = [_]?[]const u8{ null, "off", "low", "high" };
+    for (cases) |effort| {
+        var rec = EffortRecorder{ .expected = effort };
+        const res = try eng.runBackgroundExploration(gpa, sid, refs.refs, "check kv invariance", null, effort, 2, rec.client(), &cancel, null);
+        defer gpa.free(res.summary);
+        try std.testing.expect(!rec.mismatch);
+        try std.testing.expectEqual(@as(u32, 3), rec.calls);
+        try std.testing.expectEqualStrings("Constant-effort summary.", res.summary);
+    }
 }

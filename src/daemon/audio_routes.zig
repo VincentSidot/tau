@@ -191,7 +191,7 @@ pub fn handleAudioSpeechStreamUpgrade(
             .{ hp.host, hp.port },
         ) catch return;
 
-    if (!writeAllRawFd(up_fd, up_req)) {
+    if (!protocol.wire.writeAllRawFd(up_fd, up_req)) {
         try routes.respondError(d.gpa, req, .bad_gateway, "failed writing upgrade request to neutrino-serve");
         return;
     }
@@ -218,7 +218,7 @@ pub fn handleAudioSpeechStreamUpgrade(
     }
 
     req.head.keep_alive = false;
-    if (!writeAllRawFd(client_fd, hdr_slice)) return;
+    if (!protocol.wire.writeAllRawFd(client_fd, hdr_slice)) return;
 
     const PumpCtx = struct {
         src_fd: std.posix.fd_t,
@@ -232,7 +232,7 @@ pub fn handleAudioSpeechStreamUpgrade(
                 if (err == .INTR) continue;
                 if (err != .SUCCESS or rc == 0) break;
                 const n: usize = @intCast(rc);
-                if (!writeAllRawFd(ctx.dst_fd, buf[0..n])) break;
+                if (!protocol.wire.writeAllRawFd(ctx.dst_fd, buf[0..n])) break;
             }
             _ = std.posix.system.shutdown(ctx.dst_fd, std.posix.SHUT.WR);
         }
@@ -245,18 +245,6 @@ pub fn handleAudioSpeechStreamUpgrade(
         up_thread.join();
     }
     PumpCtx.run(.{ .src_fd = up_fd, .dst_fd = client_fd });
-}
-
-fn writeAllRawFd(fd: std.posix.fd_t, src: []const u8) bool {
-    var off: usize = 0;
-    while (off < src.len) {
-        const rc = std.posix.system.write(fd, src[off..].ptr, src.len - off);
-        const err = std.posix.errno(rc);
-        if (err == .INTR) continue;
-        if (err != .SUCCESS or rc == 0) return false;
-        off += @intCast(rc);
-    }
-    return true;
 }
 
 fn respondAudioError(
@@ -282,9 +270,14 @@ const UpstreamAuxJson = struct {
 };
 
 const UpstreamHealthJson = struct {
+    model: []const u8 = "",
+    max_ctx: u64 = 0,
     active_slots: u32 = 0,
     max_slots: u32 = 0,
     queued_requests: u32 = 0,
+    kv_used_tokens: u64 = 0,
+    kv_total_tokens: u64 = 0,
+    shared_prefix_pages: u64 = 0,
     aggregate_decode_tps: f64 = 0.0,
     aggregate_prefill_tps: f64 = 0.0,
     vram_used_mib: u64 = 0,
@@ -293,6 +286,8 @@ const UpstreamHealthJson = struct {
     moe_vram_mib: u64 = 0,
     moe_host_mib: u64 = 0,
     moe_resident_pct: f64 = 0.0,
+    moe_hit_rate: f64 = 0.0,
+    moe_policy: []const u8 = "",
     kv_vram_mib: u64 = 0,
     kv_host_mib: u64 = 0,
     ram_used_mib: u64 = 0,
@@ -300,8 +295,9 @@ const UpstreamHealthJson = struct {
     aux: UpstreamAuxJson = .{},
 };
 
-/// Handles `GET /llm/telemetry`: aggregates live `neutrino-serve` GPU throughput,
-/// atomic VRAM & Host RAM breakdown, and `tau daemon`'s running background sub-agent count.
+/// Handles `GET /llm/telemetry`: aggregates live `neutrino-serve` loaded model,
+/// max context, GPU throughput, atomic VRAM & Host RAM breakdown, and
+/// `tau daemon`'s running background sub-agent count.
 pub fn handleLlmTelemetry(
     d: *daemon_mod.Daemon,
     req: *std.http.Server.Request,
@@ -309,12 +305,24 @@ pub fn handleLlmTelemetry(
     const running_tasks = d.engine.tasks.runningCount();
     var h: UpstreamHealthJson = .{};
     var upstream_ok = false;
+    var model_buf: [128]u8 = undefined;
+    var model_len: usize = 0;
+    var policy_buf: [32]u8 = undefined;
+    var policy_len: usize = 0;
 
     if (d.http_llm.proxyHealth(d.gpa)) |raw| {
         defer d.gpa.free(raw);
         if (std.json.parseFromSlice(UpstreamHealthJson, d.gpa, raw, .{ .ignore_unknown_fields = true })) |parsed| {
             defer parsed.deinit();
             h = parsed.value;
+            if (h.model.len > 0) {
+                model_len = @min(h.model.len, model_buf.len);
+                @memcpy(model_buf[0..model_len], h.model[0..model_len]);
+            }
+            if (h.moe_policy.len > 0) {
+                policy_len = @min(h.moe_policy.len, policy_buf.len);
+                @memcpy(policy_buf[0..policy_len], h.moe_policy[0..policy_len]);
+            }
             upstream_ok = true;
         } else |err| {
             log.debug("llm telemetry health JSON parse failed: {t}", .{err});
@@ -323,20 +331,33 @@ pub fn handleLlmTelemetry(
         log.debug("llm telemetry upstream health probe failed: {t}", .{err});
     }
 
-    var buf: [1024]u8 = undefined;
-    const body = std.mem.print(
-        &buf,
-        "{{\"ok\":{},\"active_slots\":{d},\"max_slots\":{d},\"queued_requests\":{d}," ++
+    const active_model = if (model_len > 0) model_buf[0..model_len] else d.config.default_model;
+    const active_policy = if (policy_len > 0) policy_buf[0..policy_len] else "static";
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(d.gpa);
+    try out.appendSlice(d.gpa, "{\"ok\":");
+    try out.appendSlice(d.gpa, if (upstream_ok) "true" else "false");
+    try out.appendSlice(d.gpa, ",\"model\":");
+    try protocol.appendJsonString(d.gpa, &out, active_model);
+    try out.appendSlice(d.gpa, ",\"moe_policy\":");
+    try protocol.appendJsonString(d.gpa, &out, active_policy);
+    try out.print(
+        d.gpa,
+        ",\"max_ctx\":{d},\"kv_used_tokens\":{d},\"kv_total_tokens\":{d},\"shared_prefix_pages\":{d}," ++
+            "\"active_slots\":{d},\"max_slots\":{d},\"queued_requests\":{d}," ++
             "\"running_tasks\":{d},\"decode_tps\":{d:.2},\"prefill_tps\":{d:.1}," ++
             "\"vram_used_mib\":{d},\"vram_total_mib\":{d},\"vram_ceiling_mib\":{d}," ++
-            "\"moe_vram_mib\":{d},\"moe_host_mib\":{d},\"moe_resident_pct\":{d:.1}," ++
+            "\"moe_vram_mib\":{d},\"moe_host_mib\":{d},\"moe_resident_pct\":{d:.1},\"moe_hit_rate\":{d:.4}," ++
             "\"kv_vram_mib\":{d},\"kv_host_mib\":{d}," ++
             "\"vis_vram_mib\":{d},\"stt_vram_mib\":{d},\"tts_vram_mib\":{d}," ++
             "\"jev_vram_mib\":{d},\"img_vram_mib\":{d}," ++
             "\"aux_vram_mib\":{d},\"aux_pinned_mib\":{d}," ++
             "\"ram_used_mib\":{d},\"ram_total_mib\":{d}}}\n",
         .{
-            upstream_ok,
+            h.max_ctx,
+            h.kv_used_tokens,
+            h.kv_total_tokens,
+            h.shared_prefix_pages,
             h.active_slots,
             h.max_slots,
             h.queued_requests,
@@ -349,6 +370,7 @@ pub fn handleLlmTelemetry(
             h.moe_vram_mib,
             h.moe_host_mib,
             h.moe_resident_pct,
+            h.moe_hit_rate,
             h.kv_vram_mib,
             h.kv_host_mib,
             h.aux.vision_vram_mib,
@@ -361,8 +383,8 @@ pub fn handleLlmTelemetry(
             h.ram_used_mib,
             h.ram_total_mib,
         },
-    ) catch "{\"ok\":false}\n";
-    try req.respond(body, .{ .status = .ok, .extra_headers = &json_headers });
+    );
+    try req.respond(out.items, .{ .status = .ok, .extra_headers = &json_headers });
 }
 
 /// Proxies `GET /v1/capabilities` from upstream `neutrino-serve` (`tau#12`).

@@ -5,6 +5,7 @@
 const std = @import("std");
 const tools = @import("tools");
 const mcp = @import("mcp");
+const mcp_pool_mod = @import("mcp_pool.zig");
 
 const log = std.log.scoped(.mcp);
 const Allocator = std.mem.Allocator;
@@ -16,14 +17,56 @@ pub const Entry = struct {
     description: []u8,
     schema_json: []u8,
     client_idx: usize,
+    mode: tools.config.McpMode = .direct,
 };
 
-/// Active set of MCP server connections for a single agent turn.
+/// Active set of MCP server connections for a single agent turn
+/// (either standalone or backed by the daemon's persistent `McpPool`).
 pub const McpBridge = struct {
     clients: std.ArrayList(mcp.Client) = .empty,
     entries: std.ArrayList(Entry) = .empty,
     /// Aggregated `instructions` strings returned by MCP servers during `initialize`.
     instructions: std.ArrayList(u8) = .empty,
+    /// Optional backing persistent pool (`null` in standalone `init` mode).
+    pool: ?*mcp_pool_mod.McpPool = null,
+
+    /// Populates a turn-scoped `McpBridge` view backed by the persistent `McpPool` (`#24`).
+    pub fn fromPool(
+        gpa: Allocator,
+        pool: *mcp_pool_mod.McpPool,
+        servers: []const tools.config.McpServerSpec,
+        cwd: []const u8,
+    ) Allocator.Error!McpBridge {
+        var b: McpBridge = .{ .pool = pool };
+        errdefer b.deinit(gpa);
+        if (servers.len == 0) return b;
+
+        var snap = try pool.syncAndSnapshot(gpa, servers, cwd);
+        defer snap.deinit();
+
+        if (snap.instructions.len > 0) {
+            try b.instructions.appendSlice(gpa, snap.instructions);
+        }
+        for (snap.entries) |e| {
+            const exposed = try gpa.dupe(u8, e.exposed_name);
+            errdefer gpa.free(exposed);
+            const remote = try gpa.dupe(u8, e.remote_name);
+            errdefer gpa.free(remote);
+            const desc = try gpa.dupe(u8, e.description);
+            errdefer gpa.free(desc);
+            const schema = try gpa.dupe(u8, e.schema_json);
+            errdefer gpa.free(schema);
+            try b.entries.append(gpa, .{
+                .exposed_name = exposed,
+                .remote_name = remote,
+                .description = desc,
+                .schema_json = schema,
+                .client_idx = 0,
+                .mode = e.mode,
+            });
+        }
+        return b;
+    }
 
     /// Connects to every configured MCP server in `servers`, discovers its tools,
     /// and collects any `instructions` returned during `initialize`.
@@ -75,6 +118,7 @@ pub const McpBridge = struct {
                     .description = desc,
                     .schema_json = schema,
                     .client_idx = cidx,
+                    .mode = srv.mode,
                 });
             }
         }
@@ -105,6 +149,9 @@ pub const McpBridge = struct {
 
     /// Invokes the matching MCP tool and returns its multimodal output as a `tools.ToolResult`.
     pub fn call(self: *McpBridge, gpa: Allocator, name: []const u8, arguments_json: []const u8) Allocator.Error!tools.ToolResult {
+        if (self.pool) |p| {
+            return p.callTool(gpa, name, arguments_json);
+        }
         for (self.entries.items) |e| {
             if (std.mem.eql(u8, e.exposed_name, name)) {
                 const res = self.clients.items[e.client_idx].callToolMultimodal(e.remote_name, arguments_json) catch |err| {
