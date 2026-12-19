@@ -378,6 +378,26 @@ pub const AgentPanelState = struct {
     }
 };
 
+/// Parses a `TasksListResponse` JSON body into a self-contained arena-owned snapshot.
+/// Uses `.allocate = .alloc_always` so no strings borrow from the transient HTTP response buffer.
+pub fn parseTasksSnapshot(gpa: Allocator, body: []const u8) ?OwnedTasksSnapshot {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const parsed = std.json.parseFromSliceLeaky(
+        protocol.TasksListResponse,
+        arena.allocator(),
+        body,
+        .{
+            .ignore_unknown_fields = true,
+            .allocate = .alloc_always,
+        },
+    ) catch {
+        arena.deinit();
+        return null;
+    };
+    return .{ .arena = arena, .tasks = parsed.tasks };
+}
+
 /// Fetches `GET /tasks?session_id=<sid>` once and returns an arena-owned snapshot.
 pub fn fetchTasksOnce(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, session_id: []const u8) ?OwnedTasksSnapshot {
     const path = gpa.print("/tasks?session_id={s}", .{session_id}) catch return null;
@@ -385,19 +405,7 @@ pub fn fetchTasksOnce(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, s
     var resp = http.requestJson(gpa, io, endpoint, "GET", path, null) catch return null;
     defer resp.deinit(gpa);
     if (resp.status != 200) return null;
-
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    errdefer arena.deinit();
-    const parsed = std.json.parseFromSliceLeaky(
-        protocol.TasksListResponse,
-        arena.allocator(),
-        resp.body,
-        .{ .ignore_unknown_fields = true },
-    ) catch {
-        arena.deinit();
-        return null;
-    };
-    return .{ .arena = arena, .tasks = parsed.tasks };
+    return parseTasksSnapshot(gpa, resp.body);
 }
 
 /// One-shot async background fetch of session tasks pushed onto `queue`.
@@ -748,3 +756,26 @@ pub const loadSessionHistory = chat_history.loadSessionHistory;
 pub const populateHistoryFromDetail = chat_history.populateHistoryFromDetail;
 
 const reloadSessionHistory = chat_history.reloadSessionHistory;
+
+test "parseTasksSnapshot owns all strings after HTTP response buffer is poisoned and freed" {
+    const gpa = std.testing.allocator;
+    const raw = try gpa.dupe(u8,
+        \\{"tasks":[{"id":"t-1","session_id":"s-1","goal":"Inspect repo","status":"running","phase":"thinking","reasoning_effort":"high","steps":2,"max_steps":8,"tool_calls_executed":4,"current_activity":"step 2/8 (high)","live_trace":"reading STATE.md","recent_actions":["read({\"path\":\"docs/STATE.md\"})"],"created_ts":1}]}
+    );
+    var raw_freed = false;
+    errdefer if (!raw_freed) gpa.free(raw);
+    var snap = parseTasksSnapshot(gpa, raw) orelse return error.TestUnexpectedResult;
+    defer snap.deinit();
+
+    // Poison and free the transient HTTP response buffer to verify zero dangling slices.
+    @memset(raw, 0xAA);
+    gpa.free(raw);
+    raw_freed = true;
+
+    try std.testing.expectEqual(@as(usize, 1), snap.tasks.len);
+    try std.testing.expectEqualStrings("t-1", snap.tasks[0].id);
+    try std.testing.expectEqualStrings("Inspect repo", snap.tasks[0].goal);
+    try std.testing.expectEqualStrings("step 2/8 (high)", snap.tasks[0].current_activity.?);
+    try std.testing.expectEqualStrings("reading STATE.md", snap.tasks[0].live_trace.?);
+    try std.testing.expectEqualStrings("read({\"path\":\"docs/STATE.md\"})", snap.tasks[0].recent_actions[0]);
+}
