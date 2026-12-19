@@ -37,6 +37,135 @@ pub fn postVisionScoreJson(
     return httpRequestJson(io, base_url, gpa, "POST", "/v1/vision/score", json_body, 1 << 20);
 }
 
+/// Issues `POST /v1/vram/workflows` to install predictive VRAM transition rules/presets (`neutrino#88/#126`).
+pub fn postVramWorkflowsJson(
+    io: std.Io,
+    base_url: []const u8,
+    gpa: Allocator,
+    json_body: []const u8,
+) llm.Error![]u8 {
+    return httpRequestJson(io, base_url, gpa, "POST", "/v1/vram/workflows", json_body, 256 * 1024);
+}
+
+/// Issues `POST /v1/judge` for 1-pass calibrated shell elevation verdict (`neutrino#141`).
+pub fn postJudgeJson(
+    io: std.Io,
+    base_url: []const u8,
+    gpa: Allocator,
+    json_body: []const u8,
+) llm.Error![]u8 {
+    return httpRequestJson(io, base_url, gpa, "POST", "/v1/judge", json_body, 64 * 1024);
+}
+
+/// Forks a persistent CoW KV session (`POST /v1/sessions/:id/fork`) and returns the child session id.
+pub fn forkSession(io: std.Io, base_url: []const u8, gpa: Allocator, session_id: u64) llm.Error!u64 {
+    var pbuf: [64]u8 = undefined;
+    const path = std.mem.print(&pbuf, "/v1/sessions/{d}/fork", .{session_id}) catch return error.IoFailed;
+    const body = try httpRequestJson(io, base_url, gpa, "POST", path, "{}", 64 * 1024);
+    defer gpa.free(body);
+    const IdResp = struct { id: u64 };
+    const parsed = std.json.parseFromSlice(IdResp, gpa, body, .{ .ignore_unknown_fields = true }) catch return error.HttpError;
+    defer parsed.deinit();
+    return parsed.value.id;
+}
+
+/// Merges multiple CoW KV sessions (`POST /v1/sessions/merge`) and returns the merged session id.
+pub fn mergeSessions(
+    io: std.Io,
+    base_url: []const u8,
+    gpa: Allocator,
+    session_ids: []const u64,
+    separator: ?[]const u8,
+) llm.Error!u64 {
+    var req_buf: std.ArrayList(u8) = .empty;
+    defer req_buf.deinit(gpa);
+    try req_buf.appendSlice(gpa, "{\"session_ids\":[");
+    for (session_ids, 0..) |sid, i| {
+        if (i > 0) try req_buf.append(gpa, ',');
+        try req_buf.print(gpa, "{d}", .{sid});
+    }
+    try req_buf.append(gpa, ']');
+    if (separator) |sep| {
+        try req_buf.appendSlice(gpa, ",\"separator\":");
+        try protocol.appendJsonString(gpa, &req_buf, sep);
+    }
+    try req_buf.append(gpa, '}');
+
+    const body = try httpRequestJson(io, base_url, gpa, "POST", "/v1/sessions/merge", req_buf.items, 64 * 1024);
+    defer gpa.free(body);
+    const IdResp = struct { id: u64 };
+    const parsed = std.json.parseFromSlice(IdResp, gpa, body, .{ .ignore_unknown_fields = true }) catch return error.HttpError;
+    defer parsed.deinit();
+    return parsed.value.id;
+}
+
+/// Parses a `GET /v1/capabilities` JSON payload into a typed `llm.Capabilities` struct.
+pub fn parseCapabilities(gpa: Allocator, json_body: []const u8) llm.Capabilities {
+    const LlmCaps = struct {
+        max_ctx: ?u32 = null,
+        max_slots: ?u32 = null,
+        vision: ?bool = null,
+        elastic_vram: ?bool = null,
+        vram_ceiling_mib: ?u64 = null,
+        cancel_by_request_id: ?bool = null,
+        judge: ?bool = null,
+        latent_steps: ?bool = null,
+        json_schema: ?bool = null,
+    };
+    const VisionCaps = struct {
+        vqa_score: ?bool = null,
+        vqa_score_batch: ?bool = null,
+    };
+    const RagCaps = struct {
+        embeddings: ?bool = null,
+        rerank: ?bool = null,
+    };
+    const GuardCaps = struct {
+        prompt_injection: ?bool = null,
+    };
+    const ImgCaps = struct {
+        enabled: ?bool = null,
+    };
+    const CapsDoc = struct {
+        llm: ?LlmCaps = null,
+        vision: ?VisionCaps = null,
+        rag: ?RagCaps = null,
+        guard: ?GuardCaps = null,
+        image: ?ImgCaps = null,
+    };
+    var out: llm.Capabilities = .{};
+    const parsed = std.json.parseFromSlice(CapsDoc, gpa, json_body, .{ .ignore_unknown_fields = true }) catch return out;
+    defer parsed.deinit();
+    if (parsed.value.llm) |lc| {
+        out.neutrino_native = true;
+        out.sessions = true;
+        out.max_ctx = lc.max_ctx orelse 0;
+        out.max_slots = @max(@as(u32, 1), lc.max_slots orelse 1);
+        out.vision = lc.vision orelse false;
+        out.elastic_vram = lc.elastic_vram orelse false;
+        out.vram_ceiling_mib = lc.vram_ceiling_mib orelse 0;
+        out.cancel_by_request_id = lc.cancel_by_request_id orelse false;
+        out.judge = lc.judge orelse false;
+        out.latent_steps = lc.latent_steps orelse false;
+        out.json_schema = lc.json_schema orelse false;
+    }
+    if (parsed.value.vision) |vc| {
+        out.vqa_score = vc.vqa_score orelse false;
+        out.vqa_score_batch = vc.vqa_score_batch orelse false;
+    }
+    if (parsed.value.rag) |rc| {
+        out.rag_embeddings = rc.embeddings orelse false;
+        out.rag_rerank = rc.rerank orelse false;
+    }
+    if (parsed.value.guard) |gc| {
+        out.guard_prompt_injection = gc.prompt_injection orelse false;
+    }
+    if (parsed.value.image) |ic| {
+        out.image_enabled = ic.enabled orelse false;
+    }
+    return out;
+}
+
 fn httpRequestJson(
     io: std.Io,
     base_url: []const u8,
@@ -74,4 +203,42 @@ fn httpRequestJson(
     var rbuf: [8192]u8 = undefined;
     var sr = stream.reader(io, &rbuf);
     return llm.readHttpBodyAllocPublic(gpa, &sr.interface, max_resp_bytes);
+}
+
+test "parseCapabilities extracts neutrino #141/#143/#144 capability flags" {
+    const gpa = std.testing.allocator;
+    const sample =
+        \\{
+        \\  "llm": {
+        \\    "model": "qwen4-35b-a3b",
+        \\    "max_ctx": 262144,
+        \\    "max_slots": 4,
+        \\    "vision": true,
+        \\    "elastic_vram": true,
+        \\    "vram_ceiling_mib": 22000,
+        \\    "cancel_by_request_id": true,
+        \\    "judge": true,
+        \\    "latent_steps": true,
+        \\    "json_schema": true
+        \\  },
+        \\  "vision": { "vqa_score": true, "vqa_score_batch": true },
+        \\  "rag": { "embeddings": true, "rerank": true },
+        \\  "guard": { "prompt_injection": true },
+        \\  "image": { "enabled": true }
+        \\}
+    ;
+    const caps = parseCapabilities(gpa, sample);
+    try std.testing.expect(caps.neutrino_native);
+    try std.testing.expectEqual(@as(u32, 4), caps.max_slots);
+    try std.testing.expectEqual(@as(u32, 262144), caps.max_ctx);
+    try std.testing.expect(caps.cancel_by_request_id);
+    try std.testing.expect(caps.judge);
+    try std.testing.expect(caps.latent_steps);
+    try std.testing.expect(caps.json_schema);
+    try std.testing.expect(caps.vqa_score);
+    try std.testing.expect(caps.vqa_score_batch);
+    try std.testing.expect(caps.rag_embeddings);
+    try std.testing.expect(caps.rag_rerank);
+    try std.testing.expect(caps.guard_prompt_injection);
+    try std.testing.expect(caps.image_enabled);
 }

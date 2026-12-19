@@ -3,10 +3,17 @@
 
 const std = @import("std");
 const protocol = @import("protocol");
+const wire = protocol.wire;
 /// OpenAI/neutrino SSE line parser and chunk accumulator.
 pub const sse = @import("sse.zig");
+/// Lock-free `GET /v1/metrics` live prefill poller & best-effort `POST /v1/cancel`.
+pub const live_metrics = @import("live_metrics.zig");
 /// Upstream `/v1/capabilities` and `/v1/images/*` HTTP helpers (`tau#12`).
 pub const image_api = @import("image_api.zig");
+/// OpenAI + neutrino chat request JSON encoder.
+pub const encode = @import("encode.zig");
+/// Control, telemetry, VRAM budget, and audio proxy helpers.
+pub const proxy = @import("proxy.zig");
 
 const log = std.log.scoped(.llm);
 const Allocator = std.mem.Allocator;
@@ -15,14 +22,32 @@ const Allocator = std.mem.Allocator;
 pub const DeltaSink = sse.DeltaSink;
 /// Re-exported completed assistant message type.
 pub const CompletionResult = sse.CompletionResult;
+/// Encodes `ChatRequest` as an OpenAI + neutrino JSON body.
+pub const encodeChatRequestBody = encode.encodeChatRequestBody;
 
-/// Capabilities discovered from the upstream inference server (`GET /health`).
+/// Capabilities discovered from the upstream inference server (`GET /v1/capabilities`).
 pub const Capabilities = struct {
     neutrino_native: bool = false,
     sessions: bool = false,
     vision: bool = false,
     elastic_vram: bool = false,
+    max_slots: u32 = 1,
+    max_ctx: u32 = 0,
+    vram_ceiling_mib: u64 = 0,
+    cancel_by_request_id: bool = false,
+    judge: bool = false,
+    latent_steps: bool = false,
+    json_schema: bool = false,
+    vqa_score: bool = false,
+    vqa_score_batch: bool = false,
+    rag_embeddings: bool = false,
+    rag_rerank: bool = false,
+    guard_prompt_injection: bool = false,
+    image_enabled: bool = false,
 };
+
+/// Parses a `GET /v1/capabilities` JSON payload into a typed `Capabilities` struct.
+pub const parseCapabilities = image_api.parseCapabilities;
 
 /// One tool schema passed to `/v1/chat/completions`.
 pub const ToolSchema = struct {
@@ -41,6 +66,16 @@ pub const ChatRequest = struct {
     reasoning_effort: ?[]const u8 = null,
     thinking_budget_tokens: ?u32 = null,
     include_entropy: bool = false,
+    /// Opt-in training-free LaTER latent exploration steps (`neutrino#99`).
+    latent_steps: ?u32 = null,
+    /// Optional latent exploration temperature.
+    latent_temp: ?f32 = null,
+    /// Optional persistent CoW session id from `POST /v1/sessions/:id/fork`.
+    session_id: ?u64 = null,
+    /// Optional raw JSON for OpenAI `response_format` (`json_schema` | `json_object`, `neutrino#143`).
+    response_format_json: ?[]const u8 = null,
+    /// Optional client request identifier sent as `X-Request-Id` for targeted cancel (`neutrino#141`).
+    request_id: ?[]const u8 = null,
     cache_namespace: ?[]const u8 = null,
     cache_policy: ?[]const u8 = null,
     temperature: f32 = 1.0,
@@ -74,6 +109,12 @@ pub const Client = struct {
     fetchCapabilitiesFn: ?*const fn (ctx: *anyopaque, gpa: Allocator) ?[]u8 = null,
     postImageFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, is_edit: bool, json_body: []const u8) Error![]u8 = null,
     postVisionScoreFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, json_body: []const u8) Error![]u8 = null,
+    cancelUpstreamFn: ?*const fn (ctx: *anyopaque) bool = null,
+    cancelRequestFn: ?*const fn (ctx: *anyopaque, request_id: ?[]const u8) bool = null,
+    forkSessionFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, session_id: u64) Error!u64 = null,
+    mergeSessionsFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, session_ids: []const u64, separator: ?[]const u8) Error!u64 = null,
+    postVramWorkflowsFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, json_body: []const u8) Error![]u8 = null,
+    postJudgeFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, json_body: []const u8) Error![]u8 = null,
 
     /// Executes a streaming chat completion.
     pub fn completeStream(
@@ -115,12 +156,52 @@ pub const Client = struct {
         if (self.postVisionScoreFn) |f| return f(self.ctx, gpa, json_body);
         return error.HttpError;
     }
+
+    /// Best-effort upstream cancel (`POST /v1/cancel`, `<= 500 ms` timeout) to abort a long prefill.
+    pub fn cancelUpstream(self: Client) bool {
+        if (self.cancelUpstreamFn) |f| return f(self.ctx);
+        return false;
+    }
+
+    /// Best-effort targeted cancel (`POST /v1/cancel {"request_id":"..."}`, `neutrino#141`).
+    pub fn cancelRequest(self: Client, request_id: ?[]const u8) bool {
+        if (self.cancelRequestFn) |f| return f(self.ctx, request_id);
+        if (request_id == null) return self.cancelUpstream();
+        return false;
+    }
+
+    /// Forks a persistent CoW KV session (`POST /v1/sessions/:id/fork`).
+    pub fn forkSession(self: Client, gpa: Allocator, session_id: u64) Error!u64 {
+        if (self.forkSessionFn) |f| return f(self.ctx, gpa, session_id);
+        return error.HttpError;
+    }
+
+    /// Merges multiple CoW KV sessions (`POST /v1/sessions/merge`).
+    pub fn mergeSessions(self: Client, gpa: Allocator, session_ids: []const u64, separator: ?[]const u8) Error!u64 {
+        if (self.mergeSessionsFn) |f| return f(self.ctx, gpa, session_ids, separator);
+        return error.HttpError;
+    }
+
+    /// Declares predictive VRAM transition rules/presets (`POST /v1/vram/workflows`).
+    pub fn postVramWorkflows(self: Client, gpa: Allocator, json_body: []const u8) Error![]u8 {
+        if (self.postVramWorkflowsFn) |f| return f(self.ctx, gpa, json_body);
+        return error.HttpError;
+    }
+
+    /// Invokes stateless 1-pass calibrated decision judge (`POST /v1/judge`, `neutrino#141`).
+    pub fn postJudge(self: Client, gpa: Allocator, json_body: []const u8) Error![]u8 {
+        if (self.postJudgeFn) |f| return f(self.ctx, gpa, json_body);
+        return error.HttpError;
+    }
 };
 
 /// Streaming HTTP/1.1 + SSE client targeting `neutrino-serve` (or any OpenAI server).
 pub const HttpClient = struct {
     io: std.Io,
     base_url: []const u8,
+
+    /// Callback invoked for each raw audio chunk streamed by `proxyAudioSpeechStream`.
+    pub const AudioChunkCallback = proxy.AudioChunkCallback;
 
     /// Creates an HTTP client targeting `base_url` (e.g. `"http://127.0.0.1:8081"`).
     pub fn init(io: std.Io, base_url: []const u8) HttpClient {
@@ -137,7 +218,43 @@ pub const HttpClient = struct {
             .fetchCapabilitiesFn = fetchCapabilitiesErased,
             .postImageFn = postImageErased,
             .postVisionScoreFn = postVisionScoreErased,
+            .cancelUpstreamFn = cancelUpstreamErased,
+            .cancelRequestFn = cancelRequestErased,
+            .forkSessionFn = forkSessionErased,
+            .mergeSessionsFn = mergeSessionsErased,
+            .postVramWorkflowsFn = postVramWorkflowsErased,
+            .postJudgeFn = postJudgeErased,
         };
+    }
+
+    fn cancelUpstreamErased(ctx: *anyopaque) bool {
+        const self: *HttpClient = @ptrCast(@alignCast(ctx));
+        return live_metrics.postCancelBestEffort(self.io, self.base_url, 500);
+    }
+
+    fn cancelRequestErased(ctx: *anyopaque, request_id: ?[]const u8) bool {
+        const self: *HttpClient = @ptrCast(@alignCast(ctx));
+        return live_metrics.postCancelRequestBestEffort(self.io, self.base_url, request_id, 500);
+    }
+
+    fn forkSessionErased(ctx: *anyopaque, gpa: Allocator, session_id: u64) Error!u64 {
+        const self: *HttpClient = @ptrCast(@alignCast(ctx));
+        return image_api.forkSession(self.io, self.base_url, gpa, session_id);
+    }
+
+    fn mergeSessionsErased(ctx: *anyopaque, gpa: Allocator, session_ids: []const u64, separator: ?[]const u8) Error!u64 {
+        const self: *HttpClient = @ptrCast(@alignCast(ctx));
+        return image_api.mergeSessions(self.io, self.base_url, gpa, session_ids, separator);
+    }
+
+    fn postVramWorkflowsErased(ctx: *anyopaque, gpa: Allocator, json_body: []const u8) Error![]u8 {
+        const self: *HttpClient = @ptrCast(@alignCast(ctx));
+        return image_api.postVramWorkflowsJson(self.io, self.base_url, gpa, json_body);
+    }
+
+    fn postJudgeErased(ctx: *anyopaque, gpa: Allocator, json_body: []const u8) Error![]u8 {
+        const self: *HttpClient = @ptrCast(@alignCast(ctx));
+        return image_api.postJudgeJson(self.io, self.base_url, gpa, json_body);
     }
 
     fn postVisionScoreErased(ctx: *anyopaque, gpa: Allocator, json_body: []const u8) Error![]u8 {
@@ -153,11 +270,6 @@ pub const HttpClient = struct {
     fn postImageErased(ctx: *anyopaque, gpa: Allocator, is_edit: bool, json_body: []const u8) Error![]u8 {
         const self: *HttpClient = @ptrCast(@alignCast(ctx));
         return image_api.postImageJson(self.io, self.base_url, gpa, is_edit, json_body);
-    }
-
-    /// Proxies `GET /v1/capabilities` to `neutrino-serve` and returns the raw JSON body.
-    pub fn proxyCapabilities(self: *HttpClient, gpa: Allocator) Error![]u8 {
-        return image_api.proxyCapabilities(self.io, self.base_url, gpa);
     }
 
     fn completeStreamErased(
@@ -181,91 +293,33 @@ pub const HttpClient = struct {
         return self.setVramFreeMib(gpa, free_mib, auto_vram);
     }
 
+    /// Proxies `GET /v1/capabilities` to `neutrino-serve` and returns the raw JSON body.
+    pub fn proxyCapabilities(self: *HttpClient, gpa: Allocator) Error![]u8 {
+        return image_api.proxyCapabilities(self.io, self.base_url, gpa);
+    }
+
     /// Calls `DELETE /v1/cache/namespace/<namespace>` on `neutrino-serve`.
     pub fn evictNamespace(self: *HttpClient, gpa: Allocator, namespace: []const u8) bool {
-        const path = gpa.print("/v1/cache/namespace/{s}", .{namespace}) catch return false;
-        defer gpa.free(path);
-        return self.simpleControlRequest("DELETE", path, null);
+        return proxy.evictNamespace(self.io, self.base_url, gpa, namespace);
     }
 
     /// Calls `POST /v1/vram/budget` on `neutrino-serve` for GPU tool VRAM handoff.
     pub fn setVramFreeMib(self: *HttpClient, gpa: Allocator, free_mib: ?u64, auto_vram: bool) bool {
-        var buf: [128]u8 = undefined;
-        const body = if (free_mib) |m|
-            std.mem.print(&buf, "{{\"free_mib\":{d},\"auto_vram\":{}}}", .{ m, auto_vram }) catch return false
-        else
-            std.mem.print(&buf, "{{\"auto_vram\":{}}}", .{auto_vram}) catch return false;
         _ = gpa;
-        return self.simpleControlRequest("POST", "/v1/vram/budget", body);
+        return proxy.setVramFreeMib(self.io, self.base_url, free_mib, auto_vram);
     }
 
-    /// Proxies `GET /v1/vram/budget` or `POST /v1/vram/budget` to `neutrino-serve`
-    /// and returns the raw JSON body (caller frees).
+    /// Proxies `GET /v1/vram/budget` or `POST /v1/vram/budget` to `neutrino-serve`.
     pub fn proxyVramBudget(self: *HttpClient, gpa: Allocator, post_body: ?[]const u8) Error![]u8 {
-        const hp = protocol.parseHostPort(self.base_url) catch return error.InvalidUrl;
-        const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch return error.InvalidUrl;
-        const stream = addr.connect(self.io, .{ .mode = .stream }) catch return error.ConnectionFailed;
-        defer stream.close(self.io);
-
-        const method: []const u8 = if (post_body != null) "POST" else "GET";
-        const body = post_body orelse "";
-        var wbuf: [1024]u8 = undefined;
-        var sw = stream.writer(self.io, &wbuf);
-        var hbuf: [512]u8 = undefined;
-        const hdr = if (post_body != null)
-            std.mem.print(
-                &hbuf,
-                "{s} /v1/vram/budget HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
-                .{ method, hp.host, hp.port, body.len },
-            ) catch return error.IoFailed
-        else
-            std.mem.print(
-                &hbuf,
-                "{s} /v1/vram/budget HTTP/1.1\r\nHost: {s}:{d}\r\nConnection: close\r\n\r\n",
-                .{ method, hp.host, hp.port },
-            ) catch return error.IoFailed;
-        sw.interface.writeAll(hdr) catch return error.IoFailed;
-        if (body.len > 0) sw.interface.writeAll(body) catch return error.IoFailed;
-        sw.interface.flush() catch return error.IoFailed;
-
-        var rbuf: [4096]u8 = undefined;
-        var sr = stream.reader(self.io, &rbuf);
-        return readHttpBodyAlloc(gpa, &sr.interface, 256 * 1024);
+        return proxy.proxyVramBudget(self.io, self.base_url, gpa, post_body);
     }
 
-    /// Fetches `GET /health` from upstream `neutrino-serve` and returns the raw JSON body (caller frees).
+    /// Fetches `GET /health` from upstream `neutrino-serve` and returns the raw JSON body.
     pub fn proxyHealth(self: *HttpClient, gpa: Allocator) Error![]u8 {
-        const hp = protocol.parseHostPort(self.base_url) catch return error.InvalidUrl;
-        const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch return error.InvalidUrl;
-        const stream = addr.connect(self.io, .{ .mode = .stream }) catch return error.ConnectionFailed;
-        defer stream.close(self.io);
-
-        var wbuf: [512]u8 = undefined;
-        var sw = stream.writer(self.io, &wbuf);
-        var hbuf: [256]u8 = undefined;
-        const hdr = std.mem.print(
-            &hbuf,
-            "GET /health HTTP/1.1\r\nHost: {s}:{d}\r\nConnection: close\r\n\r\n",
-            .{ hp.host, hp.port },
-        ) catch return error.IoFailed;
-        sw.interface.writeAll(hdr) catch return error.IoFailed;
-        sw.interface.flush() catch return error.IoFailed;
-
-        var rbuf: [4096]u8 = undefined;
-        var sr = stream.reader(self.io, &rbuf);
-        return readHttpBodyAlloc(gpa, &sr.interface, 64 * 1024);
+        return proxy.proxyHealth(self.io, self.base_url, gpa);
     }
 
-    /// Callback invoked for each raw audio chunk streamed by `proxyAudioSpeechStream`.
-    /// Returning `false` aborts the upstream connection immediately (barge-in).
-    pub const AudioChunkCallback = struct {
-        ctx: *anyopaque,
-        onChunkFn: *const fn (ctx: *anyopaque, bytes: []const u8) bool,
-    };
-
-    /// Proxies `POST /v1/audio/transcriptions` (raw `audio/wav` or `multipart/form-data`,
-    /// with optional query string such as `mood=true`) to `neutrino-serve` and returns the
-    /// raw JSON transcription body (caller frees).
+    /// Proxies `POST /v1/audio/transcriptions` to `neutrino-serve`.
     pub fn proxyAudioTranscriptions(
         self: *HttpClient,
         gpa: Allocator,
@@ -273,11 +327,10 @@ pub const HttpClient = struct {
         content_type: []const u8,
         query: []const u8,
     ) Error![]u8 {
-        return self.proxyAudioPost(gpa, "/v1/audio/transcriptions", query, body, content_type);
+        return proxy.proxyAudioPost(self.io, self.base_url, gpa, "/v1/audio/transcriptions", query, body, content_type);
     }
 
-    /// Proxies `POST /v1/audio/decide` (raw `audio/wav` or JSON, with optional query string
-    /// such as `preset=eou|barge_in|mood`) to `neutrino-serve` and returns the raw JSON body.
+    /// Proxies `POST /v1/audio/decide` to `neutrino-serve`.
     pub fn proxyAudioDecide(
         self: *HttpClient,
         gpa: Allocator,
@@ -285,236 +338,17 @@ pub const HttpClient = struct {
         content_type: []const u8,
         query: []const u8,
     ) Error![]u8 {
-        return self.proxyAudioPost(gpa, "/v1/audio/decide", query, body, content_type);
+        return proxy.proxyAudioPost(self.io, self.base_url, gpa, "/v1/audio/decide", query, body, content_type);
     }
 
-    fn proxyAudioPost(
-        self: *HttpClient,
-        gpa: Allocator,
-        path: []const u8,
-        query: []const u8,
-        body: []const u8,
-        content_type: []const u8,
-    ) Error![]u8 {
-        const hp = protocol.parseHostPort(self.base_url) catch return error.InvalidUrl;
-        const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch return error.InvalidUrl;
-        const stream = addr.connect(self.io, .{ .mode = .stream }) catch return error.ConnectionFailed;
-        defer stream.close(self.io);
-
-        const ct = if (content_type.len > 0) content_type else "audio/wav";
-        var wbuf: [4096]u8 = undefined;
-        var sw = stream.writer(self.io, &wbuf);
-        var hbuf: [512]u8 = undefined;
-        const hdr = if (query.len > 0)
-            std.mem.print(
-                &hbuf,
-                "POST {s}?{s} HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
-                .{ path, query, hp.host, hp.port, ct, body.len },
-            ) catch return error.IoFailed
-        else
-            std.mem.print(
-                &hbuf,
-                "POST {s} HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
-                .{ path, hp.host, hp.port, ct, body.len },
-            ) catch return error.IoFailed;
-        sw.interface.writeAll(hdr) catch return error.IoFailed;
-        if (body.len > 0) sw.interface.writeAll(body) catch return error.IoFailed;
-        sw.interface.flush() catch return error.IoFailed;
-
-        var rbuf: [8192]u8 = undefined;
-        var sr = stream.reader(self.io, &rbuf);
-        return readHttpBodyAlloc(gpa, &sr.interface, 1 << 20);
-    }
-
-    /// Proxies `POST /v1/audio/speech` to `neutrino-serve`, streaming raw audio chunks
-    /// (`audio/pcm` or `audio/wav`) live to `cb`. Returning `false` from `cb` closes the
-    /// upstream TCP socket immediately so `neutrino-serve` aborts GPU synthesis in `< 5 ms`.
-    pub fn proxyAudioSpeechStream(
-        self: *HttpClient,
-        json_body: []const u8,
-        cb: AudioChunkCallback,
-    ) Error!void {
-        const hp = protocol.parseHostPort(self.base_url) catch return error.InvalidUrl;
-        const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch return error.InvalidUrl;
-        const stream = addr.connect(self.io, .{ .mode = .stream }) catch return error.ConnectionFailed;
-        defer stream.close(self.io);
-
-        var wbuf: [4096]u8 = undefined;
-        var sw = stream.writer(self.io, &wbuf);
-        var hbuf: [512]u8 = undefined;
-        const hdr = std.mem.print(
-            &hbuf,
-            "POST /v1/audio/speech HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
-            .{ hp.host, hp.port, json_body.len },
-        ) catch return error.IoFailed;
-        sw.interface.writeAll(hdr) catch return error.IoFailed;
-        if (json_body.len > 0) sw.interface.writeAll(json_body) catch return error.IoFailed;
-        sw.interface.flush() catch return error.IoFailed;
-
-        var rbuf: [8192]u8 = undefined;
-        var sr = stream.reader(self.io, &rbuf);
-
-        var line_buf: [512]u8 = undefined;
-        const status_line = readHttpLine(&sr.interface, &line_buf) catch return error.IoFailed;
-        const st = parseHttpStatus(status_line) orelse return error.HttpError;
-        var is_chunked = false;
-        while (true) {
-            const hline = readHttpLine(&sr.interface, &line_buf) catch return error.IoFailed;
-            if (hline.len == 0) break;
-            if (std.ascii.startsWithIgnoreCase(hline, "transfer-encoding:") and
-                std.ascii.findIgnoreCase(hline, "chunked") != null)
-            {
-                is_chunked = true;
-            }
-        }
-        if (st < 200 or st >= 300) return error.HttpError;
-
-        var chunk_buf: [4096]u8 = undefined;
-        if (is_chunked) {
-            while (true) {
-                const sz_line = readHttpLine(&sr.interface, &line_buf) catch break;
-                const semi = std.mem.findScalar(u8, sz_line, ';') orelse sz_line.len;
-                const hex = std.mem.trim(u8, sz_line[0..semi], " \t");
-                const chunk_len = std.fmt.parseInt(usize, hex, 16) catch return error.HttpError;
-                if (chunk_len == 0) break;
-
-                var remaining = chunk_len;
-                while (remaining > 0) {
-                    const want = @min(remaining, chunk_buf.len);
-                    var got: usize = 0;
-                    while (got < want) {
-                        const slice = chunk_buf[got..want];
-                        const n = sr.interface.readSliceShort(slice) catch return error.IoFailed;
-                        if (n == 0) return error.IoFailed;
-                        got += n;
-                    }
-                    remaining -= got;
-                    if (!cb.onChunkFn(cb.ctx, chunk_buf[0..got])) return error.Cancelled;
-                }
-                // Consume trailing CRLF after chunk payload.
-                _ = readHttpLine(&sr.interface, &line_buf) catch break;
-            }
-        } else {
-            while (true) {
-                const n = sr.interface.readSliceShort(&chunk_buf) catch return error.IoFailed;
-                if (n == 0) break;
-                if (!cb.onChunkFn(cb.ctx, chunk_buf[0..n])) return error.Cancelled;
-            }
-        }
+    /// Proxies `POST /v1/audio/speech` to `neutrino-serve`, streaming raw audio chunks live.
+    pub fn proxyAudioSpeechStream(self: *HttpClient, json_body: []const u8, cb: AudioChunkCallback) Error!void {
+        return proxy.proxyAudioSpeechStream(self.io, self.base_url, json_body, cb);
     }
 
     /// Best-effort pre-warm proxy for `POST /v1/audio/warm` (`#79`).
     pub fn proxyAudioWarm(self: *HttpClient, json_body: []const u8) bool {
-        return self.simpleControlRequest("POST", "/v1/audio/warm", if (json_body.len > 0) json_body else "{}");
-    }
-
-    fn readHttpBodyAlloc(gpa: Allocator, reader: *std.Io.Reader, max_bytes: usize) Error![]u8 {
-        var line_buf: [1024]u8 = undefined;
-        const status_line = readHttpLine(reader, &line_buf) catch return error.IoFailed;
-        const st = parseHttpStatus(status_line) orelse return error.HttpError;
-        var content_length: ?usize = null;
-        var is_chunked = false;
-        while (true) {
-            const hline = readHttpLine(reader, &line_buf) catch return error.IoFailed;
-            if (hline.len == 0) break;
-            if (std.ascii.startsWithIgnoreCase(hline, "content-length:")) {
-                const val = std.mem.trim(u8, hline["content-length:".len..], " \t");
-                content_length = std.fmt.parseInt(usize, val, 10) catch null;
-            } else if (std.ascii.startsWithIgnoreCase(hline, "transfer-encoding:") and
-                std.ascii.findIgnoreCase(hline, "chunked") != null)
-            {
-                is_chunked = true;
-            }
-        }
-        if (st < 200 or st >= 300) return error.HttpError;
-
-        if (content_length) |len| {
-            if (len > max_bytes) return error.IoFailed;
-            const out = try gpa.alloc(u8, len);
-            errdefer gpa.free(out);
-            if (len > 0) reader.readSliceAll(out) catch return error.IoFailed;
-            return out;
-        }
-        if (is_chunked) {
-            var out: std.ArrayList(u8) = .empty;
-            errdefer out.deinit(gpa);
-            while (true) {
-                const sz_line = readHttpLine(reader, &line_buf) catch return error.IoFailed;
-                const semi = std.mem.findScalar(u8, sz_line, ';') orelse sz_line.len;
-                const hex = std.mem.trim(u8, sz_line[0..semi], " \t");
-                if (hex.len == 0) continue;
-                const chunk_len = std.fmt.parseInt(usize, hex, 16) catch return error.HttpError;
-                if (chunk_len == 0) break;
-                if (out.items.len + chunk_len > max_bytes) return error.IoFailed;
-                const start = out.items.len;
-                try out.resize(gpa, start + chunk_len);
-                reader.readSliceAll(out.items[start .. start + chunk_len]) catch return error.IoFailed;
-                _ = readHttpLine(reader, &line_buf) catch break;
-            }
-            return out.toOwnedSlice(gpa);
-        }
-        return reader.allocRemaining(gpa, .limited(max_bytes)) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.IoFailed,
-        };
-    }
-
-    fn readHttpLine(reader: *std.Io.Reader, buf: []u8) error{ IoFailed, EndOfStream }![]const u8 {
-        var n: usize = 0;
-        while (n < buf.len) {
-            const b = reader.takeByte() catch |err| switch (err) {
-                error.EndOfStream => return if (n == 0) error.EndOfStream else buf[0..n],
-                else => return error.IoFailed,
-            };
-            if (b == '\n') break;
-            if (b != '\r') {
-                buf[n] = b;
-                n += 1;
-            }
-        }
-        return buf[0..n];
-    }
-
-    fn simpleControlRequest(self: *HttpClient, method: []const u8, path: []const u8, body_opt: ?[]const u8) bool {
-        const hp = protocol.parseHostPort(self.base_url) catch return false;
-        const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch return false;
-        const stream = addr.connect(self.io, .{ .mode = .stream }) catch return false;
-        defer stream.close(self.io);
-
-        const body = body_opt orelse "";
-        var wbuf: [1024]u8 = undefined;
-        var sw = stream.writer(self.io, &wbuf);
-        var hbuf: [512]u8 = undefined;
-        const hdr = if (body_opt != null)
-            std.mem.print(
-                &hbuf,
-                "{s} {s} HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
-                .{ method, path, hp.host, hp.port, body.len },
-            ) catch return false
-        else
-            std.mem.print(
-                &hbuf,
-                "{s} {s} HTTP/1.1\r\nHost: {s}:{d}\r\nConnection: close\r\n\r\n",
-                .{ method, path, hp.host, hp.port },
-            ) catch return false;
-        sw.interface.writeAll(hdr) catch return false;
-        if (body.len > 0) sw.interface.writeAll(body) catch return false;
-        sw.interface.flush() catch return false;
-
-        var rbuf: [1024]u8 = undefined;
-        var sr = stream.reader(self.io, &rbuf);
-        var line_buf: [128]u8 = undefined;
-        var n: usize = 0;
-        while (n < line_buf.len) {
-            const b = sr.interface.takeByte() catch break;
-            if (b == '\n') break;
-            if (b != '\r') {
-                line_buf[n] = b;
-                n += 1;
-            }
-        }
-        const st = parseHttpStatus(line_buf[0..n]) orelse return false;
-        return st >= 200 and st < 300;
+        return proxy.proxyAudioWarm(self.io, self.base_url, json_body);
     }
 
     /// Streams `POST /v1/chat/completions` and accumulates the full assistant turn.
@@ -538,40 +372,56 @@ pub const HttpClient = struct {
 
         var wbuf: [4096]u8 = undefined;
         var sw = stream.writer(self.io, &wbuf);
-        var hdr_buf: [512]u8 = undefined;
-        const hdr = std.mem.print(
-            &hdr_buf,
-            "POST /v1/chat/completions HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
-            .{ hp.host, hp.port, body.items.len },
-        ) catch return error.IoFailed;
+        var hdr_buf: [640]u8 = undefined;
+        const hdr = if (req.request_id) |rid|
+            std.mem.print(
+                &hdr_buf,
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nX-Request-Id: {s}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
+                .{ hp.host, hp.port, body.items.len, rid },
+            ) catch return error.IoFailed
+        else
+            std.mem.print(
+                &hdr_buf,
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
+                .{ hp.host, hp.port, body.items.len },
+            ) catch return error.IoFailed;
         sw.interface.writeAll(hdr) catch return error.IoFailed;
         sw.interface.writeAll(body.items) catch return error.IoFailed;
         sw.interface.flush() catch return error.IoFailed;
+
+        // Spawn lightweight prefill poller + cancel watchdog only while waiting for the first SSE token.
+        var poller: live_metrics.PrefillPoller = .{
+            .io = self.io,
+            .gpa = gpa,
+            .base_url = self.base_url,
+            .stream_fd = stream.socket.handle,
+            .request_id = req.request_id,
+            .sink = sink,
+            .cancel_flag = cancel_flag,
+        };
+        poller.start();
+        defer poller.stopAndJoin();
 
         var rbuf: [8192]u8 = undefined;
         var sr = stream.reader(self.io, &rbuf);
 
         // Read HTTP status line and response headers.
-        const status_line = readLineAlloc(gpa, &sr.interface) catch |err| switch (err) {
+        const status_line = wire.readLineAlloc(gpa, &sr.interface) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return error.IoFailed,
+            else => return if (cancel_flag.load(.acquire)) error.Cancelled else error.IoFailed,
         };
         defer gpa.free(status_line);
-        const status = parseHttpStatus(status_line) orelse return error.HttpError;
+        const status = wire.parseHttpStatus(status_line) orelse return error.HttpError;
 
         var is_chunked = false;
         while (true) {
-            const hline = readLineAlloc(gpa, &sr.interface) catch |err| switch (err) {
+            const hline = wire.readLineAlloc(gpa, &sr.interface) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => return error.IoFailed,
+                else => return if (cancel_flag.load(.acquire)) error.Cancelled else error.IoFailed,
             };
             defer gpa.free(hline);
             if (hline.len == 0) break;
-            if (std.ascii.startsWithIgnoreCase(hline, "transfer-encoding:") and
-                std.ascii.findIgnoreCase(hline, "chunked") != null)
-            {
-                is_chunked = true;
-            }
+            if (wire.isChunkedHeaderLine(hline)) is_chunked = true;
         }
         if (status < 200 or status >= 300) {
             const snippet = sr.interface.allocRemaining(gpa, .limited(512)) catch null;
@@ -588,15 +438,18 @@ pub const HttpClient = struct {
         defer acc.deinit();
 
         if (is_chunked) {
-            try readChunkedSse(gpa, &sr.interface, &acc, sink, cancel_flag);
+            readChunkedSse(gpa, &sr.interface, &acc, sink, &poller, cancel_flag) catch |err| {
+                return if (cancel_flag.load(.acquire)) error.Cancelled else err;
+            };
         } else {
             while (!cancel_flag.load(.acquire)) {
-                const line = readLineAlloc(gpa, &sr.interface) catch |err| switch (err) {
+                const line = wire.readLineAlloc(gpa, &sr.interface) catch |err| switch (err) {
                     error.EndOfStream => break,
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => return error.IoFailed,
+                    else => return if (cancel_flag.load(.acquire)) error.Cancelled else error.IoFailed,
                 };
                 defer gpa.free(line);
+                if (std.mem.startsWith(u8, line, "data:")) poller.markFirstToken();
                 if (try acc.feedLine(line, sink)) break;
             }
         }
@@ -610,22 +463,24 @@ fn readChunkedSse(
     reader: *std.Io.Reader,
     acc: *sse.StreamAccumulator,
     sink: ?DeltaSink,
+    poller: *live_metrics.PrefillPoller,
     cancel_flag: *const std.atomic.Value(bool),
 ) Error!void {
     var line_buf: std.ArrayList(u8) = .empty;
     defer line_buf.deinit(gpa);
 
     while (!cancel_flag.load(.acquire)) {
-        const size_line = readLineAlloc(gpa, reader) catch |err| switch (err) {
+        const size_line = wire.readLineAlloc(gpa, reader) catch |err| switch (err) {
             error.EndOfStream => break,
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.IoFailed,
         };
         defer gpa.free(size_line);
-        const semi = std.mem.findScalar(u8, size_line, ';') orelse size_line.len;
-        const hex = std.mem.trim(u8, size_line[0..semi], " \t\r");
-        if (hex.len == 0) continue;
-        const chunk_len = std.fmt.parseInt(usize, hex, 16) catch return error.IoFailed;
+        const chunk_len = switch (wire.parseChunkSizeLine(size_line)) {
+            .empty => continue,
+            .invalid => return error.IoFailed,
+            .size => |n| n,
+        };
         if (chunk_len == 0) break;
 
         var rem = chunk_len;
@@ -638,6 +493,7 @@ fn readChunkedSse(
             for (tmp[0..want], 0..) |b, idx| {
                 if (b == '\n') {
                     try line_buf.appendSlice(gpa, tmp[start..idx]);
+                    if (std.mem.startsWith(u8, line_buf.items, "data:")) poller.markFirstToken();
                     const done = try acc.feedLine(line_buf.items, sink);
                     line_buf.clearRetainingCapacity();
                     if (done) return;
@@ -648,7 +504,6 @@ fn readChunkedSse(
                 try line_buf.appendSlice(gpa, tmp[start..want]);
             }
         }
-        // Consume trailing CRLF after chunk payload.
         var crlf: [2]u8 = undefined;
         reader.readSliceAll(&crlf) catch return error.IoFailed;
     }
@@ -657,296 +512,22 @@ fn readChunkedSse(
     }
 }
 
-fn readLineAlloc(gpa: Allocator, reader: *std.Io.Reader) (Allocator.Error || error{ EndOfStream, ReadFailed })![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    while (true) {
-        const b = reader.takeByte() catch |err| switch (err) {
-            error.EndOfStream => {
-                if (out.items.len == 0) return error.EndOfStream;
-                break;
-            },
-            error.ReadFailed => return error.ReadFailed,
-        };
-        if (b == '\n') break;
-        if (b != '\r') try out.append(gpa, b);
-    }
-    return out.toOwnedSlice(gpa);
-}
-
-fn parseHttpStatus(line: []const u8) ?u16 {
-    const sp1 = std.mem.findScalar(u8, line, ' ') orelse return null;
-    const rest = line[sp1 + 1 ..];
-    const sp2 = std.mem.findScalar(u8, rest, ' ') orelse rest.len;
-    return std.fmt.parseInt(u16, rest[0..sp2], 10) catch null;
-}
-
-/// Encodes `ChatRequest` as an OpenAI + neutrino JSON body.
-pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: ChatRequest) Allocator.Error!void {
-    try out.appendSlice(gpa, "{\"model\":");
-    try protocol.appendJsonString(gpa, out, req.model);
-    try out.appendSlice(gpa, ",\"stream\":true,\"temperature\":");
-    try out.print(gpa, "{d:.3}", .{req.temperature});
-    try out.print(gpa, ",\"max_tokens\":{d}", .{req.max_tokens});
-
-    if (req.reasoning_effort) |re| {
-        try out.appendSlice(gpa, ",\"reasoning_effort\":");
-        try protocol.appendJsonString(gpa, out, re);
-    }
-    if (req.thinking_budget_tokens) |tb| {
-        try out.print(gpa, ",\"thinking_budget_tokens\":{d}", .{tb});
-    }
-    if (req.include_entropy) {
-        try out.appendSlice(gpa, ",\"include_entropy\":true");
-    }
-    if (req.cache_namespace) |ns| {
-        try out.appendSlice(gpa, ",\"cache_namespace\":");
-        try protocol.appendJsonString(gpa, out, ns);
-    }
-    if (req.cache_policy) |cp| {
-        try out.appendSlice(gpa, ",\"cache_policy\":");
-        try protocol.appendJsonString(gpa, out, cp);
-    }
-    if (req.tool_mode) |tm| {
-        try out.appendSlice(gpa, ",\"tool_mode\":");
-        try protocol.appendJsonString(gpa, out, tm);
-    }
-    if (req.allowed_tools) |at| {
-        try out.appendSlice(gpa, ",\"allowed_tools\":[");
-        for (at, 0..) |name, i| {
-            if (i > 0) try out.append(gpa, ',');
-            try protocol.appendJsonString(gpa, out, name);
-        }
-        try out.append(gpa, ']');
-    }
-
-    if (req.tools.len > 0) {
-        try out.appendSlice(gpa, ",\"tools\":[");
-        for (req.tools, 0..) |t, i| {
-            if (i > 0) try out.append(gpa, ',');
-            try out.appendSlice(gpa, "{\"type\":\"function\",\"function\":{\"name\":");
-            try protocol.appendJsonString(gpa, out, t.name);
-            try out.appendSlice(gpa, ",\"description\":");
-            try protocol.appendJsonString(gpa, out, t.description);
-            try out.appendSlice(gpa, ",\"parameters\":");
-            try out.appendSlice(gpa, t.parameters_json);
-            try out.appendSlice(gpa, "}}");
-        }
-        try out.append(gpa, ']');
-    }
-
-    try out.appendSlice(gpa, ",\"messages\":[");
-    var total_images: usize = 0;
-    if (req.max_context_images != null) {
-        for (req.nodes) |node| {
-            if (node.kind == .user or node.kind == .tool) total_images += node.images.len;
-        }
-    }
-    const skip_images: usize = if (req.max_context_images) |cap|
-        (if (total_images > cap) total_images - cap else 0)
-    else
-        0;
-    var seen_images: usize = 0;
-
-    var first_msg = true;
-    for (req.nodes) |node| {
-        if (node.kind == .meta or node.kind == .heard) continue;
-        if (!first_msg) try out.append(gpa, ',');
-        first_msg = false;
-        switch (node.kind) {
-            .meta, .heard => unreachable,
-            .system => {
-                try out.appendSlice(gpa, "{\"role\":\"system\",\"content\":");
-                try protocol.appendJsonString(gpa, out, node.content orelse "");
-                try out.append(gpa, '}');
-            },
-            .user => {
-                try out.appendSlice(gpa, "{\"role\":\"user\",\"content\":");
-                try appendMultimodalContent(gpa, out, node.content, node.images, skip_images, &seen_images);
-                try out.append(gpa, '}');
-            },
-            .compact => {
-                try out.appendSlice(gpa, "{\"role\":\"user\",\"content\":");
-                try protocol.appendJsonString(gpa, out, node.content orelse "");
-                try out.append(gpa, '}');
-            },
-            .assistant => {
-                try out.appendSlice(gpa, "{\"role\":\"assistant\",\"content\":");
-                if (node.content) |c| {
-                    if (node.heard_bytes) |hb| {
-                        const cut = protocol.clampUtf8Boundary(c, hb);
-                        if (cut < c.len) {
-                            const heard = c[0..cut];
-                            const unheard = c[cut..];
-                            const annotated = if (heard.len > 0)
-                                try gpa.print(
-                                    "{s}\n\n[interrupted: the user stopped you here and did NOT hear the rest of your reply: \"{s}\"]",
-                                    .{ heard, unheard },
-                                )
-                            else
-                                try gpa.print(
-                                    "[interrupted: the user stopped you before hearing any of your reply: \"{s}\"]",
-                                    .{unheard},
-                                );
-                            defer gpa.free(annotated);
-                            try protocol.appendJsonString(gpa, out, annotated);
-                        } else {
-                            try protocol.appendJsonString(gpa, out, c);
-                        }
-                    } else {
-                        try protocol.appendJsonString(gpa, out, c);
-                    }
-                } else {
-                    try out.appendSlice(gpa, "null");
-                }
-                if (node.tool_calls.len > 0) {
-                    try out.appendSlice(gpa, ",\"tool_calls\":[");
-                    for (node.tool_calls, 0..) |tc, ci| {
-                        if (ci > 0) try out.append(gpa, ',');
-                        try out.appendSlice(gpa, "{\"id\":");
-                        try protocol.appendJsonString(gpa, out, tc.id);
-                        try out.appendSlice(gpa, ",\"type\":\"function\",\"function\":{\"name\":");
-                        try protocol.appendJsonString(gpa, out, tc.name);
-                        try out.appendSlice(gpa, ",\"arguments\":");
-                        try protocol.appendJsonString(gpa, out, tc.arguments);
-                        try out.appendSlice(gpa, "}}");
-                    }
-                    try out.append(gpa, ']');
-                }
-                try out.append(gpa, '}');
-            },
-            .tool => {
-                try out.appendSlice(gpa, "{\"role\":\"tool\",\"tool_call_id\":");
-                try protocol.appendJsonString(gpa, out, node.call_id orelse "");
-                try out.appendSlice(gpa, ",\"content\":");
-                try appendMultimodalContent(gpa, out, node.content, node.images, skip_images, &seen_images);
-                try out.append(gpa, '}');
-            },
-        }
-    }
-    try out.appendSlice(gpa, "]}");
-}
-
-fn appendMultimodalContent(
-    gpa: Allocator,
-    out: *std.ArrayList(u8),
-    content_opt: ?[]const u8,
-    images: []const []const u8,
-    skip_images: usize,
-    seen_images: *usize,
-) Allocator.Error!void {
-    if (images.len == 0) {
-        try protocol.appendJsonString(gpa, out, content_opt orelse "");
-        return;
-    }
-    const base_idx = seen_images.*;
-    seen_images.* += images.len;
-
-    var kept_count: usize = 0;
-    for (0..images.len) |i| {
-        if (base_idx + i >= skip_images) kept_count += 1;
-    }
-    if (kept_count == 0) {
-        const txt = content_opt orelse "";
-        if (txt.len > 0) {
-            const combined = try gpa.print("{s}\n[previous image omitted]", .{txt});
-            defer gpa.free(combined);
-            try protocol.appendJsonString(gpa, out, combined);
-        } else {
-            try protocol.appendJsonString(gpa, out, "[previous image omitted]");
-        }
-        return;
-    }
-
-    try out.append(gpa, '[');
-    var emitted: usize = 0;
-    for (images, 0..) |uri, i| {
-        if (base_idx + i < skip_images) continue;
-        if (emitted > 0) try out.append(gpa, ',');
-        try out.appendSlice(gpa, "{\"type\":\"image_url\",\"image_url\":{\"url\":");
-        try protocol.appendJsonString(gpa, out, uri);
-        try out.appendSlice(gpa, "}}");
-        emitted += 1;
-    }
-    if (content_opt) |txt| {
-        if (txt.len > 0) {
-            try out.appendSlice(gpa, ",{\"type\":\"text\",\"text\":");
-            try protocol.appendJsonString(gpa, out, txt);
-            try out.append(gpa, '}');
-        }
-    }
-    try out.append(gpa, ']');
-}
-
+/// Deterministic mock LLM client and test callback client helpers.
+pub const mock = @import("mock.zig");
 /// Scripted reply returned by `MockClient` in unit tests.
-pub const MockReply = @import("mock.zig").MockReply;
+pub const MockReply = mock.MockReply;
 /// Deterministic thread-safe in-memory LLM stub for testing `core.AgentLoop` and async tasks.
-pub const MockClient = @import("mock.zig").MockClient;
+pub const MockClient = mock.MockClient;
+
+/// Public wrapper around `proxy.readHttpBodyAlloc` for sibling `image_api.zig`.
+pub fn readHttpBodyAllocPublic(gpa: Allocator, reader: *std.Io.Reader, max_bytes: usize) Error![]u8 {
+    return proxy.readHttpBodyAlloc(gpa, reader, max_bytes);
+}
 
 test {
     _ = sse;
-}
-
-test "encodeChatRequestBody produces valid JSON with neutrino extensions" {
-    const gpa = std.testing.allocator;
-    const nodes = [_]protocol.SessionNode{
-        .{ .id = "n0", .kind = .meta, .cwd = "/tmp" },
-        .{ .id = "n1", .parent = "n0", .kind = .system, .content = "You are tau." },
-        .{ .id = "n2", .parent = "n1", .kind = .user, .content = "Hi" },
-    };
-    const allowed = [_][]const u8{"read"};
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(gpa);
-    try encodeChatRequestBody(gpa, &out, .{
-        .model = "qwen4-35b-a3b",
-        .nodes = &nodes,
-        .tool_mode = "required",
-        .allowed_tools = &allowed,
-        .cache_namespace = "tau-s1",
-    });
-
-    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
-    defer parsed.deinit();
-    const obj = parsed.value.object;
-    try std.testing.expectEqualStrings("required", obj.get("tool_mode").?.string);
-    try std.testing.expectEqualStrings("tau-s1", obj.get("cache_namespace").?.string);
-    try std.testing.expectEqual(@as(usize, 2), obj.get("messages").?.array.items.len);
-}
-
-test "encodeChatRequestBody renders heard-boundary interruption on UTF-8 boundaries" {
-    const gpa = std.testing.allocator;
-    // "Bonjour à tous" -> "Bonjour " (8B) + "à" (2B: 0xC3 0xA0) + " tous"
-    const text = "Bonjour \xc3\xa0 tous, voici la suite";
-    const nodes = [_]protocol.SessionNode{
-        .{ .id = "n1", .kind = .system, .content = "Voice persona" },
-        .{ .id = "n2", .kind = .assistant, .content = text, .heard_bytes = 9 }, // mid-char inside 'à' -> clamps to 8
-        .{ .id = "n3", .kind = .assistant, .content = "Complete reply", .heard_bytes = 100 },
-        .{ .id = "n4", .kind = .assistant, .content = "Not heard", .heard_bytes = 0 },
-    };
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(gpa);
-    try encodeChatRequestBody(gpa, &out, .{ .model = "qwen4-35b-a3b", .nodes = &nodes });
-
-    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
-    defer parsed.deinit();
-    const msgs = parsed.value.object.get("messages").?.array.items;
-    try std.testing.expectEqual(@as(usize, 4), msgs.len);
-    const m1 = msgs[1].object.get("content").?.string;
-    try std.testing.expect(std.mem.startsWith(u8, m1, "Bonjour \n\n[interrupted:"));
-    try std.testing.expect(std.mem.find(u8, m1, "\xc3\xa0 tous, voici la suite") != null);
-    // Full heard -> exact original string without interruption annotation.
-    try std.testing.expectEqualStrings("Complete reply", msgs[2].object.get("content").?.string);
-    // Zero heard -> before hearing any annotation.
-    const m3 = msgs[3].object.get("content").?.string;
-    try std.testing.expect(std.mem.find(u8, m3, "before hearing any") != null);
-}
-
-/// Public wrapper around `HttpClient.readHttpBodyAlloc` for sibling `image_api.zig`.
-pub fn readHttpBodyAllocPublic(gpa: Allocator, reader: *std.Io.Reader, max_bytes: usize) Error![]u8 {
-    return HttpClient.readHttpBodyAlloc(gpa, reader, max_bytes);
-}
-
-test {
+    _ = live_metrics;
     _ = image_api;
+    _ = encode;
     _ = @import("qa_test.zig");
 }

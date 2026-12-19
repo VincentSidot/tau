@@ -5,6 +5,10 @@ const std = @import("std");
 const protocol = @import("protocol");
 /// Global + project `.tau/` configuration loader (`.zon` tools, hooks, MCP).
 pub const config = @import("config.zig");
+/// Kernel-first shell sandbox (Linux UserNS+BindRO+Landlock & macOS Seatbelt) (`#25`).
+pub const sandbox = @import("sandbox.zig");
+/// 3-scope shell permissions, capability matching, `/void/self/permissions`, and audit log (`#26`).
+pub const permissions = @import("permissions.zig");
 
 const log = std.log.scoped(.tools);
 const Allocator = std.mem.Allocator;
@@ -78,6 +82,11 @@ pub const core_tools = [_]protocol.ToolSummary{
         .description = "Cancel a running delegated background task by task_id.",
         .source = "core",
     },
+    .{
+        .name = "eval",
+        .description = "Evaluate sandboxed Clojure-EDN code for data shaping, persistent (def ...), /void/ ops, multimodal ImageRef handling, and guarded tool/MCP orchestration.",
+        .source = "core",
+    },
 };
 
 /// Sub-agent-only tool definition injected into background `delegate_async` explorations.
@@ -85,7 +94,7 @@ pub const sub_agent_report_progress_def: ToolDef = .{
     .name = "report_progress",
     .description = "Send a live preliminary progress report or answer a parent agent message while keeping the task running.",
     .parameters_json =
-    \\{"type":"object","properties":{"message":{"type":"string","description":"Concise factual progress update or answer to the parent agent"},"notify_parent":{"type":"boolean","description":"Set true to proactively notify/wake the parent agent immediately (e.g. answering a parent question or flagging a blocker)"},"escalate_thinking":{"type":"boolean","description":"Set true to boost reasoning_effort to high on the next step for a hard bug or tricky decision"}},"required":["message"]}
+    \\{"type":"object","properties":{"message":{"type":"string","description":"Concise factual progress update or answer to the parent agent"},"notify_parent":{"type":"boolean","description":"Set true to proactively notify/wake the parent agent immediately (e.g. answering a parent question or flagging a blocker)"},"escalate_thinking":{"type":"boolean","description":"Deprecated flag retained for schema compatibility (reasoning_effort stays constant on the branch to preserve KV cache)"}},"required":["message"]}
     ,
 };
 
@@ -107,9 +116,9 @@ pub const builtin_defs = [_]ToolDef{
     },
     .{
         .name = "bash",
-        .description = "Execute a shell command in the session working directory and return stdout/stderr.",
+        .description = "Execute a sandboxed shell command in the session working directory and return stdout/stderr. Optional elevation requests granular temporary permissions (net, fs:ro:<p>, fs:rw:<p>).",
         .parameters_json =
-        \\{"type":"object","properties":{"cmd":{"type":"string","description":"Shell command passed to /bin/sh -c"},"cwd":{"type":"string","description":"Optional working directory override"},"timeout_ms":{"type":"integer","description":"Timeout in milliseconds (default 30000)"}},"required":["cmd"]}
+        \\{"type":"object","properties":{"cmd":{"type":"string","description":"Shell command passed to /bin/sh -c"},"cwd":{"type":"string","description":"Optional working directory override"},"timeout_ms":{"type":"integer","description":"Timeout in milliseconds (default 30000)"},"elevation":{"type":"object","properties":{"need":{"type":"array","items":{"type":"string"},"description":"Granular capabilities requested (e.g. net:github.com, fs:ro:/path, fs:rw:/path)"},"reason":{"type":"string","description":"Concise justification for why this elevation is needed"},"escalate":{"type":"boolean","description":"Set true at most once to escalate a judge denial to the user"}}}},"required":["cmd"]}
         ,
     },
     .{
@@ -123,7 +132,7 @@ pub const builtin_defs = [_]ToolDef{
         .name = "delegate_async",
         .description = "Offload heavy multi-file exploration, builds/tests, or deep analysis onto a background sub-agent so the current turn can reply immediately. For quick 1-3 command/file checks, call bash/read directly instead. Returns a task_id.",
         .parameters_json =
-        \\{"type":"object","properties":{"goal":{"type":"string","description":"Focused goal for the background sub-agent"},"tools_scope":{"type":"array","items":{"type":"string"},"description":"Optional tool subset (default [\"read\",\"bash\"], or [] for pure reasoning)"},"reasoning_effort":{"type":"string","description":"Optional base reasoning effort: \"high\" (default, adaptive per-step dropping to \"low\" on collection turns), \"low\", or \"off\""}},"required":["goal"]}
+        \\{"type":"object","properties":{"goal":{"type":"string","description":"Focused goal for the background sub-agent"},"tools_scope":{"type":"array","items":{"type":"string"},"description":"Optional tool subset (default [\"read\",\"bash\"], or [] for pure reasoning)"},"reasoning_effort":{"type":"string","description":"Optional constant reasoning effort for the whole branch: \"high\" (default), \"low\", or \"off\""}},"required":["goal"]}
         ,
     },
     .{
@@ -145,6 +154,13 @@ pub const builtin_defs = [_]ToolDef{
         .description = "Cancel a running delegated background task by task_id.",
         .parameters_json =
         \\{"type":"object","properties":{"task_id":{"type":"string","description":"Task ID returned by delegate_async"}},"required":["task_id"]}
+        ,
+    },
+    .{
+        .name = "eval",
+        .description = "Run sandboxed Clojure-EDN code (inline or from /void/self/scratch/*.clj) under strict step/time/mem/call budgets. Supports persistent (def ...)/(defn! ...), auto-spill *1..*3, (void/*), (tool/call), (mcp/*), (img/*), (history/*), and (help :topic).",
+        .parameters_json =
+        \\{"type":"object","properties":{"code":{"type":"string","description":"Inline Clojure-EDN expression(s) to evaluate"},"file":{"type":"string","description":"Optional /void/ script path to load and evaluate instead of inline code"},"dry_run":{"type":"boolean","description":"Simulate mutative tool/MCP calls without side effects"},"budget":{"type":"object","properties":{"max_steps":{"type":"integer"},"timeout_ms":{"type":"integer"},"max_mem_bytes":{"type":"integer"},"max_calls":{"type":"integer"}}}}}
         ,
     },
 };
@@ -383,6 +399,64 @@ pub const Registry = struct {
         };
     }
 
+    /// Executes a `bash` tool call under an explicit kernel-first `sandbox.SandboxPolicy` (`#26`).
+    pub fn execBashWithPolicy(
+        self: *const Registry,
+        gpa: Allocator,
+        cwd: []const u8,
+        args_json: []const u8,
+        policy_in: sandbox.SandboxPolicy,
+    ) Allocator.Error!ToolResult {
+        const BashArgs = struct {
+            cmd: []const u8,
+            cwd: ?[]const u8 = null,
+            timeout_ms: ?u64 = null,
+        };
+        const parsed = std.json.parseFromSlice(BashArgs, gpa, args_json, .{ .ignore_unknown_fields = true }) catch {
+            return .{ .output = try gpa.dupe(u8, "error: invalid arguments for bash (expected {\"cmd\": \"...\"})"), .exit_code = 2 };
+        };
+        defer parsed.deinit();
+
+        const run_cwd = if (parsed.value.cwd) |ov| try resolvePath(gpa, cwd, ov) else try gpa.dupe(u8, cwd);
+        defer gpa.free(run_cwd);
+
+        if (run_cwd.len > 0) {
+            if (std.Io.Dir.cwd().openDir(self.io, run_cwd, .{})) |dir_handle| {
+                dir_handle.close(self.io);
+            } else |err| {
+                return .{
+                    .output = try gpa.print(
+                        "error: working directory does not exist or is inaccessible: '{s}' ({t}); pass an explicit valid \"cwd\"",
+                        .{ run_cwd, err },
+                    ),
+                    .exit_code = 1,
+                };
+            }
+        }
+
+        const timeout_ms: u64 = @min(parsed.value.timeout_ms orelse 30_000, 300_000);
+        if (policy_in.tmp_dir.len > 0) {
+            std.Io.Dir.cwd().createDirPath(self.io, policy_in.tmp_dir) catch |err| {
+                log.debug("sandbox tmp_dir create skipped: {t}", .{err});
+            };
+        }
+        var pol = policy_in;
+        pol.cwd = run_cwd;
+        var res = sandbox.runShell(gpa, self.io, pol, parsed.value.cmd, timeout_ms, max_output_bytes) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                log.warn("sandboxed shell execution failed ({t}); falling back to error output", .{err});
+                return .{
+                    .output = try gpa.print("error: sandboxed bash execution failed: {t}", .{err}),
+                    .exit_code = 1,
+                };
+            },
+        };
+        const out_owned = res.output;
+        res.output = &.{};
+        return .{ .output = out_owned, .exit_code = res.exit_code };
+    }
+
     fn execBash(self: *const Registry, gpa: Allocator, cwd: []const u8, args_json: []const u8) Allocator.Error!ToolResult {
         const BashArgs = struct {
             cmd: []const u8,
@@ -514,4 +588,6 @@ test "Registry executes edit, read, and bash deterministically" {
 
 test {
     _ = config;
+    _ = sandbox;
+    _ = permissions;
 }

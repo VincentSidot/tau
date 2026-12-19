@@ -5,11 +5,13 @@ const protocol = @import("protocol");
 
 const Allocator = std.mem.Allocator;
 
-/// Streaming callback receiving text and reasoning deltas as tokens arrive.
+/// Streaming callback receiving text, reasoning, and live prefill progress deltas.
 pub const DeltaSink = struct {
     ctx: *anyopaque,
     onReasoningFn: *const fn (ctx: *anyopaque, text: []const u8) void,
     onContentFn: *const fn (ctx: *anyopaque, text: []const u8) void,
+    /// Optional callback invoked with live prefill snapshots from `GET /v1/metrics`.
+    onProgressFn: ?*const fn (ctx: *anyopaque, progress: protocol.LiveProgress) void = null,
 
     /// Emits a reasoning token delta.
     pub fn onReasoning(self: DeltaSink, text: []const u8) void {
@@ -19,6 +21,11 @@ pub const DeltaSink = struct {
     /// Emits a content token delta.
     pub fn onContent(self: DeltaSink, text: []const u8) void {
         if (text.len > 0) self.onContentFn(self.ctx, text);
+    }
+
+    /// Emits a live prefill progress snapshot when a progress handler is attached.
+    pub fn onProgress(self: DeltaSink, progress: protocol.LiveProgress) void {
+        if (self.onProgressFn) |f| f(self.ctx, progress);
     }
 };
 
@@ -250,10 +257,13 @@ pub const StreamAccumulator = struct {
             else
                 try self.gpa.print("call_{d}", .{idx + 1});
             errdefer self.gpa.free(id);
-            const name = try c.name.toOwnedSlice(self.gpa);
+            const raw_name = c.name.items;
+            const raw_args = std.mem.trim(u8, c.arguments.items, " \t\r\n");
+            const repaired = repairMalformedToolCall(raw_name, raw_args);
+            const name = try self.gpa.dupe(u8, repaired.name);
             errdefer self.gpa.free(name);
-            const args = if (c.arguments.items.len > 0)
-                try c.arguments.toOwnedSlice(self.gpa)
+            const args = if (repaired.arguments.len > 0)
+                try self.gpa.dupe(u8, repaired.arguments)
             else
                 try self.gpa.dupe(u8, "{}");
             errdefer self.gpa.free(args);
@@ -281,6 +291,40 @@ pub const StreamAccumulator = struct {
         };
     }
 };
+
+/// Defensively recovers malformed tool calls where a model glues JSON arguments
+/// onto the tool name (e.g. `bash{"cmd":"..."}`, `bash":{"cmd":"..."}`, `eval?call_1`)
+/// while leaving `arguments` empty or `"{}"`.
+pub fn repairMalformedToolCall(raw_name: []const u8, raw_args: []const u8) struct { name: []const u8, arguments: []const u8 } {
+    const trimmed_name = std.mem.trim(u8, raw_name, " \t\r\n");
+    const empty_args = raw_args.len == 0 or std.mem.eql(u8, raw_args, "{}");
+    if (empty_args) {
+        if (std.mem.findScalar(u8, trimmed_name, '{')) |brace| {
+            const candidate = std.mem.trimEnd(u8, trimmed_name[0..brace], " \t:\"?");
+            const json_part = std.mem.trim(u8, trimmed_name[brace..], " \t\r\n");
+            if (isSimpleToolIdent(candidate) and json_part.len >= 2 and json_part[json_part.len - 1] == '}') {
+                return .{ .name = candidate, .arguments = json_part };
+            }
+        }
+    }
+    if (std.mem.findScalar(u8, trimmed_name, '?')) |q| {
+        const candidate = trimmed_name[0..q];
+        if (isSimpleToolIdent(candidate)) {
+            return .{ .name = candidate, .arguments = raw_args };
+        }
+    }
+    return .{ .name = trimmed_name, .arguments = raw_args };
+}
+
+fn isSimpleToolIdent(s: []const u8) bool {
+    if (s.len == 0 or s.len > 64) return false;
+    for (s) |ch| {
+        const ok = (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or
+            (ch >= '0' and ch <= '9') or ch == '_' or ch == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
 
 /// Helper converting `OwnedToolCall` slices to `protocol.ToolCall` views.
 pub fn asProtocolCalls(gpa: Allocator, calls: []const CompletionResult.OwnedToolCall) Allocator.Error![]protocol.ToolCall {
@@ -386,4 +430,22 @@ test "StreamAccumulator.feedLine performs zero steady-state heap allocations" {
     try std.testing.expectEqual(@as(usize, 400), acc.content.items.len);
     try std.testing.expectEqual(@as(usize, 500), acc.reasoning.items.len);
     try std.testing.expectEqual(@as(u32, 42), acc.prompt_tokens);
+}
+
+test "repairMalformedToolCall recovers glued JSON arguments and trailing call suffixes" {
+    const r1 = repairMalformedToolCall("bash{\"cmd\": \"cat ~/.zshrc\", \"timeout_ms\": 30000}", "{}");
+    try std.testing.expectEqualStrings("bash", r1.name);
+    try std.testing.expectEqualStrings("{\"cmd\": \"cat ~/.zshrc\", \"timeout_ms\": 30000}", r1.arguments);
+
+    const r2 = repairMalformedToolCall("bash\":{\"cmd\":\"ls\"}", "");
+    try std.testing.expectEqualStrings("bash", r2.name);
+    try std.testing.expectEqualStrings("{\"cmd\":\"ls\"}", r2.arguments);
+
+    const r3 = repairMalformedToolCall("eval?call_1", "{\"code\":\"(+ 1 2)\"}");
+    try std.testing.expectEqualStrings("eval", r3.name);
+    try std.testing.expectEqualStrings("{\"code\":\"(+ 1 2)\"}", r3.arguments);
+
+    const r4 = repairMalformedToolCall("read", "{\"path\":\"a.zig\"}");
+    try std.testing.expectEqualStrings("read", r4.name);
+    try std.testing.expectEqualStrings("{\"path\":\"a.zig\"}", r4.arguments);
 }

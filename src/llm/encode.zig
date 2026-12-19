@@ -1,0 +1,281 @@
+//! OpenAI + `neutrino-serve` `/v1/chat/completions` JSON request encoder
+//! (including multimodal image sliding windows and voice heard-boundary annotations).
+
+const std = @import("std");
+const protocol = @import("protocol");
+const llm = @import("root.zig");
+
+const Allocator = std.mem.Allocator;
+
+/// Encodes `ChatRequest` as an OpenAI + neutrino JSON body.
+pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: llm.ChatRequest) Allocator.Error!void {
+    try out.appendSlice(gpa, "{\"model\":");
+    try protocol.appendJsonString(gpa, out, req.model);
+    try out.appendSlice(gpa, ",\"stream\":true,\"temperature\":");
+    try out.print(gpa, "{d:.3}", .{req.temperature});
+    try out.print(gpa, ",\"max_tokens\":{d}", .{req.max_tokens});
+
+    if (req.reasoning_effort) |re| {
+        try out.appendSlice(gpa, ",\"reasoning_effort\":");
+        try protocol.appendJsonString(gpa, out, re);
+    }
+    if (req.thinking_budget_tokens) |tb| {
+        try out.print(gpa, ",\"thinking_budget_tokens\":{d}", .{tb});
+    }
+    if (req.include_entropy) {
+        try out.appendSlice(gpa, ",\"include_entropy\":true");
+    }
+    if (req.latent_steps) |ls| {
+        if (ls > 0) try out.print(gpa, ",\"latent_steps\":{d}", .{ls});
+    }
+    if (req.latent_temp) |lt| {
+        try out.print(gpa, ",\"latent_temp\":{d:.3}", .{lt});
+    }
+    if (req.session_id) |sid| {
+        try out.print(gpa, ",\"session_id\":{d}", .{sid});
+    }
+    if (req.response_format_json) |rf| {
+        if (rf.len > 0) {
+            try out.appendSlice(gpa, ",\"response_format\":");
+            try out.appendSlice(gpa, rf);
+        }
+    }
+    if (req.cache_namespace) |ns| {
+        try out.appendSlice(gpa, ",\"cache_namespace\":");
+        try protocol.appendJsonString(gpa, out, ns);
+    }
+    if (req.cache_policy) |cp| {
+        try out.appendSlice(gpa, ",\"cache_policy\":");
+        try protocol.appendJsonString(gpa, out, cp);
+    }
+    if (req.tool_mode) |tm| {
+        try out.appendSlice(gpa, ",\"tool_mode\":");
+        try protocol.appendJsonString(gpa, out, tm);
+    }
+    if (req.allowed_tools) |at| {
+        try out.appendSlice(gpa, ",\"allowed_tools\":[");
+        for (at, 0..) |name, i| {
+            if (i > 0) try out.append(gpa, ',');
+            try protocol.appendJsonString(gpa, out, name);
+        }
+        try out.append(gpa, ']');
+    }
+
+    if (req.tools.len > 0) {
+        try out.appendSlice(gpa, ",\"tools\":[");
+        for (req.tools, 0..) |t, i| {
+            if (i > 0) try out.append(gpa, ',');
+            try out.appendSlice(gpa, "{\"type\":\"function\",\"function\":{\"name\":");
+            try protocol.appendJsonString(gpa, out, t.name);
+            try out.appendSlice(gpa, ",\"description\":");
+            try protocol.appendJsonString(gpa, out, t.description);
+            try out.appendSlice(gpa, ",\"parameters\":");
+            try out.appendSlice(gpa, t.parameters_json);
+            try out.appendSlice(gpa, "}}");
+        }
+        try out.append(gpa, ']');
+    }
+
+    try out.appendSlice(gpa, ",\"messages\":[");
+    var total_images: usize = 0;
+    if (req.max_context_images != null) {
+        for (req.nodes) |node| {
+            if (node.kind == .user or node.kind == .tool) total_images += node.images.len;
+        }
+    }
+    const skip_images: usize = if (req.max_context_images) |cap|
+        (if (total_images > cap) total_images - cap else 0)
+    else
+        0;
+    var seen_images: usize = 0;
+
+    var first_msg = true;
+    for (req.nodes) |node| {
+        if (node.kind == .meta or node.kind == .heard) continue;
+        if (!first_msg) try out.append(gpa, ',');
+        first_msg = false;
+        switch (node.kind) {
+            .meta, .heard => unreachable,
+            .system => {
+                try out.appendSlice(gpa, "{\"role\":\"system\",\"content\":");
+                try protocol.appendJsonString(gpa, out, node.content orelse "");
+                try out.append(gpa, '}');
+            },
+            .user => {
+                try out.appendSlice(gpa, "{\"role\":\"user\",\"content\":");
+                try appendMultimodalContent(gpa, out, node.content, node.images, skip_images, &seen_images);
+                try out.append(gpa, '}');
+            },
+            .compact => {
+                try out.appendSlice(gpa, "{\"role\":\"user\",\"content\":");
+                try protocol.appendJsonString(gpa, out, node.content orelse "");
+                try out.append(gpa, '}');
+            },
+            .assistant => {
+                try out.appendSlice(gpa, "{\"role\":\"assistant\",\"content\":");
+                if (node.content) |c| {
+                    if (node.heard_bytes) |hb| {
+                        const cut = protocol.clampUtf8Boundary(c, hb);
+                        if (cut < c.len) {
+                            const heard = c[0..cut];
+                            const unheard = c[cut..];
+                            const annotated = if (heard.len > 0)
+                                try gpa.print(
+                                    "{s}\n\n[interrupted: the user stopped you here and did NOT hear the rest of your reply: \"{s}\"]",
+                                    .{ heard, unheard },
+                                )
+                            else
+                                try gpa.print(
+                                    "[interrupted: the user stopped you before hearing any of your reply: \"{s}\"]",
+                                    .{unheard},
+                                );
+                            defer gpa.free(annotated);
+                            try protocol.appendJsonString(gpa, out, annotated);
+                        } else {
+                            try protocol.appendJsonString(gpa, out, c);
+                        }
+                    } else {
+                        try protocol.appendJsonString(gpa, out, c);
+                    }
+                } else {
+                    try out.appendSlice(gpa, "null");
+                }
+                if (node.tool_calls.len > 0) {
+                    try out.appendSlice(gpa, ",\"tool_calls\":[");
+                    for (node.tool_calls, 0..) |tc, ci| {
+                        if (ci > 0) try out.append(gpa, ',');
+                        try out.appendSlice(gpa, "{\"id\":");
+                        try protocol.appendJsonString(gpa, out, tc.id);
+                        try out.appendSlice(gpa, ",\"type\":\"function\",\"function\":{\"name\":");
+                        try protocol.appendJsonString(gpa, out, tc.name);
+                        try out.appendSlice(gpa, ",\"arguments\":");
+                        try protocol.appendJsonString(gpa, out, tc.arguments);
+                        try out.appendSlice(gpa, "}}");
+                    }
+                    try out.append(gpa, ']');
+                }
+                try out.append(gpa, '}');
+            },
+            .tool => {
+                try out.appendSlice(gpa, "{\"role\":\"tool\",\"tool_call_id\":");
+                try protocol.appendJsonString(gpa, out, node.call_id orelse "");
+                try out.appendSlice(gpa, ",\"content\":");
+                try appendMultimodalContent(gpa, out, node.content, node.images, skip_images, &seen_images);
+                try out.append(gpa, '}');
+            },
+        }
+    }
+    try out.appendSlice(gpa, "]}");
+}
+
+fn appendMultimodalContent(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    content_opt: ?[]const u8,
+    images: []const []const u8,
+    skip_images: usize,
+    seen_images: *usize,
+) Allocator.Error!void {
+    if (images.len == 0) {
+        try protocol.appendJsonString(gpa, out, content_opt orelse "");
+        return;
+    }
+    const base_idx = seen_images.*;
+    seen_images.* += images.len;
+
+    var kept_count: usize = 0;
+    for (0..images.len) |i| {
+        if (base_idx + i >= skip_images) kept_count += 1;
+    }
+    if (kept_count == 0) {
+        const txt = content_opt orelse "";
+        if (txt.len > 0) {
+            const combined = try gpa.print("{s}\n[previous image omitted]", .{txt});
+            defer gpa.free(combined);
+            try protocol.appendJsonString(gpa, out, combined);
+        } else {
+            try protocol.appendJsonString(gpa, out, "[previous image omitted]");
+        }
+        return;
+    }
+
+    try out.append(gpa, '[');
+    var emitted: usize = 0;
+    for (images, 0..) |uri, i| {
+        if (base_idx + i < skip_images) continue;
+        if (emitted > 0) try out.append(gpa, ',');
+        try out.appendSlice(gpa, "{\"type\":\"image_url\",\"image_url\":{\"url\":");
+        try protocol.appendJsonString(gpa, out, uri);
+        try out.appendSlice(gpa, "}}");
+        emitted += 1;
+    }
+    if (content_opt) |txt| {
+        if (txt.len > 0) {
+            try out.appendSlice(gpa, ",{\"type\":\"text\",\"text\":");
+            try protocol.appendJsonString(gpa, out, txt);
+            try out.append(gpa, '}');
+        }
+    }
+    try out.append(gpa, ']');
+}
+
+// ---- Unit tests ------------------------------------------------------------
+
+test "encodeChatRequestBody produces valid JSON with neutrino extensions" {
+    const gpa = std.testing.allocator;
+    const nodes = [_]protocol.SessionNode{
+        .{ .id = "n0", .kind = .meta, .cwd = "/tmp" },
+        .{ .id = "n1", .parent = "n0", .kind = .system, .content = "You are tau." },
+        .{ .id = "n2", .parent = "n1", .kind = .user, .content = "Hi" },
+    };
+    const allowed = [_][]const u8{"read"};
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try encodeChatRequestBody(gpa, &out, .{
+        .model = "qwen4-35b-a3b",
+        .nodes = &nodes,
+        .tool_mode = "required",
+        .allowed_tools = &allowed,
+        .cache_namespace = "tau-s1",
+        .latent_steps = 4,
+        .latent_temp = 0.7,
+        .session_id = 42,
+        .response_format_json = "{\"type\":\"json_object\"}",
+    });
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expectEqualStrings("required", obj.get("tool_mode").?.string);
+    try std.testing.expectEqualStrings("tau-s1", obj.get("cache_namespace").?.string);
+    try std.testing.expectEqual(@as(i64, 4), obj.get("latent_steps").?.integer);
+    try std.testing.expectEqual(@as(i64, 42), obj.get("session_id").?.integer);
+    try std.testing.expectEqualStrings("json_object", obj.get("response_format").?.object.get("type").?.string);
+    try std.testing.expectEqual(@as(usize, 2), obj.get("messages").?.array.items.len);
+}
+
+test "encodeChatRequestBody renders heard-boundary interruption on UTF-8 boundaries" {
+    const gpa = std.testing.allocator;
+    // "Bonjour à tous" -> "Bonjour " (8B) + "à" (2B: 0xC3 0xA0) + " tous"
+    const text = "Bonjour \xc3\xa0 tous, voici la suite";
+    const nodes = [_]protocol.SessionNode{
+        .{ .id = "n1", .kind = .system, .content = "Voice persona" },
+        .{ .id = "n2", .kind = .assistant, .content = text, .heard_bytes = 9 }, // mid-char inside 'à' -> clamps to 8
+        .{ .id = "n3", .kind = .assistant, .content = "Complete reply", .heard_bytes = 100 },
+        .{ .id = "n4", .kind = .assistant, .content = "Not heard", .heard_bytes = 0 },
+    };
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try encodeChatRequestBody(gpa, &out, .{ .model = "qwen4-35b-a3b", .nodes = &nodes });
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
+    defer parsed.deinit();
+    const msgs = parsed.value.object.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), msgs.len);
+    const m1 = msgs[1].object.get("content").?.string;
+    try std.testing.expect(std.mem.startsWith(u8, m1, "Bonjour \n\n[interrupted:"));
+    try std.testing.expect(std.mem.find(u8, m1, "\xc3\xa0 tous, voici la suite") != null);
+    try std.testing.expectEqualStrings("Complete reply", msgs[2].object.get("content").?.string);
+    const m3 = msgs[3].object.get("content").?.string;
+    try std.testing.expect(std.mem.find(u8, m3, "before hearing any") != null);
+}

@@ -5,6 +5,12 @@ const std = @import("std");
 
 /// Zero-allocation scoped logging runtime (`TAU_LOG` filtering + TUI-safe sink).
 pub const logging = @import("log.zig");
+/// Shared low-level HTTP/1.1 wire, chunked transfer, raw FD, and stdio helpers.
+pub const wire = @import("wire.zig");
+/// Zero-allocation stack-buffer formatting helpers (tokens, bytes, durations).
+pub const fmt = @import("fmt.zig");
+/// Minimal zero-allocation PNG signature and `IHDR` dimension parser.
+pub const png_meta = @import("png_meta.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -13,10 +19,12 @@ pub const version: []const u8 = "0.2.0";
 
 /// Default position-0 system prompt (immutable for a session's lifetime so KV stays 100% cached).
 pub const default_system_prompt: []const u8 =
-    \\You are tau, a concise, accurate software engineering assistant.
-    \\Use the provided tools (read, edit, bash, fork_distill) to inspect and modify files when needed.
-    \\Use fork_distill for noisy explorations (large logs, broad searches) so the main context stays clean.
-    \\Be direct and verify your work before answering.
+    \\You are tau, a concise, accurate software engineering assistant. Be direct and verify your work before answering.
+    \\Core tools: read, edit, bash, eval, fork_distill, delegate_async (plus task_status, message_task, cancel_task).
+    \\- `eval`: sandboxed Clojure-EDN runtime for shaping large data/MCP payloads, persistent `(def ...)`/`(defn! ...)` bindings, `*1..*3` auto-spill, multi-agent `(agent/fork|spawn|pmap|group|await|cancel)`, multimodal `(img/generate|edit|score|view)`, and `(history/search|get)`.
+    \\- `/void/`: in-RAM workspace (`/void/self/{scratch,media,env,permissions,history}`, `/void/scripts/`, `/void/groups/`). Call `(help)` inside `eval` or `read "/void/manual/index"` on demand for syntax & full primitives.
+    \\- Sandbox & permissions: `bash`, `read`, and `edit` are confined to the session workspace (with control-plane & `.git/hooks` protected). Inspect `/void/self/permissions` for active grants/policy. If a task legitimately needs network or outside-workspace access, request minimal granular `elevation: {"need": ["net:host" | "fs:ro:/path" | "fs:rw:/path"], "reason": "..."}` on `bash` (never try to bypass the sandbox); respect `:user`, `:afk`, and `:policy` denials.
+    \\- Keep the main context clean: use `fork_distill`, `delegate_async`, or `eval` (`agent/pmap`, `void/write`) for noisy explorations or large outputs.
 ;
 
 /// Parsed TCP `host:port` endpoint.
@@ -282,18 +290,53 @@ pub const TaskStatus = enum {
     cancelled,
 };
 
+/// Live execution phase of a running agent or sub-agent (`IDLE`/`THINKING`/`GENERATING`/`TOOL CALL`).
+pub const TaskPhase = enum {
+    idle,
+    thinking,
+    generating,
+    tool_call,
+
+    /// Human-readable full uppercase phase badge.
+    pub fn label(self: TaskPhase) []const u8 {
+        return switch (self) {
+            .idle => "IDLE",
+            .thinking => "THINKING",
+            .generating => "GENERATING",
+            .tool_call => "TOOL CALL",
+        };
+    }
+
+    /// Compact uppercase phase badge for narrow status bars.
+    pub fn shortLabel(self: TaskPhase) []const u8 {
+        return switch (self) {
+            .idle => "IDLE",
+            .thinking => "THINK",
+            .generating => "GEN",
+            .tool_call => "TOOL",
+        };
+    }
+};
+
+/// Request body for `POST /tasks/:id/message` (live steering of a running sub-agent).
+pub const MessageTaskRequest = struct {
+    message: []const u8,
+};
+
 /// Snapshot describing a delegated background sub-agent task (including live progress).
 pub const TaskInfo = struct {
     id: []const u8,
     session_id: []const u8,
     goal: []const u8,
     status: TaskStatus,
+    phase: TaskPhase = .idle,
     reasoning_effort: []const u8,
     steps: u32 = 0,
     max_steps: u32 = 0,
     tool_calls_executed: u32 = 0,
     elapsed_s: i64 = 0,
     current_activity: ?[]const u8 = null,
+    live_trace: ?[]const u8 = null,
     recent_actions: []const []const u8 = &.{},
     reports: []const []const u8 = &.{},
     pending_messages: u32 = 0,
@@ -333,6 +376,40 @@ pub const CompleteResponse = struct {
     completion_tokens: u32 = 0,
 };
 
+/// Upstream live inference phase reported by `neutrino-serve` (`GET /v1/metrics` -> `live.phase`).
+pub const LivePhase = enum {
+    idle,
+    prefilling,
+    decoding,
+
+    /// Parses a wire phase string, defaulting unknown strings to `.idle`.
+    pub fn parse(raw: []const u8) LivePhase {
+        if (std.mem.eql(u8, raw, "prefilling")) return .prefilling;
+        if (std.mem.eql(u8, raw, "decoding")) return .decoding;
+        return .idle;
+    }
+
+    /// Wire string representation.
+    pub fn label(self: LivePhase) []const u8 {
+        return switch (self) {
+            .idle => "idle",
+            .prefilling => "prefilling",
+            .decoding => "decoding",
+        };
+    }
+};
+
+/// Live lock-free inference progress snapshot (`GET /v1/metrics` -> `"live"` and SSE `.progress`).
+pub const LiveProgress = struct {
+    phase: LivePhase = .idle,
+    prefill_done: u64 = 0,
+    prefill_total: u64 = 0,
+    cached_tokens: u64 = 0,
+    decode_tokens: u64 = 0,
+    elapsed_ms: u64 = 0,
+    live_tps: f64 = 0.0,
+};
+
 /// Tagged JSON event streamed over SSE on `POST /sessions/:id/turns` and `GET /sessions/:id/events`.
 pub const TurnEvent = struct {
     type: EventKind,
@@ -347,25 +424,53 @@ pub const TurnEvent = struct {
     prompt_tokens: ?u32 = null,
     completion_tokens: ?u32 = null,
     cached_tokens: ?u32 = null,
+    phase: ?[]const u8 = null,
+    prefill_done: ?u64 = null,
+    prefill_total: ?u64 = null,
+    elapsed_ms: ?u64 = null,
+    live_tps: ?f64 = null,
     task_id: ?[]const u8 = null,
     status: ?[]const u8 = null,
     notify_parent: ?bool = null,
     message: ?[]const u8 = null,
     timeout_ms: ?u32 = null,
+    approval_id: ?[]const u8 = null,
+    cmd: ?[]const u8 = null,
+    needs: ?[]const u8 = null,
+    reason: ?[]const u8 = null,
+    judge_verdict: ?[]const u8 = null,
 };
 
 /// Discriminator for `TurnEvent` SSE payloads.
 pub const EventKind = enum {
     reasoning,
     delta,
+    progress,
+    steer_applied,
     usage,
     tool_start,
     tool_call_request,
+    approval_required,
     tool_end,
     turn_done,
     task_progress,
     task_done,
     @"error",
+};
+
+/// Request body for `POST /sessions/:id/approve` (`#26`).
+pub const ApproveRequest = struct {
+    approval_id: []const u8,
+    /// `"allow_once"`, `"allow_session"`, `"allow_project"`, or `"deny"`.
+    decision: []const u8,
+    reason: ?[]const u8 = null,
+};
+
+/// Request body for `POST /sessions/:id/permissions` (`#26`).
+pub const PermissionsUpdateRequest = struct {
+    afk: ?bool = null,
+    guard: ?[]const u8 = null,
+    revoke: ?[]const u8 = null,
 };
 
 /// Errors returned when parsing transport addresses.
@@ -600,4 +705,7 @@ test "appendJsonString escapes RFC 8259 special and control characters" {
 
 test {
     _ = logging;
+    _ = wire;
+    _ = fmt;
+    _ = png_meta;
 }

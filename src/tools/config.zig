@@ -24,10 +24,21 @@ pub const HooksSpec = struct {
     on_compact: []const []const u8 = &.{},
 };
 
+/// Exposure mode for an MCP server configured in `mcp.zon` (`#24`).
+/// - `.direct`: advertised in top-level LLM tool schemas (classic mode, default).
+/// - `.eval`: hidden from top-level LLM schemas (zero schema bloat); accessible via `eval` (`mcp/*`).
+/// - `.both`: exposed both directly and inside `eval`.
+pub const McpMode = enum {
+    direct,
+    eval,
+    both,
+};
+
 /// Schema for one entry in `mcp.zon` (stdio MCP server, e.g. `kerr`).
 pub const McpServerSpec = struct {
     name: []const u8,
     exec: []const []const u8,
+    mode: McpMode = .direct,
 };
 
 /// Root schema for `mcp.zon`.

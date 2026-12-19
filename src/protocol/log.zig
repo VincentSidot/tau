@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const wire = @import("wire.zig");
 
 /// Maximum number of per-scope override directives supported in a filter spec.
 pub const max_scope_rules: usize = 16;
@@ -317,12 +318,12 @@ pub fn logFn(
     if (g_state.tui_active) {
         g_state.pushRingLocked(line);
         if (g_state.tui_fd) |fd| {
-            writeAllRawFd(fd, line);
+            _ = wire.writeAllRawFd(fd, line);
         }
         return;
     }
 
-    writeAllRawFd(std.posix.STDERR_FILENO, line);
+    _ = wire.writeAllRawFd(std.posix.STDERR_FILENO, line);
 }
 
 fn realtimeEpochMs() u64 {
@@ -341,17 +342,6 @@ fn realtimeEpochMs() u64 {
         return sec_u * 1000 + nsec_u / std.time.ns_per_ms;
     } else {
         return 0;
-    }
-}
-
-fn writeAllRawFd(fd: std.posix.fd_t, src: []const u8) void {
-    var off: usize = 0;
-    while (off < src.len) {
-        const rc = std.posix.system.write(fd, src[off..].ptr, src.len - off);
-        const err = std.posix.errno(rc);
-        if (err == .INTR) continue;
-        if (err != .SUCCESS or rc == 0) return;
-        off += @intCast(rc);
     }
 }
 

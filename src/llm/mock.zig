@@ -21,6 +21,10 @@ pub const MockReply = struct {
     /// Optional `reasoning_effort` filter (e.g. `"high"` or `"none"`) so concurrent
     /// foreground/background turns claim deterministic replies without races.
     match_reasoning: ?[]const u8 = null,
+    /// Optional mock step-0 entropy reported when `include_entropy = true`.
+    first_step_entropy: ?f32 = null,
+    /// Optional mock mean entropy reported when `include_entropy = true`.
+    mean_entropy: ?f32 = null,
 };
 
 /// Deterministic thread-safe in-memory LLM stub for testing `core.AgentLoop` and async tasks.
@@ -32,6 +36,22 @@ pub const MockClient = struct {
     vram_calls_seen: std.atomic.Value(u32) = .init(0),
     high_reasoning_calls: std.atomic.Value(u32) = .init(0),
     ephemeral_calls: std.atomic.Value(u32) = .init(0),
+    structured_calls: std.atomic.Value(u32) = .init(0),
+    latent_calls: std.atomic.Value(u32) = .init(0),
+    cancel_requests_seen: std.atomic.Value(u32) = .init(0),
+    image_calls_seen: std.atomic.Value(u32) = .init(0),
+    vision_score_calls_seen: std.atomic.Value(u32) = .init(0),
+    workflow_calls_seen: std.atomic.Value(u32) = .init(0),
+    judge_calls_seen: std.atomic.Value(u32) = .init(0),
+    fork_calls_seen: std.atomic.Value(u32) = .init(0),
+    /// Optional scripted JSON returned by `fetchCapabilities`.
+    capabilities_json: ?[]const u8 = null,
+    /// Optional scripted JSON returned by `postImage`.
+    image_response_json: ?[]const u8 = null,
+    /// Optional scripted JSON returned by `postVisionScore`.
+    vision_score_json: ?[]const u8 = null,
+    /// Optional scripted JSON returned by `postJudge`.
+    judge_response_json: ?[]const u8 = null,
     /// Optional `std.Io` handle used when a scripted `MockReply.delay_ms > 0`.
     io: ?std.Io = null,
 
@@ -42,6 +62,15 @@ pub const MockClient = struct {
             .completeStreamFn = completeStreamErased,
             .evictNamespaceFn = evictErased,
             .setVramFreeMibFn = vramErased,
+            .fetchCapabilitiesFn = capabilitiesErased,
+            .postImageFn = postImageErased,
+            .postVisionScoreFn = postVisionScoreErased,
+            .cancelUpstreamFn = cancelUpstreamErased,
+            .cancelRequestFn = cancelRequestErased,
+            .forkSessionFn = forkSessionErased,
+            .mergeSessionsFn = mergeSessionsErased,
+            .postVramWorkflowsFn = postVramWorkflowsErased,
+            .postJudgeFn = postJudgeErased,
         };
     }
 
@@ -92,6 +121,61 @@ pub const MockClient = struct {
         return true;
     }
 
+    fn capabilitiesErased(ctx: *anyopaque, gpa: Allocator) ?[]u8 {
+        const self: *MockClient = @ptrCast(@alignCast(ctx));
+        const raw = self.capabilities_json orelse return null;
+        return gpa.dupe(u8, raw) catch null;
+    }
+
+    fn postImageErased(ctx: *anyopaque, gpa: Allocator, _: bool, _: []const u8) llm.Error![]u8 {
+        const self: *MockClient = @ptrCast(@alignCast(ctx));
+        _ = self.image_calls_seen.fetchAdd(1, .acq_rel);
+        const raw = self.image_response_json orelse return error.HttpError;
+        return try gpa.dupe(u8, raw);
+    }
+
+    fn postVisionScoreErased(ctx: *anyopaque, gpa: Allocator, _: []const u8) llm.Error![]u8 {
+        const self: *MockClient = @ptrCast(@alignCast(ctx));
+        _ = self.vision_score_calls_seen.fetchAdd(1, .acq_rel);
+        const raw = self.vision_score_json orelse return error.HttpError;
+        return try gpa.dupe(u8, raw);
+    }
+
+    fn cancelUpstreamErased(ctx: *anyopaque) bool {
+        const self: *MockClient = @ptrCast(@alignCast(ctx));
+        _ = self.cancel_requests_seen.fetchAdd(1, .acq_rel);
+        return true;
+    }
+
+    fn cancelRequestErased(ctx: *anyopaque, _: ?[]const u8) bool {
+        const self: *MockClient = @ptrCast(@alignCast(ctx));
+        _ = self.cancel_requests_seen.fetchAdd(1, .acq_rel);
+        return true;
+    }
+
+    fn forkSessionErased(ctx: *anyopaque, _: Allocator, session_id: u64) llm.Error!u64 {
+        const self: *MockClient = @ptrCast(@alignCast(ctx));
+        const n = self.fork_calls_seen.fetchAdd(1, .acq_rel) + 1;
+        return session_id * 100 + n;
+    }
+
+    fn mergeSessionsErased(_: *anyopaque, _: Allocator, session_ids: []const u64, _: ?[]const u8) llm.Error!u64 {
+        return if (session_ids.len > 0) session_ids[0] + 1000 else 1000;
+    }
+
+    fn postVramWorkflowsErased(ctx: *anyopaque, gpa: Allocator, _: []const u8) llm.Error![]u8 {
+        const self: *MockClient = @ptrCast(@alignCast(ctx));
+        _ = self.workflow_calls_seen.fetchAdd(1, .acq_rel);
+        return try gpa.dupe(u8, "{\"ok\":true}");
+    }
+
+    fn postJudgeErased(ctx: *anyopaque, gpa: Allocator, _: []const u8) llm.Error![]u8 {
+        const self: *MockClient = @ptrCast(@alignCast(ctx));
+        _ = self.judge_calls_seen.fetchAdd(1, .acq_rel);
+        const raw = self.judge_response_json orelse return error.HttpError;
+        return try gpa.dupe(u8, raw);
+    }
+
     fn completeStreamErased(
         ctx: *anyopaque,
         gpa: Allocator,
@@ -114,6 +198,12 @@ pub const MockClient = struct {
             if (std.mem.eql(u8, cp, "ephemeral")) {
                 _ = self.ephemeral_calls.fetchAdd(1, .acq_rel);
             }
+        }
+        if (req.response_format_json != null) {
+            _ = self.structured_calls.fetchAdd(1, .acq_rel);
+        }
+        if (req.latent_steps) |ls| {
+            if (ls > 0) _ = self.latent_calls.fetchAdd(1, .acq_rel);
         }
 
         if (r.delay_ms > 0) {
@@ -157,6 +247,83 @@ pub const MockClient = struct {
             .prompt_tokens = r.prompt_tokens,
             .completion_tokens = r.completion_tokens,
             .cached_tokens = r.cached_tokens,
+            .first_step_entropy = r.first_step_entropy,
+            .mean_entropy = r.mean_entropy,
         };
     }
 };
+
+/// No-op namespace eviction hook for test `llm.Client` implementations.
+pub fn noopEvict(_: *anyopaque, _: Allocator, _: []const u8) bool {
+    return true;
+}
+
+/// No-op VRAM handoff hook for test `llm.Client` implementations.
+pub fn noopVram(_: *anyopaque, _: Allocator, _: ?u64, _: bool) bool {
+    return true;
+}
+
+/// Builds a type-erased `llm.Client` around any test stub `ctx: *T` implementing `completeFn`,
+/// wiring `noopEvict` and `noopVram` automatically.
+pub fn callbackClient(
+    T: type,
+    ctx: *T,
+    comptime completeFn: fn (
+        *T,
+        Allocator,
+        llm.ChatRequest,
+        ?llm.DeltaSink,
+        *const std.atomic.Value(bool),
+    ) llm.Error!llm.CompletionResult,
+) llm.Client {
+    const wrapper = struct {
+        fn call(
+            raw: *anyopaque,
+            gpa: Allocator,
+            req: llm.ChatRequest,
+            sink: ?llm.DeltaSink,
+            cancel_flag: *const std.atomic.Value(bool),
+        ) llm.Error!llm.CompletionResult {
+            const self: *T = @ptrCast(@alignCast(raw));
+            return completeFn(self, gpa, req, sink, cancel_flag);
+        }
+    };
+    return .{
+        .ctx = ctx,
+        .completeStreamFn = wrapper.call,
+        .evictNamespaceFn = noopEvict,
+        .setVramFreeMibFn = noopVram,
+    };
+}
+
+/// Builds a plain-text `CompletionResult` with zero tool calls for unit tests.
+pub fn textResult(gpa: Allocator, content: []const u8) Allocator.Error!llm.CompletionResult {
+    const c = try gpa.dupe(u8, content);
+    errdefer gpa.free(c);
+    const r = try gpa.dupe(u8, "");
+    errdefer gpa.free(r);
+    const calls = try gpa.alloc(llm.CompletionResult.OwnedToolCall, 0);
+    return .{ .content = c, .reasoning = r, .tool_calls = calls };
+}
+
+/// Builds a single-tool-call `CompletionResult` for unit tests.
+pub fn singleToolCallResult(
+    gpa: Allocator,
+    id: []const u8,
+    name: []const u8,
+    arguments: []const u8,
+) Allocator.Error!llm.CompletionResult {
+    const c = try gpa.dupe(u8, "");
+    errdefer gpa.free(c);
+    const r = try gpa.dupe(u8, "");
+    errdefer gpa.free(r);
+    const calls = try gpa.alloc(llm.CompletionResult.OwnedToolCall, 1);
+    errdefer gpa.free(calls);
+    const id_d = try gpa.dupe(u8, id);
+    errdefer gpa.free(id_d);
+    const name_d = try gpa.dupe(u8, name);
+    errdefer gpa.free(name_d);
+    const args_d = try gpa.dupe(u8, arguments);
+    calls[0] = .{ .id = id_d, .name = name_d, .arguments = args_d };
+    return .{ .content = c, .reasoning = r, .tool_calls = calls };
+}

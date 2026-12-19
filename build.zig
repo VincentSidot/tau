@@ -56,6 +56,20 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const lisp_mod = b.createModule(.{
+        .root_source_file = b.path("src/lisp/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const voidfs_mod = b.createModule(.{
+        .root_source_file = b.path("src/voidfs/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "protocol", .module = protocol_mod },
+            .{ .name = "lisp", .module = lisp_mod },
+        },
+    });
     const core_mod = b.createModule(.{
         .root_source_file = b.path("src/core/root.zig"),
         .target = target,
@@ -66,6 +80,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "llm", .module = llm_mod },
             .{ .name = "tools", .module = tools_mod },
             .{ .name = "mcp", .module = mcp_mod },
+            .{ .name = "lisp", .module = lisp_mod },
+            .{ .name = "voidfs", .module = voidfs_mod },
         },
     });
     const daemon_mod = b.createModule(.{
@@ -191,6 +207,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "llm", .mod = llm_mod },
         .{ .name = "tools", .mod = tools_mod },
         .{ .name = "mcp", .mod = mcp_mod },
+        .{ .name = "lisp", .mod = lisp_mod },
+        .{ .name = "voidfs", .mod = voidfs_mod },
         .{ .name = "core", .mod = core_mod },
         .{ .name = "daemon", .mod = daemon_mod },
         .{ .name = "http", .mod = http_mod },
@@ -221,6 +239,20 @@ pub fn build(b: *std.Build) void {
         const l_mod = b.createModule(.{ .root_source_file = b.path("src/llm/root.zig"), .target = rt, .optimize = optimize, .imports = &.{.{ .name = "protocol", .module = p_mod }} });
         const tl_mod = b.createModule(.{ .root_source_file = b.path("src/tools/root.zig"), .target = rt, .optimize = optimize, .imports = &.{.{ .name = "protocol", .module = p_mod }} });
         const m_mod = b.createModule(.{ .root_source_file = b.path("src/mcp/root.zig"), .target = rt, .optimize = optimize });
+        const lisp_rt_mod = b.createModule(.{ .root_source_file = b.path("src/lisp/root.zig"), .target = rt, .optimize = optimize });
+        const chk_lisp = b.addObject(.{ .name = b.fmt("tau-lisp-{s}", .{tq.suffix}), .root_module = lisp_rt_mod });
+        check_targets_step.dependOn(&chk_lisp.step);
+        const voidfs_rt_mod = b.createModule(.{
+            .root_source_file = b.path("src/voidfs/root.zig"),
+            .target = rt,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "protocol", .module = p_mod },
+                .{ .name = "lisp", .module = lisp_rt_mod },
+            },
+        });
+        const chk_voidfs = b.addObject(.{ .name = b.fmt("tau-voidfs-{s}", .{tq.suffix}), .root_module = voidfs_rt_mod });
+        check_targets_step.dependOn(&chk_voidfs.step);
         const c_mod = b.createModule(.{
             .root_source_file = b.path("src/core/root.zig"),
             .target = rt,
@@ -231,6 +263,8 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "llm", .module = l_mod },
                 .{ .name = "tools", .module = tl_mod },
                 .{ .name = "mcp", .module = m_mod },
+                .{ .name = "lisp", .module = lisp_rt_mod },
+                .{ .name = "voidfs", .module = voidfs_rt_mod },
             },
         });
         const d_mod = b.createModule(.{
