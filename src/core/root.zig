@@ -216,7 +216,7 @@ pub const Engine = struct {
         return tool_dispatch.validateClientTools(self, gpa, cwd, client_tools);
     }
 
-    /// Runs one full user turn on `session_id` up to `max_steps` (default 16).
+    /// Runs one full user turn on `session_id` (unlimited steps when `req.max_steps` is `null` or `0`).
     pub fn runTurn(self: *Engine, gpa: Allocator, session_id: []const u8, req: protocol.TurnRequest, client: llm.Client, sink: ?EventSink, cancel_flag: *const std.atomic.Value(bool)) Error!TurnOutcome {
         return self.runTurnWithClientBridge(gpa, session_id, req, client, sink, cancel_flag, null);
     }
@@ -298,7 +298,7 @@ pub const Engine = struct {
         const schemas = try tool_dispatch.buildToolSchemasForTurn(self, gpa, &cfg, &mcp_bridge, owned_refs.refs.client_tools, req.allowed_tools);
         defer gpa.free(schemas);
 
-        const max_steps: u32 = @min(req.max_steps orelse 16, 64);
+        const max_steps: ?u32 = if (req.max_steps) |m| (if (m > 0) m else null) else null;
         var steps: u32 = 0;
         var last_prompt_toks: u32 = 0;
         var total_completion_toks: u32 = 0;
@@ -321,7 +321,7 @@ pub const Engine = struct {
         self.clearMainSteerInbox(gpa, session_id);
         defer self.clearMainSteerInbox(gpa, session_id);
 
-        while (steps < max_steps) : (steps += 1) {
+        while (if (max_steps) |limit| steps < limit else true) : (steps += 1) {
             if (cancel_flag.load(.acquire)) return error.Cancelled;
 
             // Drain any live user steering sent via `POST /sessions/:id/steer` between tool steps
@@ -618,8 +618,10 @@ pub const Engine = struct {
                 break;
             }
         }
-        if (!stop_tracker.broke_cleanly and steps >= max_steps) {
-            stop_tracker.max_steps_reached = true;
+        if (!stop_tracker.broke_cleanly) {
+            if (max_steps) |limit| {
+                if (steps >= limit) stop_tracker.max_steps_reached = true;
+            }
         }
 
         if (sink) |s| {

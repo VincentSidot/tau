@@ -49,9 +49,12 @@ pub const TurnStopTracker = struct {
     }
 
     /// Returns `true` at most once when `max_tokens` cut an unclosed tool call and room remains.
-    pub fn shouldRecoverTruncatedToolCall(self: *TurnStopTracker, content: []const u8, steps: u32, max_steps: u32) bool {
+    pub fn shouldRecoverTruncatedToolCall(self: *TurnStopTracker, content: []const u8, steps: u32, max_steps: ?u32) bool {
         if (self.stop_reason != .max_tokens) return false;
-        if (self.truncation_retries >= 1 or steps + 1 >= max_steps) return false;
+        if (self.truncation_retries >= 1) return false;
+        if (max_steps) |limit| {
+            if (steps + 1 >= limit) return false;
+        }
         if (!hasUnclosedToolCall(content)) return false;
         self.truncation_retries += 1;
         return true;
