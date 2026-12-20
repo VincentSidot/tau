@@ -6,6 +6,7 @@ const protocol = @import("protocol");
 const llm = @import("llm");
 const core = @import("core");
 const routes = @import("routes.zig");
+const autonomy_routes = @import("autonomy_routes.zig");
 /// Frontend `client_tools` pending registry and payload parser.
 pub const client_tools = @import("client_tools.zig");
 
@@ -274,6 +275,7 @@ pub const Daemon = struct {
 
     /// Runs the blocking multi-threaded accept loop until `SIGINT`/`SIGTERM`.
     pub fn serveForever(self: *Daemon) void {
+        autonomy_routes.startScheduler(self);
         signal_stop.install(self.server.socket.handle);
         defer signal_stop.clear();
         while (!signal_stop.stop_flag.load(.acquire) and !self.stop_flag.load(.acquire)) {
@@ -293,6 +295,7 @@ pub const Daemon = struct {
     /// Runs the multi-threaded accept loop without installing process signal handlers
     /// (for in-process `--no-daemon` mode where the caller owns `SIGINT` / terminal state).
     pub fn serveUntilStopped(self: *Daemon) void {
+        autonomy_routes.startScheduler(self);
         while (!self.stop_flag.load(.acquire)) {
             const stream = self.server.accept(self.io) catch |err| {
                 if (self.stop_flag.load(.acquire)) break;

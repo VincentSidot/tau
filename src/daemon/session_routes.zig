@@ -156,6 +156,8 @@ pub fn handleDeleteSession(
     };
     d.engine.workspaces.remove(sid);
     d.engine.perms.remove(sid);
+    d.engine.loops.removeSession(sid);
+    d.engine.crons.deleteSession(sid);
     _ = d.activeLlmClient().evictNamespace(d.gpa, old_ns);
     try routes.respondJson(d.gpa, req, .ok, protocol.OkResponse{});
 }

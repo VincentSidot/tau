@@ -13,6 +13,8 @@ pub const topics = [_][]const u8{
     "agents",
     "img",
     "history",
+    "loop",
+    "cron",
 };
 
 const manual_index =
@@ -24,6 +26,8 @@ const manual_index =
     \\- agents  : zero-fork-cost agent/fork, spawn, pmap (+ :schema), groups, inbox, board
     \\- img     : first-class ImageRef, img/load, img/score, img/generate (macro-batch), img/view
     \\- history : compaction awareness & searching pre-compaction turns in /void/self/history
+    \\- loop    : user-triggered /loop goal protocol — (loop/status), (loop/continue), (loop/done)
+    \\- cron    : self-modifying persistent scheduler — cron/create, update, self, pause, cancel, wake
     \\
 ;
 
@@ -104,6 +108,32 @@ const manual_history =
     \\
 ;
 
+const manual_loop =
+    \\# /void/manual/loop — Autonomous Goal Loop (`/loop`)
+    \\When the user starts `/loop <goal>`, tau loops turns on this session (warm KV) until you finish.
+    \\Read /void/self/loop or call inside `eval`:
+    \\- (loop/status)                                -> {:active :iter :max-iters :goal :verify-cmd :notes}
+    \\- (loop/continue {:note "checkpoint..."})      -> record progress note (survives compaction)
+    \\- (loop/done {:summary "..." :evidence "..."}) -> signal completion (triggers --verify if configured)
+    \\
+;
+
+const manual_cron =
+    \\# /void/manual/cron — Programmable Self-Modifying Scheduler (`cron/*`)
+    \\Triggers: {:every 30} (sec, >=5) | {:in 120} (one-shot) | {:cron "*/5 * * * *"} | {:every-turns 3}
+    \\Modes:
+    \\  :mode :eval  -> runs Lisp :code at 0 LLM cost; call (cron/wake "msg") or return {:wake true :msg "..."} to wake LLM
+    \\  :mode :turn  -> runs LLM :prompt (:target :main|:subagent, :on-busy :skip|:queue|:steer, :reasoning "high")
+    \\Self-modification & control (persisted across daemon restarts except --private):
+    \\- (cron/create {:id "watch" :every 15 :max-iters 20 :mode :eval :state {:n 0} :code "..."})
+    \\- (cron/update "watch" {:every 60 :max-iters 30 :every-turns 4 :state {...} :prompt "..." :code "..."})
+    \\- (cron/self)         -> inside a running job, returns {:id :iter :remaining :every :state ...}
+    \\- (cron/pause id) | (cron/resume id) | (cron/cancel id)
+    \\- (cron/list) | (cron/get id) | (cron/history id) | (cron/wake "msg")
+    \\Read /void/self/cron for a quick RO summary of active jobs.
+    \\
+;
+
 /// Returns the static manual content for `topic` (empty string maps to `index`), or `null`.
 pub fn readTopic(topic: []const u8) ?[]const u8 {
     if (topic.len == 0 or std.mem.eql(u8, topic, "index")) return manual_index;
@@ -113,6 +143,8 @@ pub fn readTopic(topic: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, topic, "agents") or std.mem.eql(u8, topic, "agent")) return manual_agents;
     if (std.mem.eql(u8, topic, "img") or std.mem.eql(u8, topic, "image")) return manual_img;
     if (std.mem.eql(u8, topic, "history")) return manual_history;
+    if (std.mem.eql(u8, topic, "loop")) return manual_loop;
+    if (std.mem.eql(u8, topic, "cron") or std.mem.eql(u8, topic, "schedule")) return manual_cron;
     return null;
 }
 

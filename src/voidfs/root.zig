@@ -217,24 +217,34 @@ pub const VoidFS = struct {
         try self.groups.items[gidx].members.append(self.gpa, try self.gpa.dupe(u8, agent_id));
     }
 
-    /// Updates an agent's synthetic status text (`/void/self/status` & `/void/agents/<id>/status`).
+    /// Updates `/void/self/status`, `/void/self/permissions`, `/void/self/loop`, or `/void/self/cron`.
     pub fn setAgentStatus(self: *VoidFS, agent_id: []const u8, status_text: []const u8) Allocator.Error!void {
-        self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
-        const idx = self.findAgentLocked(agent_id) orelse return;
-        const dup = try self.gpa.dupe(u8, status_text);
-        self.gpa.free(self.agents.items[idx].status_text);
-        self.agents.items[idx].status_text = dup;
+        try self.setAgentSynthText(agent_id, .status, status_text);
     }
 
-    /// Updates an agent's synthetic permissions view (`/void/self/permissions`).
+    /// Updates `/void/self/permissions`.
     pub fn setAgentPermissions(self: *VoidFS, agent_id: []const u8, perm_text: []const u8) Allocator.Error!void {
+        try self.setAgentSynthText(agent_id, .permissions, perm_text);
+    }
+
+    /// Updates `/void/self/loop` or `/void/self/cron` synthetic view for `agent_id`.
+    pub fn setAgentAutonomyView(self: *VoidFS, agent_id: []const u8, is_cron: bool, text: []const u8) Allocator.Error!void {
+        try self.setAgentSynthText(agent_id, if (is_cron) .cron else .loop, text);
+    }
+
+    fn setAgentSynthText(self: *VoidFS, agent_id: []const u8, field: enum { status, permissions, loop, cron }, text: []const u8) Allocator.Error!void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         const idx = self.findAgentLocked(agent_id) orelse return;
-        const dup = try self.gpa.dupe(u8, perm_text);
-        self.gpa.free(self.agents.items[idx].permissions_text);
-        self.agents.items[idx].permissions_text = dup;
+        const dup = try self.gpa.dupe(u8, text);
+        const slot = switch (field) {
+            .status => &self.agents.items[idx].status_text,
+            .permissions => &self.agents.items[idx].permissions_text,
+            .loop => &self.agents.items[idx].loop_text,
+            .cron => &self.agents.items[idx].cron_text,
+        };
+        self.gpa.free(slot.*);
+        slot.* = dup;
     }
 
     /// Propagates host-file modification staleness across all agents' `ValueStore`s.
@@ -645,7 +655,7 @@ pub const VoidFS = struct {
             defer if (!is_self) self.gpa.free(pre);
             var out: std.ArrayList(u8) = .empty;
             errdefer out.deinit(self.gpa);
-            try out.print(self.gpa, "{s}/status\n{s}/permissions\n{s}/env\n{s}/compaction\n", .{ pre, pre, pre, pre });
+            try out.print(self.gpa, "{s}/status\n{s}/permissions\n{s}/env\n{s}/compaction\n{s}/loop\n{s}/cron\n", .{ pre, pre, pre, pre, pre, pre });
             if (is_self) try out.print(self.gpa, "{s}/inbox\n", .{pre});
             try out.print(self.gpa, "{s}/scratch/ ({d} files)\n{s}/media/\n{s}/history/\n", .{ pre, ag.scratch.files.items.len, pre, pre });
             return out.toOwnedSlice(self.gpa);
@@ -653,6 +663,8 @@ pub const VoidFS = struct {
         if (std.mem.eql(u8, sub, "status")) return try self.gpa.dupe(u8, ag.status_text);
         if (std.mem.eql(u8, sub, "permissions")) return try self.gpa.dupe(u8, ag.permissions_text);
         if (std.mem.eql(u8, sub, "compaction")) return try self.gpa.dupe(u8, ag.compaction_text);
+        if (std.mem.eql(u8, sub, "loop")) return try self.gpa.dupe(u8, ag.loop_text);
+        if (std.mem.eql(u8, sub, "cron")) return try self.gpa.dupe(u8, ag.cron_text);
         if (std.mem.eql(u8, sub, "result")) return try self.gpa.dupe(u8, ag.result_text);
         if (std.mem.eql(u8, sub, "env")) {
             var out: std.ArrayList(u8) = .empty;
@@ -756,16 +768,12 @@ pub const VoidFS = struct {
     }
 
     fn findAgentLocked(self: *const VoidFS, id: []const u8) ?usize {
-        for (self.agents.items, 0..) |a, i| {
-            if (std.mem.eql(u8, a.id, id)) return i;
-        }
+        for (self.agents.items, 0..) |a, i| if (std.mem.eql(u8, a.id, id)) return i;
         return null;
     }
 
     fn findGroupLocked(self: *const VoidFS, id: []const u8) ?usize {
-        for (self.groups.items, 0..) |g, i| {
-            if (std.mem.eql(u8, g.id, id)) return i;
-        }
+        for (self.groups.items, 0..) |g, i| if (std.mem.eql(u8, g.id, id)) return i;
         return null;
     }
 };

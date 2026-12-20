@@ -23,6 +23,8 @@ pub const AgentSpace = struct {
     status_text: []u8,
     permissions_text: []u8,
     compaction_text: []u8,
+    loop_text: []u8,
+    cron_text: []u8,
     result_text: []u8,
     scratch: FileBucket,
     inbox: std.ArrayList(SignedMsg) = .empty,
@@ -39,6 +41,10 @@ pub const AgentSpace = struct {
         errdefer gpa.free(perm);
         const comp = try gpa.dupe(u8, "compactions: 0\n");
         errdefer gpa.free(comp);
+        const lp = try gpa.dupe(u8, "status: idle\n");
+        errdefer gpa.free(lp);
+        const cr = try gpa.dupe(u8, "jobs: 0\n");
+        errdefer gpa.free(cr);
         const res = try gpa.dupe(u8, "");
         errdefer gpa.free(res);
         return .{
@@ -46,6 +52,8 @@ pub const AgentSpace = struct {
             .status_text = st,
             .permissions_text = perm,
             .compaction_text = comp,
+            .loop_text = lp,
+            .cron_text = cr,
             .result_text = res,
             .scratch = .{
                 .max_files = default_max_files,
@@ -62,6 +70,8 @@ pub const AgentSpace = struct {
         gpa.free(self.status_text);
         gpa.free(self.permissions_text);
         gpa.free(self.compaction_text);
+        gpa.free(self.loop_text);
+        gpa.free(self.cron_text);
         gpa.free(self.result_text);
         self.scratch.deinit(gpa);
         for (self.inbox.items) |*m| m.deinit(gpa);

@@ -10,6 +10,7 @@ const slash = @import("slash.zig");
 const render = @import("render.zig");
 const chat_agents = @import("chat_agents.zig");
 const chat_models = @import("chat_models.zig");
+const chat_autonomy = @import("chat_autonomy.zig");
 const chat_perms = @import("chat_perms.zig");
 
 const Allocator = std.mem.Allocator;
@@ -31,6 +32,8 @@ pub const slash_catalog = [_]tui.widgets.select.Item{
     .{ .label = "/rollback ", .detail = "rollback branch to node id" },
     .{ .label = "/vram", .detail = "inspect neutrino VRAM budget" },
     .{ .label = "/model", .detail = "list, hot-swap (/model <id>), or unload active LLM" },
+    .{ .label = "/loop ", .detail = "autonomous goal loop (--max N --verify \"cmd\" <goal> | stop | status)" },
+    .{ .label = "/cron", .detail = "list, pause, resume, or cancel persistent cron jobs" },
     .{ .label = "/void", .detail = "inspect /void/ workspace or '/void promote <path> [name]'" },
     .{ .label = "/perms", .detail = "inspect shell sandbox permissions (or '/perms revoke <cap>')" },
     .{ .label = "/afk ", .detail = "toggle AFK mode (on|off) — denies interactive elevations" },
@@ -228,6 +231,9 @@ pub const TelemetrySnapshot = struct {
     void_bindings: u32 = 0,
     void_stale_bindings: u32 = 0,
     void_groups: u32 = 0,
+    loop_iter: u32 = 0,
+    loop_max: u32 = 0,
+    active_crons: u32 = 0,
     upstream_ok: bool = false,
 
     /// Returns the loaded model identifier slice (empty when not yet reported).
@@ -751,6 +757,7 @@ pub fn telemetryPollerWorker(
         if (fetchTelemetryOnce(gpa, io, endpoint)) |snap_val| {
             var snap = snap_val;
             chat_perms.fetchVoidStatsInto(gpa, io, endpoint, session_id, &snap);
+            chat_autonomy.fetchAutonomyStatsInto(gpa, io, endpoint, session_id, &snap);
             queue.putOne(io, .{ .custom = .{ .telemetry = snap } }) catch return;
         }
         if (chat_agents.fetchTasksOnce(gpa, io, endpoint, session_id)) |tsnap| {

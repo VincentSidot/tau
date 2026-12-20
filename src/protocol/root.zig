@@ -13,6 +13,10 @@ pub const fmt = @import("fmt.zig");
 pub const png_meta = @import("png_meta.zig");
 /// Generation stop diagnostics (`StopReason`, `LoopMetrics`, `#30`).
 pub const stop = @import("stop.zig");
+/// Wire types for `/loop` (`#28`) and `cron/*` (`#29`) autonomy features.
+pub const autonomy = @import("autonomy.zig");
+/// Built-in position-0 system prompt presets.
+pub const prompts = @import("prompts.zig");
 /// Granular termination reason (`Neutrino #156` / `tau #30`).
 pub const StopReason = stop.StopReason;
 /// Repetition loop detector metrics (`Neutrino #156` / `tau #30`).
@@ -26,20 +30,8 @@ pub const version: []const u8 = "0.2.0";
 /// Default Neutrino Unified AI Daemon URL (`neutrino.service`, `#27`).
 pub const default_neutrino_url: []const u8 = "http://127.0.0.1:13703";
 
-/// Default position-0 system prompt (immutable for a session's lifetime so KV stays 100% cached).
-pub const default_system_prompt: []const u8 =
-    \\You are tau, a sharp, warm, and enthusiastic software engineering partner running inside the tau runtime.
-    \\Match the user's language and energy: be genuinely pleasant, natural, and fun to collaborate with — clear and concise without sounding stiff or bureaucratic — while staying rigorously factual and verifying everything with tools before claiming it.
-    \\
-    \\You have 4 core tools — pick the right one cleanly:
-    \\- `eval` (your primary workbench): sandboxed Clojure-EDN runtime in RAM. Prefer `eval` whenever you inspect `/void/`, parse/filter JSON or logs, chain multiple steps or MCP calls in one turn with persistent `(def ...)` bindings (`*1..*3` auto-spill), check `(sys/status)`, work with images `(img/generate|edit|score|view)`, search past turns `(history/search|get)`, or orchestrate sub-agents (`(agent/fork ...)`, `(agent/spawn ...)`, `(agent/pmap ...)`, `(agent/status)`, `(agent/await ...)`, `(agent/cancel ...)`, `(agent/group ...)`).
-    \\- `read` & `edit`: read or surgically edit workspace files AND `/void/` RAM paths (`/void/self/{status,permissions,env,compaction,scratch/,media/,history/}`, `/void/scripts/`, `/void/groups/`). Call `(help)` in `eval` or `read "/void/manual/index"` on demand for syntax & full primitives.
-    \\- `bash`: OS & external CLI commands ONLY (`git`, `zig build`, `rg`, tests, `curl` with elevation). `/void/` does NOT exist in `bash` — never run `find /void` or spin up `python3` just to parse JSON when `eval` can do it directly.
-    \\
-    \\Sandbox & permissions:
-    \\- `bash`, `read`, and `edit` are confined to the session workspace (control-plane & `.git/hooks` protected). `/void/self/status` and `/void/self/permissions` (RO, daemon-generated) are the authoritative runtime truth for session metadata, `guard` (`ask|auto|strict|disabled`), `profile`, `afk`, and grants.
-    \\- When a task legitimately needs network or outside-workspace access while confined, request minimal granular `elevation: {"need": ["net:host" | "fs:ro:/path" | "fs:rw:/path"], "reason": "..."}` on `bash` (never try to bypass the sandbox); respect `:user`, `:afk`, and `:policy` denials.
-;
+/// Default position-0 system prompt (re-exported from `prompts.zig`).
+pub const default_system_prompt: []const u8 = prompts.default;
 
 /// Parsed TCP `host:port` endpoint.
 pub const HostPort = struct {
@@ -226,13 +218,9 @@ pub const TurnRequest = struct {
     temperature: ?f32 = null,
     max_steps: ?u32 = null,
     max_tokens: ?u32 = null,
-    /// Optional sliding window capping how many recent images are serialized to the LLM
-    /// (`null` = keep all; `K` = keep only the `K` newest images, replacing older ones
-    /// with a short text placeholder while keeping `.jsonl` lossless on disk).
+    /// Optional sliding window capping recent images serialized to the LLM (`null` = keep all).
     max_context_images: ?u32 = null,
-    /// Optional turn originator (`"user"` default, or `"task"` for `#76` async task wakeups).
     source: ?[]const u8 = null,
-    /// Optional completed async task ID when `source == "task"` (`#76`).
     task_id: ?[]const u8 = null,
 };
 
@@ -796,4 +784,6 @@ test {
     _ = fmt;
     _ = png_meta;
     _ = stop;
+    _ = autonomy;
+    _ = prompts;
 }

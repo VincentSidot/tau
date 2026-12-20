@@ -102,23 +102,23 @@ pub const sub_agent_report_progress_def: ToolDef = .{
 pub const builtin_defs = [_]ToolDef{
     .{
         .name = "read",
-        .description = "Read a file with 1-based line numbers. Use offset and limit for large files.",
+        .description = "Read a file with 1-based line numbers (workspace or /void/). Reading paths outside the workspace is allowed through tau's guarded approval flow (user or auto-judge): simply call read when the user's task legitimately needs it.",
         .parameters_json =
         \\{"type":"object","properties":{"path":{"type":"string","description":"Path relative to session cwd or absolute"},"offset":{"type":"integer","description":"1-based starting line number (default 1)"},"limit":{"type":"integer","description":"Maximum lines to read (default 200)"}},"required":["path"]}
         ,
     },
     .{
         .name = "edit",
-        .description = "Replace one exact occurrence of old_text with new_text in path, or create path if old_text is empty.",
+        .description = "Replace one exact occurrence of old_text with new_text in path, or create path if old_text is empty (workspace or /void/). Edits outside the workspace automatically go through tau's guarded approval flow (user/judge); control-plane files stay protected.",
         .parameters_json =
         \\{"type":"object","properties":{"path":{"type":"string","description":"File path"},"old_text":{"type":"string","description":"Exact text to replace (empty string creates/overwrites a new file)"},"new_text":{"type":"string","description":"Replacement text"}},"required":["path","old_text","new_text"]}
         ,
     },
     .{
         .name = "bash",
-        .description = "Execute a sandboxed shell command in the session working directory and return stdout/stderr. Optional elevation requests granular temporary permissions (net, fs:ro:<p>, fs:rw:<p>).",
+        .description = "Execute a sandboxed shell command in the session working directory (confined to workspace, no network by default). When a legitimate task needs network or outside-workspace access, pass `elevation: {\"need\": [\"net\" | \"net:<host>\" | \"fs:ro:<path>\" | \"fs:rw:<path>\"], \"reason\": \"...\"}`. Requesting elevation is safe and encouraged whenever needed: every request is gated by tau's guardrails (user approval modal, auto-judge, and hard deny-lists). If an auto-judge denies a valid request, you may retry once with `\"escalate\": true` to ask the user directly.",
         .parameters_json =
-        \\{"type":"object","properties":{"cmd":{"type":"string","description":"Shell command passed to /bin/sh -c"},"cwd":{"type":"string","description":"Optional working directory override"},"timeout_ms":{"type":"integer","description":"Timeout in milliseconds (default 30000)"},"elevation":{"type":"object","properties":{"need":{"type":"array","items":{"type":"string"},"description":"Granular capabilities requested (e.g. net:github.com, fs:ro:/path, fs:rw:/path)"},"reason":{"type":"string","description":"Concise justification for why this elevation is needed"},"escalate":{"type":"boolean","description":"Set true at most once to escalate a judge denial to the user"}}}},"required":["cmd"]}
+        \\{"type":"object","properties":{"cmd":{"type":"string","description":"Shell command passed to /bin/sh -c"},"cwd":{"type":"string","description":"Optional working directory override"},"timeout_ms":{"type":"integer","description":"Timeout in milliseconds (default 30000)"},"elevation":{"type":"object","properties":{"need":{"type":"array","items":{"type":"string"},"description":"Minimal capabilities needed: \"net\", \"net:<host>\", \"fs:ro:<abs_path>\", \"fs:rw:<abs_path>\""},"reason":{"type":"string","description":"Clear, concise justification shown to the user/judge"},"escalate":{"type":"boolean","description":"Set true at most once to escalate an auto-judge denial to the user"}}}},"required":["cmd"]}
         ,
     },
     .{
@@ -158,7 +158,7 @@ pub const builtin_defs = [_]ToolDef{
     },
     .{
         .name = "eval",
-        .description = "Run sandboxed Clojure-EDN code (inline or from /void/self/scratch/*.clj) under strict step/time/mem/call budgets. Supports persistent (def ...)/(defn! ...), auto-spill *1..*3, (void/*), (tool/call), (mcp/*), (img/*), (history/*), and (help :topic).",
+        .description = "Run sandboxed Clojure-EDN code (inline or from /void/self/scratch/*.clj) under strict step/time/mem/call budgets. Supports persistent (def ...)/(defn! ...), auto-spill *1..*3, (void/*), (tool/call), (mcp/*), (agent/*), (img/*), (history/*), (loop/*), (cron/*), and (help :topic).",
         .parameters_json =
         \\{"type":"object","properties":{"code":{"type":"string","description":"Inline Clojure-EDN expression(s) to evaluate"},"file":{"type":"string","description":"Optional /void/ script path to load and evaluate instead of inline code"},"dry_run":{"type":"boolean","description":"Simulate mutative tool/MCP calls without side effects"},"budget":{"type":"object","properties":{"max_steps":{"type":"integer"},"timeout_ms":{"type":"integer"},"max_mem_bytes":{"type":"integer"},"max_calls":{"type":"integer"}}}}}
         ,

@@ -9,6 +9,7 @@ const tui = @import("tui");
 const slash = @import("slash.zig");
 const chat_stream = @import("chat_stream.zig");
 const chat_perms = @import("chat_perms.zig");
+const chat_autonomy = @import("chat_autonomy.zig");
 const chat_tui = @import("chat_tui.zig");
 
 const Allocator = std.mem.Allocator;
@@ -582,9 +583,11 @@ pub fn handleSlashTui(
     switch (cmd) {
         .quit => ctx.quit(),
         .help => try model.pushSystem(
-            "Commands: /model [<id>|unload], /usage, /agents (Alt+A), /thoughts, /reasoning <off|low|medium|high|auto>, /tools, /allow <csv|all|none>, /image <path> [prompt], /fork [name], /branch [name], /distill <task>, /compact [instr], /tree, /rollback <node>, /vram, /tasks, /new, /quit",
+            "Commands: /model [<id>|unload], /loop [--max N] <goal>, /cron [pause|resume|cancel], /usage, /agents (Alt+A), /thoughts, /reasoning <off|low|medium|high|auto>, /tools, /allow <csv|all|none>, /image <path> [prompt], /fork [name], /branch [name], /distill <task>, /compact [instr], /tree, /rollback <node>, /vram, /tasks, /new, /quit",
         ),
         .model => |arg_opt| model.model_ui.handleSlash(model, arg_opt, ctx),
+        .loop => |arg_opt| try chat_autonomy.handleLoopTui(model, arg_opt, ctx),
+        .cron => |arg_opt| try chat_autonomy.handleCronTui(model, arg_opt, ctx),
         .usage => {
             model.autocomplete_open = false;
             model.usage_modal_open = true;

@@ -11,6 +11,7 @@ const voidfs = @import("voidfs");
 const core = @import("root.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const eval_agents = @import("eval_agents.zig");
+const eval_autonomy = @import("eval_autonomy.zig");
 const eval_media = @import("eval_media.zig");
 
 const McpBridge = core.mcp_bridge_mod.McpBridge;
@@ -38,6 +39,10 @@ pub const EvalContext = struct {
     allowed_tools: ?[]const []const u8 = null,
     client: llm.Client,
     cancel_flag: *const std.atomic.Value(bool),
+    /// Active cron job ID when executing inside a `:mode :eval` cron tick (`#29`).
+    cron_job_id: ?[]const u8 = null,
+    /// Optional wake message accumulator populated by `(cron/wake "...")` (`#29`).
+    cron_wake_out: ?*std.ArrayList(u8) = null,
 };
 
 const EvalArgs = struct {
@@ -180,6 +185,8 @@ const BridgeState = struct {
         if (std.mem.startsWith(u8, name, "history/")) return try self.handleHistory(aa, name, args);
         if (std.mem.startsWith(u8, name, "agent/")) return try eval_agents.handleAgent(self.ctx, aa, name, args, remaining_ms, self.now_ms);
         if (std.mem.startsWith(u8, name, "sys/")) return try eval_agents.handleSys(self.ctx, aa, name, args);
+        if (std.mem.startsWith(u8, name, "loop/")) return try eval_autonomy.handleLoop(self.ctx, aa, name, args);
+        if (std.mem.startsWith(u8, name, "cron/")) return try eval_autonomy.handleCron(self.ctx, aa, name, args);
         if (std.mem.eql(u8, name, "vram/workflow")) return try eval_media.handleVramWorkflow(self.ctx, aa, args);
         const w = std.mem.print(err_buf, "unknown host function '{s}'; see (help)", .{name}) catch err_buf[0..0];
         err_len.* = w.len;

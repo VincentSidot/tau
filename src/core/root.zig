@@ -30,6 +30,14 @@ pub const eval_bridge_mod = @import("eval_bridge.zig");
 pub const judge_mod = @import("judge.zig");
 /// Unified `PermissionSet` confinement & elevation gate for host `read`/`edit` tools (`#26`).
 pub const file_guard_mod = @import("file_guard.zig");
+/// Autonomous user-triggered `/loop` runner (`#28`).
+pub const loop_mod = @import("loop.zig");
+/// Pure-Zig 5-field cron expression parser (`#29`).
+pub const cron_expr_mod = @import("cron_expr.zig");
+/// Persistent programmable `cron/*` scheduler (`#29`).
+pub const scheduler_mod = @import("scheduler.zig");
+/// `loop/*` and `cron/*` Lisp `eval` host bindings (`#28` / `#29`).
+pub const eval_autonomy_mod = @import("eval_autonomy.zig");
 
 const log = std.log.scoped(.core);
 const Allocator = std.mem.Allocator;
@@ -151,6 +159,8 @@ pub const Engine = struct {
     mcp_pool: mcp_pool_mod.McpPool,
     perms: judge_mod.SessionPermPool,
     approvals: judge_mod.PendingApprovals,
+    loops: loop_mod.LoopManager,
+    crons: scheduler_mod.CronScheduler,
 
     /// Initializes the engine over a session store directory and optional global config dir.
     pub fn init(gpa: Allocator, io: std.Io, sessions_dir: []const u8, global_config_dir: ?[]const u8) store.Error!Engine {
@@ -158,7 +168,9 @@ pub const Engine = struct {
         errdefer st.deinit();
         var ws = try workspace_pool_mod.WorkspacePool.init(gpa, io, sessions_dir);
         errdefer ws.deinit();
-        const pm = try judge_mod.SessionPermPool.init(gpa, io, global_config_dir);
+        var pm = try judge_mod.SessionPermPool.init(gpa, io, global_config_dir);
+        errdefer pm.deinit();
+        const cr = scheduler_mod.CronScheduler.init(gpa, io, sessions_dir) catch return error.OutOfMemory;
         return .{
             .store = st,
             .tools_reg = tools.Registry.init(io, global_config_dir),
@@ -167,11 +179,15 @@ pub const Engine = struct {
             .mcp_pool = mcp_pool_mod.McpPool.init(gpa, io),
             .perms = pm,
             .approvals = judge_mod.PendingApprovals.init(gpa, io),
+            .loops = loop_mod.LoopManager.init(gpa, io),
+            .crons = cr,
         };
     }
 
     /// Cancels/joins background tasks and releases store, MCP pool, approvals, permissions, and workspace resources.
     pub fn deinit(self: *Engine) void {
+        self.crons.deinit();
+        self.loops.deinit();
         self.approvals.deinit();
         self.tasks.deinit();
         self.mcp_pool.deinit();
@@ -191,37 +207,17 @@ pub const Engine = struct {
     }
 
     /// Returns merged core + custom `.zon` tool summaries for `cwd` (caller owns arena).
-    pub fn listToolsForCwd(
-        self: *const Engine,
-        gpa: Allocator,
-        cwd: []const u8,
-    ) Allocator.Error!tool_dispatch.OwnedToolSummaries {
+    pub fn listToolsForCwd(self: *const Engine, gpa: Allocator, cwd: []const u8) Allocator.Error!tool_dispatch.OwnedToolSummaries {
         return tool_dispatch.listToolsForCwd(self, gpa, cwd);
     }
 
-    /// Validates frontend `client_tools` definitions against reserved orchestration
-    /// builtins, built-in host tools, custom `.zon` tools, and duplicates.
-    pub fn validateClientTools(
-        self: *const Engine,
-        gpa: Allocator,
-        cwd: []const u8,
-        client_tools: []const protocol.ClientToolDef,
-    ) Allocator.Error!?[]u8 {
+    /// Validates frontend `client_tools` definitions against reserved builtins and duplicates.
+    pub fn validateClientTools(self: *const Engine, gpa: Allocator, cwd: []const u8, client_tools: []const protocol.ClientToolDef) Allocator.Error!?[]u8 {
         return tool_dispatch.validateClientTools(self, gpa, cwd, client_tools);
     }
 
-    /// Runs one full user turn on `session_id`: appends the `user` node, loops
-    /// LLM calls + tool executions up to `max_steps` (default 16), persists every
-    /// `assistant` and `tool` node to JSONL, and emits `TurnEvent`s to `sink`.
-    pub fn runTurn(
-        self: *Engine,
-        gpa: Allocator,
-        session_id: []const u8,
-        req: protocol.TurnRequest,
-        client: llm.Client,
-        sink: ?EventSink,
-        cancel_flag: *const std.atomic.Value(bool),
-    ) Error!TurnOutcome {
+    /// Runs one full user turn on `session_id` up to `max_steps` (default 16).
+    pub fn runTurn(self: *Engine, gpa: Allocator, session_id: []const u8, req: protocol.TurnRequest, client: llm.Client, sink: ?EventSink, cancel_flag: *const std.atomic.Value(bool)) Error!TurnOutcome {
         return self.runTurnWithClientBridge(gpa, session_id, req, client, sink, cancel_flag, null);
     }
 
@@ -640,6 +636,7 @@ pub const Engine = struct {
                 .max_steps_reached = if (stop_tracker.max_steps_reached) true else null,
             });
         }
+        self.crons.onSessionTurnCompleted(session_id);
 
         return .{
             .head = last_head,
@@ -661,44 +658,18 @@ pub const Engine = struct {
         }
     }
 
-    /// **Read-Distill-Drop (`tau distill`)**: explores `req.task` on a disposable
-    /// in-memory branch, committing only the distilled summary onto the session.
-    pub fn runDistill(
-        self: *Engine,
-        gpa: Allocator,
-        session_id: []const u8,
-        req: protocol.DistillRequest,
-        client: llm.Client,
-        cancel_flag: *const std.atomic.Value(bool),
-    ) Error!DistillOutcome {
+    /// **Read-Distill-Drop (`tau distill`)**: explores `req.task` on a disposable in-memory branch.
+    pub fn runDistill(self: *Engine, gpa: Allocator, session_id: []const u8, req: protocol.DistillRequest, client: llm.Client, cancel_flag: *const std.atomic.Value(bool)) Error!DistillOutcome {
         return compact_mod.runDistill(self, gpa, session_id, req, client, cancel_flag);
     }
 
-    /// **Surgical Compaction (`tau compact`)**: summarizes state, evicts old KV
-    /// namespace, rewinds head onto `n1`, and appends a `.compact` node.
-    pub fn runCompact(
-        self: *Engine,
-        gpa: Allocator,
-        session_id: []const u8,
-        req: protocol.CompactRequest,
-        client: llm.Client,
-        cancel_flag: *const std.atomic.Value(bool),
-    ) Error!CompactOutcome {
+    /// **Surgical Compaction (`tau compact`)**: summarizes state, evicts old KV namespace, and appends `.compact`.
+    pub fn runCompact(self: *Engine, gpa: Allocator, session_id: []const u8, req: protocol.CompactRequest, client: llm.Client, cancel_flag: *const std.atomic.Value(bool)) Error!CompactOutcome {
         return compact_mod.runCompact(self, gpa, session_id, req, client, cancel_flag);
     }
 
-    /// Executes a host or custom `.zon` tool guarded by `pre_tool` deny hooks,
-    /// automatic GPU VRAM handoff, and `post_tool` notify hooks.
-    pub fn executeToolGuarded(
-        self: *Engine,
-        gpa: Allocator,
-        cfg: *const tools.config.LoadedConfig,
-        session_id: []const u8,
-        session_cwd: []const u8,
-        name: []const u8,
-        arguments_json: []const u8,
-        client: llm.Client,
-    ) Allocator.Error!tools.ToolResult {
+    /// Executes a host or custom `.zon` tool guarded by hooks and GPU VRAM handoff.
+    pub fn executeToolGuarded(self: *Engine, gpa: Allocator, cfg: *const tools.config.LoadedConfig, session_id: []const u8, session_cwd: []const u8, name: []const u8, arguments_json: []const u8, client: llm.Client) Allocator.Error!tools.ToolResult {
         return tool_dispatch.executeToolGuarded(self, gpa, cfg, session_id, session_cwd, name, arguments_json, client);
     }
 
@@ -790,10 +761,12 @@ test {
     _ = tasks_mod;
     _ = explore;
     _ = thinking_mod;
+    _ = cron_expr_mod;
     _ = @import("tests_turn.zig");
     _ = @import("tests_tools.zig");
     _ = @import("tests_explore.zig");
     _ = @import("tests_eval.zig");
     _ = @import("tests_eval_agents.zig");
     _ = @import("tests_permissions.zig");
+    _ = @import("tests_autonomy.zig");
 }

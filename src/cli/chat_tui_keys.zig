@@ -67,6 +67,9 @@ pub const palette_commands = [_]tui.widgets.command_palette.PaletteItem{
     .{ .id = "toggle_agents", .label = "Toggle Agent Inspector", .description = "Inspect live sub-agents & steering", .keybind = "Alt+A / Ctrl+X a" },
     .{ .id = "open_usage", .label = "Session usage & VRAM telemetry", .description = "Open live token, cache, and VRAM modal", .keybind = "/usage / Ctrl+X u" },
     .{ .id = "open_models", .label = "Switch or unload LLM model", .description = "List Neutrino presets, hot-swap, or unload VRAM", .keybind = "/model / Ctrl+X l" },
+    .{ .id = "loop_status", .label = "Inspect /loop goal status", .description = "Show active /loop iteration, notes & verify state", .keybind = "/loop status" },
+    .{ .id = "loop_stop", .label = "Stop active /loop", .description = "Gracefully halt running autonomous goal loop", .keybind = "/loop stop" },
+    .{ .id = "list_crons", .label = "List session cron jobs", .description = "Inspect programmable persistent cron/* jobs", .keybind = "/cron" },
     .{ .id = "inspect_void", .label = "Inspect /void/ workspace", .description = "Show RAM scratch files, scripts, and groups", .keybind = "/void" },
     .{ .id = "inspect_perms", .label = "Inspect sandbox permissions", .description = "Show 3-scope grants, guard policy & AFK state", .keybind = "/perms" },
     .{ .id = "toggle_afk", .label = "Toggle AFK mode", .description = "Auto-deny interactive elevations while away", .keybind = "/afk" },
@@ -491,6 +494,12 @@ pub fn executePaletteCommand(
         try chat_agents.handleSlashTui(self, .{ .usage = {} }, ctx);
     } else if (std.mem.eql(u8, cmd_id, "open_models")) {
         try chat_agents.handleSlashTui(self, .{ .model = null }, ctx);
+    } else if (std.mem.eql(u8, cmd_id, "loop_status")) {
+        try chat_agents.handleSlashTui(self, .{ .loop = "status" }, ctx);
+    } else if (std.mem.eql(u8, cmd_id, "loop_stop")) {
+        try chat_agents.handleSlashTui(self, .{ .loop = "stop" }, ctx);
+    } else if (std.mem.eql(u8, cmd_id, "list_crons")) {
+        try chat_agents.handleSlashTui(self, .{ .cron = null }, ctx);
     } else if (std.mem.eql(u8, cmd_id, "inspect_void")) {
         try chat_agents.handleSlashTui(self, .{ .void_cmd = null }, ctx);
     } else if (std.mem.eql(u8, cmd_id, "inspect_perms")) {

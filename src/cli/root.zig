@@ -787,6 +787,7 @@ test {
     _ = args_mod;
     _ = chat;
     _ = chat_models;
+    _ = @import("chat_autonomy.zig");
     _ = @import("chat_agents.zig");
     _ = @import("chat_render.zig");
     _ = @import("qa_test.zig");

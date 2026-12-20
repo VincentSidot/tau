@@ -9,6 +9,7 @@ const media_routes = @import("media_routes.zig");
 const session_routes = @import("session_routes.zig");
 const turn_routes = @import("turn_routes.zig");
 const model_routes = @import("model_routes.zig");
+const autonomy_routes = @import("autonomy_routes.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -268,6 +269,14 @@ pub fn dispatch(
             }
             if (std.mem.eql(u8, action, "artifacts") or std.mem.startsWith(u8, action, "artifacts/")) {
                 try media_routes.handleArtifacts(d, req, method, sid, action, query);
+                return;
+            }
+            if (std.mem.eql(u8, action, "loop")) {
+                try autonomy_routes.handleLoop(d, req, method, sid, client_fd);
+                return;
+            }
+            if (std.mem.eql(u8, action, "crons") or std.mem.startsWith(u8, action, "crons/")) {
+                try autonomy_routes.handleCrons(d, req, method, sid, action);
                 return;
             }
         } else if (rest.len > 0) {

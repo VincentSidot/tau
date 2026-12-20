@@ -8,6 +8,7 @@ const tui = @import("tui");
 const render = @import("render.zig");
 const chat = @import("chat.zig");
 const chat_models = @import("chat_models.zig");
+const chat_autonomy = @import("chat_autonomy.zig");
 
 const ansi = tui.ansi;
 const ChatState = chat.ChatState;
@@ -32,6 +33,8 @@ pub const SlashCommand = union(enum) {
     rollback: ?[]const u8,
     vram: ?[]const u8,
     model: ?[]const u8,
+    loop: ?[]const u8,
+    cron: ?[]const u8,
     void_cmd: ?[]const u8,
     perms: ?[]const u8,
     afk: ?[]const u8,
@@ -69,6 +72,8 @@ pub fn parseSlashCommand(line: []const u8) ?SlashCommand {
     if (std.mem.eql(u8, cmd, "rollback")) return .{ .rollback = arg };
     if (std.mem.eql(u8, cmd, "vram")) return .{ .vram = arg };
     if (std.mem.eql(u8, cmd, "model") or std.mem.eql(u8, cmd, "models")) return .{ .model = arg };
+    if (std.mem.eql(u8, cmd, "loop")) return .{ .loop = arg };
+    if (std.mem.eql(u8, cmd, "cron") or std.mem.eql(u8, cmd, "crons")) return .{ .cron = arg };
     if (std.mem.eql(u8, cmd, "void")) return .{ .void_cmd = arg };
     if (std.mem.eql(u8, cmd, "perms") or std.mem.eql(u8, cmd, "permissions")) return .{ .perms = arg };
     if (std.mem.eql(u8, cmd, "afk")) return .{ .afk = arg };
@@ -114,6 +119,8 @@ pub fn handleSlash(st: *ChatState, cmd: SlashCommand) bool {
         .rollback => |node_opt| handleRollback(st, node_opt),
         .vram => |arg_opt| handleVram(st, arg_opt),
         .model => |arg_opt| handleModelRepl(st, arg_opt),
+        .loop => |arg_opt| chat_autonomy.handleLoopRepl(st, arg_opt),
+        .cron => |arg_opt| chat_autonomy.handleCronRepl(st, arg_opt),
         .void_cmd => |arg_opt| handleVoidRepl(st, arg_opt),
         .perms => |arg_opt| handlePermsRepl(st, arg_opt),
         .afk => |arg_opt| handlePermsRepl(st, arg_opt),
@@ -511,6 +518,8 @@ const chat_help_text =
     \\  /rollback <node_id>        rewind branch head to a previous node
     \\  /vram [ceiling_mib]        inspect VRAM or adjust ceiling
     \\  /model [<id>|unload]       list Neutrino presets, hot-swap model, or unload VRAM
+    \\  /loop [--max N] <goal>     run autonomous goal loop until (loop/done) (or /loop stop|status)
+    \\  /cron [pause|resume|cancel] inspect or control persistent session cron jobs
     \\  /usage                     open session token, cache & dynamic VRAM popup
     \\  /agents                    toggle live agent inspector (Alt+A)
     \\  /tasks                     list async delegate_async tasks
@@ -559,4 +568,8 @@ test "parseSlashCommand parses all core commands" {
     try std.testing.expectEqualStrings("qwen4-35b-a3b", m1.model.?);
     const m2 = parseSlashCommand("/models unload --force").?;
     try std.testing.expectEqualStrings("unload --force", m2.model.?);
+    const l1 = parseSlashCommand("/loop --max 10 Finish tests").?;
+    try std.testing.expectEqualStrings("--max 10 Finish tests", l1.loop.?);
+    const c1 = parseSlashCommand("/cron pause watch-1").?;
+    try std.testing.expectEqualStrings("pause watch-1", c1.cron.?);
 }

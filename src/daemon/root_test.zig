@@ -619,3 +619,90 @@ test "daemon model catalog & hot-swap routes: GET /models, POST /models/load (20
     var abuf: [128]u8 = undefined;
     try std.testing.expectEqualStrings("none", d.activeModelSlice(&abuf).?);
 }
+
+test "daemon autonomy HTTP routes: /sessions/:id/crons CRUD & /sessions/:id/loop SSE" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_abs);
+    const sock_path = try std.Io.Dir.path.join(gpa, &.{ tmp_abs, "auto.sock" });
+    defer gpa.free(sock_path);
+    const sess_dir = try std.Io.Dir.path.join(gpa, &.{ tmp_abs, "sessions" });
+    defer gpa.free(sess_dir);
+
+    const tc_done = [_]protocol.ToolCall{.{
+        .id = "c1",
+        .name = "eval",
+        .arguments = "{\"code\":\"(loop/done {:summary \\\"ok\\\"})\"}",
+    }};
+    const replies = [_]llm.MockReply{
+        .{ .tool_calls = &tc_done },
+        .{ .content = "Loop finished cleanly." },
+    };
+    var mock: llm.MockClient = .{ .io = io, .replies = &replies };
+    var d = try daemon_mod.Daemon.bind(gpa, io, .{
+        .endpoint = .{ .unix = sock_path },
+        .sessions_dir = sess_dir,
+        .llm_override = mock.client(),
+    });
+    defer d.deinit();
+
+    const ua = try std.Io.net.UnixAddress.init(sock_path);
+    const ServerCtx = struct {
+        d: *daemon_mod.Daemon,
+        fn run(self: @This()) void {
+            for (0..7) |_| _ = self.d.serveOne();
+        }
+    };
+    const srv = try std.Thread.spawn(.{}, ServerCtx.run, .{ServerCtx{ .d = &d }});
+    defer srv.join();
+
+    // 1. Create session.
+    const create_req = try gpa.print("{{\"cwd\":\"{s}\"}}", .{tmp_abs});
+    defer gpa.free(create_req);
+    const create_resp = try test_http.postJson(gpa, io, ua, "/sessions", create_req);
+    defer gpa.free(create_resp);
+    const parsed_sum = try std.json.parseFromSlice(protocol.SessionSummary, gpa, test_http.bodyOf(create_resp).?, .{ .ignore_unknown_fields = true });
+    defer parsed_sum.deinit();
+    const sid = parsed_sum.value.id;
+
+    // 2. POST /sessions/:id/crons -> 201 Created.
+    const crons_path = try gpa.print("/sessions/{s}/crons", .{sid});
+    defer gpa.free(crons_path);
+    const c_resp = try test_http.postJson(gpa, io, ua, crons_path, "{\"id\":\"watch-1\",\"every_sec\":30,\"mode\":\"eval\",\"code\":\"(cron/self)\"}");
+    defer gpa.free(c_resp);
+    try std.testing.expect(std.mem.find(u8, c_resp, "201 Created") != null);
+
+    // 3. GET /sessions/:id/crons lists watch-1.
+    const l_resp = try test_http.get(gpa, io, ua, crons_path);
+    defer gpa.free(l_resp);
+    try std.testing.expect(std.mem.find(u8, l_resp, "\"id\":\"watch-1\"") != null);
+
+    // 4. PATCH /sessions/:id/crons/watch-1 mutates every_sec & status.
+    const job_path = try gpa.print("/sessions/{s}/crons/watch-1", .{sid});
+    defer gpa.free(job_path);
+    const p_resp = try test_http.request(gpa, io, ua, "PATCH", job_path, "application/json", "{\"every_sec\":60,\"status\":\"paused\"}");
+    defer gpa.free(p_resp);
+    try std.testing.expect(std.mem.find(u8, p_resp, "\"every_sec\":60") != null);
+    try std.testing.expect(std.mem.find(u8, p_resp, "\"status\":\"paused\"") != null);
+
+    // 5. DELETE /sessions/:id/crons/watch-1 removes it.
+    const d_resp = try test_http.request(gpa, io, ua, "DELETE", job_path, null, null);
+    defer gpa.free(d_resp);
+    try std.testing.expect(std.mem.find(u8, d_resp, "200 OK") != null);
+
+    // 6. POST /sessions/:id/loop streams SSE until (loop/done) and GET /sessions/:id/loop reports done.
+    const loop_path = try gpa.print("/sessions/{s}/loop", .{sid});
+    defer gpa.free(loop_path);
+    const lp_resp = try test_http.postJson(gpa, io, ua, loop_path, "{\"goal\":\"Finish task\",\"max_iters\":3}");
+    defer gpa.free(lp_resp);
+    try std.testing.expect(std.mem.find(u8, lp_resp, "Loop finished cleanly.") != null);
+    try std.testing.expect(std.mem.find(u8, lp_resp, "[loop done after 1/3 iter(s)]: ok") != null);
+
+    const ls_resp = try test_http.get(gpa, io, ua, loop_path);
+    defer gpa.free(ls_resp);
+    try std.testing.expect(std.mem.find(u8, ls_resp, "\"status\":\"done\"") != null);
+}

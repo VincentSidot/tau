@@ -108,6 +108,16 @@ pub fn formatStatusBarWithLoading(
         break :blk "";
     } else "";
 
+    var auto_buf: [40]u8 = undefined;
+    const auto_suffix: []const u8 = if (telemetry.loop_max > 0 and telemetry.active_crons > 0)
+        (std.mem.print(&auto_buf, " · ↻ {d}/{d} · ⏱ {d}", .{ telemetry.loop_iter, telemetry.loop_max, telemetry.active_crons }) catch "")
+    else if (telemetry.loop_max > 0)
+        (std.mem.print(&auto_buf, " · ↻ {d}/{d}", .{ telemetry.loop_iter, telemetry.loop_max }) catch "")
+    else if (telemetry.active_crons > 0)
+        (std.mem.print(&auto_buf, " · ⏱ {d}", .{telemetry.active_crons}) catch "")
+    else
+        "";
+
     const left = if (loading_model.len > 0) blk: {
         const lm = clipModelName(loading_model, model_cap);
         break :blk if (std.mem.eql(u8, loading_model, "unloading"))
@@ -118,14 +128,14 @@ pub fn formatStatusBarWithLoading(
         break :blk if (size_class == .compact)
             (std.mem.print(&bufs.left, "unloaded {s}{s} a:{d}", .{ sp_prefix, active_phase.shortLabel(), agents }) catch "unloaded")
         else
-            (std.mem.print(&bufs.left, "model: unloaded · (/model) · {s}[{s}] agents:{d}", .{ sp_prefix, active_phase.label(), agents }) catch "model: unloaded");
+            (std.mem.print(&bufs.left, "model: unloaded · (/model) · {s}[{s}] agents:{d}{s}", .{ sp_prefix, active_phase.label(), agents, auto_suffix }) catch "model: unloaded");
     } else if (size_class == .compact)
         std.mem.print(&bufs.left, "{s} {s}/{s} {d:.0}t/s {s}{s} a:{d}", .{
             model, used_s, max_s, tps, sp_prefix, active_phase.shortLabel(), agents,
         }) catch model
     else
-        std.mem.print(&bufs.left, "{s} · ctx {s}/{s} · {d:.1} tok/s · {s}[{s}] agents:{d}", .{
-            model, used_s, max_s, tps, sp_prefix, active_phase.label(), agents,
+        std.mem.print(&bufs.left, "{s} · ctx {s}/{s} · {d:.1} tok/s · {s}[{s}] agents:{d}{s}", .{
+            model, used_s, max_s, tps, sp_prefix, active_phase.label(), agents, auto_suffix,
         }) catch model;
 
     const effort_full = reasoning_effort orelse "default";
