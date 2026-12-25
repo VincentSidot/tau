@@ -11,6 +11,7 @@ tau daemon --listen 127.0.0.1:7420               # TCP listener
 tau health [--json]
 tau models [use <id> | unload] [--force] [--json]
 tau tools [--cwd <dir>] [--json]
+tau skills [show <name>] [--cwd <dir>] [--json]
 tau vram [--free <MiB> | --ceiling <MiB> | --auto | --no-auto]
 tau ls [--json]
 ```

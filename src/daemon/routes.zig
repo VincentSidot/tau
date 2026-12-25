@@ -82,6 +82,19 @@ pub fn dispatch(
         return;
     }
 
+    if (method == .GET and std.mem.eql(u8, path, "/skills")) {
+        try session_routes.handleListSkills(d, req, query);
+        return;
+    }
+
+    if (method == .GET and std.mem.startsWith(u8, path, "/skills/")) {
+        const sname = path["/skills/".len..];
+        if (sname.len > 0) {
+            try session_routes.handleGetSkill(d, req, sname, query);
+            return;
+        }
+    }
+
     if (std.mem.eql(u8, path, "/vram") and (method == .GET or method == .POST)) {
         try media_routes.handleVram(d, req, method);
         return;
@@ -231,6 +244,10 @@ pub fn dispatch(
             }
             if (method == .POST and std.mem.eql(u8, action, "fork")) {
                 try session_routes.handleFork(d, req, sid);
+                return;
+            }
+            if (method == .POST and std.mem.eql(u8, action, "skills")) {
+                try session_routes.handleInjectSessionSkill(d, req, sid);
                 return;
             }
             if (method == .POST and std.mem.eql(u8, action, "distill")) {

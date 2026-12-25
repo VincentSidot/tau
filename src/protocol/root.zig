@@ -217,6 +217,43 @@ pub const CreateSessionRequest = struct {
     private: bool = false,
     /// When `true`, explicitly opts out of vault encryption and writes cleartext `.jsonl`/`.refs.json`.
     plain: bool = false,
+    /// Optional list of Agent Skill names (`SKILL.md`) composed into the position-0 system prompt.
+    skills: []const []const u8 = &.{},
+};
+
+/// Public metadata for one discovered Agent Skill (`SKILL.md`).
+pub const SkillSummary = struct {
+    name: []const u8,
+    description: []const u8,
+    scope: []const u8,
+    bytes: usize,
+    path: []const u8,
+};
+
+/// Response body for `GET /skills`.
+pub const SkillsListResponse = struct {
+    skills: []const SkillSummary,
+};
+
+/// Response body for `GET /skills/:name`.
+pub const SkillDetailResponse = struct {
+    name: []const u8,
+    description: []const u8,
+    scope: []const u8,
+    path: []const u8,
+    body: []const u8,
+};
+
+/// Request body for `POST /sessions/:id/skills` (append-only mid-session activation, zero KV invalidation).
+pub const InjectSkillRequest = struct {
+    name: []const u8,
+};
+
+/// Response body for `POST /sessions/:id/skills`.
+pub const InjectSkillResponse = struct {
+    ok: bool = true,
+    node_id: []const u8,
+    name: []const u8,
 };
 
 /// Request body for `POST /sessions/:id/turns`.

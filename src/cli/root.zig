@@ -57,6 +57,7 @@ pub fn run(
         .health => |conn| runHealth(gpa, io, environ_map, conn),
         .models => |opt| runModels(gpa, io, environ_map, opt),
         .tools => |opt| runTools(gpa, io, environ_map, opt.conn, opt.cwd),
+        .skills => |opt| runSkills(gpa, io, environ_map, opt.conn, opt.cwd, opt.show_name),
         .vram => |opt| runVram(gpa, io, environ_map, opt),
         .ls => |conn| runListSessions(gpa, io, environ_map, conn),
         .new_session => |opt| runNewSession(gpa, io, environ_map, opt.conn, opt.cwd, opt.system, opt.persona, opt.model, opt.quiet, opt.private, opt.plain),
@@ -280,6 +281,65 @@ fn runTools(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.
         return if (resp.status == 200) 0 else 1;
     }
     render.printToolsTable(gpa, io, resp.body);
+    return 0;
+}
+
+fn runSkills(
+    gpa: Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    conn: ConnOpts,
+    cwd_opt: ?[]const u8,
+    show_name: ?[]const u8,
+) u8 {
+    var ep = resolveEndpoint(gpa, io, environ_map, conn) orelse return 2;
+    defer ep.deinit(gpa);
+
+    var owned_cwd: ?[:0]u8 = null;
+    defer if (owned_cwd) |c| gpa.free(c);
+    const cwd = cwd_opt orelse blk: {
+        owned_cwd = std.process.currentPathAlloc(io, gpa) catch break :blk "";
+        break :blk owned_cwd.?;
+    };
+    const enc = if (cwd.len > 0) (protocol.urlEncode(gpa, cwd) catch return 1) else null;
+    defer if (enc) |e| gpa.free(e);
+
+    const path = if (show_name) |sname| (if (enc) |e|
+        gpa.print("/skills/{s}?cwd={s}", .{ sname, e }) catch return 1
+    else
+        gpa.print("/skills/{s}", .{sname}) catch return 1) else (if (enc) |e|
+        gpa.print("/skills?cwd={s}", .{e}) catch return 1
+    else
+        gpa.dupe(u8, "/skills") catch return 1);
+    defer gpa.free(path);
+
+    var resp = http.requestJson(gpa, io, ep.endpoint, "GET", path, null) catch |err| return reportClientError(io, err);
+    defer resp.deinit(gpa);
+    if (conn.json or resp.status != 200) {
+        render.writeStdout(io, resp.body);
+        render.writeStdout(io, "\n");
+        return if (resp.status == 200) 0 else 1;
+    }
+    if (show_name != null) {
+        const parsed = std.json.parseFromSlice(protocol.SkillDetailResponse, gpa, resp.body, .{ .ignore_unknown_fields = true }) catch {
+            render.writeStdout(io, resp.body);
+            render.writeStdout(io, "\n");
+            return 0;
+        };
+        defer parsed.deinit();
+        render.writeStdout(io, parsed.value.body);
+        render.writeStdout(io, "\n");
+        return 0;
+    }
+    const parsed = std.json.parseFromSlice(protocol.SkillsListResponse, gpa, resp.body, .{ .ignore_unknown_fields = true }) catch return 0;
+    defer parsed.deinit();
+    var buf: [384]u8 = undefined;
+    for (parsed.value.skills) |s| {
+        const line = std.mem.print(&buf, "{s}\t[{s}]\t{d}B\t{s}\n", .{
+            s.name, s.scope, s.bytes, s.description[0..@min(s.description.len, 90)],
+        }) catch continue;
+        render.writeStdout(io, line);
+    }
     return 0;
 }
 
@@ -689,6 +749,7 @@ fn commandLogLevel(cmd: args_mod.Command) ?[]const u8 {
         .models => |o| o.conn.log_level,
         .ls => |c| c.log_level,
         .tools => |o| o.conn.log_level,
+        .skills => |o| o.conn.log_level,
         .vram => |o| o.conn.log_level,
         .new_session => |o| o.conn.log_level,
         .tree => |o| o.conn.log_level,
@@ -763,6 +824,7 @@ const usage_text =
     \\  tau health   [--socket <path> | --host <host:port>] [--json]
     \\  tau models   [use <id> | unload] [--force] [--json]
     \\  tau tools    [--cwd <dir>] [--json]
+    \\  tau skills   [show <name>] [--cwd <dir>] [--json]
     \\  tau vram     [--free <MiB> | --ceiling <MiB> | --auto | --no-auto] [--json]
     \\  tau new      [--cwd <dir>] [--system <text>] [--persona <text>] [--model <id>] [--private|-p] [--plain] [--quiet] [--json]
     \\  tau ls       [--json]

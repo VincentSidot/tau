@@ -43,6 +43,11 @@ pub const Command = union(enum) {
         conn: ConnOpts = .{},
         cwd: ?[]const u8 = null,
     },
+    skills: struct {
+        conn: ConnOpts = .{},
+        cwd: ?[]const u8 = null,
+        show_name: ?[]const u8 = null,
+    },
     vram: struct {
         conn: ConnOpts = .{},
         free_mib: ?u64 = null,
@@ -178,6 +183,7 @@ pub fn parseArgs(args: []const []const u8) ParseError!Command {
     if (std.mem.eql(u8, sub, "health")) return .{ .health = try parseSimpleConn(args[1..]) };
     if (std.mem.eql(u8, sub, "models")) return parseModelsArgs(args[1..]);
     if (std.mem.eql(u8, sub, "tools")) return parseToolsArgs(args[1..]);
+    if (std.mem.eql(u8, sub, "skills")) return parseSkillsArgs(args[1..]);
     if (std.mem.eql(u8, sub, "vram")) return parseVramArgs(args[1..]);
     if (std.mem.eql(u8, sub, "ls")) return .{ .ls = try parseSimpleConn(args[1..]) };
     if (std.mem.eql(u8, sub, "new")) return parseNewArgs(args[1..]);
@@ -443,6 +449,29 @@ fn parseToolsArgs(rest: []const []const u8) ParseError!Command {
         }
     }
     return .{ .tools = .{ .conn = conn, .cwd = cwd } };
+}
+
+fn parseSkillsArgs(rest: []const []const u8) ParseError!Command {
+    var conn: ConnOpts = .{};
+    var cwd: ?[]const u8 = null;
+    var show_name: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        if (try tryParseConnFlag(rest, &i, &conn)) continue;
+        const f = rest[i];
+        if (std.mem.eql(u8, f, "--cwd")) {
+            cwd = try nextVal(rest, &i);
+        } else if (std.mem.eql(u8, f, "show")) {
+            show_name = try nextVal(rest, &i);
+        } else if (std.mem.eql(u8, f, "list") or std.mem.eql(u8, f, "ls")) {
+            continue;
+        } else if (f.len > 0 and f[0] != '-' and show_name == null) {
+            show_name = f;
+        } else {
+            return error.UnknownFlag;
+        }
+    }
+    return .{ .skills = .{ .conn = conn, .cwd = cwd, .show_name = show_name } };
 }
 
 fn parseVramArgs(rest: []const []const u8) ParseError!Command {
@@ -930,4 +959,7 @@ test "parseArgs covers fork, distill, compact, and --image" {
     try std.testing.expect(c26.vault.opts.frozen);
     const c27 = try parseArgs(&.{ "vault", "revoke", "g-1234abcd" });
     try std.testing.expectEqualStrings("g-1234abcd", c27.vault.opts.grant_id.?);
+    const c28 = try parseArgs(&.{ "skills", "show", "sculta", "--json" });
+    try std.testing.expectEqualStrings("sculta", c28.skills.show_name.?);
+    try std.testing.expect(c28.skills.conn.json);
 }

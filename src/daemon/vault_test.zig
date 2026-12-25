@@ -384,3 +384,92 @@ test "Daemon temporary share grants: live vs frozen, markdown format, revoke & l
         try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 401"));
     }
 }
+
+test "Daemon Agent Skills: GET /skills, session creation composition, and append-only POST /sessions/:id/skills" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try gpa.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(base);
+    const sessions_dir = try gpa.print("{s}/sessions", .{base});
+    defer gpa.free(sessions_dir);
+    const cfg_dir = try gpa.print("{s}/cfg", .{base});
+    defer gpa.free(cfg_dir);
+    const skill_dir = try gpa.print("{s}/skills/verify-demo", .{cfg_dir});
+    defer gpa.free(skill_dir);
+    try std.Io.Dir.cwd().createDirPath(io, skill_dir);
+    const skill_file = try gpa.print("{s}/SKILL.md", .{skill_dir});
+    defer gpa.free(skill_file);
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = skill_file,
+        .data = "---\nname: verify-demo\ndescription: Always verify output\n---\n\nIRON_LAW_MARKER",
+    });
+
+    const sock = try gpa.print("/tmp/tau-skills-http-{s}.sock", .{tmp.sub_path});
+    defer gpa.free(sock);
+    std.Io.Dir.cwd().deleteFile(io, sock) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, sock) catch {};
+
+    var tracker: VaultTrackingLlm = .{};
+    var d = try Daemon.bind(gpa, io, .{
+        .endpoint = .{ .unix = sock },
+        .sessions_dir = sessions_dir,
+        .global_config_dir = cfg_dir,
+        .llm_override = tracker.client(),
+    });
+    defer d.deinit();
+
+    const addr = try std.Io.net.UnixAddress.init(sock);
+    const th = try std.Thread.spawn(.{}, Daemon.serveUntilStopped, .{&d});
+    defer {
+        d.requestStop();
+        th.join();
+        var waited_ms: u32 = 0;
+        while (d.active_workers.load(.acquire) > 0 and waited_ms < 2000) {
+            io.sleep(.fromMilliseconds(5), .awake) catch break;
+            waited_ms += 5;
+        }
+    }
+
+    // 1. GET /skills lists verify-demo.
+    {
+        const r = try test_http.get(gpa, io, addr, "/skills");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200"));
+        try std.testing.expect(std.mem.find(u8, r, "verify-demo") != null);
+    }
+
+    // 2. POST /sessions with skills=["verify-demo"] composes skill into position-0 system prompt.
+    var sid: []u8 = undefined;
+    {
+        const body = try gpa.print("{{\"cwd\":\"{s}\",\"skills\":[\"verify-demo\"]}}", .{base});
+        defer gpa.free(body);
+        const r = try test_http.postJson(gpa, io, addr, "/sessions", body);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 201"));
+        const p = try std.json.parseFromSlice(protocol.SessionSummary, gpa, test_http.bodyOf(r).?, .{ .ignore_unknown_fields = true });
+        defer p.deinit();
+        sid = try gpa.dupe(u8, p.value.id);
+    }
+    defer gpa.free(sid);
+
+    {
+        const path = try gpa.print("/sessions/{s}", .{sid});
+        defer gpa.free(path);
+        const r = try test_http.get(gpa, io, addr, path);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.find(u8, r, "IRON_LAW_MARKER") != null);
+    }
+
+    // 3. POST /sessions/:id/skills appends skill node without modifying position-0.
+    {
+        const path = try gpa.print("/sessions/{s}/skills", .{sid});
+        defer gpa.free(path);
+        const r = try test_http.postJson(gpa, io, addr, path, "{\"name\":\"verify-demo\"}");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200"));
+        try std.testing.expect(std.mem.find(u8, r, "\"node_id\":\"n2\"") != null);
+    }
+}

@@ -9,6 +9,8 @@ pub const config = @import("config.zig");
 pub const sandbox = @import("sandbox.zig");
 /// 3-scope shell permissions, capability matching, `/void/self/permissions`, and audit log (`#26`).
 pub const permissions = @import("permissions.zig");
+/// Agent Skills (`SKILL.md`) discovery and zero-KV-invalidation prompt composition.
+pub const skills = @import("skills.zig");
 
 const log = std.log.scoped(.tools);
 const Allocator = std.mem.Allocator;
@@ -604,4 +606,5 @@ test {
     _ = config;
     _ = sandbox;
     _ = permissions;
+    _ = skills;
 }

@@ -268,6 +268,7 @@ pub const ParsedCreateSession = struct {
     model: ?[]const u8 = null,
     private: bool = false,
     plain: bool = false,
+    skills: []const []const u8 = &.{},
     client_tools: []protocol.ClientToolDef = &.{},
 
     /// Releases all parsed strings and tool definitions.
@@ -318,6 +319,17 @@ pub fn parseCreateSessionPayload(gpa: Allocator, body: []const u8) error{ Invali
         .null => {},
         else => return error.InvalidJson,
     };
+    if (obj.get("skills")) |sv| {
+        if (sv != .null) {
+            if (sv != .array) return error.InvalidJson;
+            const s_list = try a.alloc([]const u8, sv.array.items.len);
+            for (sv.array.items, 0..) |item, i| {
+                if (item != .string) return error.InvalidJson;
+                s_list[i] = item.string;
+            }
+            res.skills = s_list;
+        }
+    }
 
     if (obj.get("client_tools")) |ct_val| {
         if (ct_val != .null) {

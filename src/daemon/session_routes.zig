@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const protocol = @import("protocol");
+const tools = @import("tools");
 const core = @import("core");
 const daemon_mod = @import("root.zig");
 const routes = @import("routes.zig");
@@ -63,7 +64,17 @@ pub fn handleCreateSession(
         }
         break :blk d.config.default_model;
     };
-    const system_prompt = parsed.system orelse parsed.persona orelse protocol.default_system_prompt;
+    const base_system = parsed.system orelse parsed.persona orelse protocol.default_system_prompt;
+    const composed_system = try tools.skills.composeSystemWithSkills(
+        d.gpa,
+        d.io,
+        d.config.global_config_dir,
+        parsed.cwd,
+        base_system,
+        parsed.skills,
+    );
+    defer if (composed_system) |cs| d.gpa.free(cs);
+    const system_prompt = composed_system orelse base_system;
 
     const mode_opt: ?protocol.vault.SessionMode = if (parsed.private)
         .private
@@ -99,6 +110,104 @@ pub fn handleCreateSession(
         .encrypted = d.engine.store.isSessionEncrypted(sid),
     };
     try routes.respondJson(d.gpa, req, .created, summary);
+}
+
+/// Handles `GET /skills?cwd=...`.
+pub fn handleListSkills(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    query: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    const raw_cwd = routes.queryParam(query, "cwd") orelse "";
+    const cwd = try protocol.urlDecode(d.gpa, raw_cwd);
+    defer d.gpa.free(cwd);
+
+    var listed = try tools.skills.discoverSkills(d.gpa, d.io, d.config.global_config_dir, if (cwd.len > 0) cwd else null);
+    defer listed.deinit();
+    const summaries = try tools.skills.toSummaries(listed.arena.allocator(), listed.items);
+    try routes.respondJson(d.gpa, req, .ok, protocol.SkillsListResponse{ .skills = summaries });
+}
+
+/// Handles `GET /skills/:name?cwd=...`.
+pub fn handleGetSkill(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    name: []const u8,
+    query: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    const raw_cwd = routes.queryParam(query, "cwd") orelse "";
+    const cwd = try protocol.urlDecode(d.gpa, raw_cwd);
+    defer d.gpa.free(cwd);
+
+    var found_opt = try tools.skills.findSkill(d.gpa, d.io, d.config.global_config_dir, if (cwd.len > 0) cwd else null, name);
+    if (found_opt) |*found| {
+        defer found.deinit();
+        try routes.respondJson(d.gpa, req, .ok, protocol.SkillDetailResponse{
+            .name = found.skill.name,
+            .description = found.skill.description,
+            .scope = found.skill.scope,
+            .path = found.skill.path,
+            .body = found.skill.body,
+        });
+        return;
+    }
+    try routes.respondError(d.gpa, req, .not_found, "skill not found");
+}
+
+/// Handles `POST /sessions/:id/skills` (append-only mid-session skill activation, zero KV invalidation).
+pub fn handleInjectSessionSkill(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    const body = (try routes.readBodyLimited(d.gpa, req, 16 * 1024)) orelse {
+        try routes.respondError(d.gpa, req, .payload_too_large, "request body too large");
+        return;
+    };
+    defer d.gpa.free(body);
+
+    const parsed = std.json.parseFromSlice(protocol.InjectSkillRequest, d.gpa, body, .{
+        .ignore_unknown_fields = true,
+    }) catch {
+        try routes.respondError(d.gpa, req, .bad_request, "invalid JSON payload");
+        return;
+    };
+    defer parsed.deinit();
+
+    var refs = d.engine.store.loadRefs(sid) catch |err| {
+        try routes.respondStoreError(d.gpa, req, err);
+        return;
+    };
+    defer refs.deinit();
+
+    const found_opt = try tools.skills.findSkill(d.gpa, d.io, d.config.global_config_dir, refs.refs.cwd, parsed.value.name);
+    if (found_opt == null) {
+        try routes.respondError(d.gpa, req, .not_found, "skill not found");
+        return;
+    }
+    var found = found_opt.?;
+    defer found.deinit();
+
+    const content = try d.gpa.print(
+        "[ACTIVATED SKILL: {s}]\nFollow these skill instructions for subsequent steps in this session:\n\n{s}",
+        .{ found.skill.name, found.skill.body },
+    );
+    defer d.gpa.free(content);
+
+    const nid = d.engine.store.appendNode(sid, .{
+        .id = "",
+        .kind = .user,
+        .content = content,
+    }) catch |err| {
+        try routes.respondStoreError(d.gpa, req, err);
+        return;
+    };
+    defer d.gpa.free(nid);
+
+    try routes.respondJson(d.gpa, req, .ok, protocol.InjectSkillResponse{
+        .node_id = nid,
+        .name = found.skill.name,
+    });
 }
 
 /// Handles `GET /sessions/:id`.
