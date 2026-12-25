@@ -348,10 +348,13 @@ pub const Engine = struct {
             var branch = try self.store.linearizeBranch(session_id, target_branch);
             defer branch.deinit();
 
+            var resolved = try self.resolveNodesForLlm(gpa, session_id, branch.nodes, client);
+            defer resolved.deinit();
+
             const step_effort: ?[]const u8 = if (auto_thinking.effort.len > 0) auto_thinking.effort else null;
             var completion = try client.completeStream(gpa, .{
                 .model = owned_refs.refs.model,
-                .nodes = branch.nodes,
+                .nodes = resolved.nodes,
                 .tools = schemas,
                 .tool_mode = req.tool_mode,
                 .allowed_tools = req.allowed_tools,
@@ -651,6 +654,11 @@ pub const Engine = struct {
             .loop_metrics = stop_tracker.loop_metrics,
             .max_steps_reached = stop_tracker.max_steps_reached,
         };
+    }
+
+    /// Resolves any `media:<file>` sidecar refs on `nodes` for LLM transmission (`#31`).
+    pub fn resolveNodesForLlm(self: *Engine, gpa: Allocator, session_id: []const u8, nodes: []const protocol.SessionNode, client: llm.Client) store.Error!store.media.ResolvedNodes {
+        return tool_dispatch.resolveNodesForLlm(self, gpa, session_id, nodes, client);
     }
 
     fn clearMainSteerInbox(self: *Engine, gpa: Allocator, session_id: []const u8) void {

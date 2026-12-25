@@ -16,12 +16,19 @@ const MemSession = struct {
     id: []u8,
     jsonl: std.ArrayList(u8) = .empty,
     refs_json: std.ArrayList(u8) = .empty,
+    media: std.StringHashMapUnmanaged([]u8) = .empty,
     last_touch: u64 = 0,
 
     fn deinit(self: *MemSession, gpa: Allocator) void {
         gpa.free(self.id);
         self.jsonl.deinit(gpa);
         self.refs_json.deinit(gpa);
+        var it = self.media.iterator();
+        while (it.next()) |kv| {
+            gpa.free(kv.key_ptr.*);
+            gpa.free(kv.value_ptr.*);
+        }
+        self.media.deinit(gpa);
     }
 };
 
@@ -91,6 +98,28 @@ pub const MemStore = struct {
         return store_io.parseNodesJsonl(gpa, entry.jsonl.items);
     }
 
+    /// Stores a content-addressed media blob strictly in RAM for `--private` session `sid`.
+    pub fn putMedia(self: *MemStore, gpa: Allocator, sid: []const u8, filename: []const u8, bytes: []const u8) store.Error!void {
+        const entry = self.findMut(sid) orelse return error.SessionNotFound;
+        if (entry.media.contains(filename)) return;
+        const k = gpa.dupe(u8, filename) catch return error.OutOfMemory;
+        errdefer gpa.free(k);
+        const v = gpa.dupe(u8, bytes) catch return error.OutOfMemory;
+        errdefer gpa.free(v);
+        entry.media.put(gpa, k, v) catch return error.OutOfMemory;
+        self.clock += 1;
+        entry.last_touch = self.clock;
+    }
+
+    /// Returns an owned copy of RAM media `filename` for `--private` session `sid`.
+    pub fn getMediaAlloc(self: *MemStore, gpa: Allocator, sid: []const u8, filename: []const u8) store.Error![]u8 {
+        const entry = self.findMut(sid) orelse return error.SessionNotFound;
+        const bytes = entry.media.get(filename) orelse return error.NodeNotFound;
+        self.clock += 1;
+        entry.last_touch = self.clock;
+        return gpa.dupe(u8, bytes) catch return error.OutOfMemory;
+    }
+
     /// Removes and frees `sid` from RAM. Returns `true` if found and removed.
     pub fn delete(self: *MemStore, gpa: Allocator, sid: []const u8) bool {
         for (self.entries.items, 0..) |e, i| {
@@ -120,3 +149,45 @@ pub const MemStore = struct {
         removed.deinit(gpa);
     }
 };
+
+test "Store --private sessions live strictly in RAM with zero disk files and vanish on delete" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try gpa.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(tmp_path);
+
+    var st = try store.Store.init(gpa, io, tmp_path);
+    defer st.deinit();
+
+    const sid = try st.createSessionOpts(tmp_path, "mock-model", "You are tau.", &.{}, true);
+    defer gpa.free(sid);
+    try std.testing.expect(protocol.isPrivateSessionId(sid));
+
+    const n2 = try st.appendNode(sid, .{ .id = "", .kind = .user, .content = "secret prompt" });
+    defer gpa.free(n2);
+    const bname = try st.forkBranch(sid, "alt");
+    defer gpa.free(bname);
+    const n3 = try st.appendNodeOnBranch(sid, "alt", null, .{ .id = "", .kind = .assistant, .content = "secret reply" });
+    defer gpa.free(n3);
+
+    var lin = try st.linearizeBranch(sid, "alt");
+    defer lin.deinit();
+    try std.testing.expectEqual(@as(usize, 4), lin.nodes.len);
+    try std.testing.expectEqualStrings("secret reply", lin.nodes[3].content.?);
+
+    try std.testing.expectEqual(@as(u32, 0), st.count());
+    var listed = try st.listSessions();
+    defer listed.deinit();
+    try std.testing.expectEqual(@as(usize, 0), listed.items.len);
+
+    var dir = try std.Io.Dir.cwd().openDir(io, tmp_path, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    try std.testing.expect((try it.next(io)) == null);
+
+    try st.deleteSession(sid);
+    try std.testing.expectError(error.SessionNotFound, st.loadRefs(sid));
+}

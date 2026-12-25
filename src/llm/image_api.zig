@@ -116,6 +116,8 @@ pub fn parseCapabilities(gpa: Allocator, json_body: []const u8) llm.Capabilities
     const VisionCaps = struct {
         vqa_score: ?bool = null,
         vqa_score_batch: ?bool = null,
+        file_urls: ?bool = null,
+        media_refs: ?bool = null,
     };
     const RagCaps = struct {
         embeddings: ?bool = null,
@@ -153,6 +155,8 @@ pub fn parseCapabilities(gpa: Allocator, json_body: []const u8) llm.Capabilities
     if (parsed.value.vision) |vc| {
         out.vqa_score = vc.vqa_score orelse false;
         out.vqa_score_batch = vc.vqa_score_batch orelse false;
+        out.vision_file_urls = vc.file_urls orelse false;
+        out.vision_media_refs = vc.media_refs orelse false;
     }
     if (parsed.value.rag) |rc| {
         out.rag_embeddings = rc.embeddings orelse false;
@@ -165,6 +169,73 @@ pub fn parseCapabilities(gpa: Allocator, json_body: []const u8) llm.Capabilities
         out.image_enabled = ic.enabled orelse false;
     }
     return out;
+}
+
+/// Ensures raw image bytes identified by `sha256_hex` are present in Neutrino's
+/// host-RAM `/v1/media` store (`neutrino#159`): checks `HEAD /v1/media/<sha256>`
+/// first (0 bytes uploaded on cache hit) and falls back to `POST /v1/media` raw
+/// binary upload on miss. Returns `true` when `neutrino://media/<sha256>` is ready.
+pub fn ensureMediaUploaded(
+    io: std.Io,
+    base_url: []const u8,
+    gpa: Allocator,
+    sha256_hex: []const u8,
+    raw_bytes: []const u8,
+) bool {
+    _ = gpa;
+    if (sha256_hex.len != 64 or raw_bytes.len == 0) return false;
+    var path_buf: [80]u8 = undefined;
+    const head_path = std.mem.print(&path_buf, "/v1/media/{s}", .{sha256_hex}) catch return false;
+    if (httpStatusOnly(io, base_url, "HEAD", head_path, null, null)) |st| {
+        if (st == 200) return true;
+    }
+    if (httpStatusOnly(io, base_url, "POST", "/v1/media", "application/octet-stream", raw_bytes)) |st| {
+        return st >= 200 and st < 300;
+    }
+    return false;
+}
+
+fn httpStatusOnly(
+    io: std.Io,
+    base_url: []const u8,
+    method: []const u8,
+    path: []const u8,
+    content_type: ?[]const u8,
+    body: ?[]const u8,
+) ?u16 {
+    const hp = protocol.parseHostPort(base_url) catch return null;
+    const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch return null;
+    const stream = addr.connect(io, .{ .mode = .stream }) catch return null;
+    defer stream.close(io);
+
+    var wbuf: [4096]u8 = undefined;
+    var sw = stream.writer(io, &wbuf);
+    var hbuf: [512]u8 = undefined;
+    const hdr = if (body) |b|
+        std.mem.print(
+            &hbuf,
+            "{s} {s} HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+            .{ method, path, hp.host, hp.port, content_type orelse "application/octet-stream", b.len },
+        ) catch return null
+    else
+        std.mem.print(
+            &hbuf,
+            "{s} {s} HTTP/1.1\r\nHost: {s}:{d}\r\nConnection: close\r\n\r\n",
+            .{ method, path, hp.host, hp.port },
+        ) catch return null;
+
+    sw.interface.writeAll(hdr) catch return null;
+    if (body) |b| sw.interface.writeAll(b) catch return null;
+    sw.interface.flush() catch return null;
+
+    var rbuf: [1024]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+    const status_line = (sr.interface.takeDelimiter('\n') catch return null) orelse return null;
+    const trimmed = std.mem.trimEnd(u8, status_line, "\r");
+    const sp1 = std.mem.findScalar(u8, trimmed, ' ') orelse return null;
+    const rest = trimmed[sp1 + 1 ..];
+    if (rest.len < 3) return null;
+    return std.fmt.parseInt(u16, rest[0..3], 10) catch null;
 }
 
 fn httpRequestJson(
@@ -270,7 +341,7 @@ test "parseCapabilities extracts neutrino #141/#143/#144 capability flags" {
         \\    "latent_steps": true,
         \\    "json_schema": true
         \\  },
-        \\  "vision": { "vqa_score": true, "vqa_score_batch": true },
+        \\  "vision": { "vqa_score": true, "vqa_score_batch": true, "file_urls": true, "media_refs": true },
         \\  "rag": { "embeddings": true, "rerank": true },
         \\  "guard": { "prompt_injection": true },
         \\  "image": { "enabled": true }
@@ -286,6 +357,8 @@ test "parseCapabilities extracts neutrino #141/#143/#144 capability flags" {
     try std.testing.expect(caps.json_schema);
     try std.testing.expect(caps.vqa_score);
     try std.testing.expect(caps.vqa_score_batch);
+    try std.testing.expect(caps.vision_file_urls);
+    try std.testing.expect(caps.vision_media_refs);
     try std.testing.expect(caps.rag_embeddings);
     try std.testing.expect(caps.rag_rerank);
     try std.testing.expect(caps.guard_prompt_injection);

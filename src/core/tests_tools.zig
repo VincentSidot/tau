@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const protocol = @import("protocol");
+const store = @import("store");
 const llm = @import("llm");
 const core = @import("root.zig");
 
@@ -182,8 +183,18 @@ test "Engine validates client_tools collisions and dispatches parallel multimoda
 
     var branch = try eng.store.linearizeBranch(sid, null);
     defer branch.deinit();
-    var saw_img = false;
+    var saw_ref = false;
     for (branch.nodes) |n| {
+        if (n.kind == .tool and n.images.len == 1 and store.media.isMediaRef(n.images[0])) {
+            saw_ref = true;
+        }
+    }
+    try std.testing.expect(saw_ref);
+
+    var resolved = try eng.resolveNodesForLlm(gpa, sid, branch.nodes, mock.client());
+    defer resolved.deinit();
+    var saw_img = false;
+    for (resolved.nodes) |n| {
         if (n.kind == .tool and n.images.len == 1 and std.mem.eql(u8, n.images[0], "data:image/png;base64,AAAA")) {
             saw_img = true;
         }

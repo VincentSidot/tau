@@ -1,7 +1,7 @@
 ---
 id: 31
 title: Externalize session images from JSONL to sidecar PNG files (<sid>.media/<sha256>.png) and send lightweight image refs to Neutrino (zero KV invalidation)
-status: OPEN
+status: CLOSED
 priority: high
 area: store
 target: media-store
@@ -44,6 +44,8 @@ In a multi-turn multimodal session (`tau-imagine` generating 8 × `1024x1024` RG
 ## Log
 
 - 2026-12-25 created (OPEN) — paired with `neutrino #159`
+- 2026-12-25 note: Implemented sidecar media store (<sid>.media/<sha256>.<ext>), GET /sessions/:id/media/<file>, RAM-only --private media, and live neutrino://media/<sha256> upload/dedup (paired with neutrino #159). QA 6/6 pass.
+- 2026-12-25 OPEN -> CLOSED
 
 ## Attachments
 

@@ -267,6 +267,10 @@ pub fn dispatch(
                 try session_routes.handleSessionEvents(d, req, sid, query);
                 return;
             }
+            if (method == .GET and std.mem.startsWith(u8, action, "media/")) {
+                try media_routes.handleSessionMedia(d, req, sid, action["media/".len..]);
+                return;
+            }
             if (std.mem.eql(u8, action, "artifacts") or std.mem.startsWith(u8, action, "artifacts/")) {
                 try media_routes.handleArtifacts(d, req, method, sid, action, query);
                 return;

@@ -150,6 +150,39 @@ pub fn handleVisionScore(
     try req.respond(raw_json, .{ .status = .ok, .extra_headers = &json_headers });
 }
 
+/// Serves `GET /sessions/:id/media/<file>` for externalized sidecar session images (`#31`).
+/// Works seamlessly for both disk-backed (`s-*`) and RAM-only `--private` (`p-*`) sessions.
+pub fn handleSessionMedia(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+    filename: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    if (!isSafeToken(sid) or !@import("store").media.isSafeMediaFilename(filename)) {
+        try routes.respondError(d.gpa, req, .bad_request, "invalid media path");
+        return;
+    }
+    const bytes = d.engine.store.readMedia(d.gpa, sid, filename) catch |err| switch (err) {
+        error.SessionNotFound, error.NodeNotFound => {
+            try routes.respondError(d.gpa, req, .not_found, "media file not found");
+            return;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try routes.respondError(d.gpa, req, .internal_server_error, "failed reading media file");
+            return;
+        },
+    };
+    defer d.gpa.free(bytes);
+
+    const ct = @import("store").media.mimeFromFilename(filename);
+    const headers = [_]std.http.Header{
+        .{ .name = "content-type", .value = ct },
+        .{ .name = "cache-control", .value = "public, max-age=31536000, immutable" },
+    };
+    try req.respond(bytes, .{ .status = .ok, .extra_headers = &headers });
+}
+
 /// Dispatches `/sessions/:id/artifacts*` routes cleanly with strict path-traversal guards.
 pub fn handleArtifacts(
     d: *daemon_mod.Daemon,

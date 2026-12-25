@@ -6,6 +6,8 @@ const protocol = @import("protocol");
 const cache_mod = @import("cache.zig");
 const mem_mod = @import("mem.zig");
 const store_io = @import("io.zig");
+/// Sidecar content-addressed media storage for session images (`#31`).
+pub const media = @import("media.zig");
 
 const log = std.log.scoped(.store);
 const Allocator = std.mem.Allocator;
@@ -254,10 +256,14 @@ pub const Store = struct {
         const node_id = self.gpa.print("n{d}", .{owned_refs.refs.next_seq}) catch return error.OutOfMemory;
         errdefer self.gpa.free(node_id);
 
+        var ext_imgs = try media.externalizeImagesLocked(self, session_id, template.images);
+        defer ext_imgs.deinit();
+
         var node = template;
         node.id = node_id;
         node.parent = parent_opt orelse base_head;
         node.ts = if (template.ts != 0) template.ts else now_s;
+        node.images = ext_imgs.images;
         try self.appendJsonLineLocked(session_id, node, false);
 
         const updated_branches = try store_io.upsertBranchSlice(self.gpa, owned_refs.refs.branches, target_branch, node_id);
@@ -606,6 +612,8 @@ pub const Store = struct {
         defer self.gpa.free(rpath);
         const jpath = store_io.jsonlPath(self.gpa, self.dir_path, session_id) catch return error.OutOfMemory;
         defer self.gpa.free(jpath);
+        const mdir = try media.mediaDirPathAlloc(self.gpa, self.dir_path, session_id);
+        defer self.gpa.free(mdir);
 
         std.Io.Dir.cwd().deleteFile(self.io, rpath) catch |err| switch (err) {
             error.FileNotFound => return error.SessionNotFound,
@@ -615,7 +623,18 @@ pub const Store = struct {
             error.FileNotFound => {},
             else => return error.IoFailed,
         };
+        media.deleteMediaDirPath(self, session_id, mdir);
         self.cache.invalidate(self.gpa, session_id);
+    }
+
+    /// Reads raw bytes of sidecar media `filename` for `session_id` (disk or RAM `--private`).
+    pub fn readMedia(self: *Store, gpa: Allocator, session_id: []const u8, filename: []const u8) Error![]u8 {
+        return media.readMediaBytes(self, gpa, session_id, filename);
+    }
+
+    /// Resolves `media:<file>` refs on `nodes` for LLM serialization (`neutrino://media/`, `file://`, or inline base64).
+    pub fn resolveNodesForLlm(self: *Store, gpa: Allocator, session_id: []const u8, nodes: []const protocol.SessionNode, opts: media.ResolveOptions) Error!media.ResolvedNodes {
+        return media.resolveNodesForLlm(self, gpa, session_id, nodes, opts);
     }
 };
 
@@ -744,49 +763,8 @@ test "Store bounded LRU cache hits on repeat reads, invalidates on mutations & e
     try st.deleteSession(sids[9]);
 }
 
-test "Store --private sessions live strictly in RAM with zero disk files and vanish on delete" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const tmp_path = try gpa.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
-    defer gpa.free(tmp_path);
-
-    var st = try Store.init(gpa, io, tmp_path);
-    defer st.deinit();
-
-    const sid = try st.createSessionOpts(tmp_path, "mock-model", "You are tau.", &.{}, true);
-    defer gpa.free(sid);
-    try std.testing.expect(protocol.isPrivateSessionId(sid));
-
-    const n2 = try st.appendNode(sid, .{ .id = "", .kind = .user, .content = "secret prompt" });
-    defer gpa.free(n2);
-    const bname = try st.forkBranch(sid, "alt");
-    defer gpa.free(bname);
-    const n3 = try st.appendNodeOnBranch(sid, "alt", null, .{ .id = "", .kind = .assistant, .content = "secret reply" });
-    defer gpa.free(n3);
-
-    var lin = try st.linearizeBranch(sid, "alt");
-    defer lin.deinit();
-    try std.testing.expectEqual(@as(usize, 4), lin.nodes.len);
-    try std.testing.expectEqualStrings("secret reply", lin.nodes[3].content.?);
-
-    // Zero files written on disk and hidden from `listSessions()` / `count()`.
-    try std.testing.expectEqual(@as(u32, 0), st.count());
-    var listed = try st.listSessions();
-    defer listed.deinit();
-    try std.testing.expectEqual(@as(usize, 0), listed.items.len);
-
-    var dir = try std.Io.Dir.cwd().openDir(io, tmp_path, .{ .iterate = true });
-    defer dir.close(io);
-    var it = dir.iterate();
-    try std.testing.expect((try it.next(io)) == null);
-
-    try st.deleteSession(sid);
-    try std.testing.expectError(error.SessionNotFound, st.loadRefs(sid));
-}
-
 test {
+    _ = media;
+    _ = mem_mod;
     _ = @import("qa_test.zig");
 }

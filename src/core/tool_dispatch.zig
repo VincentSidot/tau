@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const protocol = @import("protocol");
+const store = @import("store");
 const llm = @import("llm");
 const tools = @import("tools");
 const voidfs = @import("voidfs");
@@ -292,4 +293,49 @@ fn notifyStalenessAfterHostTool(
     } else if (std.mem.eql(u8, name, "bash")) {
         vfs.notifyPostBash();
     }
+}
+
+/// Resolves `media:<file>` sidecar references on `nodes` into lightweight
+/// `neutrino://media/<sha256>` handles (when Neutrino `#159` advertises `vision.media_refs`),
+/// `file://` URIs, or inline `data:` URIs.
+/// Zero allocation and zero capability RPC when no node carries a `media:` ref.
+pub fn resolveNodesForLlm(
+    engine: *core.Engine,
+    gpa: Allocator,
+    session_id: []const u8,
+    nodes: []const protocol.SessionNode,
+    client: llm.Client,
+) store.Error!store.media.ResolvedNodes {
+    var has_ref = false;
+    outer: for (nodes) |n| {
+        for (n.images) |u| {
+            if (store.media.isMediaRef(u)) {
+                has_ref = true;
+                break :outer;
+            }
+        }
+    }
+    if (!has_ref) return .{ .nodes = nodes };
+
+    const caps: llm.Capabilities = if (client.fetchCapabilities(gpa)) |raw| blk: {
+        defer gpa.free(raw);
+        break :blk llm.parseCapabilities(gpa, raw);
+    } else .{};
+
+    var client_copy = client;
+    const uploader_bridge = struct {
+        fn ensure(ctx: *anyopaque, alloc: Allocator, sha256_hex: []const u8, raw_bytes: []const u8) bool {
+            const c: *const llm.Client = @ptrCast(@alignCast(ctx));
+            return c.ensureMedia(alloc, sha256_hex, raw_bytes);
+        }
+    };
+    const uploader: ?store.media.MediaUploader = if (caps.vision_media_refs and client.ensureMediaFn != null)
+        .{ .ctx = @ptrCast(&client_copy), .ensureFn = uploader_bridge.ensure }
+    else
+        null;
+
+    return engine.store.resolveNodesForLlm(gpa, session_id, nodes, .{
+        .prefer_file_url = caps.vision_file_urls,
+        .media_uploader = uploader,
+    });
 }

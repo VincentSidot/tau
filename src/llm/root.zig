@@ -42,6 +42,8 @@ pub const Capabilities = struct {
     json_schema: bool = false,
     vqa_score: bool = false,
     vqa_score_batch: bool = false,
+    vision_file_urls: bool = false,
+    vision_media_refs: bool = false,
     rag_embeddings: bool = false,
     rag_rerank: bool = false,
     guard_prompt_injection: bool = false,
@@ -128,6 +130,7 @@ pub const Client = struct {
     listModelsFn: ?*const fn (ctx: *anyopaque, gpa: Allocator) Error!models.OwnedModelList = null,
     loadModelFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, model_id: []const u8) Error!void = null,
     unloadModelFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, model_opt: ?[]const u8, force: bool) Error!void = null,
+    ensureMediaFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, sha256_hex: []const u8, raw_bytes: []const u8) bool = null,
 
     /// Executes a streaming chat completion.
     pub fn completeStream(
@@ -224,6 +227,12 @@ pub const Client = struct {
         if (self.unloadModelFn) |f| return f(self.ctx, gpa, model_opt, force);
         return error.HttpError;
     }
+
+    /// Ensures raw media bytes for `sha256_hex` exist in Neutrino's `/v1/media` store (`#159`).
+    pub fn ensureMedia(self: Client, gpa: Allocator, sha256_hex: []const u8, raw_bytes: []const u8) bool {
+        if (self.ensureMediaFn) |f| return f(self.ctx, gpa, sha256_hex, raw_bytes);
+        return false;
+    }
 };
 
 /// Streaming HTTP/1.1 + SSE client targeting `neutrino-serve` (or any OpenAI server).
@@ -258,7 +267,13 @@ pub const HttpClient = struct {
             .listModelsFn = listModelsErased,
             .loadModelFn = loadModelErased,
             .unloadModelFn = unloadModelErased,
+            .ensureMediaFn = ensureMediaErased,
         };
+    }
+
+    fn ensureMediaErased(ctx: *anyopaque, gpa: Allocator, sha256_hex: []const u8, raw_bytes: []const u8) bool {
+        const self: *HttpClient = @ptrCast(@alignCast(ctx));
+        return image_api.ensureMediaUploaded(self.io, self.base_url, gpa, sha256_hex, raw_bytes);
     }
 
     fn cancelUpstreamErased(ctx: *anyopaque) bool {

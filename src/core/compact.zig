@@ -95,9 +95,12 @@ pub fn runCompact(
     const schemas = try engine.buildToolSchemas(gpa, &cfg, &empty_mcp, &.{});
     defer gpa.free(schemas);
 
+    var resolved = try engine.resolveNodesForLlm(gpa, session_id, nodes.items, client);
+    defer resolved.deinit();
+
     var completion = try client.completeStream(gpa, .{
         .model = owned_refs.refs.model,
-        .nodes = nodes.items,
+        .nodes = resolved.nodes,
         .tools = schemas,
         .tool_mode = "none",
         .cache_namespace = owned_refs.refs.neutrino_ns,

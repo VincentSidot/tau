@@ -706,3 +706,85 @@ test "daemon autonomy HTTP routes: /sessions/:id/crons CRUD & /sessions/:id/loop
     defer gpa.free(ls_resp);
     try std.testing.expect(std.mem.find(u8, ls_resp, "\"status\":\"done\"") != null);
 }
+
+test "Daemon externalizes turn images to sidecar media and serves GET /sessions/:id/media/:file (#31)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try gpa.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(tmp_abs);
+    const sock_path = try gpa.print("{s}/media.sock", .{tmp_abs});
+    defer gpa.free(sock_path);
+    const sess_dir = try gpa.print("{s}/sessions", .{tmp_abs});
+    defer gpa.free(sess_dir);
+
+    const replies = [_]llm.MockReply{.{ .content = "I see a 1x1 pixel." }};
+    var mock: llm.MockClient = .{ .io = io, .replies = &replies };
+    var d = try daemon_mod.Daemon.bind(gpa, io, .{
+        .endpoint = .{ .unix = sock_path },
+        .sessions_dir = sess_dir,
+        .llm_override = mock.client(),
+    });
+    defer d.deinit();
+
+    const ua = try std.Io.net.UnixAddress.init(sock_path);
+    const ServerCtx = struct {
+        d: *daemon_mod.Daemon,
+        fn run(self: @This()) void {
+            for (0..5) |_| _ = self.d.serveOne();
+        }
+    };
+    const srv = try std.Thread.spawn(.{}, ServerCtx.run, .{ServerCtx{ .d = &d }});
+    defer srv.join();
+
+    // 1. Create session.
+    const create_req = try gpa.print("{{\"cwd\":\"{s}\"}}", .{tmp_abs});
+    defer gpa.free(create_req);
+    const create_resp = try test_http.postJson(gpa, io, ua, "/sessions", create_req);
+    defer gpa.free(create_resp);
+    const parsed_sum = try std.json.parseFromSlice(protocol.SessionSummary, gpa, test_http.bodyOf(create_resp).?, .{ .ignore_unknown_fields = true });
+    defer parsed_sum.deinit();
+    const sid = parsed_sum.value.id;
+
+    // 2. Submit turn with an inline PNG data URI.
+    const turns_path = try gpa.print("/sessions/{s}/turns", .{sid});
+    defer gpa.free(turns_path);
+    const turn_resp = try test_http.postJson(
+        gpa,
+        io,
+        ua,
+        turns_path,
+        "{\"content\":\"Inspect\",\"images\":[\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=\"]}",
+    );
+    defer gpa.free(turn_resp);
+    try std.testing.expect(std.mem.find(u8, turn_resp, "I see a 1x1 pixel.") != null);
+
+    // 3. GET /sessions/:id returns compact `media:<sha256>.png` ref instead of raw base64.
+    const sess_path = try gpa.print("/sessions/{s}", .{sid});
+    defer gpa.free(sess_path);
+    const detail_resp = try test_http.get(gpa, io, ua, sess_path);
+    defer gpa.free(detail_resp);
+    const detail = try std.json.parseFromSlice(protocol.SessionDetailResponse, gpa, test_http.bodyOf(detail_resp).?, .{ .ignore_unknown_fields = true });
+    defer detail.deinit();
+    const ref_uri = detail.value.nodes[2].images[0];
+    try std.testing.expect(std.mem.startsWith(u8, ref_uri, "media:"));
+    const fname = ref_uri["media:".len..];
+
+    // 4. GET /sessions/:id/media/<fname> serves the PNG with immutable cache headers.
+    const media_path = try gpa.print("/sessions/{s}/media/{s}", .{ sid, fname });
+    defer gpa.free(media_path);
+    const m_resp = try test_http.get(gpa, io, ua, media_path);
+    defer gpa.free(m_resp);
+    try std.testing.expect(std.mem.find(u8, m_resp, "200 OK") != null);
+    try std.testing.expect(std.mem.find(u8, m_resp, "image/png") != null);
+    try std.testing.expect(std.mem.startsWith(u8, test_http.bodyOf(m_resp).?, "\x89PNG"));
+
+    // 5. Path traversal is rejected with 400.
+    const bad_path = try gpa.print("/sessions/{s}/media/..%2Fsecret.png", .{sid});
+    defer gpa.free(bad_path);
+    const b_resp = try test_http.get(gpa, io, ua, bad_path);
+    defer gpa.free(b_resp);
+    try std.testing.expect(std.mem.find(u8, b_resp, "400 Bad Request") != null);
+}

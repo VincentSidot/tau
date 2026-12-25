@@ -261,9 +261,12 @@ pub fn runEphemeralExplorationOpts(
             if (h.onTraceFn) |cb| cb(h.ctx, .thinking, "", true);
         }
 
+        var resolved = try engine.resolveNodesForLlm(gpa, session_id, scratch_nodes.items, client);
+        defer resolved.deinit();
+
         var comp = try client.completeStream(gpa, .{
             .model = refs.model,
-            .nodes = scratch_nodes.items,
+            .nodes = resolved.nodes,
             .tools = schemas_list.items,
             .tool_mode = opts.tool_mode,
             .allowed_tools = eff_allowed,
@@ -401,9 +404,12 @@ pub fn runEphemeralExplorationOpts(
             .kind = .user,
             .content = "[step budget reached — summarize what you found so far concisely and factually without calling any more tools]",
         });
+        var synth_resolved = try engine.resolveNodesForLlm(gpa, session_id, scratch_nodes.items, client);
+        defer synth_resolved.deinit();
+
         var synth = try client.completeStream(gpa, .{
             .model = refs.model,
-            .nodes = scratch_nodes.items,
+            .nodes = synth_resolved.nodes,
             .tools = schemas_list.items,
             .tool_mode = "none",
             .allowed_tools = &.{},
