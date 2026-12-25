@@ -776,6 +776,10 @@ fn parseVaultArgs(rest: []const []const u8) ParseError!Command {
             opts.label = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--os-keyring")) {
             opts.use_os_keyring = true;
+        } else if (std.mem.eql(u8, f, "--frozen")) {
+            opts.frozen = true;
+        } else if (std.mem.eql(u8, f, "--ttl")) {
+            opts.ttl_seconds = parseDurationSeconds(try nextVal(rest, &i)) orelse return error.InvalidNumber;
         } else if (std.mem.eql(u8, f, "-s") or std.mem.eql(u8, f, "--session")) {
             opts.session_id = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--kind")) {
@@ -808,18 +812,41 @@ fn parseVaultArgs(rest: []const []const u8) ParseError!Command {
                 opts.action = .rm_slot;
             } else if (std.mem.eql(u8, f, "export-session")) {
                 opts.action = .export_session;
+            } else if (std.mem.eql(u8, f, "grant")) {
+                opts.action = .grant;
+            } else if (std.mem.eql(u8, f, "grants")) {
+                opts.action = .grants;
+            } else if (std.mem.eql(u8, f, "revoke")) {
+                opts.action = .revoke;
             } else {
                 return error.UnknownCommand;
             }
         } else if (opts.action == .rm_slot and opts.slot_id == null) {
             opts.slot_id = f;
-        } else if (opts.action == .export_session and opts.session_id == null) {
+        } else if (opts.action == .revoke and opts.grant_id == null) {
+            opts.grant_id = f;
+        } else if ((opts.action == .export_session or opts.action == .grant) and opts.session_id == null) {
             opts.session_id = f;
         } else {
             return error.UnknownFlag;
         }
     }
     return .{ .vault = .{ .conn = conn, .opts = opts } };
+}
+
+fn parseDurationSeconds(raw: []const u8) ?u64 {
+    if (raw.len == 0) return null;
+    const last = raw[raw.len - 1];
+    const mult: u64 = switch (last) {
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        'd' => 86_400,
+        else => 0,
+    };
+    const num_str = if (mult > 0) raw[0 .. raw.len - 1] else raw;
+    const base = std.fmt.parseInt(u64, num_str, 10) catch return null;
+    return if (mult > 0) base *| mult else base;
 }
 
 test "parseArgs covers fork, distill, compact, and --image" {
@@ -897,4 +924,10 @@ test "parseArgs covers fork, distill, compact, and --image" {
     try std.testing.expectEqualStrings("slot-2", c24.vault.opts.slot_id.?);
     const c25 = try parseArgs(&.{ "vault", "export-session", "-s", "s-1" });
     try std.testing.expectEqualStrings("s-1", c25.vault.opts.session_id.?);
+    const c26 = try parseArgs(&.{ "vault", "grant", "-s", "s-1", "--ttl", "30m", "--frozen", "--label", "rev" });
+    try std.testing.expectEqual(vault_cmd.VaultAction.grant, c26.vault.opts.action);
+    try std.testing.expectEqual(@as(u64, 1800), c26.vault.opts.ttl_seconds.?);
+    try std.testing.expect(c26.vault.opts.frozen);
+    const c27 = try parseArgs(&.{ "vault", "revoke", "g-1234abcd" });
+    try std.testing.expectEqualStrings("g-1234abcd", c27.vault.opts.grant_id.?);
 }

@@ -11,6 +11,7 @@ const turn_routes = @import("turn_routes.zig");
 const model_routes = @import("model_routes.zig");
 const autonomy_routes = @import("autonomy_routes.zig");
 const vault_routes = @import("vault_routes.zig");
+const grants = @import("grants.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -138,6 +139,10 @@ pub fn dispatch(
 
     if (std.mem.startsWith(u8, path, "/vault/")) {
         if (try vault_routes.dispatch(d, req, method, path)) return;
+    }
+
+    if (method == .GET and std.mem.startsWith(u8, path, "/share/")) {
+        if (try grants.dispatchShare(d, req, path, query)) return;
     }
 
     if (method == .GET and std.mem.eql(u8, path, "/models")) {

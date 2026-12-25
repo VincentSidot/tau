@@ -46,6 +46,9 @@ tau vault migrate [--json]
 tau vault add-slot --kind passphrase|os_keyring|webauthn_prf [--label <name>]
 tau vault rm-slot <slot_id>
 tau vault export-session -s "$SID" [--passphrase <pw>]
+tau vault grant -s "$SID" [--ttl 30m] [--frozen] [--label <name>]
+tau vault grants [--json]
+tau vault revoke <grant_id>
 ```
 
 ### Interactive TUI, Background Tasks, Events & Standalone

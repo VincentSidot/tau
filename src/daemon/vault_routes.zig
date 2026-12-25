@@ -11,6 +11,7 @@ const protocol = @import("protocol");
 const store = @import("store");
 const daemon_mod = @import("root.zig");
 const routes = @import("routes.zig");
+const grants = @import("grants.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -55,6 +56,21 @@ pub fn dispatch(
     if (method == .POST and std.mem.eql(u8, path, "/vault/export-session")) {
         try handleExportSession(d, req);
         return true;
+    }
+    if (method == .POST and std.mem.eql(u8, path, "/vault/grants")) {
+        try grants.handleCreateGrant(d, req);
+        return true;
+    }
+    if (method == .GET and std.mem.eql(u8, path, "/vault/grants")) {
+        try grants.handleListGrants(d, req);
+        return true;
+    }
+    if (method == .DELETE and std.mem.startsWith(u8, path, "/vault/grants/")) {
+        const gid = path["/vault/grants/".len..];
+        if (gid.len > 0) {
+            try grants.handleRevokeGrant(d, req, gid);
+            return true;
+        }
     }
     return false;
 }
@@ -158,6 +174,7 @@ fn handleLock(
     d: *daemon_mod.Daemon,
     req: *std.http.Server.Request,
 ) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    d.grants.revokeAll(d.gpa, d.io);
     d.engine.store.vaultLock();
     _ = d.engine.clearVaultKeyOnNeutrino(d.gpa, d.activeLlmClient());
     try handleStatus(d, req, false);

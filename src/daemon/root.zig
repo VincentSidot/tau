@@ -9,6 +9,8 @@ const routes = @import("routes.zig");
 const autonomy_routes = @import("autonomy_routes.zig");
 /// Frontend `client_tools` pending registry and payload parser.
 pub const client_tools = @import("client_tools.zig");
+/// RAM-only temporary read-only session share grants.
+pub const grants_mod = @import("grants.zig");
 
 const log = std.log.scoped(.daemon);
 const Allocator = std.mem.Allocator;
@@ -84,6 +86,7 @@ pub const Daemon = struct {
     active_model_buf: [128]u8 = undefined,
     active_model_len: usize = 0,
     pending_calls: client_tools.PendingClientCalls = .{},
+    grants: grants_mod.GrantStore = .{},
     stop_flag: std.atomic.Value(bool) = .init(false),
     active_workers: std.atomic.Value(u32) = .init(0),
 
@@ -143,6 +146,7 @@ pub const Daemon = struct {
             self.io.sleep(.fromMilliseconds(10), .awake) catch break;
         }
         self.pending_calls.deinit(self.gpa);
+        self.grants.deinit(self.gpa);
         self.active_cancels.deinit();
         self.engine.deinit();
         if (self.unix_path) |p| {
@@ -443,6 +447,7 @@ test {
     _ = client_tools;
     _ = @import("media_routes.zig");
     _ = @import("vault_routes.zig");
+    _ = grants_mod;
     _ = @import("vault_test.zig");
     _ = @import("root_test.zig");
     _ = @import("qa_test.zig");

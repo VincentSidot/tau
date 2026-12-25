@@ -236,3 +236,151 @@ test "Daemon /vault/* lifecycle: 423 Locked, private bypass, slots, migrate, exp
         try std.testing.expect(p.value.wrapped_dek_b64.len > 0);
     }
 }
+
+test "Daemon temporary share grants: live vs frozen, markdown format, revoke & lock wipe" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try gpa.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(dir);
+    const sock = try gpa.print("/tmp/tau-grants-http-{s}.sock", .{tmp.sub_path});
+    defer gpa.free(sock);
+    std.Io.Dir.cwd().deleteFile(io, sock) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, sock) catch {};
+
+    var tracker: VaultTrackingLlm = .{};
+    var d = try Daemon.bind(gpa, io, .{
+        .endpoint = .{ .unix = sock },
+        .sessions_dir = dir,
+        .llm_override = tracker.client(),
+    });
+    defer d.deinit();
+
+    const addr = try std.Io.net.UnixAddress.init(sock);
+    const th = try std.Thread.spawn(.{}, Daemon.serveUntilStopped, .{&d});
+    defer {
+        d.requestStop();
+        th.join();
+        var waited_ms: u32 = 0;
+        while (d.active_workers.load(.acquire) > 0 and waited_ms < 2000) {
+            io.sleep(.fromMilliseconds(5), .awake) catch break;
+            waited_ms += 5;
+        }
+    }
+
+    // Init vault + create encrypted session with 1 user message.
+    {
+        const r = try test_http.postJson(gpa, io, addr, "/vault/init", "{\"passphrase\":\"pw123\",\"argon2_t\":1,\"argon2_m\":64,\"argon2_p\":1}");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200"));
+    }
+    var sid: []u8 = undefined;
+    {
+        const body = try gpa.print("{{\"cwd\":\"{s}\"}}", .{dir});
+        defer gpa.free(body);
+        const r = try test_http.postJson(gpa, io, addr, "/sessions", body);
+        defer gpa.free(r);
+        const p = try std.json.parseFromSlice(protocol.SessionSummary, gpa, test_http.bodyOf(r).?, .{ .ignore_unknown_fields = true });
+        defer p.deinit();
+        sid = try gpa.dupe(u8, p.value.id);
+    }
+    defer gpa.free(sid);
+
+    const n2 = try d.engine.store.appendNode(sid, .{ .id = "", .kind = .user, .content = "initial visible message" });
+    defer gpa.free(n2);
+
+    // Create 1 frozen grant and 1 live grant.
+    var frozen_tok: []u8 = undefined;
+    var frozen_id: []u8 = undefined;
+    {
+        const body = try gpa.print("{{\"session_id\":\"{s}\",\"ttl_seconds\":600,\"frozen\":true,\"label\":\"snap\"}}", .{sid});
+        defer gpa.free(body);
+        const r = try test_http.postJson(gpa, io, addr, "/vault/grants", body);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 201"));
+        const p = try std.json.parseFromSlice(protocol.vault.CreateGrantResponse, gpa, test_http.bodyOf(r).?, .{ .ignore_unknown_fields = true });
+        defer p.deinit();
+        frozen_tok = try gpa.dupe(u8, p.value.token);
+        frozen_id = try gpa.dupe(u8, p.value.grant.id);
+        try std.testing.expect(p.value.grant.max_seq != null);
+    }
+    defer gpa.free(frozen_tok);
+    defer gpa.free(frozen_id);
+
+    var live_tok: []u8 = undefined;
+    var live_id: []u8 = undefined;
+    {
+        const body = try gpa.print("{{\"session_id\":\"{s}\",\"ttl_seconds\":600,\"frozen\":false}}", .{sid});
+        defer gpa.free(body);
+        const r = try test_http.postJson(gpa, io, addr, "/vault/grants", body);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 201"));
+        const p = try std.json.parseFromSlice(protocol.vault.CreateGrantResponse, gpa, test_http.bodyOf(r).?, .{ .ignore_unknown_fields = true });
+        defer p.deinit();
+        live_tok = try gpa.dupe(u8, p.value.token);
+        live_id = try gpa.dupe(u8, p.value.grant.id);
+        try std.testing.expect(p.value.grant.max_seq == null);
+    }
+    defer gpa.free(live_tok);
+    defer gpa.free(live_id);
+
+    // Append a new secret message AFTER the grants were created.
+    const n3 = try d.engine.store.appendNode(sid, .{ .id = "", .kind = .user, .content = "FUTURE_AFTER_FREEZE" });
+    defer gpa.free(n3);
+
+    // Frozen grant hides n3; live grant sees n3; markdown format works.
+    {
+        const p_frozen = try gpa.print("/share/{s}", .{frozen_tok});
+        defer gpa.free(p_frozen);
+        const r = try test_http.get(gpa, io, addr, p_frozen);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200"));
+        try std.testing.expect(std.mem.find(u8, r, "initial visible message") != null);
+        try std.testing.expect(std.mem.find(u8, r, "FUTURE_AFTER_FREEZE") == null);
+    }
+    {
+        const p_live = try gpa.print("/share/{s}?format=md", .{live_tok});
+        defer gpa.free(p_live);
+        const r = try test_http.get(gpa, io, addr, p_live);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200"));
+        try std.testing.expect(std.mem.find(u8, r, "FUTURE_AFTER_FREEZE") != null);
+    }
+
+    // Revoke frozen grant -> 401 immediately.
+    {
+        const p_del = try gpa.print("/vault/grants/{s}", .{frozen_id});
+        defer gpa.free(p_del);
+        const r = try test_http.request(gpa, io, addr, "DELETE", p_del, null, null);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200"));
+    }
+    {
+        const p_frozen = try gpa.print("/share/{s}", .{frozen_tok});
+        defer gpa.free(p_frozen);
+        const r = try test_http.get(gpa, io, addr, p_frozen);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 401"));
+    }
+
+    // Locking vault revokes remaining live grant permanently (even after unlock).
+    {
+        const r = try test_http.postJson(gpa, io, addr, "/vault/lock", "{}");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200"));
+    }
+    {
+        const r = try test_http.postJson(gpa, io, addr, "/vault/unlock", "{\"passphrase\":\"pw123\"}");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200"));
+    }
+    {
+        const p_live = try gpa.print("/share/{s}", .{live_tok});
+        defer gpa.free(p_live);
+        const r = try test_http.get(gpa, io, addr, p_live);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 401"));
+    }
+}

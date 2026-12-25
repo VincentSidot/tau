@@ -22,6 +22,9 @@ pub const VaultAction = enum {
     add_slot,
     rm_slot,
     export_session,
+    grant,
+    grants,
+    revoke,
 };
 
 /// Parsed options for `tau vault` (excluding shared `ConnOpts`).
@@ -34,6 +37,9 @@ pub const VaultOptions = struct {
     kind: protocol.vault.SlotKind = .passphrase,
     session_id: ?[]const u8 = null,
     use_os_keyring: bool = false,
+    ttl_seconds: ?u64 = null,
+    frozen: bool = false,
+    grant_id: ?[]const u8 = null,
 };
 
 /// Executes a `tau vault` command against `endpoint` and returns a POSIX exit code.
@@ -54,6 +60,9 @@ pub fn runVault(
         .add_slot => runAddSlot(gpa, io, environ_map, endpoint, json, opt),
         .rm_slot => runRmSlot(gpa, io, endpoint, json, opt),
         .export_session => runExportSession(gpa, io, environ_map, endpoint, json, opt),
+        .grant => runGrant(gpa, io, endpoint, json, opt),
+        .grants => runGrantsList(gpa, io, endpoint, json),
+        .revoke => runRevoke(gpa, io, endpoint, json, opt),
     };
 }
 
@@ -366,6 +375,94 @@ fn runExportSession(
     render.writeStdout(io, resp.body);
     render.writeStdout(io, "\n");
     return if (resp.status == 200) 0 else 1;
+}
+
+fn runGrant(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, json: bool, opt: VaultOptions) u8 {
+    const sid = opt.session_id orelse {
+        render.writeStderr(io, "tau vault grant: missing -s <session_id>\n");
+        return 2;
+    };
+    const body = std.json.Stringify.valueAlloc(gpa, protocol.vault.CreateGrantRequest{
+        .session_id = sid,
+        .ttl_seconds = opt.ttl_seconds,
+        .frozen = opt.frozen,
+        .label = opt.label,
+    }, .{ .emit_null_optional_fields = false }) catch return 1;
+    defer gpa.free(body);
+
+    var resp = http.requestJson(gpa, io, endpoint, "POST", "/vault/grants", body) catch |err| return reportErr(io, err);
+    defer resp.deinit(gpa);
+    if (json or (resp.status != 200 and resp.status != 201)) {
+        render.writeStdout(io, resp.body);
+        render.writeStdout(io, "\n");
+        return if (resp.status == 200 or resp.status == 201) 0 else 1;
+    }
+    const parsed = std.json.parseFromSlice(protocol.vault.CreateGrantResponse, gpa, resp.body, .{ .ignore_unknown_fields = true }) catch {
+        render.writeStdout(io, resp.body);
+        render.writeStdout(io, "\n");
+        return 0;
+    };
+    defer parsed.deinit();
+    var buf: [320]u8 = undefined;
+    const line = std.mem.print(&buf, "grant={s}\tsession={s}\ttoken={s}\texpires={d}\tmode={s}\n", .{
+        parsed.value.grant.id,
+        parsed.value.grant.session_id,
+        parsed.value.token,
+        parsed.value.grant.expires_ts,
+        if (parsed.value.grant.max_seq != null) "frozen" else "live",
+    }) catch "grant created\n";
+    render.writeStdout(io, line);
+    return 0;
+}
+
+fn runGrantsList(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, json: bool) u8 {
+    var resp = http.requestJson(gpa, io, endpoint, "GET", "/vault/grants", null) catch |err| return reportErr(io, err);
+    defer resp.deinit(gpa);
+    if (json or resp.status != 200) {
+        render.writeStdout(io, resp.body);
+        render.writeStdout(io, "\n");
+        return if (resp.status == 200) 0 else 1;
+    }
+    const parsed = std.json.parseFromSlice(protocol.vault.GrantsListResponse, gpa, resp.body, .{ .ignore_unknown_fields = true }) catch {
+        render.writeStdout(io, resp.body);
+        render.writeStdout(io, "\n");
+        return 0;
+    };
+    defer parsed.deinit();
+    if (parsed.value.grants.len == 0) {
+        render.writeStdout(io, "no active share grants\n");
+        return 0;
+    }
+    var buf: [256]u8 = undefined;
+    for (parsed.value.grants) |g| {
+        const line = std.mem.print(&buf, "{s}\tsession={s}\texpires={d}\tmode={s}\tlabel={s}\n", .{
+            g.id,
+            g.session_id,
+            g.expires_ts,
+            if (g.max_seq != null) "frozen" else "live",
+            if (g.label.len > 0) g.label else "-",
+        }) catch continue;
+        render.writeStdout(io, line);
+    }
+    return 0;
+}
+
+fn runRevoke(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, json: bool, opt: VaultOptions) u8 {
+    const gid = opt.grant_id orelse {
+        render.writeStderr(io, "tau vault revoke: missing <grant_id>\n");
+        return 2;
+    };
+    const path = gpa.print("/vault/grants/{s}", .{gid}) catch return 1;
+    defer gpa.free(path);
+    var resp = http.requestJson(gpa, io, endpoint, "DELETE", path, null) catch |err| return reportErr(io, err);
+    defer resp.deinit(gpa);
+    if (json or resp.status != 200) {
+        render.writeStdout(io, resp.body);
+        render.writeStdout(io, "\n");
+        return if (resp.status == 200) 0 else 1;
+    }
+    render.writeStdout(io, "grant revoked\n");
+    return 0;
 }
 
 fn resolvePassphrase(

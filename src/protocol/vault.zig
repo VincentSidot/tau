@@ -134,6 +134,38 @@ pub const NeutrinoCacheKeyRequest = struct {
     key_id: []const u8,
 };
 
+/// Request body for `POST /vault/grants` (create a temporary read-only session review link).
+pub const CreateGrantRequest = struct {
+    session_id: []const u8,
+    /// Lifetime in seconds (default `1800` = 30m, clamped to `[30, 86400]`).
+    ttl_seconds: ?u64 = null,
+    /// When `true`, freezes visibility at the current `next_seq` so later messages are hidden.
+    frozen: bool = false,
+    label: ?[]const u8 = null,
+};
+
+/// Public metadata for an active temporary share grant (never exposes raw token).
+pub const ShareGrantInfo = struct {
+    id: []const u8,
+    session_id: []const u8,
+    label: []const u8 = "",
+    created_ts: i64,
+    expires_ts: i64,
+    max_seq: ?u32 = null,
+};
+
+/// Response body for `POST /vault/grants` (raw `token` returned once at creation).
+pub const CreateGrantResponse = struct {
+    ok: bool = true,
+    token: []const u8,
+    grant: ShareGrantInfo,
+};
+
+/// Response body for `GET /vault/grants`.
+pub const GrantsListResponse = struct {
+    grants: []const ShareGrantInfo,
+};
+
 test "SessionMode and SlotKind parse round-trip" {
     try std.testing.expectEqual(SessionMode.encrypted, SessionMode.parse("encrypted").?);
     try std.testing.expectEqual(SessionMode.private, SessionMode.parse("private").?);
