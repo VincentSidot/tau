@@ -56,6 +56,8 @@ pub const CompletionResult = struct {
     stop_reason: ?protocol.StopReason = null,
     thinking_budget_hit: bool = false,
     loop_metrics: ?protocol.LoopMetrics = null,
+    /// Set to `true` when upstream Neutrino returned `X-Neutrino-Kv-Key-Status: missing` (`#160`).
+    kv_key_missing: bool = false,
 
     /// Owned heap copy of a tool call.
     pub const OwnedToolCall = struct {
@@ -150,6 +152,8 @@ pub const StreamAccumulator = struct {
     stop_reason: ?protocol.StopReason = null,
     thinking_budget_hit: bool = false,
     loop_metrics: ?protocol.LoopMetrics = null,
+    /// Set to `true` when upstream Neutrino returned `X-Neutrino-Kv-Key-Status: missing` (`#160`).
+    kv_key_missing: bool = false,
     done: bool = false,
 
     /// Creates an empty accumulator.

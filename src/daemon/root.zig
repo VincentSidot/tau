@@ -442,6 +442,8 @@ test {
     _ = routes;
     _ = client_tools;
     _ = @import("media_routes.zig");
+    _ = @import("vault_routes.zig");
+    _ = @import("vault_test.zig");
     _ = @import("root_test.zig");
     _ = @import("qa_test.zig");
 }

@@ -65,8 +65,15 @@ pub fn handleCreateSession(
     };
     const system_prompt = parsed.system orelse parsed.persona orelse protocol.default_system_prompt;
 
+    const mode_opt: ?protocol.vault.SessionMode = if (parsed.private)
+        .private
+    else if (parsed.plain)
+        .plain
+    else
+        null;
+
     d.mu.lockUncancelable(d.io);
-    const sid = d.engine.store.createSessionOpts(parsed.cwd, model, system_prompt, parsed.client_tools, parsed.private) catch |err| {
+    const sid = d.engine.store.createSessionWithMode(parsed.cwd, model, system_prompt, parsed.client_tools, mode_opt) catch |err| {
         d.mu.unlock(d.io);
         try routes.respondStoreError(d.gpa, req, err);
         return;
@@ -89,6 +96,7 @@ pub fn handleCreateSession(
         .node_count = refs.refs.next_seq,
         .created_ts = refs.refs.created_ts,
         .private = protocol.isPrivateSessionId(sid),
+        .encrypted = d.engine.store.isSessionEncrypted(sid),
     };
     try routes.respondJson(d.gpa, req, .created, summary);
 }
@@ -125,6 +133,7 @@ pub fn handleGetSession(
             .node_count = refs.refs.next_seq,
             .created_ts = refs.refs.created_ts,
             .private = protocol.isPrivateSessionId(sid),
+            .encrypted = d.engine.store.isSessionEncrypted(sid),
         },
         .branches = refs.refs.branches,
         .nodes = nodes.nodes,
@@ -436,6 +445,7 @@ pub fn handleDistill(
     var outcome = d.engine.runDistill(d.gpa, sid, parsed.value, d.activeLlmClient(), &cancel_flag) catch |err| {
         switch (err) {
             error.SessionNotFound => try routes.respondError(d.gpa, req, .not_found, "session not found"),
+            error.VaultLocked => try routes.respondError(d.gpa, req, .locked, "session vault is locked"),
             error.ConnectionFailed => try routes.respondError(d.gpa, req, .bad_gateway, "cannot connect to upstream neutrino-serve"),
             error.OutOfMemory => return error.OutOfMemory,
             else => try routes.respondError(d.gpa, req, .internal_server_error, "distill failed"),
@@ -489,6 +499,7 @@ pub fn handleCompact(
     var outcome = d.engine.runCompact(d.gpa, sid, req_val, d.activeLlmClient(), &cancel_flag) catch |err| {
         switch (err) {
             error.SessionNotFound => try routes.respondError(d.gpa, req, .not_found, "session not found"),
+            error.VaultLocked => try routes.respondError(d.gpa, req, .locked, "session vault is locked"),
             error.ConnectionFailed => try routes.respondError(d.gpa, req, .bad_gateway, "cannot connect to upstream neutrino-serve"),
             error.OutOfMemory => return error.OutOfMemory,
             else => try routes.respondError(d.gpa, req, .internal_server_error, "compact failed"),

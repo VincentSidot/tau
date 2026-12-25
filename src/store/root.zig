@@ -8,8 +8,11 @@ const mem_mod = @import("mem.zig");
 const store_io = @import("io.zig");
 /// Sidecar content-addressed media storage for session images (`#31`).
 pub const media = @import("media.zig");
+/// Encrypted-at-rest session vault crypto & key-slot manager (`#32`).
+pub const vault = @import("vault.zig");
+/// Encrypted session file I/O & atomic migration helpers (`#32`).
+pub const vault_io = @import("vault_io.zig");
 
-const log = std.log.scoped(.store);
 const Allocator = std.mem.Allocator;
 
 /// Maximum number of active linearized sessions retained in `Store`'s LRU cache.
@@ -26,6 +29,12 @@ pub const Error = error{
     NodeNotFound,
     CorruptSession,
     IoFailed,
+    VaultLocked,
+    VaultNotInitialized,
+    VaultAlreadyInitialized,
+    InvalidPassphrase,
+    SlotNotFound,
+    LastSlotCannotDelete,
 };
 
 /// Arena-owned list of session nodes parsed from a `.jsonl` file.
@@ -84,6 +93,7 @@ pub const Store = struct {
     mu: std.Io.Mutex = .init,
     cache: cache_mod.LinearCache = .{},
     mem: mem_mod.MemStore = .{},
+    vault: vault.Vault = .{},
     cache_hits: u64 = 0,
     cache_misses: u64 = 0,
 
@@ -92,28 +102,42 @@ pub const Store = struct {
         const owned = gpa.dupe(u8, dir_path) catch return error.OutOfMemory;
         errdefer gpa.free(owned);
         std.Io.Dir.cwd().createDirPath(io, owned) catch return error.IoFailed;
-        return .{ .gpa = gpa, .io = io, .dir_path = owned };
+        const v = try vault.Vault.probe(gpa, io, owned);
+        return .{ .gpa = gpa, .io = io, .dir_path = owned, .vault = v };
     }
 
-    /// Releases store path memory and all cached linearized sessions.
+    /// Releases store path memory, cached sessions, and securely zeroizes all vault keys.
     pub fn deinit(self: *Store) void {
         self.mu.lockUncancelable(self.io);
         self.cache.deinit(self.gpa);
         self.mem.deinit(self.gpa);
+        self.vault.deinit(self.gpa);
         self.mu.unlock(self.io);
         self.gpa.free(self.dir_path);
     }
 
-    /// Counts existing sessions by scanning `*.refs.json` files in `dir_path`.
+    /// Counts existing sessions by scanning `*.refs.json` and `*.refs.json.enc` files in `dir_path`.
     pub fn count(self: *const Store) u32 {
-        var dir = std.Io.Dir.cwd().openDir(self.io, self.dir_path, .{ .iterate = true }) catch return 0;
+        const c = self.sessionCountsByEncryption();
+        return c.encrypted + c.plain;
+    }
+
+    /// Counts encrypted vs cleartext on-disk sessions without requiring the vault to be unlocked.
+    pub fn sessionCountsByEncryption(self: *const Store) struct { encrypted: u32, plain: u32 } {
+        var dir = std.Io.Dir.cwd().openDir(self.io, self.dir_path, .{ .iterate = true }) catch return .{ .encrypted = 0, .plain = 0 };
         defer dir.close(self.io);
         var it = dir.iterate();
-        var n: u32 = 0;
+        var enc: u32 = 0;
+        var plain: u32 = 0;
         while (it.next(self.io) catch null) |entry| {
-            if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".refs.json")) n += 1;
+            if (entry.kind != .file) continue;
+            if (std.mem.endsWith(u8, entry.name, ".refs.json.enc")) {
+                enc += 1;
+            } else if (std.mem.endsWith(u8, entry.name, ".refs.json")) {
+                plain += 1;
+            }
         }
-        return n;
+        return .{ .encrypted = enc, .plain = plain };
     }
 
     /// Creates a new session with `n0` (`meta`) and `n1` (`system`, pinned) and
@@ -147,8 +171,30 @@ pub const Store = struct {
         client_tools: []const protocol.ClientToolDef,
         private: bool,
     ) Error![]u8 {
+        return self.createSessionWithMode(cwd, model, system_prompt, client_tools, if (private) .private else null);
+    }
+
+    /// Creates a new session with explicit privacy mode (`encrypted`, `private`, or `plain`).
+    /// When `mode_opt == null`, defaults to `.encrypted` once a vault is initialized, else `.plain`.
+    pub fn createSessionWithMode(
+        self: *Store,
+        cwd: []const u8,
+        model: []const u8,
+        system_prompt: []const u8,
+        client_tools: []const protocol.ClientToolDef,
+        mode_opt: ?protocol.vault.SessionMode,
+    ) Error![]u8 {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
+
+        const mode: protocol.vault.SessionMode = mode_opt orelse (if (self.vault.initialized) .encrypted else .plain);
+        if (mode == .encrypted) {
+            if (!self.vault.initialized) return error.VaultNotInitialized;
+            if (!self.vault.unlocked) return error.VaultLocked;
+        }
+        const private = mode == .private;
+        const encrypted = mode == .encrypted;
+
         const now_s: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(self.io, .real).toNanoseconds(), std.time.ns_per_s));
         self.id_counter += 1;
         const prefix: []const u8 = if (private) "p" else "s";
@@ -165,7 +211,13 @@ pub const Store = struct {
             _ = self.mem.delete(self.gpa, sid);
         };
 
-        try self.appendJsonLineLocked(sid, .{
+        const dek_opt: ?[vault.key_len]u8 = if (encrypted)
+            try vault_io.createSessionDek(&self.vault, self.gpa, self.io, sid)
+        else
+            null;
+        errdefer if (encrypted) self.vault.evictDek(self.gpa, sid);
+
+        const n0: protocol.SessionNode = .{
             .id = "n0",
             .parent = null,
             .ts = now_s,
@@ -173,17 +225,25 @@ pub const Store = struct {
             .cwd = cwd,
             .model = model,
             .neutrino_ns = ns,
-        }, true);
-        try self.appendJsonLineLocked(sid, .{
+        };
+        const n1: protocol.SessionNode = .{
             .id = "n1",
             .parent = "n0",
             .ts = now_s,
             .kind = .system,
             .content = system_prompt,
-        }, false);
+        };
+
+        if (dek_opt) |dek| {
+            try vault_io.appendEncryptedNode(self.gpa, self.io, self.dir_path, sid, dek, 0, n0, true);
+            try vault_io.appendEncryptedNode(self.gpa, self.io, self.dir_path, sid, dek, 1, n1, false);
+        } else {
+            try self.appendJsonLineLocked(sid, 0, n0, true);
+            try self.appendJsonLineLocked(sid, 1, n1, false);
+        }
 
         const init_branches = [_]protocol.BranchRef{.{ .name = "main", .head = "n1" }};
-        try self.writeRefsLocked(sid, .{
+        const refs: protocol.SessionRefs = .{
             .head = "n1",
             .pinned = "n1",
             .active_branch = "main",
@@ -194,13 +254,22 @@ pub const Store = struct {
             .neutrino_ns = ns,
             .created_ts = now_s,
             .client_tools = client_tools,
-        });
+        };
+        if (dek_opt) |dek| {
+            try vault_io.writeEncryptedRefsAtomic(&self.vault, self.gpa, self.io, self.dir_path, sid, dek, refs);
+        } else {
+            try self.writeRefsLocked(sid, refs);
+        }
         return sid;
     }
 
     fn loadRefsLocked(self: *Store, session_id: []const u8) Error!OwnedRefs {
         if (protocol.isPrivateSessionId(session_id)) {
             return self.mem.loadRefs(self.gpa, session_id);
+        }
+        try store_io.validateSessionId(session_id);
+        if (try vault_io.isEncryptedSession(self.gpa, self.io, self.dir_path, session_id)) {
+            return vault_io.loadEncryptedRefsFile(&self.vault, self.gpa, self.io, self.dir_path, session_id);
         }
         return store_io.loadRefsFile(self.gpa, self.io, self.dir_path, session_id);
     }
@@ -209,12 +278,20 @@ pub const Store = struct {
         if (protocol.isPrivateSessionId(session_id)) {
             return self.mem.loadAllNodes(self.gpa, session_id);
         }
+        try store_io.validateSessionId(session_id);
+        if (try vault_io.isEncryptedSession(self.gpa, self.io, self.dir_path, session_id)) {
+            return vault_io.loadEncryptedNodesFile(&self.vault, self.gpa, self.io, self.dir_path, session_id);
+        }
         return store_io.loadAllNodesFile(self.gpa, self.io, self.dir_path, session_id);
     }
 
-    fn appendJsonLineLocked(self: *Store, session_id: []const u8, node: protocol.SessionNode, create_new: bool) Error!void {
+    fn appendJsonLineLocked(self: *Store, session_id: []const u8, seq: u32, node: protocol.SessionNode, create_new: bool) Error!void {
         if (protocol.isPrivateSessionId(session_id)) {
             return self.mem.appendNode(self.gpa, session_id, node);
+        }
+        if (!create_new and try vault_io.isEncryptedSession(self.gpa, self.io, self.dir_path, session_id)) {
+            const dek = try vault_io.resolveSessionDek(&self.vault, self.gpa, self.io, self.dir_path, session_id);
+            return vault_io.appendEncryptedNode(self.gpa, self.io, self.dir_path, session_id, dek, seq, node, false);
         }
         return store_io.appendJsonLine(self.gpa, self.io, self.dir_path, session_id, node, create_new);
     }
@@ -222,6 +299,10 @@ pub const Store = struct {
     fn writeRefsLocked(self: *Store, session_id: []const u8, refs: protocol.SessionRefs) Error!void {
         if (protocol.isPrivateSessionId(session_id)) {
             return self.mem.writeRefs(self.gpa, session_id, refs);
+        }
+        if (try vault_io.isEncryptedSession(self.gpa, self.io, self.dir_path, session_id)) {
+            const dek = try vault_io.resolveSessionDek(&self.vault, self.gpa, self.io, self.dir_path, session_id);
+            return vault_io.writeEncryptedRefsAtomic(&self.vault, self.gpa, self.io, self.dir_path, session_id, dek, refs);
         }
         return store_io.writeRefsAtomic(self.gpa, self.io, self.dir_path, session_id, refs);
     }
@@ -264,7 +345,7 @@ pub const Store = struct {
         node.parent = parent_opt orelse base_head;
         node.ts = if (template.ts != 0) template.ts else now_s;
         node.images = ext_imgs.images;
-        try self.appendJsonLineLocked(session_id, node, false);
+        try self.appendJsonLineLocked(session_id, owned_refs.refs.next_seq, node, false);
 
         const updated_branches = try store_io.upsertBranchSlice(self.gpa, owned_refs.refs.branches, target_branch, node_id);
         defer self.gpa.free(updated_branches);
@@ -327,7 +408,7 @@ pub const Store = struct {
         const node_id = self.gpa.print("n{d}", .{owned_refs.refs.next_seq}) catch return error.OutOfMemory;
         errdefer self.gpa.free(node_id);
 
-        try self.appendJsonLineLocked(session_id, .{
+        try self.appendJsonLineLocked(session_id, owned_refs.refs.next_seq, .{
             .id = node_id,
             .parent = owned_refs.refs.pinned,
             .ts = now_s,
@@ -491,7 +572,7 @@ pub const Store = struct {
         const ann_id = self.gpa.print("n{d}", .{owned_refs.refs.next_seq}) catch return error.OutOfMemory;
         defer self.gpa.free(ann_id);
 
-        try self.appendJsonLineLocked(session_id, .{
+        try self.appendJsonLineLocked(session_id, owned_refs.refs.next_seq, .{
             .id = ann_id,
             .parent = start_head,
             .ts = now_s,
@@ -559,9 +640,12 @@ pub const Store = struct {
     }
 
     /// Lists summaries for all stored sessions sorted by `created_ts` descending.
+    /// Returns `error.VaultLocked` when the vault is initialized and locked.
     pub fn listSessions(self: *Store) Error!OwnedSummaries {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
+        if (self.vault.initialized and !self.vault.unlocked) return error.VaultLocked;
+
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         errdefer arena.deinit();
         const a = arena.allocator();
@@ -573,9 +657,17 @@ pub const Store = struct {
         errdefer list.deinit(a);
         var it = dir.iterate();
         while (it.next(self.io) catch return error.IoFailed) |entry| {
-            if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".refs.json")) continue;
-            const sid = entry.name[0 .. entry.name.len - ".refs.json".len];
-            var owned_refs = store_io.loadRefsFile(self.gpa, self.io, self.dir_path, sid) catch continue;
+            if (entry.kind != .file) continue;
+            const is_enc = std.mem.endsWith(u8, entry.name, ".refs.json.enc");
+            const is_plain = !is_enc and std.mem.endsWith(u8, entry.name, ".refs.json");
+            if (!is_enc and !is_plain) continue;
+
+            const suffix_len: usize = if (is_enc) ".refs.json.enc".len else ".refs.json".len;
+            const sid = entry.name[0 .. entry.name.len - suffix_len];
+            var owned_refs = (if (is_enc)
+                vault_io.loadEncryptedRefsFile(&self.vault, self.gpa, self.io, self.dir_path, sid)
+            else
+                store_io.loadRefsFile(self.gpa, self.io, self.dir_path, sid)) catch continue;
             defer owned_refs.deinit();
 
             list.append(a, .{
@@ -586,6 +678,7 @@ pub const Store = struct {
                 .branch = a.dupe(u8, owned_refs.refs.active_branch) catch return error.OutOfMemory,
                 .node_count = owned_refs.refs.next_seq,
                 .created_ts = owned_refs.refs.created_ts,
+                .encrypted = is_enc,
             }) catch return error.OutOfMemory;
         }
 
@@ -598,7 +691,7 @@ pub const Store = struct {
         return .{ .arena = arena, .items = slice };
     }
 
-    /// Removes `<session_id>` from RAM (if `--private`) or deletes both `<session_id>.jsonl` and `<session_id>.refs.json`.
+    /// Removes `<session_id>` from RAM (if `--private`) or deletes its disk files (`.enc` or plain) + `.media/`.
     pub fn deleteSession(self: *Store, session_id: []const u8) Error!void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
@@ -608,9 +701,18 @@ pub const Store = struct {
             self.cache.invalidate(self.gpa, session_id);
             return;
         }
-        const rpath = store_io.refsPath(self.gpa, self.dir_path, session_id) catch return error.OutOfMemory;
+        const is_enc = try vault_io.isEncryptedSession(self.gpa, self.io, self.dir_path, session_id);
+        if (is_enc and !self.vault.unlocked) return error.VaultLocked;
+
+        const rpath = (if (is_enc)
+            vault_io.encRefsPath(self.gpa, self.dir_path, session_id)
+        else
+            store_io.refsPath(self.gpa, self.dir_path, session_id)) catch return error.OutOfMemory;
         defer self.gpa.free(rpath);
-        const jpath = store_io.jsonlPath(self.gpa, self.dir_path, session_id) catch return error.OutOfMemory;
+        const jpath = (if (is_enc)
+            vault_io.encJsonlPath(self.gpa, self.dir_path, session_id)
+        else
+            store_io.jsonlPath(self.gpa, self.dir_path, session_id)) catch return error.OutOfMemory;
         defer self.gpa.free(jpath);
         const mdir = try media.mediaDirPathAlloc(self.gpa, self.dir_path, session_id);
         defer self.gpa.free(mdir);
@@ -624,7 +726,120 @@ pub const Store = struct {
             else => return error.IoFailed,
         };
         media.deleteMediaDirPath(self, session_id, mdir);
+        self.vault.evictDek(self.gpa, session_id);
         self.cache.invalidate(self.gpa, session_id);
+    }
+
+    // ---- Vault management API (`#32`) --------------------------------------
+
+    /// Returns `true` when `session_id` is stored encrypted at rest.
+    pub fn isSessionEncrypted(self: *Store, session_id: []const u8) bool {
+        if (protocol.isPrivateSessionId(session_id)) return false;
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return vault_io.isEncryptedSession(self.gpa, self.io, self.dir_path, session_id) catch false;
+    }
+
+    /// Initializes the session vault with a passphrase slot and unlocks it in memory.
+    pub fn vaultInit(self: *Store, passphrase: []const u8, label_opt: ?[]const u8, opts: vault.Argon2Opts) Error!void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        try self.vault.initNew(self.gpa, self.io, self.dir_path, passphrase, label_opt, opts);
+    }
+
+    /// Unlocks the vault using a passphrase or raw 32-byte `kek_b64` (`os_keyring` / `webauthn_prf`).
+    pub fn vaultUnlock(self: *Store, passphrase_opt: ?[]const u8, kek_b64_opt: ?[]const u8, slot_id_opt: ?[]const u8) Error!void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        try self.vault.unlock(self.gpa, self.io, self.dir_path, passphrase_opt, kek_b64_opt, slot_id_opt);
+    }
+
+    /// Locks the vault, clears the linear session cache, and wipes all keys in memory.
+    pub fn vaultLock(self: *Store) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.vault.lock(self.gpa);
+        self.cache.deinit(self.gpa);
+        self.cache = .{};
+    }
+
+    /// Adds a new key slot (`passphrase`, `os_keyring`, or `webauthn_prf`) to the unlocked vault.
+    pub fn vaultAddSlot(
+        self: *Store,
+        kind: protocol.vault.SlotKind,
+        label_opt: ?[]const u8,
+        passphrase_opt: ?[]const u8,
+        kek_b64_opt: ?[]const u8,
+        opts: vault.Argon2Opts,
+    ) Error![]u8 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.vault.addSlot(self.gpa, self.io, self.dir_path, kind, label_opt, passphrase_opt, kek_b64_opt, opts);
+    }
+
+    /// Removes key slot `slot_id` (refuses to delete the last remaining slot).
+    pub fn vaultRemoveSlot(self: *Store, slot_id: []const u8) Error!void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        try self.vault.removeSlot(self.gpa, self.io, self.dir_path, slot_id);
+    }
+
+    /// Atomically migrates all cleartext sessions in `dir_path` into AEAD-encrypted files.
+    pub fn vaultMigrate(self: *Store) Error!protocol.vault.VaultMigrateResponse {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return vault_io.migratePlainSessionsLocked(self);
+    }
+
+    /// Re-wraps a single encrypted session's `DEK_session` under `guest_passphrase` for pinpoint sharing.
+    pub fn vaultExportSession(
+        self: *Store,
+        session_id: []const u8,
+        guest_passphrase: []const u8,
+        opts: vault.Argon2Opts,
+    ) Error!vault.OwnedSessionExport {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        try store_io.validateSessionId(session_id);
+        const dek = try vault_io.resolveSessionDek(&self.vault, self.gpa, self.io, self.dir_path, session_id);
+        return vault.exportSessionDek(self.gpa, self.io, session_id, dek, guest_passphrase, opts);
+    }
+
+    /// Copies the unlocked Neutrino vault `KV_KEY` (base64, 44 bytes) and `key_id` (`"vault:<hex8>"`, 22 bytes).
+    /// Returns `false` if the vault is locked or uninitialized.
+    pub fn copyNeutrinoKvKey(self: *Store, key_b64_out: *[44]u8, key_id_out: *[vault.kv_key_id_len]u8) bool {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (!self.vault.unlocked) return false;
+        _ = self.vault.encodeKvKeyB64(key_b64_out) orelse return false;
+        key_id_out.* = self.vault.kv_key_id;
+        return true;
+    }
+
+    /// Returns the vault's `kv_key_id` into `out` ONLY if `session_id` is an encrypted session and vault is unlocked.
+    pub fn sessionKvKeyId(self: *Store, session_id: []const u8, out: *[vault.kv_key_id_len]u8) ?[]const u8 {
+        if (protocol.isPrivateSessionId(session_id)) return null;
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (!self.vault.unlocked) return null;
+        const is_enc = vault_io.isEncryptedSession(self.gpa, self.io, self.dir_path, session_id) catch return null;
+        if (!is_enc) return null;
+        out.* = self.vault.kv_key_id;
+        return out;
+    }
+
+    /// Lists public key-slot metadata (safe while locked).
+    pub fn vaultListSlots(self: *Store) Error!vault.OwnedSlotInfos {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.vault.listSlots(self.gpa, self.io, self.dir_path);
+    }
+
+    /// Returns lightweight initialized/unlocked state flags.
+    pub fn vaultFlags(self: *Store) struct { initialized: bool, unlocked: bool } {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return .{ .initialized = self.vault.initialized, .unlocked = self.vault.unlocked };
     }
 
     /// Reads raw bytes of sidecar media `filename` for `session_id` (disk or RAM `--private`).
@@ -638,133 +853,12 @@ pub const Store = struct {
     }
 };
 
-// ---- Unit tests ------------------------------------------------------------
-
-test "Store supports forkBranch, independent branches, rollback, and surgical commitCompact" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const test_dir = "/tmp/tau-m2-store-test";
-    try std.Io.Dir.cwd().deleteTree(io, test_dir);
-    defer std.Io.Dir.cwd().deleteTree(io, test_dir) catch |err| {
-        log.warn("cleanup failed: {t}", .{err});
-    };
-
-    var st = try Store.init(gpa, io, test_dir);
-    defer st.deinit();
-
-    const sid = try st.createSession("/tmp", "qwen4-35b-a3b", "You are tau.");
-    defer gpa.free(sid);
-
-    const n2 = try st.appendNode(sid, .{ .id = "", .kind = .user, .content = "Base prompt" });
-    defer gpa.free(n2);
-
-    const bname = try st.forkBranch(sid, "exp");
-    defer gpa.free(bname);
-    const n3 = try st.appendNodeOnBranch(sid, "exp", null, .{ .id = "", .kind = .assistant, .content = "Exp reply" });
-    defer gpa.free(n3);
-
-    var main_lin = try st.linearizeBranch(sid, "main");
-    defer main_lin.deinit();
-    try std.testing.expectEqual(@as(usize, 3), main_lin.nodes.len);
-    try std.testing.expectEqualStrings("n2", main_lin.nodes[2].id);
-
-    var exp_lin = try st.linearizeBranch(sid, "exp");
-    defer exp_lin.deinit();
-    try std.testing.expectEqual(@as(usize, 4), exp_lin.nodes.len);
-    try std.testing.expectEqualStrings("n3", exp_lin.nodes[3].id);
-
-    const cmp = try st.commitCompact(sid, "Compacted summary.");
-    defer gpa.free(cmp.node_id);
-    defer gpa.free(cmp.old_ns);
-    defer gpa.free(cmp.new_ns);
-    try std.testing.expect(!std.mem.eql(u8, cmp.old_ns, cmp.new_ns));
-
-    var after_cmp = try st.linearizeHead(sid);
-    defer after_cmp.deinit();
-    try std.testing.expectEqual(@as(usize, 3), after_cmp.nodes.len);
-    try std.testing.expectEqualStrings("n1", after_cmp.nodes[1].id);
-    try std.testing.expectEqual(protocol.NodeKind.compact, after_cmp.nodes[2].kind);
-}
-
-test "Store.recordHeard appends heard-boundary annotations and merges on linearizeHead" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const test_dir = "/tmp/tau-voice-heard-store-test";
-    try std.Io.Dir.cwd().deleteTree(io, test_dir);
-    defer std.Io.Dir.cwd().deleteTree(io, test_dir) catch |err| {
-        log.warn("cleanup failed: {t}", .{err});
-    };
-
-    var st = try Store.init(gpa, io, test_dir);
-    defer st.deinit();
-
-    const sid = try st.createSession("/tmp", "qwen4-35b-a3b", "Voice persona");
-    defer gpa.free(sid);
-
-    const n2 = try st.appendNode(sid, .{ .id = "", .kind = .user, .content = "Parle moi de Zig" });
-    defer gpa.free(n2);
-    const reply = "Zig est un langage syst\xc3\xa8me rapide.";
-    const n3 = try st.appendNode(sid, .{ .id = "", .kind = .assistant, .content = reply });
-    defer gpa.free(n3);
-
-    var rec = try st.recordHeard(sid, null, null, 24);
-    defer rec.deinit(gpa);
-    try std.testing.expectEqualStrings("n3", rec.node_id);
-    try std.testing.expectEqual(@as(usize, 23), rec.heard_bytes);
-    try std.testing.expect(rec.truncated);
-
-    var lin = try st.linearizeHead(sid);
-    defer lin.deinit();
-    try std.testing.expectEqual(@as(usize, 4), lin.nodes.len);
-    try std.testing.expectEqualStrings("n3", lin.nodes[3].id);
-    try std.testing.expectEqual(@as(?usize, 23), lin.nodes[3].heard_bytes);
-}
-
-test "Store bounded LRU cache hits on repeat reads, invalidates on mutations & evicts cleanly" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const tmp_path = try gpa.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
-    defer gpa.free(tmp_path);
-
-    var st = try Store.init(gpa, io, tmp_path);
-    defer st.deinit();
-
-    var sids: [10][]u8 = undefined;
-    var created: usize = 0;
-    defer for (sids[0..created]) |s| gpa.free(s);
-    for (0..10) |i| {
-        sids[i] = try st.createSession(tmp_path, "mock-model", "sys");
-        created = i + 1;
-        var lin = try st.linearizeHead(sids[i]);
-        lin.deinit();
-    }
-    try std.testing.expectEqual(@as(u64, 10), st.cache_misses);
-    try std.testing.expectEqual(@as(u64, 0), st.cache_hits);
-
-    var hit1 = try st.linearizeHead(sids[9]);
-    defer hit1.deinit();
-    try std.testing.expectEqual(@as(u64, 1), st.cache_hits);
-    try std.testing.expectEqual(@as(usize, 2), hit1.nodes.len);
-
-    const user_node_id = try st.appendNode(sids[9], .{ .id = "", .kind = .user, .content = "hi" });
-    defer gpa.free(user_node_id);
-    var after_append = try st.linearizeHead(sids[9]);
-    defer after_append.deinit();
-    try std.testing.expectEqual(@as(u64, 11), st.cache_misses);
-    try std.testing.expectEqual(@as(usize, 3), after_append.nodes.len);
-
-    var hit2 = try st.linearizeHead(sids[9]);
-    defer hit2.deinit();
-    try std.testing.expectEqual(@as(u64, 2), st.cache_hits);
-
-    try st.deleteSession(sids[9]);
-}
-
 test {
     _ = media;
     _ = mem_mod;
+    _ = vault;
+    _ = vault_io;
+    _ = @import("store_test.zig");
+    _ = @import("tests_vault.zig");
     _ = @import("qa_test.zig");
 }

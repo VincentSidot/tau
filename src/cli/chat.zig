@@ -35,6 +35,7 @@ pub const ChatOptions = struct {
     allowed_tools_csv: ?[]const u8 = null,
     show_thoughts: bool = false,
     private: bool = false,
+    plain: bool = false,
 };
 
 /// Signal-safe `SIGINT` flag so `Ctrl+C` cancels an active turn without killing `tau chat`.
@@ -81,6 +82,7 @@ pub const ChatState = struct {
     staged_image: ?[]u8 = null,
     show_thoughts: bool = false,
     private: bool = false,
+    plain: bool = false,
     event_cursor: u64 = 0,
 
     /// Releases all owned session/option strings.
@@ -224,7 +226,7 @@ fn initState(gpa: Allocator, io: std.Io, opts: ChatOptions) ?ChatState {
         resumed_nodes = parsed.value.summary.node_count;
         resumed = true;
     } else {
-        const created = createSession(gpa, io, opts.endpoint, opts.cwd, opts.system, opts.persona, opts.model, opts.private) orelse return null;
+        const created = createSession(gpa, io, opts.endpoint, opts.cwd, opts.system, opts.persona, opts.model, opts.private, opts.plain) orelse return null;
         sid = created.id;
         branch = if (opts.branch) |b| blk: {
             gpa.free(created.branch);
@@ -247,6 +249,7 @@ fn initState(gpa: Allocator, io: std.Io, opts: ChatOptions) ?ChatState {
         .branch = branch,
         .show_thoughts = opts.show_thoughts,
         .private = opts.private or protocol.isPrivateSessionId(sid),
+        .plain = opts.plain,
     };
     st.setOwnedOpt(&st.reasoning, opts.reasoning) catch {
         st.deinit();
@@ -286,6 +289,7 @@ pub fn createSession(
     persona: ?[]const u8,
     model: ?[]const u8,
     private: bool,
+    plain: bool,
 ) ?CreatedSession {
     const body = std.json.Stringify.valueAlloc(gpa, protocol.CreateSessionRequest{
         .cwd = cwd,
@@ -293,6 +297,7 @@ pub fn createSession(
         .persona = persona,
         .model = model,
         .private = private,
+        .plain = plain,
     }, .{ .emit_null_optional_fields = false }) catch return null;
     defer gpa.free(body);
 

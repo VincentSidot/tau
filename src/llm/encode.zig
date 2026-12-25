@@ -51,6 +51,18 @@ pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: llm.C
         try out.appendSlice(gpa, ",\"cache_policy\":");
         try protocol.appendJsonString(gpa, out, cp);
     }
+    if (req.no_disk_cache) {
+        try out.appendSlice(gpa, ",\"no_disk_cache\":true");
+    }
+    if (req.kv_key_id) |kid| {
+        if (!req.no_disk_cache and kid.len > 0) {
+            try out.appendSlice(gpa, ",\"kv_key_id\":");
+            try protocol.appendJsonString(gpa, out, kid);
+            if (req.kv_key_strict) {
+                try out.appendSlice(gpa, ",\"kv_key_strict\":true");
+            }
+        }
+    }
     if (req.tool_mode) |tm| {
         try out.appendSlice(gpa, ",\"tool_mode\":");
         try protocol.appendJsonString(gpa, out, tm);
@@ -255,6 +267,45 @@ test "encodeChatRequestBody produces valid JSON with neutrino extensions" {
     try std.testing.expectEqual(@as(i64, 42), obj.get("session_id").?.integer);
     try std.testing.expectEqualStrings("json_object", obj.get("response_format").?.object.get("type").?.string);
     try std.testing.expectEqual(@as(usize, 2), obj.get("messages").?.array.items.len);
+}
+
+test "encodeChatRequestBody serializes neutrino #160 kv_key_id and no_disk_cache fields" {
+    const gpa = std.testing.allocator;
+    const nodes = [_]protocol.SessionNode{
+        .{ .id = "n1", .kind = .system, .content = "You are tau." },
+        .{ .id = "n2", .kind = .user, .content = "Secret" },
+    };
+    {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        try encodeChatRequestBody(gpa, &out, .{
+            .model = "qwen4-35b-a3b",
+            .nodes = &nodes,
+            .kv_key_id = "vault:0123456789abcdef",
+            .kv_key_strict = true,
+        });
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expect(obj.get("no_disk_cache") == null);
+        try std.testing.expectEqualStrings("vault:0123456789abcdef", obj.get("kv_key_id").?.string);
+        try std.testing.expectEqual(true, obj.get("kv_key_strict").?.bool);
+    }
+    {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        try encodeChatRequestBody(gpa, &out, .{
+            .model = "qwen4-35b-a3b",
+            .nodes = &nodes,
+            .no_disk_cache = true,
+            .kv_key_id = "vault:0123456789abcdef",
+        });
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqual(true, obj.get("no_disk_cache").?.bool);
+        try std.testing.expect(obj.get("kv_key_id") == null);
+    }
 }
 
 test "encodeChatRequestBody renders heard-boundary interruption on UTF-8 boundaries" {

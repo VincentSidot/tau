@@ -444,7 +444,7 @@ fn handleTasks(st: *ChatState) void {
 }
 
 fn handleNewSession(st: *ChatState) void {
-    const created = chat.createSession(st.gpa, st.io, st.endpoint, st.cwd, st.system, st.persona, st.model, st.private) orelse return;
+    const created = chat.createSession(st.gpa, st.io, st.endpoint, st.cwd, st.system, st.persona, st.model, st.private, st.plain) orelse return;
     defer {
         st.gpa.free(created.id);
         st.gpa.free(created.branch);

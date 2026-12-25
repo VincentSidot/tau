@@ -210,6 +210,9 @@ pub fn runEphemeralExplorationOpts(
     var total_completion_tokens: u32 = 0;
     var total_cached_tokens: u32 = 0;
     const eff_ns = opts.cache_namespace orelse refs.neutrino_ns;
+    const no_disk_cache = protocol.isPrivateSessionId(session_id);
+    var kv_key_id_buf: [22]u8 = undefined;
+    const kv_key_id = engine.store.sessionKvKeyId(session_id, &kv_key_id_buf);
 
     while (steps < max_steps) : (steps += 1) {
         if (cancel_flag.load(.acquire)) return error.Cancelled;
@@ -279,8 +282,11 @@ pub fn runEphemeralExplorationOpts(
             .temperature = core.defaultTemperatureForEffort(eff_step),
             .cache_namespace = eff_ns,
             .cache_policy = "ephemeral",
+            .no_disk_cache = no_disk_cache,
+            .kv_key_id = kv_key_id,
         }, sink, cancel_flag);
         defer comp.deinit(gpa);
+        if (comp.kv_key_missing) _ = engine.syncVaultKeyToNeutrino(client);
         total_prompt_tokens +|= comp.prompt_tokens;
         total_completion_tokens +|= comp.completion_tokens;
         total_cached_tokens +|= comp.cached_tokens;
@@ -420,8 +426,11 @@ pub fn runEphemeralExplorationOpts(
             .temperature = core.defaultTemperatureForEffort(synth_eff),
             .cache_namespace = eff_ns,
             .cache_policy = "ephemeral",
+            .no_disk_cache = no_disk_cache,
+            .kv_key_id = kv_key_id,
         }, null, cancel_flag);
         defer synth.deinit(gpa);
+        if (synth.kv_key_missing) _ = engine.syncVaultKeyToNeutrino(client);
         total_prompt_tokens +|= synth.prompt_tokens;
         total_completion_tokens +|= synth.completion_tokens;
         total_cached_tokens +|= synth.cached_tokens;

@@ -10,6 +10,7 @@ const session_routes = @import("session_routes.zig");
 const turn_routes = @import("turn_routes.zig");
 const model_routes = @import("model_routes.zig");
 const autonomy_routes = @import("autonomy_routes.zig");
+const vault_routes = @import("vault_routes.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -133,6 +134,10 @@ pub fn dispatch(
             try respondError(d.gpa, req, .not_found, "task not found");
             return;
         }
+    }
+
+    if (std.mem.startsWith(u8, path, "/vault/")) {
+        if (try vault_routes.dispatch(d, req, method, path)) return;
     }
 
     if (method == .GET and std.mem.eql(u8, path, "/models")) {
@@ -364,6 +369,12 @@ pub fn respondStoreError(
         error.InvalidSessionId => try respondError(gpa, req, .bad_request, "invalid session id"),
         error.CorruptSession => try respondError(gpa, req, .internal_server_error, "corrupt session file"),
         error.IoFailed => try respondError(gpa, req, .internal_server_error, "session store I/O error"),
+        error.VaultLocked => try respondError(gpa, req, .locked, "session vault is locked"),
+        error.VaultNotInitialized => try respondError(gpa, req, .bad_request, "session vault is not initialized"),
+        error.VaultAlreadyInitialized => try respondError(gpa, req, .conflict, "session vault is already initialized"),
+        error.InvalidPassphrase => try respondError(gpa, req, .unauthorized, "invalid vault passphrase or key"),
+        error.SlotNotFound => try respondError(gpa, req, .not_found, "vault key slot not found"),
+        error.LastSlotCannotDelete => try respondError(gpa, req, .conflict, "cannot delete the last vault key slot"),
         error.OutOfMemory => return error.OutOfMemory,
     }
 }

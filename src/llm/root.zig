@@ -48,6 +48,8 @@ pub const Capabilities = struct {
     rag_rerank: bool = false,
     guard_prompt_injection: bool = false,
     image_enabled: bool = false,
+    kv_encryption: bool = false,
+    no_disk_cache: bool = false,
 };
 
 /// Parses a `GET /v1/capabilities` JSON payload into a typed `Capabilities` struct.
@@ -87,6 +89,12 @@ pub const ChatRequest = struct {
     request_id: ?[]const u8 = null,
     cache_namespace: ?[]const u8 = null,
     cache_policy: ?[]const u8 = null,
+    /// When `true`, instructs Neutrino `#160` to never write L3 NVMe disk cache (`--private` sessions).
+    no_disk_cache: bool = false,
+    /// Optional opaque L3 KV encryption key identifier (`"vault:<hex8>"` / `"sess:<hex8>"`, `#160`).
+    kv_key_id: ?[]const u8 = null,
+    /// When `true`, Neutrino returns `423 Locked` instead of RAM-only fallback when `kv_key_id` is missing.
+    kv_key_strict: bool = false,
     temperature: f32 = 1.0,
     max_tokens: u32 = default_max_tokens,
     max_context_images: ?u32 = null,
@@ -131,6 +139,8 @@ pub const Client = struct {
     loadModelFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, model_id: []const u8) Error!void = null,
     unloadModelFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, model_opt: ?[]const u8, force: bool) Error!void = null,
     ensureMediaFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, sha256_hex: []const u8, raw_bytes: []const u8) bool = null,
+    pushKvKeyFn: ?*const fn (ctx: *anyopaque, key_b64: []const u8, key_id: []const u8) bool = null,
+    deleteKvKeyFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, key_id_opt: ?[]const u8) bool = null,
 
     /// Executes a streaming chat completion.
     pub fn completeStream(
@@ -233,6 +243,18 @@ pub const Client = struct {
         if (self.ensureMediaFn) |f| return f(self.ctx, gpa, sha256_hex, raw_bytes);
         return false;
     }
+
+    /// Best-effort L3 KV key registration (`POST /v1/cache/key`, `neutrino #160`).
+    pub fn pushKvKey(self: Client, key_b64: []const u8, key_id: []const u8) bool {
+        if (self.pushKvKeyFn) |f| return f(self.ctx, key_b64, key_id);
+        return false;
+    }
+
+    /// Best-effort L3 KV key lock & zeroization (`DELETE /v1/cache/key`, `neutrino #160`).
+    pub fn deleteKvKey(self: Client, gpa: Allocator, key_id_opt: ?[]const u8) bool {
+        if (self.deleteKvKeyFn) |f| return f(self.ctx, gpa, key_id_opt);
+        return false;
+    }
 };
 
 /// Streaming HTTP/1.1 + SSE client targeting `neutrino-serve` (or any OpenAI server).
@@ -268,7 +290,19 @@ pub const HttpClient = struct {
             .loadModelFn = loadModelErased,
             .unloadModelFn = unloadModelErased,
             .ensureMediaFn = ensureMediaErased,
+            .pushKvKeyFn = pushKvKeyErased,
+            .deleteKvKeyFn = deleteKvKeyErased,
         };
+    }
+
+    fn pushKvKeyErased(ctx: *anyopaque, key_b64: []const u8, key_id: []const u8) bool {
+        const self: *HttpClient = @ptrCast(@alignCast(ctx));
+        return proxy.pushKvKey(self.io, self.base_url, key_b64, key_id);
+    }
+
+    fn deleteKvKeyErased(ctx: *anyopaque, gpa: Allocator, key_id_opt: ?[]const u8) bool {
+        const self: *HttpClient = @ptrCast(@alignCast(ctx));
+        return proxy.deleteKvKey(self.io, self.base_url, gpa, key_id_opt);
     }
 
     fn ensureMediaErased(ctx: *anyopaque, gpa: Allocator, sha256_hex: []const u8, raw_bytes: []const u8) bool {
@@ -478,6 +512,7 @@ pub const HttpClient = struct {
         const status = wire.parseHttpStatus(status_line) orelse return error.HttpError;
 
         var is_chunked = false;
+        var kv_key_missing = false;
         while (true) {
             const hline = wire.readLineAlloc(gpa, &sr.interface) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -486,6 +521,10 @@ pub const HttpClient = struct {
             defer gpa.free(hline);
             if (hline.len == 0) break;
             if (wire.isChunkedHeaderLine(hline)) is_chunked = true;
+            if (std.ascii.startsWithIgnoreCase(hline, "x-neutrino-kv-key-status:")) {
+                const val = std.mem.trim(u8, hline["x-neutrino-kv-key-status:".len..], " \t");
+                if (std.ascii.eqlIgnoreCase(val, "missing")) kv_key_missing = true;
+            }
         }
         if (status < 200 or status >= 300) {
             const snippet = sr.interface.allocRemaining(gpa, .limited(512)) catch null;
@@ -521,7 +560,9 @@ pub const HttpClient = struct {
             }
         }
         if (cancel_flag.load(.acquire)) return error.Cancelled;
-        return acc.finish();
+        var out = try acc.finish();
+        out.kv_key_missing = kv_key_missing;
+        return out;
     }
 };
 

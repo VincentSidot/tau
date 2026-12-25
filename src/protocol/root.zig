@@ -17,6 +17,8 @@ pub const stop = @import("stop.zig");
 pub const autonomy = @import("autonomy.zig");
 /// Built-in position-0 system prompt presets.
 pub const prompts = @import("prompts.zig");
+/// Encrypted-at-rest session vault & Neutrino L3 KV key wire types (`#32`).
+pub const vault = @import("vault.zig");
 /// Granular termination reason (`Neutrino #156` / `tau #30`).
 pub const StopReason = stop.StopReason;
 /// Repetition loop detector metrics (`Neutrino #156` / `tau #30`).
@@ -164,6 +166,12 @@ pub const SessionRefs = struct {
     neutrino_ns: []const u8,
     created_ts: i64,
     client_tools: []const ClientToolDef = &.{},
+    /// Optional UI session metadata persisted inside `<sid>.refs.json(.enc)`.
+    title: ?[]const u8 = null,
+    project: ?[]const u8 = null,
+    ui_pinned: ?bool = null,
+    archived: ?bool = null,
+    kind: ?[]const u8 = null,
 };
 
 /// Summary entry returned by `POST /sessions` and `GET /sessions`.
@@ -177,6 +185,8 @@ pub const SessionSummary = struct {
     created_ts: i64,
     /// When `true`, session lives strictly in daemon RAM (`--private`) with zero disk persistence.
     private: bool = false,
+    /// When `true`, session is stored AEAD-encrypted at rest (`#32`).
+    encrypted: bool = false,
 };
 
 /// Returns `true` when `session_id` identifies a RAM-only `--private` session (`p-...`).
@@ -205,6 +215,8 @@ pub const CreateSessionRequest = struct {
     model: ?[]const u8 = null,
     /// When `true`, creates an ephemeral RAM-only session (no `.jsonl`, `.refs.json`, or audit logs).
     private: bool = false,
+    /// When `true`, explicitly opts out of vault encryption and writes cleartext `.jsonl`/`.refs.json`.
+    plain: bool = false,
 };
 
 /// Request body for `POST /sessions/:id/turns`.
@@ -786,4 +798,5 @@ test {
     _ = stop;
     _ = autonomy;
     _ = prompts;
+    _ = vault;
 }

@@ -18,6 +18,8 @@ tau ls [--json]
 ### Sessions, Turns & Tree Control
 ```sh
 SID=$(tau new --cwd . --quiet)
+tau new --private --quiet                         # RAM-only session (no_disk_cache=true)
+tau new --plain --quiet                           # cleartext opt-in when vault is enabled
 tau send -s "$SID" "Explain src/core/"
 git diff | tau send -s "$SID" --tool-mode none "Review this diff"
 tau send -s "$SID" --allowed-tools read "Propose a refactor plan"
@@ -34,9 +36,21 @@ tau cancel -s "$SID"
 tau rm -s "$SID"
 ```
 
+### Session Vault (Encryption at Rest)
+```sh
+tau vault status [--json]
+tau vault init [--label <name>] [--passphrase <pw>] [--json]
+tau vault unlock [--passphrase <pw> | --os-keyring | --kek-b64 <b64>] [--slot <id>]
+tau vault lock
+tau vault migrate [--json]
+tau vault add-slot --kind passphrase|os_keyring|webauthn_prf [--label <name>]
+tau vault rm-slot <slot_id>
+tau vault export-session -s "$SID" [--passphrase <pw>]
+```
+
 ### Interactive TUI, Background Tasks, Events & Standalone
 ```sh
-tau chat [-s "$SID"] [--private|-p] [--reasoning auto|off|low|high] [--thoughts]
+tau chat [-s "$SID"] [--private|-p] [--plain] [--reasoning auto|off|low|high] [--thoughts]
 tau tasks [-s "$SID"]
 tau task <task_id>
 tau task-cancel <task_id>

@@ -8,6 +8,7 @@ const http = @import("http");
 const render = @import("render.zig");
 const chat = @import("chat.zig");
 const chat_models = @import("chat_models.zig");
+const vault_cmd = @import("vault_cmd.zig");
 /// Pure CLI argument parser and command definitions.
 pub const args_mod = @import("args.zig");
 
@@ -58,7 +59,7 @@ pub fn run(
         .tools => |opt| runTools(gpa, io, environ_map, opt.conn, opt.cwd),
         .vram => |opt| runVram(gpa, io, environ_map, opt),
         .ls => |conn| runListSessions(gpa, io, environ_map, conn),
-        .new_session => |opt| runNewSession(gpa, io, environ_map, opt.conn, opt.cwd, opt.system, opt.persona, opt.model, opt.quiet, opt.private),
+        .new_session => |opt| runNewSession(gpa, io, environ_map, opt.conn, opt.cwd, opt.system, opt.persona, opt.model, opt.quiet, opt.private, opt.plain),
         .tree => |opt| runTree(gpa, io, environ_map, opt.conn, opt.session_id),
         .show => |opt| runShow(gpa, io, environ_map, opt.conn, opt.session_id, opt.node_id),
         .fork => |opt| runFork(gpa, io, environ_map, opt.conn, opt.session_id, opt.name),
@@ -74,6 +75,7 @@ pub fn run(
         .events => |opt| runEvents(gpa, io, environ_map, opt),
         .send => |opt| runSend(gpa, io, environ_map, opt),
         .chat => |opt| runChat(gpa, io, environ_map, opt),
+        .vault => |opt| runVault(gpa, io, environ_map, opt.conn, opt.opts),
     };
 }
 
@@ -308,7 +310,7 @@ fn runVram(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.M
     return if (resp.status == 200) 0 else 1;
 }
 
-fn runNewSession(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, conn: ConnOpts, cwd_opt: ?[]const u8, system_opt: ?[]const u8, persona_opt: ?[]const u8, model_opt: ?[]const u8, quiet: bool, private: bool) u8 {
+fn runNewSession(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, conn: ConnOpts, cwd_opt: ?[]const u8, system_opt: ?[]const u8, persona_opt: ?[]const u8, model_opt: ?[]const u8, quiet: bool, private: bool, plain: bool) u8 {
     var ep = resolveEndpoint(gpa, io, environ_map, conn) orelse return 2;
     defer ep.deinit(gpa);
 
@@ -328,6 +330,7 @@ fn runNewSession(gpa: Allocator, io: std.Io, environ_map: *const std.process.Env
         .persona = persona_opt,
         .model = model_opt,
         .private = private,
+        .plain = plain,
     }, .{ .emit_null_optional_fields = false }) catch return 1;
     defer gpa.free(body);
 
@@ -703,7 +706,14 @@ fn commandLogLevel(cmd: args_mod.Command) ?[]const u8 {
         .events => |o| o.conn.log_level,
         .send => |o| o.conn.log_level,
         .chat => |o| o.conn.log_level,
+        .vault => |o| o.conn.log_level,
     };
+}
+
+fn runVault(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, conn: ConnOpts, opts: vault_cmd.VaultOptions) u8 {
+    var ep = resolveEndpoint(gpa, io, environ_map, conn) orelse return 2;
+    defer ep.deinit(gpa);
+    return vault_cmd.runVault(gpa, io, environ_map, ep.endpoint, conn.json, opts);
 }
 
 fn runModels(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, opt: anytype) u8 {
@@ -741,6 +751,7 @@ fn runChat(
         .allowed_tools_csv = opt.allowed_tools_csv,
         .show_thoughts = opt.show_thoughts,
         .private = opt.private,
+        .plain = opt.plain,
     });
 }
 
@@ -753,10 +764,11 @@ const usage_text =
     \\  tau models   [use <id> | unload] [--force] [--json]
     \\  tau tools    [--cwd <dir>] [--json]
     \\  tau vram     [--free <MiB> | --ceiling <MiB> | --auto | --no-auto] [--json]
-    \\  tau new      [--cwd <dir>] [--system <text>] [--persona <text>] [--model <id>] [--private|-p] [--quiet] [--json]
+    \\  tau new      [--cwd <dir>] [--system <text>] [--persona <text>] [--model <id>] [--private|-p] [--plain] [--quiet] [--json]
     \\  tau ls       [--json]
     \\  tau send     -s <id> [-b <branch>] [--image <file>] [--tool-mode <m>] [--allowed-tools <a,b>] [--reasoning <lvl>] [--json] [<msg>]
-    \\  tau chat     [-s <id>] [--cwd <dir>] [-b <branch>] [--private|-p] [--reasoning <lvl>] [--tool-mode <m>] [--allowed-tools <a,b>] [--thoughts]
+    \\  tau chat     [-s <id>] [--cwd <dir>] [-b <branch>] [--private|-p] [--plain] [--reasoning <lvl>] [--tool-mode <m>] [--allowed-tools <a,b>] [--thoughts]
+    \\  tau vault    status|init|unlock|lock|migrate|add-slot|rm-slot|export-session [--json]
     \\
     \\Standalone (in-process, no external daemon):
     \\  Add --no-daemon (or --standalone) [--neutrino <url>] [--data-dir <dir>] to any client command.

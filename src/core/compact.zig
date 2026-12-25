@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const protocol = @import("protocol");
+const store = @import("store");
 const llm = @import("llm");
 const tools = @import("tools");
 const core = @import("root.zig");
@@ -98,6 +99,9 @@ pub fn runCompact(
     var resolved = try engine.resolveNodesForLlm(gpa, session_id, nodes.items, client);
     defer resolved.deinit();
 
+    var kv_id_buf: [store.vault.kv_key_id_len]u8 = undefined;
+    const is_priv = protocol.isPrivateSessionId(session_id);
+    const kv_key_id = if (is_priv) null else engine.store.sessionKvKeyId(session_id, &kv_id_buf);
     var completion = try client.completeStream(gpa, .{
         .model = owned_refs.refs.model,
         .nodes = resolved.nodes,
@@ -105,6 +109,8 @@ pub fn runCompact(
         .tool_mode = "none",
         .cache_namespace = owned_refs.refs.neutrino_ns,
         .cache_policy = "ephemeral",
+        .no_disk_cache = is_priv,
+        .kv_key_id = kv_key_id,
     }, null, cancel_flag);
     defer completion.deinit(gpa);
 

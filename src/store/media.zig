@@ -10,6 +10,8 @@ const std = @import("std");
 const protocol = @import("protocol");
 const store = @import("root.zig");
 const store_io = @import("io.zig");
+const vault_mod = @import("vault.zig");
+const vault_io = @import("vault_io.zig");
 
 const log = std.log.scoped(.store);
 const Allocator = std.mem.Allocator;
@@ -47,12 +49,13 @@ pub fn isSafeMediaFilename(name: []const u8) bool {
     return true;
 }
 
-/// Maps a sidecar media filename extension to its HTTP MIME type.
+/// Maps a sidecar media filename extension to its HTTP MIME type (stripping `.enc` when encrypted).
 pub fn mimeFromFilename(name: []const u8) []const u8 {
-    if (std.mem.endsWith(u8, name, ".png")) return "image/png";
-    if (std.mem.endsWith(u8, name, ".jpg") or std.mem.endsWith(u8, name, ".jpeg")) return "image/jpeg";
-    if (std.mem.endsWith(u8, name, ".webp")) return "image/webp";
-    if (std.mem.endsWith(u8, name, ".gif")) return "image/gif";
+    const clean = if (std.mem.endsWith(u8, name, ".enc")) name[0 .. name.len - ".enc".len] else name;
+    if (std.mem.endsWith(u8, clean, ".png")) return "image/png";
+    if (std.mem.endsWith(u8, clean, ".jpg") or std.mem.endsWith(u8, clean, ".jpeg")) return "image/jpeg";
+    if (std.mem.endsWith(u8, clean, ".webp")) return "image/webp";
+    if (std.mem.endsWith(u8, clean, ".gif")) return "image/gif";
     return "application/octet-stream";
 }
 
@@ -101,6 +104,11 @@ pub fn externalizeImagesLocked(
 
     const out = a.alloc([]const u8, images.len) catch return error.OutOfMemory;
     const is_private = protocol.isPrivateSessionId(sid);
+    const is_encrypted = !is_private and try vault_io.isEncryptedSession(st.gpa, st.io, st.dir_path, sid);
+    const session_dek: ?[vault_mod.key_len]u8 = if (is_encrypted)
+        try vault_io.resolveSessionDek(&st.vault, st.gpa, st.io, st.dir_path, sid)
+    else
+        null;
 
     for (images, 0..) |uri, idx| {
         const parsed = parseDataImageUri(uri) orelse {
@@ -122,17 +130,25 @@ pub fn externalizeImagesLocked(
             continue;
         };
 
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
-        const hex = std.fmt.bytesToHex(digest, .lower);
-        const filename = a.print("{s}.{s}", .{ hex, parsed.ext }) catch return error.OutOfMemory;
-
         if (is_private) {
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
+            const hex = std.fmt.bytesToHex(digest, .lower);
+            const filename = a.print("{s}.{s}", .{ hex, parsed.ext }) catch return error.OutOfMemory;
             try st.mem.putMedia(st.gpa, sid, filename, raw);
+            out[idx] = a.print("{s}{s}", .{ media_ref_prefix, filename }) catch return error.OutOfMemory;
+        } else if (session_dek) |dek| {
+            const enc_name = vault_mod.encryptedMediaFilename(a, dek, raw, parsed.ext) catch return error.OutOfMemory;
+            try vault_io.writeEncryptedMediaFile(st.gpa, st.io, st.dir_path, sid, dek, enc_name, raw);
+            out[idx] = a.print("{s}{s}", .{ media_ref_prefix, enc_name }) catch return error.OutOfMemory;
         } else {
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
+            const hex = std.fmt.bytesToHex(digest, .lower);
+            const filename = a.print("{s}.{s}", .{ hex, parsed.ext }) catch return error.OutOfMemory;
             try writeSidecarAtomic(st.gpa, st.io, st.dir_path, sid, filename, raw);
+            out[idx] = a.print("{s}{s}", .{ media_ref_prefix, filename }) catch return error.OutOfMemory;
         }
-        out[idx] = a.print("{s}{s}", .{ media_ref_prefix, filename }) catch return error.OutOfMemory;
     }
 
     return .{ .arena = arena, .images = out };
@@ -162,6 +178,9 @@ fn readMediaBytesLocked(
 ) store.Error![]u8 {
     if (protocol.isPrivateSessionId(sid)) {
         return st.mem.getMediaAlloc(gpa, sid, filename);
+    }
+    if (std.mem.endsWith(u8, filename, ".enc")) {
+        return vault_io.readEncryptedMediaFile(&st.vault, gpa, st.io, st.dir_path, sid, filename);
     }
     const fpath = mediaFilePath(gpa, st.dir_path, sid, filename) catch return error.OutOfMemory;
     defer gpa.free(fpath);
@@ -273,8 +292,25 @@ pub fn resolveNodesForLlm(
                 imgs[j] = uri;
                 continue;
             };
+            const is_enc_file = std.mem.endsWith(u8, fname, ".enc");
             if (opts.media_uploader) |uploader| {
-                if (mediaSha256Hex(fname)) |sha_hex| {
+                if (is_enc_file) {
+                    const raw = try readMediaBytes(st, gpa, sid, fname);
+                    defer gpa.free(raw);
+                    var digest: [32]u8 = undefined;
+                    std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
+                    const hex = std.fmt.bytesToHex(digest, .lower);
+                    const sha_key = a.dupe(u8, &hex) catch return error.OutOfMemory;
+                    const ok = if (uploaded_cache.get(sha_key)) |cached| cached else blk: {
+                        const res = uploader.ensureFn(uploader.ctx, gpa, sha_key, raw);
+                        uploaded_cache.put(a, sha_key, res) catch return error.OutOfMemory;
+                        break :blk res;
+                    };
+                    if (ok) {
+                        imgs[j] = a.print("neutrino://media/{s}", .{sha_key}) catch return error.OutOfMemory;
+                        continue;
+                    }
+                } else if (mediaSha256Hex(fname)) |sha_hex| {
                     const ok = if (uploaded_cache.get(sha_hex)) |cached| cached else blk: {
                         const raw = try readMediaBytes(st, gpa, sid, fname);
                         defer gpa.free(raw);
@@ -288,7 +324,7 @@ pub fn resolveNodesForLlm(
                     }
                 }
             }
-            if (use_file_url) {
+            if (use_file_url and !is_enc_file) {
                 const base = abs_dir orelse st.dir_path;
                 imgs[j] = a.print("file://{s}/{s}.media/{s}", .{ base, sid, fname }) catch return error.OutOfMemory;
                 continue;

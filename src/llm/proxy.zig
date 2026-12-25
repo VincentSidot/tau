@@ -31,6 +31,31 @@ pub fn evictNamespace(io: std.Io, base_url: []const u8, gpa: Allocator, namespac
     return simpleControlRequest(io, base_url, "DELETE", path, null);
 }
 
+/// Pushes a derived 32-byte L3 KV encryption key (`POST /v1/cache/key`, `neutrino #160`).
+/// Key material is formatted strictly on the stack and wiped with `std.crypto.secureZero` before return.
+pub fn pushKvKey(io: std.Io, base_url: []const u8, key_b64: []const u8, key_id: []const u8) bool {
+    var body_buf: [256]u8 = undefined;
+    defer std.crypto.secureZero(u8, &body_buf);
+    const body = std.mem.print(
+        &body_buf,
+        "{{\"key_b64\":\"{s}\",\"key_id\":\"{s}\"}}",
+        .{ key_b64, key_id },
+    ) catch return false;
+    return simpleControlRequest(io, base_url, "POST", "/v1/cache/key", body);
+}
+
+/// Locks and zeroizes L3 KV key(s) on Neutrino (`DELETE /v1/cache/key`, `neutrino #160`).
+pub fn deleteKvKey(io: std.Io, base_url: []const u8, gpa: Allocator, key_id_opt: ?[]const u8) bool {
+    if (key_id_opt) |kid| {
+        const enc = protocol.urlEncode(gpa, kid) catch return false;
+        defer gpa.free(enc);
+        const path = gpa.print("/v1/cache/key?key_id={s}", .{enc}) catch return false;
+        defer gpa.free(path);
+        return simpleControlRequest(io, base_url, "DELETE", path, null);
+    }
+    return simpleControlRequest(io, base_url, "DELETE", "/v1/cache/key", null);
+}
+
 /// Calls `POST /v1/vram/budget` on `neutrino-serve` for GPU tool VRAM handoff.
 pub fn setVramFreeMib(io: std.Io, base_url: []const u8, free_mib: ?u64, auto_vram: bool) bool {
     var buf: [128]u8 = undefined;

@@ -196,6 +196,22 @@ pub const Engine = struct {
         self.store.deinit();
     }
 
+    /// Best-effort push of the unlocked vault L3 KV key to Neutrino (`POST /v1/cache/key`, `#160`).
+    pub fn syncVaultKeyToNeutrino(self: *Engine, client: llm.Client) bool {
+        var key_b64: [44]u8 = undefined;
+        defer std.crypto.secureZero(u8, &key_b64);
+        var key_id: [store.vault.kv_key_id_len]u8 = undefined;
+        defer std.crypto.secureZero(u8, &key_id);
+        if (!self.store.copyNeutrinoKvKey(&key_b64, &key_id)) return false;
+        return client.pushKvKey(&key_b64, &key_id);
+    }
+
+    /// Best-effort lock & zeroize of the vault L3 KV key on Neutrino (`DELETE /v1/cache/key`, `#160`).
+    pub fn clearVaultKeyOnNeutrino(self: *Engine, gpa: Allocator, client: llm.Client) bool {
+        _ = self;
+        return client.deleteKvKey(gpa, null);
+    }
+
     /// Returns active stored session count.
     pub fn sessionCount(self: *const Engine) u32 {
         return self.store.count();
@@ -352,6 +368,9 @@ pub const Engine = struct {
             defer resolved.deinit();
 
             const step_effort: ?[]const u8 = if (auto_thinking.effort.len > 0) auto_thinking.effort else null;
+            var kv_id_buf: [store.vault.kv_key_id_len]u8 = undefined;
+            const is_priv = protocol.isPrivateSessionId(session_id);
+            const kv_key_id = if (is_priv) null else self.store.sessionKvKeyId(session_id, &kv_id_buf);
             var completion = try client.completeStream(gpa, .{
                 .model = owned_refs.refs.model,
                 .nodes = resolved.nodes,
@@ -365,8 +384,13 @@ pub const Engine = struct {
                 .max_tokens = req.max_tokens orelse llm.default_max_tokens,
                 .max_context_images = req.max_context_images,
                 .cache_namespace = owned_refs.refs.neutrino_ns,
+                .no_disk_cache = is_priv,
+                .kv_key_id = kv_key_id,
             }, delta_sink, cancel_flag);
             defer completion.deinit(gpa);
+            if (completion.kv_key_missing) {
+                _ = self.syncVaultKeyToNeutrino(client);
+            }
             stop_tracker.record(&completion);
             if (is_auto_thinking and steps == 0) {
                 if (completion.first_step_entropy) |ent| {

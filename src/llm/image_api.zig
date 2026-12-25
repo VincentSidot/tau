@@ -112,6 +112,8 @@ pub fn parseCapabilities(gpa: Allocator, json_body: []const u8) llm.Capabilities
         judge: ?bool = null,
         latent_steps: ?bool = null,
         json_schema: ?bool = null,
+        kv_encryption: ?bool = null,
+        no_disk_cache: ?bool = null,
     };
     const VisionCaps = struct {
         vqa_score: ?bool = null,
@@ -135,6 +137,8 @@ pub fn parseCapabilities(gpa: Allocator, json_body: []const u8) llm.Capabilities
         rag: ?RagCaps = null,
         guard: ?GuardCaps = null,
         image: ?ImgCaps = null,
+        kv_encryption: ?bool = null,
+        no_disk_cache: ?bool = null,
     };
     var out: llm.Capabilities = .{};
     const parsed = std.json.parseFromSlice(CapsDoc, gpa, json_body, .{ .ignore_unknown_fields = true }) catch return out;
@@ -151,7 +155,11 @@ pub fn parseCapabilities(gpa: Allocator, json_body: []const u8) llm.Capabilities
         out.judge = lc.judge orelse false;
         out.latent_steps = lc.latent_steps orelse false;
         out.json_schema = lc.json_schema orelse false;
+        if (lc.kv_encryption) |v| out.kv_encryption = v;
+        if (lc.no_disk_cache) |v| out.no_disk_cache = v;
     }
+    if (parsed.value.kv_encryption) |v| out.kv_encryption = v;
+    if (parsed.value.no_disk_cache) |v| out.no_disk_cache = v;
     if (parsed.value.vision) |vc| {
         out.vqa_score = vc.vqa_score orelse false;
         out.vqa_score_batch = vc.vqa_score_batch orelse false;

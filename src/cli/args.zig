@@ -3,6 +3,8 @@
 
 const std = @import("std");
 const protocol = @import("protocol");
+/// Vault CLI subcommand options and runner (`#32`).
+pub const vault_cmd = @import("vault_cmd.zig");
 
 /// Action selector for `tau models`.
 pub const ModelAction = enum { list, use, unload };
@@ -56,6 +58,7 @@ pub const Command = union(enum) {
         model: ?[]const u8 = null,
         quiet: bool = false,
         private: bool = false,
+        plain: bool = false,
     },
     tree: struct {
         conn: ConnOpts = .{},
@@ -146,6 +149,11 @@ pub const Command = union(enum) {
         allowed_tools_csv: ?[]const u8 = null,
         show_thoughts: bool = false,
         private: bool = false,
+        plain: bool = false,
+    },
+    vault: struct {
+        conn: ConnOpts = .{},
+        opts: vault_cmd.VaultOptions = .{},
     },
 };
 
@@ -188,6 +196,7 @@ pub fn parseArgs(args: []const []const u8) ParseError!Command {
     if (std.mem.eql(u8, sub, "rollback")) return parseNodePairArgs(args[1..], .rollback);
     if (std.mem.eql(u8, sub, "send")) return parseSendArgs(args[1..]);
     if (std.mem.eql(u8, sub, "chat")) return parseChatArgs(args[1..]);
+    if (std.mem.eql(u8, sub, "vault")) return parseVaultArgs(args[1..]);
 
     return error.UnknownCommand;
 }
@@ -287,6 +296,7 @@ fn parseNewArgs(rest: []const []const u8) ParseError!Command {
     var model: ?[]const u8 = null;
     var quiet = false;
     var private = false;
+    var plain = false;
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
         if (try tryParseConnFlag(rest, &i, &conn)) continue;
@@ -303,11 +313,13 @@ fn parseNewArgs(rest: []const []const u8) ParseError!Command {
             quiet = true;
         } else if (std.mem.eql(u8, f, "--private") or std.mem.eql(u8, f, "-p")) {
             private = true;
+        } else if (std.mem.eql(u8, f, "--plain")) {
+            plain = true;
         } else {
             return error.UnknownFlag;
         }
     }
-    return .{ .new_session = .{ .conn = conn, .cwd = cwd, .system = system, .persona = persona, .model = model, .quiet = quiet, .private = private } };
+    return .{ .new_session = .{ .conn = conn, .cwd = cwd, .system = system, .persona = persona, .model = model, .quiet = quiet, .private = private, .plain = plain } };
 }
 
 fn parseSessionOnlyArgs(rest: []const []const u8, kind: enum { tree, rm, cancel }) ParseError!Command {
@@ -657,6 +669,7 @@ fn parseChatArgs(rest: []const []const u8) ParseError!Command {
     var allowed_tools_csv: ?[]const u8 = null;
     var show_thoughts = false;
     var private = false;
+    var plain = false;
 
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
@@ -684,6 +697,8 @@ fn parseChatArgs(rest: []const []const u8) ParseError!Command {
             show_thoughts = true;
         } else if (std.mem.eql(u8, f, "--private") or std.mem.eql(u8, f, "-p")) {
             private = true;
+        } else if (std.mem.eql(u8, f, "--plain")) {
+            plain = true;
         } else if (std.mem.eql(u8, f, "--help") or std.mem.eql(u8, f, "-h")) {
             return .help;
         } else {
@@ -703,6 +718,7 @@ fn parseChatArgs(rest: []const []const u8) ParseError!Command {
         .allowed_tools_csv = allowed_tools_csv,
         .show_thoughts = show_thoughts,
         .private = private,
+        .plain = plain,
     } };
 }
 
@@ -738,6 +754,72 @@ fn parseModelsArgs(rest: []const []const u8) ParseError!Command {
         .model_id = model_id,
         .force = force,
     } };
+}
+
+fn parseVaultArgs(rest: []const []const u8) ParseError!Command {
+    var conn: ConnOpts = .{};
+    var opts: vault_cmd.VaultOptions = .{};
+    var action_set = false;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        if (try tryParseConnFlag(rest, &i, &conn)) continue;
+        const f = rest[i];
+        if (std.mem.eql(u8, f, "--help") or std.mem.eql(u8, f, "-h")) {
+            return .help;
+        } else if (std.mem.eql(u8, f, "--passphrase")) {
+            opts.passphrase = try nextVal(rest, &i);
+        } else if (std.mem.eql(u8, f, "--kek-b64")) {
+            opts.kek_b64 = try nextVal(rest, &i);
+        } else if (std.mem.eql(u8, f, "--slot")) {
+            opts.slot_id = try nextVal(rest, &i);
+        } else if (std.mem.eql(u8, f, "--label")) {
+            opts.label = try nextVal(rest, &i);
+        } else if (std.mem.eql(u8, f, "--os-keyring")) {
+            opts.use_os_keyring = true;
+        } else if (std.mem.eql(u8, f, "-s") or std.mem.eql(u8, f, "--session")) {
+            opts.session_id = try nextVal(rest, &i);
+        } else if (std.mem.eql(u8, f, "--kind")) {
+            const raw = try nextVal(rest, &i);
+            opts.kind = if (std.mem.eql(u8, raw, "passphrase"))
+                .passphrase
+            else if (std.mem.eql(u8, raw, "os_keyring"))
+                .os_keyring
+            else if (std.mem.eql(u8, raw, "webauthn_prf"))
+                .webauthn_prf
+            else
+                return error.UnknownFlag;
+        } else if (std.mem.startsWith(u8, f, "-")) {
+            return error.UnknownFlag;
+        } else if (!action_set) {
+            action_set = true;
+            if (std.mem.eql(u8, f, "status")) {
+                opts.action = .status;
+            } else if (std.mem.eql(u8, f, "init")) {
+                opts.action = .init;
+            } else if (std.mem.eql(u8, f, "unlock")) {
+                opts.action = .unlock;
+            } else if (std.mem.eql(u8, f, "lock")) {
+                opts.action = .lock;
+            } else if (std.mem.eql(u8, f, "migrate")) {
+                opts.action = .migrate;
+            } else if (std.mem.eql(u8, f, "add-slot")) {
+                opts.action = .add_slot;
+            } else if (std.mem.eql(u8, f, "rm-slot")) {
+                opts.action = .rm_slot;
+            } else if (std.mem.eql(u8, f, "export-session")) {
+                opts.action = .export_session;
+            } else {
+                return error.UnknownCommand;
+            }
+        } else if (opts.action == .rm_slot and opts.slot_id == null) {
+            opts.slot_id = f;
+        } else if (opts.action == .export_session and opts.session_id == null) {
+            opts.session_id = f;
+        } else {
+            return error.UnknownFlag;
+        }
+    }
+    return .{ .vault = .{ .conn = conn, .opts = opts } };
 }
 
 test "parseArgs covers fork, distill, compact, and --image" {
@@ -797,4 +879,22 @@ test "parseArgs covers fork, distill, compact, and --image" {
     const c18 = try parseArgs(&.{ "new", "-p", "--quiet" });
     try std.testing.expect(c18.new_session.private);
     try std.testing.expect(c18.new_session.quiet);
+
+    const c19 = try parseArgs(&.{ "new", "--plain" });
+    try std.testing.expect(c19.new_session.plain);
+    const c20 = try parseArgs(&.{ "chat", "--plain" });
+    try std.testing.expect(c20.chat.plain);
+    const c21 = try parseArgs(&.{ "vault", "init", "--label", "primary", "--json" });
+    try std.testing.expectEqual(vault_cmd.VaultAction.init, c21.vault.opts.action);
+    try std.testing.expectEqualStrings("primary", c21.vault.opts.label.?);
+    try std.testing.expect(c21.vault.conn.json);
+    const c22 = try parseArgs(&.{ "vault", "unlock", "--os-keyring" });
+    try std.testing.expectEqual(vault_cmd.VaultAction.unlock, c22.vault.opts.action);
+    try std.testing.expect(c22.vault.opts.use_os_keyring);
+    const c23 = try parseArgs(&.{ "vault", "add-slot", "--kind", "webauthn_prf", "--kek-b64", "abc", "--label", "yubi" });
+    try std.testing.expectEqual(protocol.vault.SlotKind.webauthn_prf, c23.vault.opts.kind);
+    const c24 = try parseArgs(&.{ "vault", "rm-slot", "slot-2" });
+    try std.testing.expectEqualStrings("slot-2", c24.vault.opts.slot_id.?);
+    const c25 = try parseArgs(&.{ "vault", "export-session", "-s", "s-1" });
+    try std.testing.expectEqualStrings("s-1", c25.vault.opts.session_id.?);
 }
