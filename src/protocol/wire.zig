@@ -135,10 +135,16 @@ pub fn readChunkedStreamAlloc(gpa: Allocator, reader: *std.Io.Reader, max_bytes:
     return out.toOwnedSlice(gpa);
 }
 
+/// Parsed HTTP/1.1 status code and allocated body (caller owns `body`).
+pub const HttpResponse = struct {
+    status: u16,
+    body: []u8,
+};
+
 /// Reads an HTTP/1.1 response from `reader` (status line, headers, and Content-Length /
-/// chunked / connection-close body bounded by `max_bytes`). Returns `error.HttpError`
-/// on non-2xx status codes.
-pub fn readHttpBodyAlloc(gpa: Allocator, reader: *std.Io.Reader, max_bytes: usize) HttpBodyError![]u8 {
+/// chunked / connection-close body bounded by `max_bytes`) without discarding non-2xx
+/// error payloads. Caller owns `body`.
+pub fn readHttpResponseAlloc(gpa: Allocator, reader: *std.Io.Reader, max_bytes: usize) HttpBodyError!HttpResponse {
     var line_buf: [1024]u8 = undefined;
     const status_line = readLineBuf(reader, &line_buf) catch return error.IoFailed;
     const st = parseHttpStatus(status_line) orelse return error.HttpError;
@@ -154,22 +160,33 @@ pub fn readHttpBodyAlloc(gpa: Allocator, reader: *std.Io.Reader, max_bytes: usiz
             is_chunked = true;
         }
     }
-    if (st < 200 or st >= 300) return error.HttpError;
 
-    if (content_length) |len| {
+    const body: []u8 = if (content_length) |len| blk: {
         if (len > max_bytes) return error.IoFailed;
         const out = try gpa.alloc(u8, len);
         errdefer gpa.free(out);
         if (len > 0) reader.readSliceAll(out) catch return error.IoFailed;
-        return out;
+        break :blk out;
+    } else if (is_chunked)
+        try readChunkedStreamAlloc(gpa, reader, max_bytes)
+    else
+        reader.allocRemaining(gpa, .limited(max_bytes)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.IoFailed,
+        };
+    return .{ .status = st, .body = body };
+}
+
+/// Reads an HTTP/1.1 response from `reader` (status line, headers, and Content-Length /
+/// chunked / connection-close body bounded by `max_bytes`). Returns `error.HttpError`
+/// on non-2xx status codes.
+pub fn readHttpBodyAlloc(gpa: Allocator, reader: *std.Io.Reader, max_bytes: usize) HttpBodyError![]u8 {
+    const resp = try readHttpResponseAlloc(gpa, reader, max_bytes);
+    if (resp.status < 200 or resp.status >= 300) {
+        gpa.free(resp.body);
+        return error.HttpError;
     }
-    if (is_chunked) {
-        return readChunkedStreamAlloc(gpa, reader, max_bytes);
-    }
-    return reader.allocRemaining(gpa, .limited(max_bytes)) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.IoFailed,
-    };
+    return resp.body;
 }
 
 /// Writes every byte of `src` to a raw POSIX file descriptor, retrying on `EINTR`.

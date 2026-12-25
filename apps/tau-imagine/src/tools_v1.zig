@@ -306,6 +306,18 @@ fn execGenerateOrEdit(
     }
     const ro = resp_parsed.value.object;
     const data_val = ro.get("data") orelse {
+        if (ro.get("error")) |ev| {
+            if (ev == .string and ev.string.len > 0) {
+                return .{ .output = try gpa.print("error: {s}", .{ev.string}), .exit_code = 1 };
+            }
+            if (ev == .object) {
+                if (ev.object.get("message")) |mv| {
+                    if (mv == .string and mv.string.len > 0) {
+                        return .{ .output = try gpa.print("error: {s}", .{mv.string}), .exit_code = 1 };
+                    }
+                }
+            }
+        }
         return .{ .output = try gpa.print("error: image generation error: {s}", .{resp_json[0..@min(resp_json.len, 512)]}), .exit_code = 1 };
     };
     if (data_val != .array or data_val.array.items.len == 0) {

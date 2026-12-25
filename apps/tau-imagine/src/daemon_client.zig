@@ -239,6 +239,8 @@ pub const HttpBackend = struct {
             return if (err == error.OutOfMemory) error.OutOfMemory else error.DaemonError;
         };
         if (resp.status >= 400) {
+            const trimmed = std.mem.trim(u8, resp.body, " \t\r\n");
+            if (trimmed.len > 0 and trimmed[0] == '{') return resp.body;
             resp.deinit(gpa);
             return error.DaemonError;
         }

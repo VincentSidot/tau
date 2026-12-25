@@ -15,7 +15,8 @@ pub fn proxyCapabilities(io: std.Io, base_url: []const u8, gpa: Allocator) llm.E
     return httpRequestJson(io, base_url, gpa, "GET", "/v1/capabilities", null, 256 * 1024);
 }
 
-/// Issues `POST /v1/images/generations` or `POST /v1/images/edits` and returns the raw JSON body.
+/// Issues `POST /v1/images/generations` or `POST /v1/images/edits` and returns the raw JSON body
+/// (preserving upstream JSON error payloads on 4xx/5xx so callers can surface the exact reason).
 pub fn postImageJson(
     io: std.Io,
     base_url: []const u8,
@@ -24,7 +25,7 @@ pub fn postImageJson(
     json_body: []const u8,
 ) llm.Error![]u8 {
     const path = if (is_edit) "/v1/images/edits" else "/v1/images/generations";
-    return httpRequestJson(io, base_url, gpa, "POST", path, json_body, max_image_response_bytes);
+    return httpRequestJsonAllowErrorBody(io, base_url, gpa, "POST", path, json_body, max_image_response_bytes);
 }
 
 /// Issues `POST /v1/vision/score` (1-pass `VQAScore` on resident Qwen4-35B-A3B).
@@ -203,6 +204,54 @@ fn httpRequestJson(
     var rbuf: [8192]u8 = undefined;
     var sr = stream.reader(io, &rbuf);
     return llm.readHttpBodyAllocPublic(gpa, &sr.interface, max_resp_bytes);
+}
+
+fn httpRequestJsonAllowErrorBody(
+    io: std.Io,
+    base_url: []const u8,
+    gpa: Allocator,
+    method: []const u8,
+    path: []const u8,
+    body: ?[]const u8,
+    max_resp_bytes: usize,
+) llm.Error![]u8 {
+    const hp = protocol.parseHostPort(base_url) catch return error.InvalidUrl;
+    const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch return error.InvalidUrl;
+    const stream = addr.connect(io, .{ .mode = .stream }) catch return error.ConnectionFailed;
+    defer stream.close(io);
+
+    var wbuf: [4096]u8 = undefined;
+    var sw = stream.writer(io, &wbuf);
+    var hbuf: [512]u8 = undefined;
+    const hdr = if (body) |b|
+        std.mem.print(
+            &hbuf,
+            "{s} {s} HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+            .{ method, path, hp.host, hp.port, b.len },
+        ) catch return error.IoFailed
+    else
+        std.mem.print(
+            &hbuf,
+            "{s} {s} HTTP/1.1\r\nHost: {s}:{d}\r\nConnection: close\r\n\r\n",
+            .{ method, path, hp.host, hp.port },
+        ) catch return error.IoFailed;
+
+    sw.interface.writeAll(hdr) catch return error.IoFailed;
+    if (body) |b| sw.interface.writeAll(b) catch return error.IoFailed;
+    sw.interface.flush() catch return error.IoFailed;
+
+    var rbuf: [8192]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+    const resp = protocol.wire.readHttpResponseAlloc(gpa, &sr.interface, max_resp_bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.IoFailed => return error.IoFailed,
+        error.HttpError => return error.HttpError,
+    };
+    if (resp.status >= 200 and resp.status < 300) return resp.body;
+    const trimmed = std.mem.trim(u8, resp.body, " \t\r\n");
+    if (trimmed.len > 0 and trimmed[0] == '{') return resp.body;
+    gpa.free(resp.body);
+    return error.HttpError;
 }
 
 test "parseCapabilities extracts neutrino #141/#143/#144 capability flags" {
