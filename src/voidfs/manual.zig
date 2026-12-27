@@ -32,9 +32,13 @@ const manual_index =
 ;
 
 const manual_lisp =
-    \\# /void/manual/lisp — Clojure-EDN Data Runtime (`eval`)
-    \\Forms: def, defn (local), defn! (persistent pure AST), undef, let, fn, #(...),
-    \\       if, when, cond, do, and, or, ->, ->>, load, try/catch.
+    \\# /void/manual/lisp — tau-lang (Clojure-EDN v2) Data & Macro Runtime (`eval`)
+    \\Forms: def, defn, defn! (persistent AST), defmacro, defmacro! (pure bounded macros),
+    \\       undef, let, fn ([a & rest]), #(...), if, when, cond, do, and, or, ->, ->>, load, try/catch.
+    \\Syntax: raw strings #[...]# / #=[...]=#, first-class JSON literals {"k": v, "n": null},
+    \\       named blobs $name (from eval {"blobs": {"name": "..."}}), quasiquote `(~x ~@xs).
+    \\Macros: pure & budget-bounded (no host calls during expansion), gensym, macroexpand-1, macroexpand,
+    \\       list, cons, apply, symbol, keyword, list?, vec?, map?, symbol?, keyword?, string?, number?, fn?.
     \\Data : get, get!, get-in, get-in!, assoc, dissoc, merge, select-keys, keys, vals,
     \\       map, filter, remove, reduce, keep, mapcat, flatten, distinct, take, drop,
     \\       sort-by, group-by, frequencies, partition, zipmap, some, every?, range, reverse.
@@ -43,7 +47,8 @@ const manual_lisp =
     \\Types: strict runtime types (no silent coercions), (shape x), (assert-shape x {:k :int}),
     \\       (fresh? 'var), (meta 'var), *1/*2/*3 auto-spill for results > 4 KiB.
     \\Example:
-    \\  (def issues {:ttl-ms 60000} (:data (mcp/call "github" "list_issues" {:state "open"})))
+    \\  (defmacro with-default [fallback & body] `(try (do ~@body) (catch _ ~fallback)))
+    \\  (def issues {:ttl-ms 60000} (:data (mcp/call "github" "list_issues" {"state": "open"})))
     \\  (->> issues (filter #(= (:label %) "bug")) (map #(select-keys % [:id :title])) (take 10))
     \\
 ;

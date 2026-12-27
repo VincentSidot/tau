@@ -185,9 +185,32 @@ pub fn build(b: *std.Build) void {
     const imagine_step = b.step("tau-imagine", "Build and install standalone tau-imagine binary");
     imagine_step.dependOn(&install_imagine.step);
 
+    const lang_mod = b.createModule(.{
+        .root_source_file = b.path("apps/tau-lang/src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = if (is_macos) true else null,
+        .imports = &.{
+            .{ .name = "protocol", .module = protocol_mod },
+            .{ .name = "lisp", .module = lisp_mod },
+            .{ .name = "voidfs", .module = voidfs_mod },
+            .{ .name = "tui", .module = tui_mod },
+        },
+    });
+    const lang_exe = b.addExecutable(.{
+        .name = "tau-lang",
+        .root_module = lang_mod,
+        .linkage = if (is_macos) .dynamic else .static,
+    });
+    const install_lang = b.addInstallArtifact(lang_exe, .{});
+    const lang_step = b.step("tau-lang", "Build and install standalone tau-lang CLI & REPL binary");
+    lang_step.dependOn(&install_lang.step);
+
     const apps_step = b.step("apps", "Build and install all standalone tau-* suite apps");
     apps_step.dependOn(&install_assistant.step);
     apps_step.dependOn(&install_imagine.step);
+    apps_step.dependOn(&install_lang.step);
 
     const run_assistant = b.addRunArtifact(assistant_exe);
     run_assistant.step.dependOn(&install_assistant.step);
@@ -198,6 +221,11 @@ pub fn build(b: *std.Build) void {
     run_imagine.step.dependOn(&install_imagine.step);
     run_imagine.addPassthruArgs();
     b.step("run-imagine", "Run tau-imagine").dependOn(&run_imagine.step);
+
+    const run_lang = b.addRunArtifact(lang_exe);
+    run_lang.step.dependOn(&install_lang.step);
+    run_lang.addPassthruArgs();
+    b.step("run-lang", "Run tau-lang").dependOn(&run_lang.step);
 
     // ---- Unit tests -----------------------------------------------------------
     const test_step = b.step("test", "Run all unit tests (tau kernel + suite apps)");
@@ -217,6 +245,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "tau-assistant-lib", .mod = assistant_lib_mod },
         .{ .name = "tau-assistant-cli", .mod = assistant_mod },
         .{ .name = "tau-imagine", .mod = imagine_mod },
+        .{ .name = "tau-lang", .mod = lang_mod },
     };
     for (test_modules) |tm| {
         const t = b.addTest(.{ .name = tm.name, .root_module = tm.mod });
@@ -341,6 +370,24 @@ pub fn build(b: *std.Build) void {
             .linkage = if (tq.macos) .dynamic else .static,
         });
         check_targets_step.dependOn(&chk_imagine.step);
+
+        const chk_lang = b.addExecutable(.{
+            .name = b.fmt("tau-lang-{s}", .{tq.suffix}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("apps/tau-lang/src/main.zig"),
+                .target = rt,
+                .optimize = optimize,
+                .link_libc = if (tq.macos) true else null,
+                .imports = &.{
+                    .{ .name = "protocol", .module = p_mod },
+                    .{ .name = "lisp", .module = lisp_rt_mod },
+                    .{ .name = "voidfs", .module = voidfs_rt_mod },
+                    .{ .name = "tui", .module = tu_mod },
+                },
+            }),
+            .linkage = if (tq.macos) .dynamic else .static,
+        });
+        check_targets_step.dependOn(&chk_lang.step);
     }
 
     const qa_fast = b.addSystemCommand(&.{ "python3", "tools/qa.py", "--fast" });

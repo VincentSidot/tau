@@ -6,6 +6,7 @@ const std = @import("std");
 const parser = @import("parser.zig");
 const val = @import("value.zig");
 const builtins = @import("builtins.zig");
+const macro_mod = @import("macro.zig");
 
 const Allocator = std.mem.Allocator;
 const Expr = parser.Expr;
@@ -146,9 +147,12 @@ pub const Evaluator = struct {
     start_ts: std.Io.Timestamp,
     cancel_flag: ?*const std.atomic.Value(bool) = null,
     bridge: ?HostBridge = null,
+    blobs: []const val.BlobEntry = &.{},
     steps: u64 = 0,
     calls: u32 = 0,
     depth: u16 = 0,
+    in_macro_expand: u16 = 0,
+    gensym_seq: u64 = 0,
     local_defs: std.ArrayList(LocalBinding) = .empty,
     committed_defs: std.ArrayList([]const u8) = .empty,
     diag: EvalDiag = .{},
@@ -161,6 +165,7 @@ pub const Evaluator = struct {
         budget: EvalBudget,
         cancel_flag: ?*const std.atomic.Value(bool),
         bridge: ?HostBridge,
+        blobs: []const val.BlobEntry,
     ) Evaluator {
         return .{
             .aa = aa,
@@ -170,6 +175,7 @@ pub const Evaluator = struct {
             .start_ts = std.Io.Timestamp.now(io, .awake),
             .cancel_flag = cancel_flag,
             .bridge = bridge,
+            .blobs = blobs,
         };
     }
 
@@ -281,14 +287,51 @@ pub const Evaluator = struct {
         return self.fail(error.UnboundSymbol, span, "unbound symbol '{s}' at line {d} col {d}", .{ name, span.line, span.col });
     }
 
+    /// Resolves `name` to a `*const Macro` if bound as a macro (respecting lexical shadowing).
+    pub fn lookupMacro(self: *Evaluator, name: []const u8, env: ?*const EnvFrame, span: Span) EvalError!?*const val.Macro {
+        var cur = env;
+        while (cur) |frame| {
+            if (std.mem.eql(u8, frame.name, name)) {
+                return if (frame.value == .macro) frame.value.macro else null;
+            }
+            cur = frame.parent;
+        }
+        var idx = self.local_defs.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            if (std.mem.eql(u8, self.local_defs.items[idx].name, name)) {
+                return if (self.local_defs.items[idx].value == .macro) self.local_defs.items[idx].value.macro else null;
+            }
+        }
+        if (self.bridge) |br| {
+            if (br.lookupPersistentFn) |lookup| {
+                const found = lookup(br.ctx, self.aa, name) catch |err| return self.mapAllocErr(err, span);
+                if (found) |fv| return if (fv == .macro) fv.macro else null;
+            }
+        }
+        return null;
+    }
+
     fn evalList(self: *Evaluator, items: []const Expr, env: ?*const EnvFrame, span: Span) EvalError!Value {
-        if (items.len == 0) return .{ .vec = &.{} };
+        if (items.len == 0) return .{ .list = &.{} };
         if (items[0].kind == .symbol) {
             const head = items[0].kind.symbol;
             if (std.mem.eql(u8, head, "quote")) return try self.evalQuote(items[1..], span);
+            if (std.mem.eql(u8, head, "quasiquote")) {
+                if (items.len != 2) return self.fail(error.ArityError, span, "quasiquote expects 1 argument", .{});
+                return try macro_mod.evalQuasiquote(self, items[1], env, 0);
+            }
+            if (std.mem.eql(u8, head, "unquote") or std.mem.eql(u8, head, "unquote-splicing")) {
+                return self.fail(error.SyntaxError, span, "'{s}' is only valid inside quasiquote (`)", .{head});
+            }
+            if (std.mem.eql(u8, head, "blob")) return try self.evalBlob(items[1..], env, span);
             if (std.mem.eql(u8, head, "def")) return try self.evalDef(items[1..], env, span);
             if (std.mem.eql(u8, head, "defn")) return try self.evalDefn(items[1..], env, span, false);
             if (std.mem.eql(u8, head, "defn!")) return try self.evalDefn(items[1..], env, span, true);
+            if (std.mem.eql(u8, head, "defmacro")) return try macro_mod.evalDefmacro(self, items[1..], span, false);
+            if (std.mem.eql(u8, head, "defmacro!")) return try macro_mod.evalDefmacro(self, items[1..], span, true);
+            if (std.mem.eql(u8, head, "macroexpand-1")) return try macro_mod.evalMacroexpand(self, items[1..], env, span, false);
+            if (std.mem.eql(u8, head, "macroexpand")) return try macro_mod.evalMacroexpand(self, items[1..], env, span, true);
             if (std.mem.eql(u8, head, "undef")) return try self.evalUndef(items[1..], span);
             if (std.mem.eql(u8, head, "let")) return try self.evalLet(items[1..], env, span);
             if (std.mem.eql(u8, head, "fn")) return try self.evalFn(items[1..], env, span);
@@ -303,6 +346,11 @@ pub const Evaluator = struct {
             if (std.mem.eql(u8, head, "load")) return try self.evalLoad(items[1..], env, span);
             if (std.mem.eql(u8, head, "try")) return try self.evalTry(items[1..], env, span);
             if (isHostSymbol(head)) return try self.evalHostCall(head, items[1..], env, span);
+            if (try self.lookupMacro(head, env, span)) |mc| {
+                const expanded_val = try macro_mod.invokeMacro(self, mc, items[1..], span);
+                const expanded_expr = try macro_mod.valueToExpr(self, expanded_val, span);
+                return try self.evalExpr(expanded_expr, env);
+            }
         }
 
         const callee = try self.evalExpr(items[0], env);
@@ -313,37 +361,19 @@ pub const Evaluator = struct {
         return try self.callValue(callee, args, span);
     }
 
-    fn evalQuote(self: *Evaluator, rest: []const Expr, span: Span) EvalError!Value {
-        if (rest.len != 1) return self.fail(error.ArityError, span, "quote expects 1 argument", .{});
-        return try self.quoteExpr(rest[0]);
+    fn evalBlob(self: *Evaluator, rest: []const Expr, env: ?*const EnvFrame, span: Span) EvalError!Value {
+        if (rest.len != 1) return self.fail(error.ArityError, span, "blob expects 1 name string", .{});
+        const nv = try self.evalExpr(rest[0], env);
+        const name = nv.asKey() orelse return self.fail(error.TypeError, rest[0].span, "blob name must be string or keyword", .{});
+        for (self.blobs) |b| {
+            if (std.mem.eql(u8, b.name, name)) return .{ .string = b.content };
+        }
+        return self.fail(error.MissingKey, span, "unknown blob '${s}' ({d} blob(s) provided)", .{ name, self.blobs.len });
     }
 
-    fn quoteExpr(self: *Evaluator, e: Expr) EvalError!Value {
-        return switch (e.kind) {
-            .nil => .nil,
-            .bool => |b| .{ .bool = b },
-            .int => |n| .{ .int = n },
-            .float => |f| .{ .float = f },
-            .string => |s| .{ .string = s },
-            .keyword => |k| .{ .keyword = k },
-            .symbol => |s| .{ .symbol = s },
-            .list, .vec => |xs| {
-                const out = self.aa.alloc(Value, xs.len) catch |err| return self.mapAllocErr(err, e.span);
-                for (xs, 0..) |c, i| out[i] = try self.quoteExpr(c);
-                return .{ .vec = out };
-            },
-            .map => |xs| {
-                var entries: []const val.MapEntry = &.{};
-                var i: usize = 0;
-                while (i + 1 < xs.len) : (i += 2) {
-                    const kv = try self.quoteExpr(xs[i]);
-                    const k = kv.asKey() orelse return self.fail(error.TypeError, xs[i].span, "quoted map key must be keyword or string", .{});
-                    const vv = try self.quoteExpr(xs[i + 1]);
-                    entries = val.mapAssoc(self.aa, entries, k, vv) catch |err| return self.mapAllocErr(err, e.span);
-                }
-                return .{ .map = entries };
-            },
-        };
+    fn evalQuote(self: *Evaluator, rest: []const Expr, span: Span) EvalError!Value {
+        if (rest.len != 1) return self.fail(error.ArityError, span, "quote expects 1 argument", .{});
+        return try macro_mod.exprToValue(self, rest[0]);
     }
 
     fn evalDef(self: *Evaluator, rest: []const Expr, env: ?*const EnvFrame, span: Span) EvalError!Value {
@@ -376,12 +406,12 @@ pub const Evaluator = struct {
         if (rest.len < 3) return self.fail(error.ArityError, span, "defn expects (defn name [params...] body...)", .{});
         if (rest[0].kind != .symbol) return self.fail(error.TypeError, rest[0].span, "defn name must be a symbol", .{});
         const name = rest[0].kind.symbol;
-        const params = try self.parseParams(rest[1]);
+        const spec = try self.parseParamSpec(rest[1]);
         const body = rest[2..];
 
         if (persistent) {
             const pf = self.aa.create(val.PureFn) catch |err| return self.mapAllocErr(err, span);
-            pf.* = .{ .name = name, .params = params, .body = body };
+            pf.* = .{ .name = name, .params = spec.params, .rest_param = spec.rest_param, .body = body };
             const fv: Value = .{ .pure_fn = pf };
             try self.putLocalDef(name, fv, span);
             if (self.bridge) |br| {
@@ -393,7 +423,7 @@ pub const Evaluator = struct {
             return fv;
         }
         const cl = self.aa.create(val.Closure) catch |err| return self.mapAllocErr(err, span);
-        cl.* = .{ .name = name, .params = params, .body = body, .env = env };
+        cl.* = .{ .name = name, .params = spec.params, .rest_param = spec.rest_param, .body = body, .env = env };
         const fv: Value = .{ .closure = cl };
         try self.putLocalDef(name, fv, span);
         return fv;
@@ -442,21 +472,37 @@ pub const Evaluator = struct {
 
     fn evalFn(self: *Evaluator, rest: []const Expr, env: ?*const EnvFrame, span: Span) EvalError!Value {
         if (rest.len < 2) return self.fail(error.ArityError, span, "fn expects (fn [params...] body...)", .{});
-        const params = try self.parseParams(rest[0]);
+        const spec = try self.parseParamSpec(rest[0]);
         const cl = self.aa.create(val.Closure) catch |err| return self.mapAllocErr(err, span);
-        cl.* = .{ .params = params, .body = rest[1..], .env = env };
+        cl.* = .{ .params = spec.params, .rest_param = spec.rest_param, .body = rest[1..], .env = env };
         return .{ .closure = cl };
     }
 
-    fn parseParams(self: *Evaluator, param_expr: Expr) EvalError![]const []const u8 {
+    /// Parsed parameter vector with optional variadic `& rest` binding (`#34`).
+    pub const ParamSpec = struct {
+        params: []const []const u8,
+        rest_param: ?[]const u8 = null,
+    };
+
+    /// Parses `[a b]` or variadic `[a b & rest]` parameter vectors.
+    pub fn parseParamSpec(self: *Evaluator, param_expr: Expr) EvalError!ParamSpec {
         if (param_expr.kind != .vec) return self.fail(error.SyntaxError, param_expr.span, "parameter list must be a vector", .{});
         const xs = param_expr.kind.vec;
-        const out = self.aa.alloc([]const u8, xs.len) catch |err| return self.mapAllocErr(err, param_expr.span);
+        var amp_idx: ?usize = null;
         for (xs, 0..) |p, i| {
             if (p.kind != .symbol) return self.fail(error.TypeError, p.span, "parameter must be a symbol", .{});
-            out[i] = p.kind.symbol;
+            if (std.mem.eql(u8, p.kind.symbol, "&")) {
+                if (amp_idx != null or i + 2 != xs.len) {
+                    return self.fail(error.SyntaxError, p.span, "variadic '&' must be followed by exactly one rest parameter", .{});
+                }
+                amp_idx = i;
+            }
         }
-        return out;
+        const fixed_len = amp_idx orelse xs.len;
+        const out = self.aa.alloc([]const u8, fixed_len) catch |err| return self.mapAllocErr(err, param_expr.span);
+        for (xs[0..fixed_len], 0..) |p, i| out[i] = p.kind.symbol;
+        const rest_p: ?[]const u8 = if (amp_idx) |ai| xs[ai + 1].kind.symbol else null;
+        return .{ .params = out, .rest_param = rest_p };
     }
 
     fn evalIf(self: *Evaluator, rest: []const Expr, env: ?*const EnvFrame, span: Span) EvalError!Value {
@@ -483,7 +529,8 @@ pub const Evaluator = struct {
         return .nil;
     }
 
-    fn evalDo(self: *Evaluator, rest: []const Expr, env: ?*const EnvFrame) EvalError!Value {
+    /// Evaluates a sequence of forms under `env` and returns the last value (or `nil`).
+    pub fn evalDo(self: *Evaluator, rest: []const Expr, env: ?*const EnvFrame) EvalError!Value {
         var last: Value = .nil;
         for (rest) |e| last = try self.evalExpr(e, env);
         return last;
@@ -594,6 +641,9 @@ pub const Evaluator = struct {
     }
 
     fn invokeHost(self: *Evaluator, name: []const u8, args: []const Value, span: Span) EvalError!Value {
+        if (self.in_macro_expand > 0) {
+            return self.fail(error.HostError, span, "host call '{s}' is forbidden during pure macro expansion", .{name});
+        }
         const br = self.bridge orelse return self.fail(error.UnboundSymbol, span, "host function '{s}' unavailable in standalone mode", .{name});
         if (countsTowardCallBudget(name)) {
             if (self.calls >= self.budget.max_calls) {
@@ -651,8 +701,8 @@ pub const Evaluator = struct {
                 const k = args[0].asKey() orelse return fallback;
                 return val.mapGet(ms, k) orelse fallback;
             },
-            .closure => |cl| return try self.invokeUserFn(cl.params, cl.body, cl.env, args, span),
-            .pure_fn => |pf| return try self.invokeUserFn(pf.params, pf.body, null, args, span),
+            .closure => |cl| return try self.invokeUserFn(cl.params, cl.rest_param, cl.body, cl.env, args, span),
+            .pure_fn => |pf| return try self.invokeUserFn(pf.params, pf.rest_param, pf.body, null, args, span),
             else => return self.fail(error.NotCallable, span, "value of type {s} is not callable", .{callee.typeName()}),
         }
     }
@@ -660,12 +710,17 @@ pub const Evaluator = struct {
     fn invokeUserFn(
         self: *Evaluator,
         params: []const []const u8,
+        rest_param: ?[]const u8,
         body: []const Expr,
         base_env: ?*const EnvFrame,
         args: []const Value,
         span: Span,
     ) EvalError!Value {
-        if (args.len != params.len) {
+        if (rest_param != null) {
+            if (args.len < params.len) {
+                return self.fail(error.ArityError, span, "expected at least {d} argument(s), got {d}", .{ params.len, args.len });
+            }
+        } else if (args.len != params.len) {
             return self.fail(error.ArityError, span, "expected {d} argument(s), got {d}", .{ params.len, args.len });
         }
         if (self.depth >= self.budget.max_depth) {
@@ -675,15 +730,23 @@ pub const Evaluator = struct {
         defer self.depth -= 1;
 
         var call_env = base_env;
-        for (params, args) |pname, aval| {
+        for (params, 0..) |pname, i| {
             const frame = self.aa.create(EnvFrame) catch |err| return self.mapAllocErr(err, span);
-            frame.* = .{ .name = pname, .value = aval, .parent = call_env };
+            frame.* = .{ .name = pname, .value = args[i], .parent = call_env };
+            call_env = frame;
+        }
+        if (rest_param) |rname| {
+            const extra = args[params.len..];
+            const rest_slice = self.aa.dupe(Value, extra) catch |err| return self.mapAllocErr(err, span);
+            const frame = self.aa.create(EnvFrame) catch |err| return self.mapAllocErr(err, span);
+            frame.* = .{ .name = rname, .value = .{ .vec = rest_slice }, .parent = call_env };
             call_env = frame;
         }
         return try self.evalDo(body, call_env);
     }
 
-    fn putLocalDef(self: *Evaluator, name: []const u8, value: Value, span: Span) EvalError!void {
+    /// Inserts or updates a local top-level binding in `local_defs`.
+    pub fn putLocalDef(self: *Evaluator, name: []const u8, value: Value, span: Span) EvalError!void {
         for (self.local_defs.items) |*item| {
             if (std.mem.eql(u8, item.name, name)) {
                 item.value = value;
@@ -693,7 +756,8 @@ pub const Evaluator = struct {
         self.local_defs.append(self.aa, .{ .name = name, .value = value }) catch |err| return self.mapAllocErr(err, span);
     }
 
-    fn recordCommittedDef(self: *Evaluator, name: []const u8, span: Span) EvalError!void {
+    /// Records `name` in the committed persistent definitions list.
+    pub fn recordCommittedDef(self: *Evaluator, name: []const u8, span: Span) EvalError!void {
         for (self.committed_defs.items) |existing| {
             if (std.mem.eql(u8, existing, name)) return;
         }

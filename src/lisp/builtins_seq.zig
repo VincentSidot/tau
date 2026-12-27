@@ -20,6 +20,7 @@ pub const StringPredKind = enum { includes, starts, ends };
 fn asSeq(ev: *Evaluator, v: Value, span: Span) EvalError![]const Value {
     return switch (v) {
         .nil => &.{},
+        .list => |ls| ls,
         .vec => |vs| vs,
         .map => |ms| blk: {
             const out = ev.aa.alloc(Value, ms.len) catch |err| return ev.mapAllocErr(err, span);
@@ -31,7 +32,7 @@ fn asSeq(ev: *Evaluator, v: Value, span: Span) EvalError![]const Value {
             }
             break :blk out;
         },
-        else => ev.fail(error.TypeError, span, "expected collection (vec/map/nil), got {s}", .{v.typeName()}),
+        else => ev.fail(error.TypeError, span, "expected collection (list/vec/map/nil), got {s}", .{v.typeName()}),
     };
 }
 
@@ -190,6 +191,7 @@ pub fn biCount(ev: *Evaluator, args: []const Value, span: Span) EvalError!Value 
     return .{ .int = switch (args[0]) {
         .nil => 0,
         .string => |s| @intCast(s.len),
+        .list => |ls| @intCast(ls.len),
         .vec => |vs| @intCast(vs.len),
         .map => |ms| @intCast(ms.len),
         else => return ev.fail(error.TypeError, span, "count unsupported on {s}", .{args[0].typeName()}),
@@ -206,6 +208,14 @@ pub fn biEmpty(ev: *Evaluator, args: []const Value, span: Span) EvalError!Value 
 pub fn biConj(ev: *Evaluator, args: []const Value, span: Span) EvalError!Value {
     if (args.len < 2) return ev.fail(error.ArityError, span, "conj expects at least 2 args", .{});
     switch (args[0]) {
+        .list => |ls| {
+            // Clojure list conj prepends elements in order (each item at the head).
+            const extra = args[1..];
+            const out = ev.aa.alloc(Value, ls.len + extra.len) catch |err| return ev.mapAllocErr(err, span);
+            for (extra, 0..) |item, i| out[extra.len - 1 - i] = item;
+            @memcpy(out[extra.len..], ls);
+            return .{ .list = out };
+        },
         .nil, .vec => {
             const base: []const Value = if (args[0] == .vec) args[0].vec else &.{};
             const out = ev.aa.alloc(Value, base.len + args.len - 1) catch |err| return ev.mapAllocErr(err, span);

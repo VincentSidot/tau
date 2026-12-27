@@ -160,9 +160,9 @@ pub const builtin_defs = [_]ToolDef{
     },
     .{
         .name = "eval",
-        .description = "Run sandboxed Clojure-EDN code (inline or from /void/self/scratch/*.clj) under strict step/time/mem/call budgets. Supports persistent (def ...)/(defn! ...), auto-spill *1..*3, (void/*), (tool/call), (mcp/*), (agent/*), (img/*), (history/*), (loop/*), (cron/*), and (help :topic).",
+        .description = "Run sandboxed Clojure-EDN (tau-lang) code (inline or from /void/self/scratch/*.clj) under strict step/time/mem/call budgets. Supports raw strings (#[...]#), JSON literals, named $blob arguments, persistent (def ...)/(defn! ...)/(defmacro! ...), auto-spill *1..*3, (void/*), (tool/call), (mcp/*), (agent/*), (img/*), (history/*), (loop/*), (cron/*), and (help :topic).",
         .parameters_json =
-        \\{"type":"object","properties":{"code":{"type":"string","description":"Inline Clojure-EDN expression(s) to evaluate"},"file":{"type":"string","description":"Optional /void/ script path to load and evaluate instead of inline code"},"dry_run":{"type":"boolean","description":"Simulate mutative tool/MCP calls without side effects"},"budget":{"type":"object","properties":{"max_steps":{"type":"integer"},"timeout_ms":{"type":"integer"},"max_mem_bytes":{"type":"integer"},"max_calls":{"type":"integer"}}}}}
+        \\{"type":"object","properties":{"code":{"type":"string","description":"Inline tau-lang expression(s) to evaluate"},"file":{"type":"string","description":"Optional /void/ script path to load and evaluate instead of inline code"},"blobs":{"type":"object","additionalProperties":{"type":"string"},"description":"Optional named raw text blobs referenced in code as $name (avoids nested escaping)"},"dry_run":{"type":"boolean","description":"Simulate mutative tool/MCP calls without side effects"},"budget":{"type":"object","properties":{"max_steps":{"type":"integer"},"timeout_ms":{"type":"integer"},"max_mem_bytes":{"type":"integer"},"max_calls":{"type":"integer"}}}}}
         ,
     },
 };

@@ -13,6 +13,8 @@ pub const value = @import("value.zig");
 pub const regex = @import("regex.zig");
 /// Step/time/memory/call-bounded preemptible evaluator.
 pub const eval = @import("eval.zig");
+/// Pure, budget-bounded Lisp macro engine (`#34`).
+pub const macro = @import("macro.zig");
 /// Standard pure-Clojure builtin functions.
 pub const builtins = @import("builtins.zig");
 /// Collection, string, regex, and JSON builtin functions.
@@ -20,6 +22,8 @@ pub const builtins_seq = @import("builtins_seq.zig");
 
 /// Immutable Lisp value type.
 pub const Value = value.Value;
+/// Named raw text blob passed alongside `code` (`#34`).
+pub const BlobEntry = value.BlobEntry;
 /// First-class multimodal image handle.
 pub const ImageRef = value.ImageRef;
 /// Four-dimensional execution budget (`steps`, `timeout_ms`, `mem`, `calls`, `depth`).
@@ -38,6 +42,8 @@ pub const EvalOptions = struct {
     budget: EvalBudget = .{},
     cancel_flag: ?*const std.atomic.Value(bool) = null,
     bridge: ?HostBridge = null,
+    /// Optional named raw text blobs referenced in code as `$name` (`#34`).
+    blobs: []const value.BlobEntry = &.{},
     /// Soft byte ceiling when rendering the final result to compact EDN.
     max_edn_bytes: usize = 64 * 1024,
 };
@@ -100,7 +106,7 @@ pub fn run(gpa: Allocator, io: std.Io, code: []const u8, opts: EvalOptions) Allo
         };
     };
 
-    var ev = eval.Evaluator.init(ea, &bounded, io, budget, opts.cancel_flag, opts.bridge);
+    var ev = eval.Evaluator.init(ea, &bounded, io, budget, opts.cancel_flag, opts.bridge, opts.blobs);
     const result = ev.evalProgram(forms) catch |err| {
         const committed = try cloneNames(out_aa, ev.committed_defs.items);
         const msg = if (ev.diag.message().len > 0)
@@ -367,6 +373,7 @@ test {
     _ = value;
     _ = regex;
     _ = eval;
+    _ = macro;
     _ = builtins;
     _ = builtins_seq;
 }

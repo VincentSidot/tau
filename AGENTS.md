@@ -38,6 +38,7 @@ current milestone status. For quick agent setup/operation see
   - `src/cli/` — stateless CLI client, `tau chat`, and reusable `http` daemon client; never auto-starts the daemon.
   - `apps/tau-assistant/` — standalone voice & hands-free assistant binary (imports only `protocol`, `http`, `tui`).
   - `apps/tau-imagine/` — standalone Art-Director CLI & Studio Web UI binary (imports only `protocol`, `http`) + CPU System-1 MCP sidecar (`sidecars/image_verifier/`).
+  - `apps/tau-lang/` — standalone non-LLM `tau-lang` CLI & interactive REPL binary (imports only `protocol`, `lisp`, `voidfs`, `tui`, zero duplicated runtime logic).
 - **No silent KV invalidation.** Position-0 system prompt is immutable; tool
   restrictions use `neutrino` `allowed_tools` / `tool_mode`.
 - **Match the Zig allocator to the lifetime:**
@@ -76,9 +77,10 @@ Run from repo root (`.zvm` pins Zig `0.17.1`; tickets live in `.tickets/` and ar
 ```sh
 zig build                                 # core single binary zig-out/bin/tau
 zig build -Doptimize=ReleaseSafe          # stripped static release tau binary
-zig build apps -Doptimize=ReleaseSafe     # standalone zig-out/bin/tau-{assistant,imagine}
+zig build apps -Doptimize=ReleaseSafe     # standalone zig-out/bin/tau-{assistant,imagine,lang}
 zig build tau-assistant                   # build tau-assistant only
 zig build tau-imagine                     # build tau-imagine only
+zig build tau-lang                        # build standalone tau-lang CLI & REPL only
 zig build test                            # all unit, fuzz corpus, OOM, FD & contract tests (tau + apps)
 zig build lint                            # zlinter (must pass with 0 errors and 0 warnings)
 zig build fmt                             # format in place (src/ + apps/)

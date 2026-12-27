@@ -86,6 +86,7 @@ Read [AGENTS.md](../AGENTS.md) and [docs/SPEC.md](SPEC.md) before modifying code
 - `src/cli/` — stateless CLI (`args.zig`, `http.zig`, `render.zig`, `chat.zig`, `slash.zig`).
 - `apps/tau-assistant/` — standalone voice assistant binary (imports only `protocol`, `http`, `tui`).
 - `apps/tau-imagine/` — standalone Art-Director CLI & Studio Web UI binary (imports only `protocol`, `http`) + CPU verifier sidecar.
+- `apps/tau-lang/` — standalone non-LLM `tau-lang` CLI & REPL binary (imports only `protocol`, `lisp`, `voidfs`).
 
 ### Hard rules
 1. Hooks: `git config core.hooksPath .githooks`.

@@ -23,6 +23,8 @@ pub const VoidStats = scripts.VoidStats;
 
 /// Per-agent and per-group RAM workspace containers (`AgentSpace`, `GroupSpace`).
 pub const spaces = @import("spaces.zig");
+/// Shared `VoidFS` <-> `lisp` host-bridge helpers reused by `core` and `apps/tau-lang`.
+pub const bridge = @import("bridge.zig");
 
 const Allocator = std.mem.Allocator;
 const SignedMsg = bucket.SignedMsg;

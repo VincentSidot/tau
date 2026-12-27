@@ -23,9 +23,10 @@ src/                             # Core single static binary (`tau`)
 ├── tui/        # Shared pure-Zig ANSI/input/transcript library (tau chat + tau-assistant)
 └── cli/        # Thin stateless CLI, tau chat, and reusable `http` daemon client
 
-apps/                            # Standalone suite binaries (talk ONLY to `tau daemon`)
+apps/                            # Standalone suite binaries
 ├── apps/tau-assistant/   # Voice & hands-free assistant (imports only protocol, http, tui)
-└── apps/tau-imagine/     # Art-Director CLI + Studio Web UI (imports only protocol, http) + CPU verifier sidecar
+├── apps/tau-imagine/     # Art-Director CLI + Studio Web UI (imports only protocol, http) + CPU verifier sidecar
+└── apps/tau-lang/        # Standalone non-LLM tau-lang CLI & REPL (imports only protocol, lisp, voidfs)
 ```
 
 `src/core/` must never depend on HTTP sockets or terminal I/O so it remains 100% testable via `MockClient` in `< 1 s`.

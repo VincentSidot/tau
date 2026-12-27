@@ -99,6 +99,12 @@ pub const ImageRef = struct {
     bytes: u64 = 0,
 };
 
+/// One named raw text blob passed alongside `code` and referenced as `$name` (`#34`).
+pub const BlobEntry = struct {
+    name: []const u8,
+    content: []const u8,
+};
+
 /// One key-value entry in an immutable map.
 pub const MapEntry = struct {
     key: []const u8,
@@ -116,6 +122,7 @@ pub const EnvFrame = struct {
 pub const Closure = struct {
     name: ?[]const u8 = null,
     params: []const []const u8,
+    rest_param: ?[]const u8 = null,
     body: []const parser.Expr,
     env: ?*const EnvFrame = null,
 };
@@ -124,7 +131,17 @@ pub const Closure = struct {
 pub const PureFn = struct {
     name: []const u8,
     params: []const []const u8,
+    rest_param: ?[]const u8 = null,
     body: []const parser.Expr,
+};
+
+/// Pure Lisp macro definition (`defmacro` / `defmacro!`, `#34`).
+pub const Macro = struct {
+    name: []const u8,
+    params: []const []const u8,
+    rest_param: ?[]const u8 = null,
+    body: []const parser.Expr,
+    persistent: bool = false,
 };
 
 /// Builtin pure-Clojure functions implemented directly in `builtins.zig`.
@@ -215,6 +232,21 @@ pub const BuiltinId = enum {
     shape,
     bytes,
     assert_shape,
+    // Metaprogramming & type predicates (#34)
+    list,
+    cons,
+    apply,
+    symbol_fn,
+    keyword_fn,
+    gensym,
+    list_q,
+    vec_q,
+    map_q,
+    symbol_q,
+    keyword_q,
+    string_q,
+    number_q,
+    fn_q,
 };
 
 /// Immutable data value manipulated by the Clojure-EDN evaluator.
@@ -226,12 +258,14 @@ pub const Value = union(enum) {
     string: []const u8,
     keyword: []const u8,
     symbol: []const u8,
+    list: []const Value,
     vec: []const Value,
     map: []const MapEntry,
     image: ImageRef,
     builtin: BuiltinId,
     closure: *const Closure,
     pure_fn: *const PureFn,
+    macro: *const Macro,
 
     /// Clojure truthiness: only `nil` and `false` are falsy.
     pub fn isTruthy(self: Value) bool {
@@ -252,10 +286,12 @@ pub const Value = union(enum) {
             .string => "string",
             .keyword => "keyword",
             .symbol => "symbol",
+            .list => "list",
             .vec => "vec",
             .map => "map",
             .image => "image",
             .builtin, .closure, .pure_fn => "fn",
+            .macro => "macro",
         };
     }
 
@@ -283,6 +319,12 @@ pub const Value = union(enum) {
             .string => |v| std.mem.eql(u8, v, b.string),
             .keyword => |v| std.mem.eql(u8, v, b.keyword),
             .symbol => |v| std.mem.eql(u8, v, b.symbol),
+            .list => |la| {
+                const lb = b.list;
+                if (la.len != lb.len) return false;
+                for (la, lb) |x, y| if (!x.eql(y)) return false;
+                return true;
+            },
             .vec => |va| {
                 const vb = b.vec;
                 if (va.len != vb.len) return false;
@@ -302,6 +344,7 @@ pub const Value = union(enum) {
             .builtin => |ba| ba == b.builtin,
             .closure => |ca| ca == b.closure,
             .pure_fn => |pa| pa == b.pure_fn,
+            .macro => |ma| ma == b.macro,
         };
     }
 
@@ -313,6 +356,11 @@ pub const Value = union(enum) {
             .keyword => |k| 24 + k.len,
             .symbol => |s| 24 + s.len,
             .image => |im| 64 + im.id.len + im.path.len + im.mime.len,
+            .list => |ls| blk: {
+                var sum: usize = 24;
+                for (ls) |item| sum += item.approxBytes();
+                break :blk sum;
+            },
             .vec => |vs| blk: {
                 var sum: usize = 24;
                 for (vs) |item| sum += item.approxBytes();
@@ -325,6 +373,7 @@ pub const Value = union(enum) {
             },
             .closure => 64,
             .pure_fn => |pf| 64 + pf.name.len + pf.params.len * 16 + pf.body.len * 32,
+            .macro => |mc| 64 + mc.name.len + mc.params.len * 16 + mc.body.len * 32,
         };
     }
 };
@@ -387,6 +436,11 @@ pub fn deepClone(dst_aa: Allocator, v: Value) (Allocator.Error || error{NotPersi
             .height = im.height,
             .bytes = im.bytes,
         } },
+        .list => |ls| blk: {
+            const out = try dst_aa.alloc(Value, ls.len);
+            for (ls, 0..) |item, i| out[i] = try deepClone(dst_aa, item);
+            break :blk .{ .list = out };
+        },
         .vec => |vs| blk: {
             const out = try dst_aa.alloc(Value, vs.len);
             for (vs, 0..) |item, i| out[i] = try deepClone(dst_aa, item);
@@ -409,9 +463,23 @@ pub fn deepClone(dst_aa: Allocator, v: Value) (Allocator.Error || error{NotPersi
             cloned.* = .{
                 .name = try dst_aa.dupe(u8, pf.name),
                 .params = params,
+                .rest_param = if (pf.rest_param) |rp| try dst_aa.dupe(u8, rp) else null,
                 .body = try parser.cloneExprs(dst_aa, pf.body),
             };
             break :blk .{ .pure_fn = cloned };
+        },
+        .macro => |mc| blk: {
+            const cloned = try dst_aa.create(Macro);
+            const params = try dst_aa.alloc([]const u8, mc.params.len);
+            for (mc.params, 0..) |p, i| params[i] = try dst_aa.dupe(u8, p);
+            cloned.* = .{
+                .name = try dst_aa.dupe(u8, mc.name),
+                .params = params,
+                .rest_param = if (mc.rest_param) |rp| try dst_aa.dupe(u8, rp) else null,
+                .body = try parser.cloneExprs(dst_aa, mc.body),
+                .persistent = mc.persistent,
+            };
+            break :blk .{ .macro = cloned };
         },
         .closure => return error.NotPersistable,
     };
@@ -432,7 +500,14 @@ pub fn formatShape(aa: Allocator, v: Value, out: *std.ArrayList(u8), depth: usiz
         .keyword => try out.appendSlice(aa, "kw"),
         .symbol => try out.appendSlice(aa, "sym"),
         .builtin, .closure, .pure_fn => try out.appendSlice(aa, "fn"),
+        .macro => try out.appendSlice(aa, "macro"),
         .image => |im| try out.print(aa, "image({d}x{d}, {s})", .{ im.width, im.height, im.mime }),
+        .list => |ls| {
+            try out.print(aa, "list[{d}]", .{ls.len});
+            if (ls.len == 0) return;
+            try out.appendSlice(aa, " of ");
+            try formatShape(aa, ls[0], out, depth + 1);
+        },
         .vec => |vs| {
             try out.print(aa, "vec[{d}]", .{vs.len});
             if (vs.len == 0) return;
@@ -529,6 +604,19 @@ pub fn formatEdn(aa: Allocator, v: Value, out: *std.ArrayList(u8), max_bytes: us
         .builtin => |b| try out.print(aa, "#fn<{s}>", .{@tagName(b)}),
         .closure => |c| try out.print(aa, "#fn<{s}>", .{c.name orelse "anon"}),
         .pure_fn => |pf| try out.print(aa, "#defn!<{s}>", .{pf.name}),
+        .macro => |mc| try out.print(aa, "#{s}<{s}>", .{ if (mc.persistent) "defmacro!" else "defmacro", mc.name }),
+        .list => |ls| {
+            try out.append(aa, '(');
+            for (ls, 0..) |item, i| {
+                if (out.items.len >= max_bytes) {
+                    try out.appendSlice(aa, " ...");
+                    break;
+                }
+                if (i > 0) try out.append(aa, ' ');
+                try formatEdn(aa, item, out, max_bytes);
+            }
+            try out.append(aa, ')');
+        },
         .vec => |vs| {
             try out.append(aa, '[');
             for (vs, 0..) |item, i| {
@@ -568,7 +656,15 @@ pub fn toJson(aa: Allocator, v: Value, out: *std.ArrayList(u8)) Allocator.Error!
         .keyword => |k| try appendEscapedString(aa, out, k),
         .symbol => |s| try appendEscapedString(aa, out, s),
         .image => |im| try out.print(aa, "{{\"id\":\"{s}\",\"path\":\"{s}\",\"mime\":\"{s}\",\"width\":{d},\"height\":{d},\"bytes\":{d}}}", .{ im.id, im.path, im.mime, im.width, im.height, im.bytes }),
-        .builtin, .closure, .pure_fn => try out.appendSlice(aa, "null"),
+        .builtin, .closure, .pure_fn, .macro => try out.appendSlice(aa, "null"),
+        .list => |ls| {
+            try out.append(aa, '[');
+            for (ls, 0..) |item, i| {
+                if (i > 0) try out.append(aa, ',');
+                try toJson(aa, item, out);
+            }
+            try out.append(aa, ']');
+        },
         .vec => |vs| {
             try out.append(aa, '[');
             for (vs, 0..) |item, i| {

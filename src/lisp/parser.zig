@@ -171,7 +171,13 @@ const Parser = struct {
                 return error.UnexpectedToken;
             },
             '"' => return try self.parseString(sp),
-            '\'' => return try self.parseQuote(sp, depth),
+            '\'' => return try self.parsePrefixForm("quote", sp, depth),
+            '`' => return try self.parsePrefixForm("quasiquote", sp, depth),
+            '~' => return try self.parseUnquote(sp, depth),
+            '$' => if (self.pos + 1 < self.src.len and !isDelim(self.src[self.pos + 1]))
+                return try self.parseBlobRef(sp)
+            else
+                return try self.parseAtom(sp),
             '#' => return try self.parseDispatch(sp, depth),
             else => return try self.parseAtom(sp),
         }
@@ -229,15 +235,53 @@ const Parser = struct {
             }
             const child = try self.parseExpr(depth + 1);
             try items.append(self.aa, child);
+            // First-class JSON map syntax: allow optional `:` separator after a key
+            // without interfering with EDN keyword values like `{:a :b}`.
+            if ((items.items.len & 1) == 1) {
+                if (child.kind == .string and self.pos < self.src.len and self.src[self.pos] == ':') {
+                    _ = self.advance();
+                } else {
+                    self.skipWs();
+                    if (self.pos < self.src.len and self.src[self.pos] == ':' and
+                        (self.pos + 1 >= self.src.len or isWsChar(self.src[self.pos + 1])))
+                    {
+                        _ = self.advance();
+                    }
+                }
+            }
         }
     }
 
-    fn parseQuote(self: *Parser, sp: Span, depth: usize) ParseError!Expr {
-        _ = self.advance(); // '\''
+    fn parsePrefixForm(self: *Parser, form_name: []const u8, sp: Span, depth: usize) ParseError!Expr {
+        _ = self.advance(); // '\'' or '`'
         const target = try self.parseExpr(depth + 1);
         const pair = try self.aa.alloc(Expr, 2);
-        pair[0] = .{ .span = sp, .kind = .{ .symbol = "quote" } };
+        pair[0] = .{ .span = sp, .kind = .{ .symbol = form_name } };
         pair[1] = target;
+        return .{ .span = sp, .kind = .{ .list = pair } };
+    }
+
+    fn parseUnquote(self: *Parser, sp: Span, depth: usize) ParseError!Expr {
+        _ = self.advance(); // '~'
+        const is_splice = self.pos < self.src.len and self.src[self.pos] == '@';
+        if (is_splice) _ = self.advance();
+        const target = try self.parseExpr(depth + 1);
+        const pair = try self.aa.alloc(Expr, 2);
+        pair[0] = .{ .span = sp, .kind = .{ .symbol = if (is_splice) "unquote-splicing" else "unquote" } };
+        pair[1] = target;
+        return .{ .span = sp, .kind = .{ .list = pair } };
+    }
+
+    fn parseBlobRef(self: *Parser, sp: Span) ParseError!Expr {
+        _ = self.advance(); // '$'
+        const start = self.pos;
+        while (self.pos < self.src.len and !isDelim(self.src[self.pos])) {
+            _ = self.advance();
+        }
+        const name = self.src[start..self.pos];
+        const pair = try self.aa.alloc(Expr, 2);
+        pair[0] = .{ .span = sp, .kind = .{ .symbol = "blob" } };
+        pair[1] = .{ .span = sp, .kind = .{ .string = try self.aa.dupe(u8, name) } };
         return .{ .span = sp, .kind = .{ .list = pair } };
     }
 
@@ -275,8 +319,59 @@ const Parser = struct {
             _ = try self.parseExpr(depth + 1);
             return try self.parseExpr(depth);
         }
+        // Native raw strings: `#[...]#`, `#=[...]=#`, `#==[...]==#`, ...
+        if (self.src[self.pos] == '[' or self.src[self.pos] == '=') {
+            return try self.parseRawString(sp);
+        }
         self.diag.set(sp, "unsupported reader dispatch '#{c}' at line {d} col {d}", .{ self.src[self.pos], sp.line, sp.col });
         return error.UnexpectedToken;
+    }
+
+    fn parseRawString(self: *Parser, open_sp: Span) ParseError!Expr {
+        var eq_count: usize = 0;
+        while (self.pos < self.src.len and self.src[self.pos] == '=') {
+            eq_count += 1;
+            _ = self.advance();
+        }
+        if (self.pos >= self.src.len or self.src[self.pos] != '[') {
+            self.diag.set(open_sp, "expected '[' to open raw string at line {d} col {d}", .{ open_sp.line, open_sp.col });
+            return error.UnexpectedToken;
+        }
+        _ = self.advance(); // '['
+        // Strip a single immediate newline after opening delimiter (Lua/Rust convention).
+        if (self.pos < self.src.len and self.src[self.pos] == '\r' and
+            self.pos + 1 < self.src.len and self.src[self.pos + 1] == '\n')
+        {
+            _ = self.advance();
+            _ = self.advance();
+        } else if (self.pos < self.src.len and self.src[self.pos] == '\n') {
+            _ = self.advance();
+        }
+        const content_start = self.pos;
+        while (self.pos < self.src.len) {
+            if (self.src[self.pos] == ']') {
+                const close_start = self.pos;
+                if (close_start + 1 + eq_count + 1 <= self.src.len and
+                    self.src[close_start + 1 + eq_count] == '#')
+                {
+                    var all_eq = true;
+                    for (0..eq_count) |k| {
+                        if (self.src[close_start + 1 + k] != '=') {
+                            all_eq = false;
+                            break;
+                        }
+                    }
+                    if (all_eq) {
+                        const raw = self.src[content_start..close_start];
+                        for (0..(1 + eq_count + 1)) |_| _ = self.advance();
+                        return .{ .span = open_sp, .kind = .{ .string = try self.aa.dupe(u8, raw) } };
+                    }
+                }
+            }
+            _ = self.advance();
+        }
+        self.diag.set(open_sp, "unterminated raw string opened at line {d} col {d}", .{ open_sp.line, open_sp.col });
+        return error.UnterminatedString;
     }
 
     fn parseString(self: *Parser, open_sp: Span) ParseError!Expr {
@@ -298,9 +393,12 @@ const Parser = struct {
                     'n' => try buf.append(self.aa, '\n'),
                     'r' => try buf.append(self.aa, '\r'),
                     't' => try buf.append(self.aa, '\t'),
+                    'b' => try buf.append(self.aa, 0x08),
+                    'f' => try buf.append(self.aa, 0x0c),
                     '"' => try buf.append(self.aa, '"'),
                     '\\' => try buf.append(self.aa, '\\'),
                     '/' => try buf.append(self.aa, '/'),
+                    'u' => try self.parseUnicodeEscape(&buf),
                     else => {
                         self.diag.set(self.curSpan(), "invalid escape '\\{c}' in string", .{esc});
                         return error.InvalidEscape;
@@ -314,6 +412,44 @@ const Parser = struct {
         return error.UnterminatedString;
     }
 
+    fn parseHex4(self: *Parser) ParseError!u16 {
+        if (self.pos + 4 > self.src.len) {
+            self.diag.set(self.curSpan(), "incomplete \\uXXXX escape in string", .{});
+            return error.InvalidEscape;
+        }
+        var hex: [4]u8 = undefined;
+        for (0..4) |i| hex[i] = self.advance();
+        return std.fmt.parseInt(u16, &hex, 16) catch {
+            self.diag.set(self.curSpan(), "invalid hex digits in \\uXXXX escape", .{});
+            return error.InvalidEscape;
+        };
+    }
+
+    fn parseUnicodeEscape(self: *Parser, buf: *std.ArrayList(u8)) ParseError!void {
+        const hi = try self.parseHex4();
+        var cp: u21 = hi;
+        if (hi >= 0xD800 and hi <= 0xDBFF) {
+            if (self.pos + 2 > self.src.len or self.src[self.pos] != '\\' or self.src[self.pos + 1] != 'u') {
+                self.diag.set(self.curSpan(), "unpaired high surrogate in \\uXXXX escape", .{});
+                return error.InvalidEscape;
+            }
+            _ = self.advance();
+            _ = self.advance();
+            const lo = try self.parseHex4();
+            if (lo < 0xDC00 or lo > 0xDFFF) {
+                self.diag.set(self.curSpan(), "invalid low surrogate in \\uXXXX escape", .{});
+                return error.InvalidEscape;
+            }
+            cp = 0x10000 + ((@as(u21, hi - 0xD800) << 10) | @as(u21, lo - 0xDC00));
+        } else if (hi >= 0xDC00 and hi <= 0xDFFF) {
+            self.diag.set(self.curSpan(), "unexpected low surrogate in \\uXXXX escape", .{});
+            return error.InvalidEscape;
+        }
+        var utf8_buf: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(cp, &utf8_buf) catch return error.InvalidEscape;
+        try buf.appendSlice(self.aa, utf8_buf[0..n]);
+    }
+
     fn parseAtom(self: *Parser, sp: Span) ParseError!Expr {
         const start = self.pos;
         while (self.pos < self.src.len and !isDelim(self.src[self.pos])) {
@@ -324,7 +460,7 @@ const Parser = struct {
             self.diag.set(sp, "unexpected character at line {d} col {d}", .{ sp.line, sp.col });
             return error.UnexpectedToken;
         }
-        if (std.mem.eql(u8, tok, "nil")) return .{ .span = sp, .kind = .nil };
+        if (std.mem.eql(u8, tok, "nil") or std.mem.eql(u8, tok, "null")) return .{ .span = sp, .kind = .nil };
         if (std.mem.eql(u8, tok, "true")) return .{ .span = sp, .kind = .{ .bool = true } };
         if (std.mem.eql(u8, tok, "false")) return .{ .span = sp, .kind = .{ .bool = false } };
         if (tok[0] == ':') {
@@ -353,10 +489,14 @@ const Parser = struct {
     }
 };
 
+fn isWsChar(ch: u8) bool {
+    return ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n';
+}
+
 fn isDelim(ch: u8) bool {
-    return ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n' or ch == ',' or
-        ch == ';' or ch == '(' or ch == ')' or ch == '[' or ch == ']' or
-        ch == '{' or ch == '}' or ch == '"';
+    return isWsChar(ch) or ch == ',' or ch == ';' or
+        ch == '(' or ch == ')' or ch == '[' or ch == ']' or
+        ch == '{' or ch == '}' or ch == '"' or ch == '`' or ch == '~';
 }
 
 fn looksLikeNumber(tok: []const u8) bool {

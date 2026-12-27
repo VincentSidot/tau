@@ -141,7 +141,7 @@ pub const ValueStore = struct {
             .created_at_ms = now_ms,
             .ttl_ms = ttl_ms,
             .provenance = cloned_prov,
-            .is_pure_fn = cloned_val == .pure_fn,
+            .is_pure_fn = cloned_val == .pure_fn or cloned_val == .macro,
             .last_touch = self.tick(),
         });
         self.total_bytes += est;

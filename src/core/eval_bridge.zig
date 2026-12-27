@@ -48,6 +48,7 @@ pub const EvalContext = struct {
 const EvalArgs = struct {
     code: ?[]const u8 = null,
     file: ?[]const u8 = null,
+    blobs: ?std.json.Value = null,
     dry_run: ?bool = null,
     budget: ?struct {
         max_steps: ?u64 = null,
@@ -174,13 +175,13 @@ const BridgeState = struct {
         err_len: *usize,
     ) EvalError!Value {
         const self: *BridgeState = @ptrCast(@alignCast(raw));
-        if (std.mem.eql(u8, name, "help")) return try self.handleHelp(aa, args);
-        if (std.mem.eql(u8, name, "env")) return try self.handleEnv(aa);
-        if (std.mem.eql(u8, name, "meta")) return try self.handleMeta(aa, args);
-        if (std.mem.eql(u8, name, "fresh?")) return try self.handleFresh(args);
+        if (std.mem.eql(u8, name, "help")) return try voidfs.bridge.handleHelp(aa, args);
+        if (std.mem.eql(u8, name, "env")) return try voidfs.bridge.handleEnv(self.ctx.vfs, self.ctx.gpa, self.ctx.agent_id, self.now_ms, aa);
+        if (std.mem.eql(u8, name, "meta")) return try voidfs.bridge.handleMeta(self.ctx.vfs, self.ctx.agent_id, self.now_ms, aa, args);
+        if (std.mem.eql(u8, name, "fresh?")) return try voidfs.bridge.handleFresh(self.ctx.vfs, self.ctx.gpa, self.ctx.agent_id, self.now_ms, args);
         if (std.mem.eql(u8, name, "tool/call")) return try self.handleToolCall(aa, args);
         if (std.mem.startsWith(u8, name, "mcp/")) return try self.handleMcp(aa, name, args);
-        if (std.mem.startsWith(u8, name, "void/")) return try self.handleVoid(aa, name, args);
+        if (std.mem.startsWith(u8, name, "void/")) return try voidfs.bridge.handleVoid(self.ctx.vfs, self.ctx.gpa, self.ctx.agent_id, self.now_ms, aa, name, args);
         if (std.mem.startsWith(u8, name, "img/")) return try self.handleImg(aa, name, args);
         if (std.mem.startsWith(u8, name, "history/")) return try self.handleHistory(aa, name, args);
         if (std.mem.startsWith(u8, name, "agent/")) return try eval_agents.handleAgent(self.ctx, aa, name, args, remaining_ms, self.now_ms);
@@ -191,56 +192,6 @@ const BridgeState = struct {
         const w = std.mem.print(err_buf, "unknown host function '{s}'; see (help)", .{name}) catch err_buf[0..0];
         err_len.* = w.len;
         return error.UnboundSymbol;
-    }
-
-    fn handleHelp(_: *BridgeState, aa: Allocator, args: []const Value) EvalError!Value {
-        const topic = if (args.len >= 1) (args[0].asKey() orelse "index") else "index";
-        const text = voidfs.manual.readTopic(topic) orelse (voidfs.manual.readTopic("index") orelse "");
-        return .{ .string = try aa.dupe(u8, text) };
-    }
-
-    fn handleEnv(self: *BridgeState, aa: Allocator) EvalError!Value {
-        const text = self.ctx.vfs.readAlloc(self.ctx.agent_id, "/void/self/env", null, null, self.now_ms) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return .{ .string = "" },
-        };
-        defer self.ctx.gpa.free(text);
-        return .{ .string = try aa.dupe(u8, text) };
-    }
-
-    fn handleMeta(self: *BridgeState, aa: Allocator, args: []const Value) EvalError!Value {
-        if (args.len != 1) return error.ArityError;
-        const sym = switch (args[0]) {
-            .symbol => |s| s,
-            .string => |s| s,
-            .keyword => |k| k,
-            else => return error.TypeError,
-        };
-        const hit = try self.ctx.vfs.getAgentValueClone(aa, self.ctx.agent_id, sym, self.now_ms) orelse return .nil;
-        var entries: []const lisp.value.MapEntry = &.{};
-        entries = try lisp.value.mapAssoc(aa, entries, "name", .{ .string = hit.meta.name });
-        entries = try lisp.value.mapAssoc(aa, entries, "bytes", .{ .int = @intCast(hit.meta.approx_bytes) });
-        entries = try lisp.value.mapAssoc(aa, entries, "turn", .{ .int = @intCast(hit.meta.created_turn) });
-        entries = try lisp.value.mapAssoc(aa, entries, "fresh", .{ .bool = hit.meta.freshness == .fresh });
-        entries = try lisp.value.mapAssoc(aa, entries, "status", .{ .keyword = hit.meta.freshness.label() });
-        if (hit.meta.stale_reason.len > 0) {
-            entries = try lisp.value.mapAssoc(aa, entries, "reason", .{ .string = hit.meta.stale_reason });
-        }
-        return .{ .map = entries };
-    }
-
-    fn handleFresh(self: *BridgeState, args: []const Value) EvalError!Value {
-        if (args.len != 1) return error.ArityError;
-        const sym = switch (args[0]) {
-            .symbol => |s| s,
-            .string => |s| s,
-            .keyword => |k| k,
-            else => return error.TypeError,
-        };
-        var scratch = std.heap.ArenaAllocator.init(self.ctx.gpa);
-        defer scratch.deinit();
-        const hit = try self.ctx.vfs.getAgentValueClone(scratch.allocator(), self.ctx.agent_id, sym, self.now_ms) orelse return .{ .bool = false };
-        return .{ .bool = hit.meta.freshness == .fresh };
     }
 
     fn handleToolCall(self: *BridgeState, aa: Allocator, args: []const Value) EvalError!Value {
@@ -437,79 +388,6 @@ const BridgeState = struct {
         return .{ .map = m };
     }
 
-    fn handleVoid(self: *BridgeState, aa: Allocator, name: []const u8, args: []const Value) EvalError!Value {
-        if (std.mem.eql(u8, name, "void/tree")) {
-            const txt = self.ctx.vfs.readAlloc(self.ctx.agent_id, "/void", null, null, self.now_ms) catch |err| return mapVoidErr(aa, err);
-            defer self.ctx.gpa.free(txt);
-            return .{ .string = try aa.dupe(u8, txt) };
-        }
-        if (std.mem.eql(u8, name, "void/ls")) {
-            const path = if (args.len >= 1 and args[0] == .string) args[0].string else "/void/self/scratch";
-            const txt = self.ctx.vfs.readAlloc(self.ctx.agent_id, path, null, null, self.now_ms) catch |err| return mapVoidErr(aa, err);
-            defer self.ctx.gpa.free(txt);
-            return .{ .string = try aa.dupe(u8, txt) };
-        }
-        if (std.mem.eql(u8, name, "void/read")) {
-            if (args.len < 1 or args[0] != .string) return makeResultErr(aa, "void/read expects (void/read path)");
-            const txt = self.ctx.vfs.readAlloc(self.ctx.agent_id, args[0].string, null, null, self.now_ms) catch |err| return mapVoidErr(aa, err);
-            defer self.ctx.gpa.free(txt);
-            if (std.mem.endsWith(u8, args[0].string, ".json")) {
-                return lisp.value.fromJson(aa, txt) catch Value{ .string = try aa.dupe(u8, txt) };
-            }
-            return .{ .string = try aa.dupe(u8, txt) };
-        }
-        if (std.mem.eql(u8, name, "void/write")) {
-            if (args.len != 2 or args[0] != .string) return makeResultErr(aa, "void/write expects (void/write path val)");
-            var buf: std.ArrayList(u8) = .empty;
-            errdefer buf.deinit(aa);
-            if (args[1] == .string) {
-                try buf.appendSlice(aa, args[1].string);
-            } else {
-                try lisp.value.formatEdn(aa, args[1], &buf, 256 * 1024);
-            }
-            var w = self.ctx.vfs.editAlloc(self.ctx.agent_id, args[0].string, "", buf.items) catch |err| return mapVoidErr(aa, err);
-            defer w.deinit(self.ctx.gpa);
-            var m: []const lisp.value.MapEntry = &.{};
-            m = try lisp.value.mapAssoc(aa, m, "ok", .{ .bool = true });
-            m = try lisp.value.mapAssoc(aa, m, "path", .{ .string = try aa.dupe(u8, w.normalized_path) });
-            m = try lisp.value.mapAssoc(aa, m, "rev", .{ .int = @intCast(w.rev) });
-            return .{ .map = m };
-        }
-        if (std.mem.eql(u8, name, "void/append")) {
-            if (args.len != 2 or args[0] != .string or args[1] != .string) return makeResultErr(aa, "void/append expects (void/append path line)");
-            var w = self.ctx.vfs.editAlloc(self.ctx.agent_id, args[0].string, "", args[1].string) catch |err| return mapVoidErr(aa, err);
-            defer w.deinit(self.ctx.gpa);
-            var m: []const lisp.value.MapEntry = &.{};
-            m = try lisp.value.mapAssoc(aa, m, "ok", .{ .bool = true });
-            m = try lisp.value.mapAssoc(aa, m, "rev", .{ .int = @intCast(w.rev) });
-            return .{ .map = m };
-        }
-        if (std.mem.eql(u8, name, "void/patch")) {
-            if (args.len != 3 or args[0] != .string or args[1] != .string or args[2] != .string) {
-                return makeResultErr(aa, "void/patch expects (void/patch path old new)");
-            }
-            var w = self.ctx.vfs.editAlloc(self.ctx.agent_id, args[0].string, args[1].string, args[2].string) catch |err| return mapVoidErr(aa, err);
-            defer w.deinit(self.ctx.gpa);
-            var m: []const lisp.value.MapEntry = &.{};
-            m = try lisp.value.mapAssoc(aa, m, "ok", .{ .bool = true });
-            m = try lisp.value.mapAssoc(aa, m, "rev", .{ .int = @intCast(w.rev) });
-            return .{ .map = m };
-        }
-        if (std.mem.eql(u8, name, "void/rm")) {
-            if (args.len != 1 or args[0] != .string) return makeResultErr(aa, "void/rm expects (void/rm path)");
-            const removed = self.ctx.vfs.remove(self.ctx.agent_id, args[0].string) catch |err| return mapVoidErr(aa, err);
-            return .{ .bool = removed };
-        }
-        if (std.mem.eql(u8, name, "void/grep")) {
-            if (args.len < 1 or args[0] != .string) return makeResultErr(aa, "void/grep expects (void/grep pattern [path])");
-            const prefix = if (args.len >= 2 and args[1] == .string) args[1].string else "/void/self/scratch";
-            const txt = self.ctx.vfs.grepAlloc(self.ctx.agent_id, args[0].string, prefix, 64) catch |err| return mapVoidErr(aa, err);
-            defer self.ctx.gpa.free(txt);
-            return .{ .string = try aa.dupe(u8, txt) };
-        }
-        return makeResultErr(aa, "unknown void/* function; see (help :void)");
-    }
-
     fn handleImg(self: *BridgeState, aa: Allocator, name: []const u8, args: []const Value) EvalError!Value {
         if (std.mem.eql(u8, name, "img/info")) {
             if (args.len != 1 or args[0] != .image) return makeResultErr(aa, "img/info expects an ImageRef");
@@ -693,10 +571,26 @@ pub fn execEval(ctx: EvalContext, args_json: []const u8) Allocator.Error!tools.T
     };
     defer state.deinit();
 
+    var blobs_list: std.ArrayList(lisp.BlobEntry) = .empty;
+    defer blobs_list.deinit(ctx.gpa);
+    if (parsed.value.blobs) |bv| {
+        if (bv != .object) {
+            return .{ .output = try ctx.gpa.dupe(u8, "error: eval 'blobs' must be a JSON object of string values"), .exit_code = 2 };
+        }
+        var bit = bv.object.iterator();
+        while (bit.next()) |kv| {
+            if (kv.value_ptr.* != .string) {
+                return .{ .output = try ctx.gpa.print("error: eval blob '{s}' must be a string", .{kv.key_ptr.*}), .exit_code = 2 };
+            }
+            try blobs_list.append(ctx.gpa, .{ .name = kv.key_ptr.*, .content = kv.value_ptr.string });
+        }
+    }
+
     var outcome = try lisp.run(ctx.gpa, ctx.engine.tools_reg.io, code, .{
         .budget = budget,
         .cancel_flag = ctx.cancel_flag,
         .bridge = state.hostBridge(),
+        .blobs = blobs_list.items,
     });
     defer outcome.deinit();
 
@@ -776,9 +670,4 @@ fn makeResultErr(aa: Allocator, msg: []const u8) EvalError!Value {
     m = try lisp.value.mapAssoc(aa, m, "ok", .{ .bool = false });
     m = try lisp.value.mapAssoc(aa, m, "error", .{ .string = msg });
     return .{ .map = m };
-}
-
-fn mapVoidErr(aa: Allocator, err: voidfs.Error) EvalError!Value {
-    if (err == error.OutOfMemory) return error.OutOfMemory;
-    return makeResultErr(aa, try aa.print("void error: {t}", .{err}));
 }

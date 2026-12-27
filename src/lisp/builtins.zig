@@ -99,11 +99,31 @@ const builtin_map = std.StaticStringMap(BuiltinId).initComptime(.{
     .{ "shape", .shape },
     .{ "bytes", .bytes },
     .{ "assert-shape", .assert_shape },
+    .{ "list", .list },
+    .{ "cons", .cons },
+    .{ "apply", .apply },
+    .{ "symbol", .symbol_fn },
+    .{ "keyword", .keyword_fn },
+    .{ "gensym", .gensym },
+    .{ "list?", .list_q },
+    .{ "vec?", .vec_q },
+    .{ "vector?", .vec_q },
+    .{ "map?", .map_q },
+    .{ "symbol?", .symbol_q },
+    .{ "keyword?", .keyword_q },
+    .{ "string?", .string_q },
+    .{ "number?", .number_q },
+    .{ "fn?", .fn_q },
 });
 
 /// Resolves a Clojure builtin symbol name to its `BuiltinId`, or `null`.
 pub fn resolve(name: []const u8) ?BuiltinId {
     return builtin_map.get(name);
+}
+
+/// Returns all registered builtin symbol names (comptime slice from `builtin_map`).
+pub fn allNames() []const []const u8 {
+    return builtin_map.keys();
 }
 
 /// Dispatches builtin function `id` with evaluated `args`.
@@ -205,6 +225,20 @@ pub fn call(ev: *Evaluator, id: BuiltinId, args: []const Value, span: Span) Eval
             return .{ .int = @intCast(args[0].approxBytes()) };
         },
         .assert_shape => try biAssertShape(ev, args, span),
+        .list => .{ .list = ev.aa.dupe(Value, args) catch |err| return ev.mapAllocErr(err, span) },
+        .cons => try biCons(ev, args, span),
+        .apply => try biApply(ev, args, span),
+        .symbol_fn => try biSymbolKeyword(ev, args, span, true),
+        .keyword_fn => try biSymbolKeyword(ev, args, span, false),
+        .gensym => try biGensym(ev, args, span),
+        .list_q => try biPred(ev, args, span, .list),
+        .vec_q => try biPred(ev, args, span, .vec),
+        .map_q => try biPred(ev, args, span, .map),
+        .symbol_q => try biPred(ev, args, span, .symbol),
+        .keyword_q => try biPred(ev, args, span, .keyword),
+        .string_q => try biPred(ev, args, span, .string),
+        .number_q => try biPred(ev, args, span, .number),
+        .fn_q => try biPred(ev, args, span, .func),
     };
 }
 
@@ -553,7 +587,80 @@ fn matchesSpecType(actual: Value, spec: []const u8) bool {
     if (std.mem.eql(u8, spec, "num") or std.mem.eql(u8, spec, "number")) return actual == .int or actual == .float;
     if (std.mem.eql(u8, spec, "bool")) return actual == .bool;
     if (std.mem.eql(u8, spec, "vec")) return actual == .vec;
+    if (std.mem.eql(u8, spec, "list")) return actual == .list;
     if (std.mem.eql(u8, spec, "map")) return actual == .map;
     if (std.mem.eql(u8, spec, "image")) return actual == .image;
     return std.mem.eql(u8, actual.typeName(), spec);
+}
+
+const PredKind = enum { list, vec, map, symbol, keyword, string, number, func };
+
+fn biPred(ev: *Evaluator, args: []const Value, span: Span, kind: PredKind) EvalError!Value {
+    if (args.len != 1) return ev.fail(error.ArityError, span, "predicate expects 1 arg", .{});
+    const ok = switch (kind) {
+        .list => args[0] == .list,
+        .vec => args[0] == .vec,
+        .map => args[0] == .map,
+        .symbol => args[0] == .symbol,
+        .keyword => args[0] == .keyword,
+        .string => args[0] == .string,
+        .number => args[0] == .int or args[0] == .float,
+        .func => args[0] == .builtin or args[0] == .closure or args[0] == .pure_fn,
+    };
+    return .{ .bool = ok };
+}
+
+fn biCons(ev: *Evaluator, args: []const Value, span: Span) EvalError!Value {
+    if (args.len != 2) return ev.fail(error.ArityError, span, "cons expects (cons x coll)", .{});
+    const tail: []const Value = switch (args[1]) {
+        .nil => &.{},
+        .list => |ls| ls,
+        .vec => |vs| vs,
+        else => return ev.fail(error.TypeError, span, "cons second arg must be list, vec, or nil, got {s}", .{args[1].typeName()}),
+    };
+    const out = ev.aa.alloc(Value, tail.len + 1) catch |err| return ev.mapAllocErr(err, span);
+    out[0] = args[0];
+    @memcpy(out[1..], tail);
+    return .{ .list = out };
+}
+
+fn biApply(ev: *Evaluator, args: []const Value, span: Span) EvalError!Value {
+    if (args.len < 2) return ev.fail(error.ArityError, span, "apply expects (apply f arg... coll)", .{});
+    const last = args[args.len - 1];
+    const tail: []const Value = switch (last) {
+        .nil => &.{},
+        .list => |ls| ls,
+        .vec => |vs| vs,
+        else => return ev.fail(error.TypeError, span, "apply last arg must be list, vec, or nil, got {s}", .{last.typeName()}),
+    };
+    const prefix = args[1 .. args.len - 1];
+    const flat = ev.aa.alloc(Value, prefix.len + tail.len) catch |err| return ev.mapAllocErr(err, span);
+    @memcpy(flat[0..prefix.len], prefix);
+    @memcpy(flat[prefix.len..], tail);
+    return try ev.callValue(args[0], flat, span);
+}
+
+fn biSymbolKeyword(ev: *Evaluator, args: []const Value, span: Span, is_sym: bool) EvalError!Value {
+    if (args.len != 1) return ev.fail(error.ArityError, span, "symbol/keyword expects 1 arg", .{});
+    const name: []const u8 = switch (args[0]) {
+        .string => |s| s,
+        .symbol => |s| s,
+        .keyword => |k| k,
+        else => return ev.fail(error.TypeError, span, "symbol/keyword expects string, symbol, or keyword, got {s}", .{args[0].typeName()}),
+    };
+    if (name.len == 0) return ev.fail(error.TypeError, span, "symbol/keyword name cannot be empty", .{});
+    const dup = ev.aa.dupe(u8, name) catch |err| return ev.mapAllocErr(err, span);
+    return if (is_sym) .{ .symbol = dup } else .{ .keyword = dup };
+}
+
+fn biGensym(ev: *Evaluator, args: []const Value, span: Span) EvalError!Value {
+    if (args.len > 1) return ev.fail(error.ArityError, span, "gensym expects 0 or 1 prefix string", .{});
+    const prefix: []const u8 = if (args.len == 1) switch (args[0]) {
+        .string => |s| s,
+        .symbol => |s| s,
+        else => return ev.fail(error.TypeError, span, "gensym prefix must be string or symbol", .{}),
+    } else "G";
+    ev.gensym_seq += 1;
+    const name = ev.aa.print("{s}__{d}", .{ prefix, ev.gensym_seq }) catch |err| return ev.mapAllocErr(err, span);
+    return .{ .symbol = name };
 }

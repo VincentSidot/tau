@@ -269,4 +269,19 @@ test "eval #24: McpPool mode=.eval hidden from LLM schemas, mcp/batch, /void/scr
     const st = vfs.statsSnapshot("main", 0);
     try std.testing.expectEqual(@as(u32, 1), st.scratch_files);
     try std.testing.expect(st.scratch_bytes > 0);
+
+    // tau-lang v2 (#34): eval blobs ($old/$new), raw strings, JSON literals, and persistent defmacro! across turns.
+    var r_defm = try eval_bridge.execEval(ctx,
+        \\{"code":"(defmacro! wrap-ok [& body] `{\"ok\": true, \"val\": (do ~@body)})"}
+    );
+    defer r_defm.deinit(gpa);
+    try std.testing.expectEqual(@as(i32, 0), r_defm.exit_code);
+
+    var r_use = try eval_bridge.execEval(ctx,
+        \\{"code":"(wrap-ok (str $head \"|\" #[raw \"x\"]# \"|\" $tail))","blobs":{"head":"H","tail":"T"}}
+    );
+    defer r_use.deinit(gpa);
+    try std.testing.expectEqual(@as(i32, 0), r_use.exit_code);
+    try std.testing.expect(std.mem.find(u8, r_use.output, ":ok true") != null);
+    try std.testing.expect(std.mem.find(u8, r_use.output, "H|raw \\\"x\\\"|T") != null);
 }
