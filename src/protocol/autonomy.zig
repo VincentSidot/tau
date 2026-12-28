@@ -22,6 +22,7 @@ pub const LoopStatus = enum {
 /// Request body for `POST /sessions/:id/loop` (`#28`).
 pub const LoopStartRequest = struct {
     goal: []const u8,
+    images: []const []const u8 = &.{},
     max_iters: ?u32 = null,
     delay_sec: ?u32 = null,
     verify_cmd: ?[]const u8 = null,

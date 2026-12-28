@@ -13,6 +13,7 @@ const tool_dispatch = @import("tool_dispatch.zig");
 const eval_agents = @import("eval_agents.zig");
 const eval_autonomy = @import("eval_autonomy.zig");
 const eval_media = @import("eval_media.zig");
+const eval_host = @import("eval_host.zig");
 
 const McpBridge = core.mcp_bridge_mod.McpBridge;
 const Allocator = std.mem.Allocator;
@@ -37,6 +38,8 @@ pub const EvalContext = struct {
     turn_num: u32 = 1,
     tool_mode: ?[]const u8 = null,
     allowed_tools: ?[]const []const u8 = null,
+    user_goal: []const u8 = "",
+    sink: ?core.EventSink = null,
     client: llm.Client,
     cancel_flag: *const std.atomic.Value(bool),
     /// Active cron job ID when executing inside a `:mode :eval` cron tick (`#29`).
@@ -64,6 +67,7 @@ const BridgeState = struct {
     dry_run: bool,
     now_ms: i64,
     next_media_seq: u32 = 1,
+    next_sh_seq: u32 = 0,
     /// Warnings collected when reading `STALE` or `MAYBE_STALE` bindings.
     stale_warnings: std.ArrayList([]u8) = .empty,
     /// `data:<mime>;base64,...` URIs explicitly requested via `(img/view ...)`.
@@ -179,6 +183,8 @@ const BridgeState = struct {
         if (std.mem.eql(u8, name, "env")) return try voidfs.bridge.handleEnv(self.ctx.vfs, self.ctx.gpa, self.ctx.agent_id, self.now_ms, aa);
         if (std.mem.eql(u8, name, "meta")) return try voidfs.bridge.handleMeta(self.ctx.vfs, self.ctx.agent_id, self.now_ms, aa, args);
         if (std.mem.eql(u8, name, "fresh?")) return try voidfs.bridge.handleFresh(self.ctx.vfs, self.ctx.gpa, self.ctx.agent_id, self.now_ms, args);
+        if (std.mem.eql(u8, name, "sh")) return try eval_host.handleSh(self.ctx, aa, args, self.dry_run, &self.next_sh_seq, self.last_prov_storage.allocator(), &self.last_prov);
+        if (std.mem.startsWith(u8, name, "fs/")) return try eval_host.handleFs(self.ctx, aa, name, args, self.dry_run, self.last_prov_storage.allocator(), &self.last_prov);
         if (std.mem.eql(u8, name, "tool/call")) return try self.handleToolCall(aa, args);
         if (std.mem.startsWith(u8, name, "mcp/")) return try self.handleMcp(aa, name, args);
         if (std.mem.startsWith(u8, name, "void/")) return try voidfs.bridge.handleVoid(self.ctx.vfs, self.ctx.gpa, self.ctx.agent_id, self.now_ms, aa, name, args);
@@ -204,6 +210,9 @@ const BridgeState = struct {
             return makeResultErr(aa, "permission denied: recursive eval is forbidden");
         }
         if (!tool_dispatch.isToolAllowed(self.ctx.tool_mode, self.ctx.allowed_tools, tname)) {
+            if (eval_host.isEvalHostToolAllowed(self.ctx.tool_mode, self.ctx.allowed_tools, tname)) {
+                return makeResultErr(aa, "permission denied: tool/call blocked in eval-only mode — use (sh cmd), (fs/read path), (fs/write path content), (fs/edit path old new), (fs/glob pat), or (fs/grep pat)");
+            }
             return makeResultErr(aa, "permission denied: tool blocked by allowed_tools/tool_mode");
         }
         var args_json_buf: std.ArrayList(u8) = .empty;

@@ -285,3 +285,82 @@ test "eval #24: McpPool mode=.eval hidden from LLM schemas, mcp/batch, /void/scr
     try std.testing.expect(std.mem.find(u8, r_use.output, ":ok true") != null);
     try std.testing.expect(std.mem.find(u8, r_use.output, "H|raw \\\"x\\\"|T") != null);
 }
+
+test "eval first-class (sh ...) auto-spills >32KiB output and (fs/* ...) obeys eval-only vs narrow ToolGate (#35)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/hello.zig", .data = "const greeting = \"old\";\nconst marker = 42;\n" });
+    const root_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_path);
+
+    var eng = try core.Engine.init(gpa, io, root_path, null);
+    defer eng.deinit();
+    const sid = try eng.store.createSession(root_path, "mock", @import("protocol").prompts.eval_only);
+    defer gpa.free(sid);
+
+    var cfg = try eng.tools_reg.loadConfig(gpa, root_path);
+    defer cfg.deinit();
+    var empty_mcp: core.mcp_bridge_mod.McpBridge = .{};
+    defer empty_mcp.deinit(gpa);
+    const vfs = try eng.workspaces.getOrCreate(sid);
+    var mock: llm.MockClient = .{ .replies = &.{} };
+    var cancel = std.atomic.Value(bool).init(false);
+
+    // 1. Pure eval-only mode (`allowed_tools = ["eval"]`) unlocks (sh ...) and (fs/* ...) via ToolGate.
+    const eval_only_tools = [_][]const u8{"eval"};
+    const eval_ctx: eval_bridge.EvalContext = .{
+        .engine = &eng,
+        .gpa = gpa,
+        .cfg = &cfg,
+        .mcp_bridge = &empty_mcp,
+        .vfs = vfs,
+        .session_id = sid,
+        .session_cwd = root_path,
+        .allowed_tools = &eval_only_tools,
+        .client = mock.client(),
+        .cancel_flag = &cancel,
+    };
+
+    var r_fs = try eval_bridge.execEval(eval_ctx,
+        \\{"code":"(do (def g (fs/glob \"**/*.zig\")) (def m (fs/grep \"marker\" \".\" {:glob \"*.zig\"})) (def e (fs/edit \"sub/hello.zig\" $old $new)) (def w (fs/write \"out.json\" (json/encode {:ok true :n 7}))) (def rd (fs/read \"sub/hello.zig\")) (def j (json/parse (:content (fs/read \"out.json\")))) {:glob (:files g) :grep-line (:line (first (:matches m))) :edit-ok (:ok e) :write-ok (:ok w) :json-n (:n j) :raw-start (starts-with? (:content rd) \"const \") :re-lit (some? (re-find #\"const\\s+greeting\" (:content rd)))})","blobs":{"old":"const greeting = \"old\";","new":"const greeting = \"updated\";"}}
+    );
+    defer r_fs.deinit(gpa);
+    try std.testing.expectEqual(@as(i32, 0), r_fs.exit_code);
+    try std.testing.expect(std.mem.find(u8, r_fs.output, "sub/hello.zig") != null);
+    try std.testing.expect(std.mem.find(u8, r_fs.output, ":grep-line 2") != null);
+    try std.testing.expect(std.mem.find(u8, r_fs.output, ":edit-ok true") != null);
+    try std.testing.expect(std.mem.find(u8, r_fs.output, ":write-ok true") != null);
+    try std.testing.expect(std.mem.find(u8, r_fs.output, ":json-n 7") != null);
+    try std.testing.expect(std.mem.find(u8, r_fs.output, ":raw-start true") != null);
+    try std.testing.expect(std.mem.find(u8, r_fs.output, ":re-lit true") != null);
+
+    // 2. `(sh ...)` buffers >32 KiB without killing the process, splits stderr, and spills log_path.
+    var r_sh = try eval_bridge.execEval(eval_ctx,
+        \\{"code":"(let [r (sh $cmd)] {:ok (:ok r) :exit (:exit r) :big (> (:bytes r) 40000) :tail (includes? (:stdout r) \"line-2500\") :err (includes? (:stderr r) \"TAIL_ERR\") :has-log (some? (:log_path r))})","blobs":{"cmd":"awk 'BEGIN{for(i=1;i<=2500;i++) print \"line-\" i \"-xxxxxxxxxxxxxxxx\"}' && echo TAIL_ERR >&2"}}
+    );
+    defer r_sh.deinit(gpa);
+    try std.testing.expectEqual(@as(i32, 0), r_sh.exit_code);
+    try std.testing.expect(std.mem.find(u8, r_sh.output, ":ok true") != null);
+    try std.testing.expect(std.mem.find(u8, r_sh.output, ":exit 0") != null);
+    try std.testing.expect(std.mem.find(u8, r_sh.output, ":big true") != null);
+    try std.testing.expect(std.mem.find(u8, r_sh.output, ":tail true") != null);
+    try std.testing.expect(std.mem.find(u8, r_sh.output, ":err true") != null);
+    try std.testing.expect(std.mem.find(u8, r_sh.output, ":has-log true") != null);
+
+    // 3. Narrow multi-tool scope `["eval", "read"]` strictly blocks `(sh ...)` and `(fs/edit ...)`.
+    const ro_tools = [_][]const u8{ "eval", "read" };
+    var ro_ctx = eval_ctx;
+    ro_ctx.allowed_tools = &ro_tools;
+    var r_ro = try eval_bridge.execEval(ro_ctx,
+        \\{"code":"{:sh (:ok (sh \"echo hi\")) :edit (:ok (fs/edit \"sub/hello.zig\" \"a\" \"b\")) :read (:ok (fs/read \"sub/hello.zig\"))}"}
+    );
+    defer r_ro.deinit(gpa);
+    try std.testing.expectEqual(@as(i32, 0), r_ro.exit_code);
+    try std.testing.expect(std.mem.find(u8, r_ro.output, ":sh false") != null);
+    try std.testing.expect(std.mem.find(u8, r_ro.output, ":edit false") != null);
+    try std.testing.expect(std.mem.find(u8, r_ro.output, ":read true") != null);
+}

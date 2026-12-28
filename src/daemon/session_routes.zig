@@ -64,7 +64,11 @@ pub fn handleCreateSession(
         }
         break :blk d.config.default_model;
     };
-    const base_system = parsed.system orelse parsed.persona orelse protocol.default_system_prompt;
+    const resolved_persona: ?[]const u8 = if (parsed.persona) |p|
+        protocol.prompts.get(p) orelse p
+    else
+        null;
+    const base_system = parsed.system orelse resolved_persona orelse protocol.default_system_prompt;
     const composed_system = try tools.skills.composeSystemWithSkills(
         d.gpa,
         d.io,

@@ -38,6 +38,7 @@ pub const cron_expr_mod = @import("cron_expr.zig");
 pub const scheduler_mod = @import("scheduler.zig");
 /// `loop/*` and `cron/*` Lisp `eval` host bindings (`#28` / `#29`).
 pub const eval_autonomy_mod = @import("eval_autonomy.zig");
+const eval_host_mod = @import("eval_host.zig");
 
 const log = std.log.scoped(.core);
 const Allocator = std.mem.Allocator;
@@ -161,6 +162,7 @@ pub const Engine = struct {
     approvals: judge_mod.PendingApprovals,
     loops: loop_mod.LoopManager,
     crons: scheduler_mod.CronScheduler,
+    bash_spill_seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
     /// Initializes the engine over a session store directory and optional global config dir.
     pub fn init(gpa: Allocator, io: std.Io, sessions_dir: []const u8, global_config_dir: ?[]const u8) store.Error!Engine {
@@ -588,6 +590,8 @@ pub const Engine = struct {
                         .turn_num = turn_num,
                         .tool_mode = req.tool_mode,
                         .allowed_tools = req.allowed_tools,
+                        .user_goal = req.content,
+                        .sink = sink,
                         .client = client,
                         .cancel_flag = cancel_flag,
                     }, tc.arguments);
@@ -597,9 +601,17 @@ pub const Engine = struct {
                     if (try self.tools_reg.checkPreToolHooks(gpa, &cfg, session_id, owned_refs.refs.cwd, tc.name, tc.arguments)) |reason| {
                         break :blk tools.ToolResult{ .output = reason, .exit_code = 2 };
                     }
-                    const btr = try judge_mod.executeSandboxedBash(self, gpa, session_id, owned_refs.refs.cwd, req.content, tc.arguments, client, sink, cancel_flag);
+                    var btr = try judge_mod.executeSandboxedBash(self, gpa, session_id, owned_refs.refs.cwd, req.content, tc.arguments, client, sink, cancel_flag);
                     if (btr.exit_code == 0) {
                         if (self.workspaces.getExisting(session_id)) |vfs| vfs.notifyPostBash();
+                    }
+                    if (btr.output.len > eval_host_mod.sh_spill_threshold) {
+                        const vfs = try self.workspaces.getOrCreate(session_id);
+                        const seq = self.bash_spill_seq.fetchAdd(1, .monotonic) + 1;
+                        if (try eval_host_mod.spillBashOutputIfNeeded(gpa, vfs, btr.output, seq)) |compact| {
+                            gpa.free(btr.output);
+                            btr.output = compact;
+                        }
                     }
                     break :blk btr;
                 } else if ((std.mem.eql(u8, tc.name, "read") or std.mem.eql(u8, tc.name, "edit")) and cfg.findTool(tc.name) == null) blk: {
@@ -796,6 +808,7 @@ test {
     _ = explore;
     _ = thinking_mod;
     _ = cron_expr_mod;
+    _ = @import("eval_host.zig");
     _ = @import("tests_turn.zig");
     _ = @import("tests_tools.zig");
     _ = @import("tests_explore.zig");

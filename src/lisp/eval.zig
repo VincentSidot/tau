@@ -778,11 +778,13 @@ pub fn imageField(im: val.ImageRef, key: []const u8) ?Value {
 
 fn isHostSymbol(name: []const u8) bool {
     if (std.mem.eql(u8, name, "help") or std.mem.eql(u8, name, "env") or
-        std.mem.eql(u8, name, "meta") or std.mem.eql(u8, name, "fresh?")) return true;
+        std.mem.eql(u8, name, "meta") or std.mem.eql(u8, name, "fresh?") or
+        std.mem.eql(u8, name, "sh")) return true;
     const prefixes = [_][]const u8{
         "tool/",
         "mcp/",
         "void/",
+        "fs/",
         "agent/",
         "img/",
         "history/",
@@ -798,7 +800,9 @@ fn isHostSymbol(name: []const u8) bool {
 }
 
 fn countsTowardCallBudget(name: []const u8) bool {
-    return std.mem.startsWith(u8, name, "tool/") or
+    return std.mem.eql(u8, name, "sh") or
+        std.mem.startsWith(u8, name, "fs/") or
+        std.mem.startsWith(u8, name, "tool/") or
         std.mem.startsWith(u8, name, "mcp/") or
         std.mem.startsWith(u8, name, "agent/") or
         std.mem.eql(u8, name, "img/generate") or

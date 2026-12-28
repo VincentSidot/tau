@@ -41,6 +41,7 @@ const LoopEntry = struct {
     verify_cmd: ?[]u8 = null,
     last_verify_output: ?[]u8 = null,
     done_requested: bool = false,
+    progress_this_iter: bool = false,
     summary: ?[]u8 = null,
     evidence: ?[]u8 = null,
     notes: std.ArrayList([]u8) = .empty,
@@ -165,7 +166,23 @@ pub const LoopManager = struct {
             self.gpa.free(dropped);
         }
         try e.notes.append(self.gpa, try self.gpa.dupe(u8, note));
+        e.progress_this_iter = true;
         e.updated_ts = nowSec(self.io);
+        return true;
+    }
+
+    fn resetProgressSignal(self: *LoopManager, session_id: []const u8) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.findMutLocked(session_id)) |e| e.progress_this_iter = false;
+    }
+
+    fn consumeProgressSignal(self: *LoopManager, session_id: []const u8) bool {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const e = self.findMutLocked(session_id) orelse return false;
+        if (!e.progress_this_iter) return false;
+        e.progress_this_iter = false;
         return true;
     }
 
@@ -276,8 +293,10 @@ pub const LoopManager = struct {
                 break :blk pn;
             };
 
+            self.resetProgressSignal(session_id);
             var outcome = engine.runTurn(gpa, session_id, .{
                 .content = prompt,
+                .images = if (iter == 1) req.images else &.{},
                 .branch = req.branch,
                 .tool_mode = req.tool_mode,
                 .allowed_tools = req.allowed_tools,
@@ -318,8 +337,9 @@ pub const LoopManager = struct {
                 break;
             }
 
-            // Stall detection: 1-step turn with no tools (and no loop/done) twice in a row.
-            if (outcome.steps <= 1 and outcome.stop_reason != .tool_calls) {
+            // Stall detection: 1-step turn with no tools (and no loop/continue or loop/done) twice in a row.
+            const noted_progress = self.consumeProgressSignal(session_id);
+            if (!noted_progress and outcome.steps <= 1 and outcome.stop_reason != .tool_calls) {
                 consecutive_no_progress += 1;
                 if (consecutive_no_progress >= 2) {
                     self.finishSessionLoop(session_id, .stalled);

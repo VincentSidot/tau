@@ -15,8 +15,12 @@ pub const skills = @import("skills.zig");
 const log = std.log.scoped(.tools);
 const Allocator = std.mem.Allocator;
 
-/// Maximum UTF-8 bytes returned by a single tool invocation before truncation.
+/// Maximum UTF-8 bytes returned by a single direct tool invocation before truncation.
 pub const max_output_bytes: usize = 32 * 1024;
+/// Default output buffer ceiling for `(sh ...)` invoked inside `eval` (2 MiB; auto-spills via `*1`, `#35`).
+pub const max_eval_output_bytes: usize = 2 * 1024 * 1024;
+/// Hard ceiling on per-call `max_output_bytes` overrides (4 MiB).
+pub const hard_max_output_bytes: usize = 4 * 1024 * 1024;
 
 /// Definition of a tool exposed to the model via OpenAI function schemas.
 pub const ToolDef = struct {
@@ -118,7 +122,7 @@ pub const builtin_defs = [_]ToolDef{
     },
     .{
         .name = "bash",
-        .description = "Execute a sandboxed shell command in the session working directory (confined to workspace, no network by default). When a legitimate task needs network or outside-workspace access, pass `elevation: {\"need\": [\"net\" | \"net:<host>\" | \"fs:ro:<path>\" | \"fs:rw:<path>\"], \"reason\": \"...\"}`. Requesting elevation is safe and encouraged whenever needed: every request is gated by tau's guardrails (user approval modal, auto-judge, and hard deny-lists). If an auto-judge denies a valid request, you may retry once with `\"escalate\": true` to ask the user directly.",
+        .description = "Execute a sandboxed shell command in the session working directory (confined to workspace, no network by default). Captures up to 2 MiB without killing verbose commands; outputs >16 KiB automatically spill to /void/self/scratch/bash_<n>.log while returning head + tail (so errors at the bottom are never lost). When a legitimate task needs network or outside-workspace access, pass `elevation: {\"need\": [\"net\" | \"net:<host>\" | \"fs:ro:<path>\" | \"fs:rw:<path>\"], \"reason\": \"...\"}`. Requesting elevation is safe and encouraged whenever needed: every request is gated by tau's guardrails (user approval modal, auto-judge, and hard deny-lists). If an auto-judge denies a valid request, you may retry once with `\"escalate\": true` to ask the user directly.",
         .parameters_json =
         \\{"type":"object","properties":{"cmd":{"type":"string","description":"Shell command passed to /bin/sh -c"},"cwd":{"type":"string","description":"Optional working directory override"},"timeout_ms":{"type":"integer","description":"Timeout in milliseconds (default 30000)"},"elevation":{"type":"object","properties":{"need":{"type":"array","items":{"type":"string"},"description":"Minimal capabilities needed: \"net\", \"net:<host>\", \"fs:ro:<abs_path>\", \"fs:rw:<abs_path>\""},"reason":{"type":"string","description":"Clear, concise justification shown to the user/judge"},"escalate":{"type":"boolean","description":"Set true at most once to escalate an auto-judge denial to the user"}}}},"required":["cmd"]}
         ,
@@ -160,7 +164,7 @@ pub const builtin_defs = [_]ToolDef{
     },
     .{
         .name = "eval",
-        .description = "Run sandboxed Clojure-EDN (tau-lang) code (inline or from /void/self/scratch/*.clj) under strict step/time/mem/call budgets. Supports raw strings (#[...]#), JSON literals, named $blob arguments, persistent (def ...)/(defn! ...)/(defmacro! ...), auto-spill *1..*3, (void/*), (tool/call), (mcp/*), (agent/*), (img/*), (history/*), (loop/*), (cron/*), and (help :topic).",
+        .description = "Run sandboxed Clojure-EDN (tau-lang v2) code (inline or from /void/self/scratch/*.clj) under strict step/time/mem/call budgets. First-class workbench primitives: (sh \"cmd\" {:cwd :timeout-ms :elevation}) with 2 MiB buffer + auto-spill, (fs/read path {:offset :limit :numbered}), (fs/write path content), (fs/edit path old new), (fs/glob pat [dir]), (fs/grep pat [path] {:glob :limit}). Supports raw strings (#[...]#), regex literals (#\"...\"), JSON literals, named $blob arguments, persistent (def ...)/(defn! ...)/(defmacro! ...), auto-spill *1..*3, (void/*), (mcp/*), (agent/*), (img/*), (history/*), (loop/*), (cron/*), and (help :topic).",
         .parameters_json =
         \\{"type":"object","properties":{"code":{"type":"string","description":"Inline tau-lang expression(s) to evaluate"},"file":{"type":"string","description":"Optional /void/ script path to load and evaluate instead of inline code"},"blobs":{"type":"object","additionalProperties":{"type":"string"},"description":"Optional named raw text blobs referenced in code as $name (avoids nested escaping)"},"dry_run":{"type":"boolean","description":"Simulate mutative tool/MCP calls without side effects"},"budget":{"type":"object","properties":{"max_steps":{"type":"integer"},"timeout_ms":{"type":"integer"},"max_mem_bytes":{"type":"integer"},"max_calls":{"type":"integer"}}}}}
         ,
@@ -413,6 +417,7 @@ pub const Registry = struct {
             cmd: []const u8,
             cwd: ?[]const u8 = null,
             timeout_ms: ?u64 = null,
+            max_output_bytes: ?usize = null,
         };
         const parsed = std.json.parseFromSlice(BashArgs, gpa, args_json, .{ .ignore_unknown_fields = true }) catch {
             return .{ .output = try gpa.dupe(u8, "error: invalid arguments for bash (expected {\"cmd\": \"...\"})"), .exit_code = 2 };
@@ -447,7 +452,8 @@ pub const Registry = struct {
         if (pol.profile == .off and pol.home_dir == null) {
             pol.home_dir = inferHostHomeFromConfigDir(self.global_config_dir);
         }
-        var res = sandbox.runShell(gpa, self.io, pol, parsed.value.cmd, timeout_ms, max_output_bytes) catch |err| switch (err) {
+        const out_cap: usize = @min(@max(parsed.value.max_output_bytes orelse max_eval_output_bytes, 4096), hard_max_output_bytes);
+        var res = sandbox.runShell(gpa, self.io, pol, parsed.value.cmd, timeout_ms, out_cap) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 log.warn("sandboxed shell execution failed ({t}); falling back to error output", .{err});
@@ -478,6 +484,7 @@ pub const Registry = struct {
             cmd: []const u8,
             cwd: ?[]const u8 = null,
             timeout_ms: ?u64 = null,
+            max_output_bytes: ?usize = null,
         };
         const parsed = std.json.parseFromSlice(BashArgs, gpa, args_json, .{ .ignore_unknown_fields = true }) catch {
             return .{ .output = try gpa.dupe(u8, "error: invalid arguments for bash (expected {\"cmd\": \"...\"})"), .exit_code = 2 };
@@ -505,11 +512,12 @@ pub const Registry = struct {
         }
 
         const timeout_ms: i64 = @intCast(@min(parsed.value.timeout_ms orelse 30_000, 300_000));
+        const out_cap: usize = @min(@max(parsed.value.max_output_bytes orelse max_eval_output_bytes, 4096), hard_max_output_bytes);
         const res = std.process.run(gpa, self.io, .{
             .argv = &.{ "/bin/sh", "-c", parsed.value.cmd },
             .cwd = if (run_cwd.len > 0) .{ .path = run_cwd } else .inherit,
-            .stdout_limit = .limited(max_output_bytes),
-            .stderr_limit = .limited(max_output_bytes),
+            .stdout_limit = .limited(out_cap),
+            .stderr_limit = .limited(out_cap),
             .timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } },
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -518,7 +526,7 @@ pub const Registry = struct {
                 .exit_code = 124,
             },
             error.StreamTooLong => return .{
-                .output = try gpa.dupe(u8, "error: command output exceeded 32 KiB limit (pipe through head/tail/grep)"),
+                .output = try gpa.print("error: command output exceeded {d} byte limit (pipe through head/tail/grep)", .{out_cap}),
                 .exit_code = 1,
             },
             else => return .{
@@ -544,8 +552,8 @@ pub const Registry = struct {
             try out.appendSlice(gpa, "[stderr]\n");
             try out.appendSlice(gpa, res.stderr);
         }
-        if (out.items.len > max_output_bytes) {
-            out.shrinkRetainingCapacity(max_output_bytes);
+        if (out.items.len > out_cap) {
+            out.shrinkRetainingCapacity(out_cap);
             try out.appendSlice(gpa, "\n... (truncated)\n");
         }
         return .{ .output = try out.toOwnedSlice(gpa), .exit_code = code };

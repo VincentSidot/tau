@@ -110,6 +110,59 @@ test "/loop with --verify rejects premature (loop/done) and succeeds once verify
     try std.testing.expectEqualStrings("verified", res.info.summary.?);
 }
 
+test "/loop (loop/continue) resets stall counter and forwards initial images on iter 1 (#35)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(abs);
+
+    var eng = try Engine.init(gpa, io, abs, abs);
+    defer eng.deinit();
+    const sid = try eng.store.createSession(abs, "mock-model", "You are tau.");
+    defer gpa.free(sid);
+
+    const tc_c1 = [_]protocol.ToolCall{.{
+        .id = "p1",
+        .name = "eval",
+        .arguments = "{\"code\":\"(loop/continue {:note \\\"phase 1\\\"})\"}",
+    }};
+    const tc_c2 = [_]protocol.ToolCall{.{
+        .id = "p2",
+        .name = "eval",
+        .arguments = "{\"code\":\"(loop/continue {:note \\\"phase 2\\\"})\"}",
+    }};
+    const tc_done = [_]protocol.ToolCall{.{
+        .id = "p3",
+        .name = "eval",
+        .arguments = "{\"code\":\"(loop/done {:summary \\\"finished cleanly\\\"})\"}",
+    }};
+    const replies = [_]llm.MockReply{
+        .{ .tool_calls = &tc_c1 },
+        .{ .content = "Working on phase 1" },
+        .{ .tool_calls = &tc_c2 },
+        .{ .content = "Working on phase 2" },
+        .{ .tool_calls = &tc_done },
+        .{ .content = "All done" },
+    };
+    var mock: llm.MockClient = .{ .io = io, .replies = &replies };
+    var cancel = std.atomic.Value(bool).init(false);
+
+    const init_imgs = [_][]const u8{"data:image/png;base64,iVBORw0KGgo="};
+    var res = try eng.loops.runLoop(&eng, gpa, sid, .{
+        .goal = "Sculpt from ref image",
+        .images = &init_imgs,
+        .max_iters = 5,
+    }, mock.client(), null, &cancel);
+    defer res.deinit();
+
+    try std.testing.expectEqual(autonomy.LoopStatus.done, res.info.status);
+    try std.testing.expectEqual(@as(u32, 3), res.info.iter);
+    try std.testing.expectEqual(@as(usize, 2), res.info.notes.len);
+}
+
 test "/loop detects stall after 2 consecutive no-tool turns without (loop/done)" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

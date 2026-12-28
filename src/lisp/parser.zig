@@ -323,8 +323,38 @@ const Parser = struct {
         if (self.src[self.pos] == '[' or self.src[self.pos] == '=') {
             return try self.parseRawString(sp);
         }
+        // Clojure-style regex literal `#"..."` (parsed as raw pattern string; only `\"` escapes quote).
+        if (self.src[self.pos] == '"') {
+            return try self.parseRegexLiteral(sp);
+        }
         self.diag.set(sp, "unsupported reader dispatch '#{c}' at line {d} col {d}", .{ self.src[self.pos], sp.line, sp.col });
         return error.UnexpectedToken;
+    }
+
+    fn parseRegexLiteral(self: *Parser, open_sp: Span) ParseError!Expr {
+        _ = self.advance(); // '"'
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(self.aa);
+        while (self.pos < self.src.len) {
+            const c = self.advance();
+            if (c == '"') {
+                const s = try out.toOwnedSlice(self.aa);
+                return .{ .span = open_sp, .kind = .{ .string = s } };
+            }
+            if (c == '\\' and self.pos < self.src.len) {
+                const next = self.advance();
+                if (next == '"') {
+                    try out.append(self.aa, '"');
+                } else {
+                    try out.append(self.aa, '\\');
+                    try out.append(self.aa, next);
+                }
+                continue;
+            }
+            try out.append(self.aa, c);
+        }
+        self.diag.set(open_sp, "unterminated regex literal at line {d} col {d}", .{ open_sp.line, open_sp.col });
+        return error.UnterminatedString;
     }
 
     fn parseRawString(self: *Parser, open_sp: Span) ParseError!Expr {

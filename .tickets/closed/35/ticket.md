@@ -1,7 +1,7 @@
 ---
 id: 35
 title: eval first-class host primitives (sh with auto-spill, fs/*), Vibe-inspired prompt discipline, and eval-only A/B preset
-status: OPEN
+status: CLOSED
 priority: high
 area: core
 target: eval-only
@@ -27,6 +27,8 @@ Make `eval` a complete first-class programmable workbench and test an `eval-only
 ## Log
 
 - 2026-12-26 created (OPEN)
+- 2026-12-28 note: Implemented #35: first-class eval host workbench primitives (sh with 2 MiB buffer + >16 KiB /void/self/scratch/sh_<n>.log auto-spill, fs/read, fs/edit, fs/glob, fs/grep) gated via ToolGate + sandbox + file_guard; Vibe system prompt discipline in prompts.default + dedicated eval_only preset (tau + tau-studio); /loop hardening (progress_this_iter prevents false stalls on loop/continue + images forwarded on iter 1, including tau-studio /loop with attachments). Verified: zig build qa (0 lint warnings, doc_drift, all tests, linux+macos cross-compile) & tau-studio check/build/test 100% green.
+- 2026-12-28 IN_PROGRESS -> CLOSED
 
 ## Attachments
 

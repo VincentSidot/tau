@@ -35,10 +35,12 @@ const manual_lisp =
     \\# /void/manual/lisp — tau-lang (Clojure-EDN v2) Data & Macro Runtime (`eval`)
     \\Forms: def, defn, defn! (persistent AST), defmacro, defmacro! (pure bounded macros),
     \\       undef, let, fn ([a & rest]), #(...), if, when, cond, do, and, or, ->, ->>, load, try/catch.
-    \\Syntax: raw strings #[...]# / #=[...]=#, first-class JSON literals {"k": v, "n": null},
+    \\Syntax: raw strings #[...]# / #=[...]=#, regex literals #"...", first-class JSON literals {"k": v, "n": null},
     \\       named blobs $name (from eval {"blobs": {"name": "..."}}), quasiquote `(~x ~@xs).
     \\Macros: pure & budget-bounded (no host calls during expansion), gensym, macroexpand-1, macroexpand,
     \\       list, cons, apply, symbol, keyword, list?, vec?, map?, symbol?, keyword?, string?, number?, fn?.
+    \\Host : (sh "cmd" {:cwd :timeout-ms :elevation}) -> {:ok :exit :stdout :stderr :output :bytes :log_path?} (2 MiB cap, spills >16 KiB),
+    \\       (fs/read path {:offset :limit :numbered}), (fs/write path content), (fs/edit path old new), (fs/glob pat [dir]), (fs/grep pat [path] {:glob :limit}).
     \\Data : get, get!, get-in, get-in!, assoc, dissoc, merge, select-keys, keys, vals,
     \\       map, filter, remove, reduce, keep, mapcat, flatten, distinct, take, drop,
     \\       sort-by, group-by, frequencies, partition, zipmap, some, every?, range, reverse.
