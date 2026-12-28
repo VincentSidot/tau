@@ -156,6 +156,12 @@ pub fn postApprovalAsync(
     resp.deinit(gpa);
 }
 
+/// Reads who decides in this session.
+pub fn refreshBadge(gpa: Allocator, io: std.Io, st: *chat.ChatState, badge: *SandboxBadgeState) void {
+    const out = execPermissionsSlash(gpa, io, st, badge, .perms, null) catch return;
+    if (out.system_body) |b| gpa.free(b);
+}
+
 /// Executes `/perms`, `/afk [on|off]`, or `/guard [ask|auto|strict]` against `tau daemon`.
 pub fn execPermissionsSlash(
     gpa: Allocator,

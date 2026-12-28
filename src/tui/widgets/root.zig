@@ -28,6 +28,8 @@ pub const select = @import("select.zig");
 pub const horizon = @import("horizon.zig");
 /// The one list of the interface.
 pub const drawer = @import("drawer.zig");
+/// Large words and corners of the start screen.
+pub const headline = @import("headline.zig");
 /// Telemetry & chrome widgets (`StatusBar`, adaptive `StackedBar`, `VuMeter`, `Spinner`).
 pub const bars = @import("bars.zig");
 /// Centered `/usage` session metrics & dynamic VRAM/RAM telemetry modal popup.

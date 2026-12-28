@@ -14,7 +14,9 @@ const chat_agents = @import("chat_agents.zig");
 const chat_models = @import("chat_models.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_pictures = @import("chat_pictures.zig");
+const chat_sessions = @import("chat_sessions.zig");
 const chat_shell = @import("chat_shell.zig");
+const chat_start = @import("chat_start.zig");
 const chat_tui_keys = @import("chat_tui_keys.zig");
 const chat_tui_view = @import("chat_tui_view.zig");
 const chat_reel = @import("chat_reel.zig");
@@ -115,6 +117,11 @@ pub const ChatTuiModel = struct {
     /// An old session was opened: its pictures are still to be fetched.
     pictures_wanted: bool = false,
     pictures_future: ?std.Io.Future(void) = null,
+    /// The other sessions, and what is picked on the start screen.
+    sessions: chat_sessions.SessionsUi = .{},
+    picked: chat_start.Picked = .nothing,
+    /// Turns left on their way whose last events are still in the queue.
+    left_turns: u32 = 0,
 
     /// Active cancel flag for the running SSE turn worker.
     turn_cancel: std.atomic.Value(bool) = .init(false),
@@ -170,6 +177,49 @@ pub const ChatTuiModel = struct {
         self.approval_modal.deinit(self.gpa);
         self.model_ui.deinit();
         self.agents.deinit();
+        self.sessions.deinit();
+    }
+
+    /// Goes away from this session, which keeps working if it was: nobody watches it any more.
+    pub fn leaveSession(self: *ChatTuiModel, io: std.Io) void {
+        chat_start.dropEmpty(self, io);
+        self.clearThread(io);
+    }
+
+    /// Empties the page for another session.
+    pub fn clearThread(self: *ChatTuiModel, io: std.Io) void {
+        if (self.turn_future != null) {
+            self.left_turns += 1;
+            self.cancelActiveTurn(io, false);
+        }
+        if (self.pictures_future) |*f| f.cancel(io);
+        self.pictures_future = null;
+        // The figures and the agents of the last session are asked for again with the new one.
+        self.telemetry_cancel.store(true, .release);
+        if (self.telemetry_future) |*f| f.cancel(io);
+        self.telemetry_future = null;
+        self.telemetry_cancel.store(false, .release);
+        self.telemetry_started = false;
+        if (self.editor.slice().len == 0 and (self.pending_steer != null or self.queued_messages.items.len > 0)) {
+            self.recallPendingToEditor() catch |err| log.warn("the words that waited are lost: {t}", .{err});
+        }
+        if (self.pending_steer) |*p| p.deinit(self.gpa);
+        self.pending_steer = null;
+        if (self.pending_immediate) |*p| p.deinit(self.gpa);
+        self.pending_immediate = null;
+        for (self.queued_messages.items) |*q| q.deinit(self.gpa);
+        self.queued_messages.clearRetainingCapacity();
+        for (self.entries.items) |*e| e.deinit(self.gpa);
+        self.entries.clearRetainingCapacity();
+        self.title_len = 0;
+        self.ended = null;
+        self.ctx_used_tokens = 0;
+        self.session_stats = .{};
+        self.joined = false;
+        self.stale = false;
+        self.link_lost = false;
+        self.picked = .nothing;
+        self.doc_version +%= 1;
     }
 
     /// Says something for a moment, in the corner.
@@ -301,6 +351,11 @@ pub const ChatTuiModel = struct {
                     }
                     return;
                 }
+                if (m.kind == .press and m.row == 0 and chat_start.isShown(self)) {
+                    if (chat_start.spaceAt(m.col)) |id| try chat_tui_keys.executePaletteCommand(self, id, ctx);
+                    ctx.markDirty();
+                    return;
+                }
                 if (m.kind == .scroll) {
                     if (m.button == .wheel_up) {
                         self.scroll.scrollUp(3);
@@ -352,6 +407,7 @@ pub const ChatTuiModel = struct {
         }
         if (self.enable_network and self.join_wanted) self.joinTurn(ctx) catch |err| log.warn("the turn under way could not be joined: {t}", .{err});
         if (self.enable_network and self.pictures_wanted) self.fetchPictures(ctx) catch |err| log.warn("the pictures could not be fetched: {t}", .{err});
+        if (self.sessions.open or chat_start.isShown(self)) chat_sessions.refresh(self, ctx);
         // Real time, not a count of ticks: a busy moment must not make the countdown late.
         const was = self.last_tick_ms orelse self.now_ms - tick_ms;
         self.last_tick_ms = self.now_ms;
@@ -406,7 +462,17 @@ pub const ChatTuiModel = struct {
         ev: ChatAsyncEvent,
         ctx: *tui.app.Context(CustomEvent),
     ) Allocator.Error!void {
+        if (self.left_turns > 0 and ev.isOfTurn()) {
+            if (ev == .turn_finished) self.left_turns -= 1;
+            var lost = ev;
+            lost.deinit(self.gpa);
+            return;
+        }
         switch (ev) {
+            .sessions => |snap| {
+                self.sessions.apply(snap);
+                ctx.markDirty();
+            },
             .reasoning_delta => |txt| {
                 defer self.gpa.free(txt);
                 self.agents.recordMainDelta(.thinking, txt, false);
@@ -1153,6 +1219,7 @@ pub fn runInteractive(st: *chat.ChatState) u8 {
         model.telemetry = snap;
     }
     chat_agents.reloadSessionHistory(&model);
+    chat_perms.refreshBadge(st.gpa, st.io, st, &model.sandbox_badge);
 
     tui.app.App(ChatTuiModel).run(st.gpa, st.io, &model, .{
         .term_opts = termOptions(st.term_env),
@@ -1169,4 +1236,6 @@ pub fn runInteractive(st: *chat.ChatState) u8 {
 test {
     _ = @import("chat_tui_test.zig");
     _ = @import("chat_shell.zig");
+    _ = @import("chat_sessions.zig");
+    _ = @import("chat_start.zig");
 }

@@ -33,14 +33,13 @@ pub const Outcome = union(enum) {
 pub const CommandPalette = struct {
     open: bool = false,
     items: []const PaletteItem = &.{},
-    query_buf: [64]u8 = undefined,
-    query_len: usize = 0,
+    typed: drawer_mod.Query = .{},
     selected: usize = 0,
 
     /// Opens the palette over `items` and resets the filter query and selection.
     pub fn openWith(self: *CommandPalette, items: []const PaletteItem) void {
         self.items = items;
-        self.query_len = 0;
+        self.typed = .{};
         self.selected = 0;
         self.open = true;
     }
@@ -48,13 +47,13 @@ pub const CommandPalette = struct {
     /// Closes the palette cleanly.
     pub fn close(self: *CommandPalette) void {
         self.open = false;
-        self.query_len = 0;
+        self.typed = .{};
         self.selected = 0;
     }
 
     /// Returns the active filter query slice.
     pub fn query(self: *const CommandPalette) []const u8 {
-        return self.query_buf[0..self.query_len];
+        return self.typed.text();
     }
 
     /// Counts how many items match the current query.
@@ -108,25 +107,13 @@ pub const CommandPalette = struct {
                 }
                 return .updated;
             },
-            .backspace => {
-                if (self.query_len > 0) {
-                    self.query_len -= 1;
-                    self.selected = 0;
-                }
-                return .updated;
-            },
-            .char => |cp| {
-                if (k.mods.ctrl and (cp == 'c' or cp == 'C')) {
+            .backspace, .char => {
+                if (k.isCtrlC()) {
                     self.close();
                     return .dismissed;
                 }
-                if (k.mods.ctrl or k.mods.alt) return .ignored;
-                if (cp < 0x20 or cp > 0x7E) return .ignored;
-                if (self.query_len < self.query_buf.len) {
-                    self.query_buf[self.query_len] = @intCast(cp);
-                    self.query_len += 1;
-                    self.selected = 0;
-                }
+                if (!self.typed.handleKey(k)) return .ignored;
+                self.selected = 0;
                 return .updated;
             },
             else => return .ignored,

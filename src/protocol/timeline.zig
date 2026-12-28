@@ -84,6 +84,15 @@ pub const TimelinePoint = struct {
         try jw.write(self.ms);
         try jw.endArray();
     }
+
+    /// Parses the same tuple back; a kind this program does not know is `.other`.
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!TimelinePoint {
+        if (try source.next() != .array_begin) return error.UnexpectedToken;
+        const kind = try std.json.innerParse(StepValue, allocator, source, options);
+        const ms = try std.json.innerParse(u64, allocator, source, options);
+        if (try source.next() != .array_end) return error.UnexpectedToken;
+        return .{ .kind = if (kind == .kind) kind.kind else .other, .ms = ms };
+    }
 };
 
 /// One timed action entry exposed on `TaskInfo.actions` (`#50`).
@@ -128,4 +137,8 @@ test "TimelinePoint serializes as compact [kind, ms] JSON tuple (#50)" {
     const encoded = try std.json.Stringify.valueAlloc(gpa, pt, .{});
     defer gpa.free(encoded);
     try std.testing.expectEqualStrings("[\"read\",420]", encoded);
+    const back = try std.json.parseFromSlice([]const TimelinePoint, gpa, "[[\"read\",420],[\"sing\",7]]", .{});
+    defer back.deinit();
+    try std.testing.expectEqual(pt, back.value[0]);
+    try std.testing.expectEqual(TimelinePoint{ .kind = .other, .ms = 7 }, back.value[1]);
 }

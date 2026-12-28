@@ -6,7 +6,49 @@ const std = @import("std");
 const style = @import("../style.zig");
 const unicode = @import("../unicode.zig");
 const buffer = @import("../buffer.zig");
+const input = @import("../input.zig");
 const layout = @import("../layout.zig");
+
+/// Some cells of one color, in a strip that sums a session up.
+pub const Ribbon = struct { hue: style.Hue, cells: u16 };
+
+/// What is written to search a list. It has its own room: no allocation while one types.
+pub const Query = struct {
+    buf: [96]u8 = undefined,
+    len: usize = 0,
+
+    /// The words so far.
+    pub fn text(self: *const Query) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    /// Adds or takes back a letter. Returns `false` when the key is for someone else.
+    pub fn handleKey(self: *Query, k: input.KeyEvent) bool {
+        switch (k.code) {
+            .backspace => {
+                while (self.len > 0) {
+                    self.len -= 1;
+                    if (self.buf[self.len] & 0xC0 != 0x80) break;
+                }
+                return true;
+            },
+            .char => |cp| {
+                if (cp == 'u' and k.mods.ctrl) {
+                    self.len = 0;
+                    return true;
+                }
+                if (k.mods.ctrl or k.mods.alt or cp < 0x20) return false;
+                var utf8: [4]u8 = undefined;
+                const n = std.unicode.utf8Encode(cp, &utf8) catch return false;
+                if (self.len + n > self.buf.len) return true;
+                @memcpy(self.buf[self.len..][0..n], utf8[0..n]);
+                self.len += n;
+                return true;
+            },
+            else => return false,
+        }
+    }
+};
 
 /// One row, made when it is drawn.
 pub const Row = struct {
@@ -14,6 +56,8 @@ pub const Row = struct {
     /// More about it, in a second column.
     detail: []const u8 = "",
     right: []const u8 = "",
+    /// Drawn before `right`.
+    ribbon: []const Ribbon = &.{},
     /// Color of the square before the name.
     hue: ?style.Hue = null,
     /// The square is only a frame: on its way.
@@ -80,7 +124,15 @@ pub const Drawer = struct {
         if (row.hue) |h| surf.putChar(x, y, if (row.hollow) '□' else '■', if (on) theme.selection else theme.ink(h));
         if (row.hue != null or self.squares) x += 3;
 
-        const right_w: u16 = @intCast(unicode.displayWidth(row.right));
+        var right_w: u16 = @intCast(unicode.displayWidth(row.right));
+        const wide = edge >= 96;
+        if (row.ribbon.len > 0 and wide) {
+            right_w = 8;
+            var rx = edge - 1 - right_w;
+            for (row.ribbon) |r| rx -|= r.cells;
+            right_w = edge - 1 - rx;
+            ribbon(surf, theme, rx, y, right_w, row.ribbon, on);
+        }
         const room = (edge - 1) -| (x + right_w + 2);
         const name = unicode.truncateToWidth(row.name, room).slice;
         const name_w = surf.putText(x, y, name, if (on) theme.selection else if (row.off) theme.muted else theme.soft);
@@ -92,10 +144,32 @@ pub const Drawer = struct {
     }
 };
 
+/// Draws a ribbon from (`x`, `y`), on `room` cells at most. `on`: over the chosen row.
+pub fn ribbon(surf: buffer.Surface, theme: style.Theme, x: u16, y: u16, room: u16, parts: []const Ribbon, on: bool) void {
+    var n: u16 = 0;
+    for (parts) |r| for (0..r.cells) |_| {
+        if (n == room) return;
+        const st = theme.half(r.hue);
+        surf.putChar(x + n, y, '▄', if (on) .{ .fg = st.fg, .bg = theme.selection.bg, .attrs = st.attrs } else st);
+        n += 1;
+    };
+}
+
 fn putRight(surf: buffer.Surface, edge: u16, y: u16, text: []const u8, st: style.Style) void {
     const w: u16 = @intCast(unicode.displayWidth(text));
     if (w == 0 or w > edge) return;
     _ = surf.putText(edge - w, y, text, st);
+}
+
+test "what one types to search counts in letters, not in bytes" {
+    var q: Query = .{};
+    for ([_]u21{ 'e', 'é', 'x' }) |c| try std.testing.expect(q.handleKey(.{ .code = .{ .char = c } }));
+    try std.testing.expectEqualStrings("eéx", q.text());
+    for (0..2) |_| _ = q.handleKey(.{ .code = .backspace });
+    try std.testing.expectEqualStrings("e", q.text());
+    try std.testing.expect(!q.handleKey(.{ .code = .up }));
+    _ = q.handleKey(.{ .code = .{ .char = 'u' }, .mods = .{ .ctrl = true } });
+    try std.testing.expectEqualStrings("", q.text());
 }
 
 test "a list keeps the chosen row on the screen and lets the name win over the rest" {

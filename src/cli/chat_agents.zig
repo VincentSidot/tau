@@ -675,9 +675,8 @@ pub fn handleSlashTui(
             if (model.enable_network) {
                 const out = try chat_stream.execDaemonSlash(model.gpa, ctx.io, model.state, cmd);
                 if (out.reset_entries) {
-                    for (model.entries.items) |*e| e.deinit(model.gpa);
-                    model.entries.clearRetainingCapacity();
-                    model.doc_version +%= 1;
+                    model.clearThread(ctx.io);
+                    chat_perms.refreshBadge(model.gpa, ctx.io, model.state, &model.sandbox_badge);
                 } else if (cmd == .rollback or cmd == .compact) {
                     reloadSessionHistory(model);
                 }

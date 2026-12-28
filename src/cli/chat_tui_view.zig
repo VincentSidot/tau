@@ -7,6 +7,7 @@ const tui = @import("tui");
 const chat_tui = @import("chat_tui.zig");
 const chat_tui_keys = @import("chat_tui_keys.zig");
 const chat_reel = @import("chat_reel.zig");
+const chat_start = @import("chat_start.zig");
 const chat_steps = @import("chat_steps.zig");
 
 const log = std.log.scoped(.chat);
@@ -48,7 +49,9 @@ pub fn renderView(self: *const Model, surf: Surface, theme: Theme) void {
     const page = if (beside) surf.sub(split.chat_rect) else surf;
     if (beside) renderAgents(m, surf.sub(split.panel_rect), theme, true);
 
+    m.sessions.now_s = @intCast(@divTrunc(std.Io.Timestamp.now(m.state.io, .real).nanoseconds, std.time.ns_per_s));
     var p: Page = .init(m, page, theme);
+    if (chat_start.isShown(m) and !m.agents.zoomed and chat_start.render(&p)) return p.line();
     p.build();
     p.header();
     if (m.approval_modal.open) {
@@ -80,7 +83,7 @@ fn renderAgents(m: *Model, surf: Surface, theme: Theme, side: bool) void {
 
 /// One frame, laid out from the bottom: each part takes its rows and gives back the first one
 /// it uses; the conversation gets what is left.
-const Page = struct {
+pub const Page = struct {
     m: *Model,
     surf: Surface,
     theme: Theme,
@@ -91,6 +94,11 @@ const Page = struct {
     airy: bool,
     /// First row taken at the bottom.
     top: u16,
+    /// Row of the line, when it is not at the bottom: the start screen.
+    line_row: ?u16 = null,
+    starting: bool = false,
+    /// First row of the lists (`top` is then 0 when one is open), when they open under the line.
+    under: ?u16 = null,
     keys: []const u8 = "",
     caret: ?u16 = null,
 
@@ -104,7 +112,8 @@ const Page = struct {
         return p.surf.sub(.{ .x = 0, .y = y, .w = p.w, .h = rows });
     }
 
-    fn right(p: *Page, edge: u16, y: u16, text: []const u8, st: Style) void {
+    /// Writes `text` so that it ends before `edge`.
+    pub fn right(p: *Page, edge: u16, y: u16, text: []const u8, st: Style) void {
         const n: u16 = @intCast(width(text));
         if (n > 0 and n + text_x <= edge) _ = p.surf.putText(edge - n, y, text, st);
     }
@@ -112,7 +121,7 @@ const Page = struct {
     // -- top
 
     /// The name of the session, and what is out of the ordinary.
-    fn header(p: *Page) void {
+    pub fn header(p: *Page) void {
         const m = p.m;
         const t = p.theme;
         var states: States = .{};
@@ -138,9 +147,8 @@ const Page = struct {
         if (tel.active_crons > 0) states.add(std.mem.print(&bufs[3], "{d} on a timer", .{tel.active_crons}) catch "timers", t.soft);
         if (m.state.reasoning) |r| states.add(r, t.soft);
         if (!std.mem.eql(u8, m.state.branch, "main")) states.add(clip(m.state.branch, 20).slice, t.soft);
-        const model = if (tel.modelSlice().len > 0) tel.modelSlice() else m.model_ui.activeModelSlice() orelse m.state.model orelse "none";
-        const unloaded = std.mem.eql(u8, model, "none");
-        if (loading.len == 0) states.add(if (unloaded) "no model" else clip(protocol.fmt.shortModelName(model), 24).slice, if (unloaded) t.ink(.run) else t.muted);
+        const model = p.modelName();
+        if (loading.len == 0) states.add(model orelse "no model", if (model == null) t.ink(.run) else t.muted);
 
         var x = p.edge;
         if (m.toast_len > 0) {
@@ -161,22 +169,54 @@ const Page = struct {
         _ = p.surf.putText(text_x, 0, clip(m.title(), x -| (text_x + 2)).slice, t.soft);
     }
 
+    /// The model that answers, in short; `null` when none is loaded.
+    pub fn modelName(p: *Page) ?[]const u8 {
+        const m = p.m;
+        const tel = &m.telemetry;
+        const model = if (tel.modelSlice().len > 0) tel.modelSlice() else m.model_ui.activeModelSlice() orelse m.state.model orelse return null;
+        return if (std.mem.eql(u8, model, "none")) null else clip(protocol.fmt.shortModelName(model), 24).slice;
+    }
+
     // -- bottom
 
     /// Where one writes.
     fn writing(p: *Page) void {
+        const rows = p.writingRows();
+        p.top = p.h - 2 - rows;
+        p.write(p.top, rows);
+    }
+
+    /// The same on the start screen, from row `y`. Returns the row under it.
+    pub fn writingAt(p: *Page, y: u16) u16 {
+        const rows = @min(p.writingRows(), p.h -| (y + 2));
+        p.write(y, rows);
+        return y + rows;
+    }
+
+    fn writingRows(p: *Page) u16 {
+        const hint = p.m.editor.measure(.{ .max_w = p.writingRoom(), .max_h = p.h });
+        return @min(hint.preferred.h, @max(1, p.h / 3));
+    }
+
+    fn writingRoom(p: *Page) u16 {
+        return p.edge -| (text_x + tui.widgets.horizon.ball_cols + 1);
+    }
+
+    fn write(p: *Page, y: u16, rows: u16) void {
         const m = p.m;
         const t = p.theme;
-        const room = p.edge -| (text_x + tui.widgets.horizon.ball_cols + 1);
-        const hint = m.editor.measure(.{ .max_w = room, .max_h = p.h });
-        const rows = @min(hint.preferred.h, @max(1, p.h / 3));
-        p.top = p.h - 2 - rows;
-        const at = p.surf.sub(.{ .x = text_x, .y = p.top, .w = room, .h = rows });
+        const at = p.surf.sub(.{ .x = text_x, .y = y, .w = p.writingRoom(), .h = rows });
 
-        if (m.palette.open) {
-            _ = p.surf.putText(margin_x, p.top, "/", t.muted);
-            const x = at.putText(0, 0, m.palette.query(), t.text);
-            if (x == 0) _ = at.putText(0, 0, "Any command", t.muted);
+        const search: ?struct { []const u8, []const u8 } = if (m.palette.open)
+            .{ m.palette.query(), "Any command" }
+        else if (m.sessions.open)
+            .{ m.sessions.query.text(), "Any word you remember" }
+        else
+            null;
+        if (search) |q| {
+            _ = p.surf.putText(margin_x, y, "/", t.muted);
+            const x = at.putText(0, 0, q[0], t.text);
+            if (x == 0) _ = at.putText(0, 0, q[1], t.muted);
             at.setCursor(x, 0, true);
             return;
         }
@@ -185,8 +225,8 @@ const Page = struct {
         const sign: []const u8 = if (shell) "$" else "τ";
         const state = m.lineState();
         const sign_st = if (shell) t.ink(.run) else if (words.len > 0) t.text else if (!p.surf.screen.kitty_graphics and state != .rest) t.ink(state.hue()) else t.muted;
-        _ = p.surf.putText(margin_x, p.top, sign, sign_st);
-        m.editor.placeholder = if (m.streaming) "Steer it, or wait" else "Say something";
+        _ = p.surf.putText(margin_x, y, sign, sign_st);
+        m.editor.placeholder = if (m.streaming) "Steer it, or wait" else if (p.starting) "Write the first line" else "Say something";
         m.editor.focused = !m.model_ui.modal.open and !m.usage_modal_open and !(m.agents.open and m.agents.focused);
         m.editor.render(at, t);
         if (p.surf.screen.cursor_visible) p.caret = p.surf.screen.cursor_x -| p.surf.clip.x;
@@ -198,7 +238,13 @@ const Page = struct {
         if (!m.isBusy() or p.h < 10) return;
         const gap: u16 = if (p.airy) 2 else 1;
         p.top -|= gap;
-        const at = p.surf.sub(.{ .x = margin_x, .y = p.top, .w = p.edge - margin_x, .h = 1 });
+        p.stripAt(p.top, margin_x);
+    }
+
+    /// The strip of the work under way, on the row `y`.
+    pub fn stripAt(p: *Page, y: u16, x: u16) void {
+        const m = p.m;
+        const at = p.surf.sub(.{ .x = x, .y = y, .w = p.edge - x, .h = 1 });
         var buf: [96]u8 = undefined;
         if (!m.streaming) {
             const run = m.shell_running;
@@ -272,12 +318,20 @@ const Page = struct {
         if (with_keys) p.right(p.edge, y, keys, t.muted);
     }
 
+    /// The list that is open, from row `y` to the bottom. Returns whether there is one.
+    pub fn below(p: *Page, y: u16) bool {
+        p.under = y;
+        const top = p.top;
+        p.drawers();
+        return p.top != top;
+    }
+
     /// The list that is open, if there is one.
     fn drawers(p: *Page) void {
         const m = p.m;
         const t = p.theme;
         m.usage_modal_rect = .empty;
-        const free = p.top -| 2;
+        const free = if (p.under) |y| p.h -| y else p.top -| 2;
         if (free < 3) return;
         const avail: SizeLimits = .{ .max_w = p.w, .max_h = free };
         if (m.leader_pending) {
@@ -286,6 +340,12 @@ const Page = struct {
         } else if (m.palette.open) {
             p.keys = "enter does it   esc closes";
             m.palette.render(p.take(m.palette.measure(avail).preferred.h), t);
+        } else if (m.sessions.open) {
+            p.keys = "enter opens it   esc goes back";
+            var list = m.sessions.list();
+            var buf: [32]u8 = undefined;
+            list.aside = std.mem.print(&buf, "{d} of {d}", .{ list.count, @max(list.count, m.sessions.total()) }) catch "";
+            list.render(p.take(@min(free, list.height(if (p.h > 40) 16 else 8))), t, &m.sessions);
         } else if (m.model_ui.modal.open) {
             p.keys = "enter loads   u frees the card   f even if busy";
             m.model_ui.modal.render(p.take(m.model_ui.modal.measure(avail).preferred.h), t);
@@ -314,6 +374,10 @@ const Page = struct {
 
     /// Gives the `rows` above what is already there, and an empty one in between.
     fn take(p: *Page, rows: u16) Surface {
+        if (p.under) |y| {
+            p.top = 0;
+            return p.row(y, rows);
+        }
         const gap: u16 = if (p.top > rows + 3) 1 else 0;
         p.top -= @min(p.top, rows + gap);
         return p.row(p.top, rows);
@@ -405,11 +469,15 @@ const Page = struct {
     fn line(p: *Page) void {
         const m = p.m;
         const t = p.theme;
-        const y = p.h - 1;
+        const start = p.line_row;
+        // Under the first line everything is said by the sentence and what follows it.
+        const y = start orelse p.h - 1;
         const state = m.lineState();
         const end = p.edge -| tui.widgets.horizon.ball_cols;
         var buf: [48]u8 = undefined;
-        if (m.approval_modal.open) {
+        if (start != null) {
+            if (p.keys.len > 0 and y + 1 < p.h) _ = p.surf.putText(text_x, y + 1, p.keys, t.muted);
+        } else if (m.approval_modal.open) {
             const keys = m.approval_modal.keys();
             const n = p.surf.putText(text_x, y, clip(keys[0], end -| text_x).slice, t.muted);
             if (text_x + n + 2 + keys[1].len < end) p.right(end, y, keys[1], t.muted);
@@ -427,7 +495,7 @@ const Page = struct {
                 if (text_x + s.len + 3 + key_w < end) _ = p.surf.putText(text_x, y, s, if (tight) t.ink(.bad) else t.muted);
             }
         }
-        var ln: tui.widgets.horizon.Line = .{ .x0 = margin_x, .x1 = p.edge, .row = p.h - 2, .state = state, .frame = m.frame, .still = !m.isMoving() };
+        var ln: tui.widgets.horizon.Line = .{ .x0 = margin_x, .x1 = p.edge, .row = start orelse p.h - 2, .big = start != null and p.top != 0, .state = state, .frame = m.frame, .still = !m.isMoving() };
         if (p.caret) |col| if (m.pluck_tick) |tick| {
             ln.pluck = .{ .col = col, .age = @intCast(@min(m.tick_count -% tick, 99)) };
         };

@@ -14,6 +14,7 @@ const chat_models = @import("chat_models.zig");
 const chat_autonomy = @import("chat_autonomy.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_pictures = @import("chat_pictures.zig");
+const chat_sessions = @import("chat_sessions.zig");
 const chat_shell = @import("chat_shell.zig");
 const chat_desktop = @import("chat_desktop.zig");
 
@@ -220,6 +221,27 @@ pub const ChatAsyncEvent = union(enum) {
     stale,
     drawing: chat_pictures.Progress,
     picture: chat_pictures.Arrival,
+    sessions: chat_sessions.Snapshot,
+
+    /// Comes from the turn that is followed, not from the daemon in general.
+    pub fn isOfTurn(self: ChatAsyncEvent) bool {
+        return switch (self) {
+            .telemetry, .tasks_snapshot, .models_snapshot, .model_action_done, .shell_done, .picture, .sessions => false,
+            else => true,
+        };
+    }
+
+    /// Releases what an event nobody reads was carrying.
+    pub fn deinit(self: *ChatAsyncEvent, gpa: Allocator) void {
+        switch (self.*) {
+            inline else => |*v| switch (@TypeOf(v.*)) {
+                []u8 => gpa.free(v.*),
+                chat_entry.ToolCall, ToolEndEvent, chat_perms.ApprovalEvent, chat_perms.ResolvedEvent, chat_shell.ShellResultEvent, chat_pictures.Arrival => v.deinit(gpa),
+                chat_agents.OwnedTasksSnapshot, chat_sessions.Snapshot => v.deinit(),
+                else => {},
+            },
+        }
+    }
 };
 
 /// Result of an action, as the daemon reports it.
@@ -616,7 +638,8 @@ pub fn execDaemonSlash(
                 defer gpa.free(created.id);
                 defer gpa.free(created.branch);
                 try st.setSession(created.id, created.branch);
-                return .{ .toast = "started fresh session", .toast_level = .success, .reset_entries = true };
+                st.fresh = true;
+                return .{ .toast = "A new thread", .toast_level = .success, .reset_entries = true };
             }
             return .{ .toast = "failed to create new session", .toast_level = .err };
         },

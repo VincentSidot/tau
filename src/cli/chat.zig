@@ -88,6 +88,8 @@ pub const ChatState = struct {
     show_thoughts: bool = false,
     private: bool = false,
     plain: bool = false,
+    /// This window made the session.
+    fresh: bool = false,
     desktop_mode: ?protocol.desktop.DesktopMode = null,
     desktop_socket: ?[]u8 = null,
     event_cursor: u64 = 0,
@@ -132,6 +134,7 @@ pub const ChatState = struct {
         self.session_id = sid_dup;
         self.branch = br_dup;
         self.event_cursor = 0;
+        self.fresh = false;
     }
 };
 
@@ -270,6 +273,7 @@ fn initState(gpa: Allocator, io: std.Io, opts: ChatOptions) ?ChatState {
         .show_thoughts = opts.show_thoughts,
         .private = opts.private or protocol.isPrivateSessionId(sid),
         .plain = opts.plain,
+        .fresh = !resumed,
         .desktop_mode = opts.desktop_mode,
         .term_env = opts.term_env,
     };
