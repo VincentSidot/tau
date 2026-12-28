@@ -15,6 +15,99 @@ pub fn proxyCapabilities(io: std.Io, base_url: []const u8, gpa: Allocator) llm.E
     return httpRequestJson(io, base_url, gpa, "GET", "/v1/capabilities", null, 256 * 1024);
 }
 
+/// Raw HTTP response returned by `proxyGetRaw` (preserves upstream status & `content-type`).
+pub const ProxyRawResponse = struct {
+    status: u16,
+    content_type: []u8,
+    body: []u8,
+
+    /// Releases owned `content_type` and `body`.
+    pub fn deinit(self: *ProxyRawResponse, gpa: Allocator) void {
+        gpa.free(self.content_type);
+        gpa.free(self.body);
+    }
+};
+
+/// Proxies a `GET` request (e.g. `/v1/images/loras` or thumbnail images) to `neutrino-serve`,
+/// preserving upstream HTTP status code and `Content-Type` header (`#60`).
+pub fn proxyGetRaw(
+    io: std.Io,
+    base_url: []const u8,
+    gpa: Allocator,
+    path: []const u8,
+    max_resp_bytes: usize,
+) llm.Error!ProxyRawResponse {
+    const hp = protocol.parseHostPort(base_url) catch return error.InvalidUrl;
+    const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch return error.InvalidUrl;
+    const stream = addr.connect(io, .{ .mode = .stream }) catch return error.ConnectionFailed;
+    defer stream.close(io);
+
+    var wbuf: [2048]u8 = undefined;
+    var sw = stream.writer(io, &wbuf);
+    const hdr = gpa.print(
+        "GET {s} HTTP/1.1\r\nHost: {s}:{d}\r\nConnection: close\r\n\r\n",
+        .{ path, hp.host, hp.port },
+    ) catch return error.OutOfMemory;
+    defer gpa.free(hdr);
+    sw.interface.writeAll(hdr) catch return error.IoFailed;
+    sw.interface.flush() catch return error.IoFailed;
+
+    var rbuf: [8192]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+    const status_line = protocol.wire.readLineAlloc(gpa, &sr.interface) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.IoFailed,
+    };
+    defer gpa.free(status_line);
+    const status = protocol.wire.parseHttpStatus(status_line) orelse return error.HttpError;
+
+    var is_chunked = false;
+    var content_length: ?usize = null;
+    var ct_owned: ?[]u8 = null;
+    errdefer if (ct_owned) |c| gpa.free(c);
+
+    while (true) {
+        const hline = protocol.wire.readLineAlloc(gpa, &sr.interface) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.IoFailed,
+        };
+        defer gpa.free(hline);
+        if (hline.len == 0) break;
+        if (protocol.wire.isChunkedHeaderLine(hline)) {
+            is_chunked = true;
+        } else if (std.ascii.startsWithIgnoreCase(hline, "content-length:")) {
+            const val = std.mem.trim(u8, hline["content-length:".len..], " \t");
+            content_length = std.fmt.parseInt(usize, val, 10) catch null;
+        } else if (std.ascii.startsWithIgnoreCase(hline, "content-type:")) {
+            const val = std.mem.trim(u8, hline["content-type:".len..], " \t");
+            if (ct_owned) |old| gpa.free(old);
+            ct_owned = try gpa.dupe(u8, val);
+        }
+    }
+
+    const body: []u8 = if (content_length) |len| blk: {
+        if (len > max_resp_bytes) return error.IoFailed;
+        const out = try gpa.alloc(u8, len);
+        errdefer gpa.free(out);
+        if (len > 0) sr.interface.readSliceAll(out) catch return error.IoFailed;
+        break :blk out;
+    } else if (is_chunked)
+        protocol.wire.readChunkedStreamAlloc(gpa, &sr.interface, max_resp_bytes) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.IoFailed,
+        }
+    else
+        sr.interface.allocRemaining(gpa, .limited(max_resp_bytes)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.IoFailed,
+        };
+    errdefer gpa.free(body);
+
+    const ct = ct_owned orelse try gpa.dupe(u8, "application/json");
+    ct_owned = null;
+    return .{ .status = status, .content_type = ct, .body = body };
+}
+
 /// Issues `POST /v1/images/generations` or `POST /v1/images/edits` and returns the raw JSON body
 /// (preserving upstream JSON error payloads on 4xx/5xx so callers can surface the exact reason).
 pub fn postImageJson(

@@ -135,6 +135,35 @@ pub fn handleImageProxy(
     try req.respond(raw_json, .{ .status = .ok, .extra_headers = &json_headers });
 }
 
+/// Proxies `GET /v1/images/loras` and `GET /v1/images/loras/*` (including thumbnails)
+/// to upstream `neutrino-serve` so clients only ever talk to `tau daemon` (`#60`).
+pub fn handleImageLorasProxy(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    path: []const u8,
+    query: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    if (std.mem.find(u8, path, "..") != null or std.mem.findAny(u8, path, "\r\n") != null) {
+        try routes.respondError(d.gpa, req, .bad_request, "invalid image loras path");
+        return;
+    }
+    const target = if (query.len > 0)
+        try d.gpa.print("{s}?{s}", .{ path, query })
+    else
+        try d.gpa.dupe(u8, path);
+    defer d.gpa.free(target);
+
+    var raw = @import("llm").image_api.proxyGetRaw(d.io, d.config.neutrino_url, d.gpa, target, 8 << 20) catch |err| {
+        try respondUpstreamError(d.gpa, req, err, "upstream /v1/images/loras request failed");
+        return;
+    };
+    defer raw.deinit(d.gpa);
+
+    const hdrs = [_]std.http.Header{.{ .name = "content-type", .value = raw.content_type }};
+    const st: std.http.Status = @fromBackingInt(@intCast(raw.status));
+    try req.respond(raw.body, .{ .status = st, .extra_headers = &hdrs });
+}
+
 /// Proxies `POST /v1/vision/score` (1-pass `VQAScore`) to upstream `neutrino-serve`.
 pub fn handleVisionScore(
     d: *daemon_mod.Daemon,

@@ -6,6 +6,7 @@ const protocol = @import("protocol");
 const dc = @import("daemon_client.zig");
 /// Minimal pure-Zig 8-bit PNG codec + crop/zoom & RGBA compositor.
 pub const png = @import("png.zig");
+const ideo_lint = @import("ideogram_lint.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -44,17 +45,17 @@ pub const client_tool_defs = [_]protocol.ClientToolDef{
     },
     .{
         .name = "generate_image",
-        .description = "Generate an image (or multi-seed draft batch) via tau daemon. Saves the result into the session Artifact Store and returns the rendered image directly into your visual context. For Ideogram 4.6, pass the structured JSON layout prompt with 0-1000 [y_min,x_min,y_max,x_max] bboxes.",
+        .description = "Generate an image (or multi-seed draft batch) via tau daemon. Pass a short `brief` (auto-expanded by the per-model prompt writer) OR a full `prompt` (skips the writer). Prefer `aspect` presets (1:1, 16:9, 9:16, 4:3, 3:4, 3:2, 2:3, 21:9) and `tier` (draft|full); drafts render small and final renders large.",
         .parameters_json =
-        \\{"type":"object","properties":{"prompt":{"type":"string","description":"English image prompt (or Ideogram 4.6 JSON layout prompt with compositional_deconstruction.elements)"},"model":{"type":"string","description":"Optional model id: \"auto\", \"qwen-image-2.1-turbo\", or \"ideogram-4.6\""},"width":{"type":"integer","description":"Width multiple of 16 (default 1024)"},"height":{"type":"integer","description":"Height multiple of 16 (default 1024)"},"seed":{"type":"integer","description":"Optional deterministic seed"},"n":{"type":"integer","description":"Optional draft batch count 1..8 (single VRAM window)"},"steps":{"type":"integer","description":"Optional denoising steps"},"acceleration":{"type":"string","enum":["quality","draft"],"description":"\"draft\" enables DiCache fast preview; \"quality\" runs full exact DiT"},"rgba":{"type":"boolean","description":"Transparent RGBA output (Qwen-Image-2.1 only)"}},"required":["prompt"]}
+        \\{"type":"object","properties":{"brief":{"type":"string","description":"Short director brief expanded by the model's prompt writer"},"prompt":{"type":"string","description":"Ready-to-draw full prompt (skips the prompt writer)"},"model":{"type":"string","description":"Optional model id: \"auto\", \"qwen-image-2.1-turbo\", or \"ideogram-4.6\""},"aspect":{"type":"string","enum":["1:1","16:9","9:16","4:3","3:4","3:2","2:3","21:9"],"description":"Aspect ratio preset"},"tier":{"type":"string","enum":["draft","full"],"description":"Size tier (draft=small preview, full=large final)"},"seed":{"type":"integer","description":"Optional deterministic seed"},"n":{"type":"integer","description":"Optional draft batch count 1..8 (single VRAM window)"},"steps":{"type":"integer","description":"Optional denoising steps"},"acceleration":{"type":"string","enum":["quality","draft"],"description":"\"draft\" enables DiCache fast preview; \"quality\" runs full exact DiT"},"rgba":{"type":"boolean","description":"Transparent RGBA output (Qwen-Image-2.1 only)"},"loras":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"strength":{"type":"number"}},"required":["id"]},"description":"Optional compatible LoRAs"}}}
         ,
         .timeout_ms = 0,
     },
     .{
         .name = "edit_image",
-        .description = "Edit or compose from one or more reference sources (\"0\" for edit base image, \"1\"..\"N\" for previous iterations, \"ref_r01\" for session references, or a local image path) via multi-ref editing. Pass optional `region` [y0,x0,y1,x1] (0-1000) for local retouches.",
+        .description = "Edit or compose from one or more reference sources (\"0\" for edit base image, \"1\"..\"N\" for previous iterations, \"ref_r01\" for session references, or a local image path). Pass `brief` (expanded by model edit guide) or `prompt` (skips writer). Keeps source aspect ratio unless specified. Pass optional `region` [y0,x0,y1,x1] (0-1000) for local retouches.",
         .parameters_json =
-        \\{"type":"object","properties":{"prompt":{"type":"string","description":"English edit instruction or ref-to-image description"},"sources":{"type":"array","items":{"type":"string"},"description":"Source artifact IDs: \"0\" (base), \"1\"..\"N\" (iteration), \"ref_rNN\", or file path"},"region":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"integer","minimum":0,"maximum":1000},"description":"Optional 0-1000 [y0,x0,y1,x1] local retouch region"},"model":{"type":"string","description":"Optional model id"},"width":{"type":"integer","description":"Optional output width multiple of 16"},"height":{"type":"integer","description":"Optional output height multiple of 16"},"denoise":{"type":"number","description":"Optional img2img denoise strength 0.05..1.0 for refinement passes"},"seed":{"type":"integer","description":"Optional deterministic seed"},"steps":{"type":"integer","description":"Optional denoising steps"},"acceleration":{"type":"string","enum":["quality","draft"]}},"required":["prompt","sources"]}
+        \\{"type":"object","properties":{"brief":{"type":"string","description":"Short edit brief expanded by the model's edit guide"},"prompt":{"type":"string","description":"Ready-to-draw edit prompt (skips the prompt writer)"},"sources":{"type":"array","items":{"type":"string"},"description":"Source artifact IDs: \"0\" (base), \"1\"..\"N\" (iteration), \"ref_rNN\", or file path"},"region":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"integer","minimum":0,"maximum":1000},"description":"Optional 0-1000 [y0,x0,y1,x1] local retouch region"},"model":{"type":"string","description":"Optional model id"},"aspect":{"type":"string","enum":["1:1","16:9","9:16","4:3","3:4","3:2","2:3","21:9"]},"tier":{"type":"string","enum":["draft","full"]},"denoise":{"type":"number","description":"Optional img2img denoise strength 0.05..1.0 for refinement passes"},"seed":{"type":"integer","description":"Optional deterministic seed"},"steps":{"type":"integer","description":"Optional denoising steps"},"acceleration":{"type":"string","enum":["quality","draft"]},"loras":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"strength":{"type":"number"}},"required":["id"]}}},"required":["sources"]}
         ,
         .timeout_ms = 0,
     },
@@ -168,8 +169,8 @@ pub fn buildSystemPrompt(gpa: Allocator, mode: []const u8, model_hint: ?[]const 
         \\Workflow (strictly follow):
         \\1. PLAN FIRST: Call `set_plan` with the canonical request and a 3-6 item atomic Yes/No checklist with stable IDs (`c1`..`c6`). Never bloat prompts across iterations — patch specific slots (or JSON elements for Ideogram 4.6) instead. If the user says a defect is fine, call `leave_defect` with its checklist ID.
         \\2. GAP-TRIGGERED RESEARCH: Only call `search_reference` when the brief requires real-world/niche/specific visual facts (vehicles, architecture, uniforms, products). Skip for purely creative prompts. When using downloaded `ref_rNN` in `edit_image`, explicitly tag each ref's role ("use ref_r01 only for chassis geometry, ignore its lighting").
-        \\3. MACRO-BATCH DRAFT -> POLISH: Prefer generating fast drafts (`acceleration: "draft"`, `n` within plan `limits.drafts`) before spending full-quality passes. Never resubmit an identical `(prompt, seed, width, height)`.
-        \\4. IDEOGRAM 4.6 JSON BBOX: When targeting `ideogram-4.6`, write the structured JSON prompt `{{"aspect_ratio":"...","high_level_description":"...","compositional_deconstruction":{{"background":"...","elements":[{{"type":"obj"|"text","bbox":[y0,x0,y1,x1],"text":"...","desc":"..."}}]}}}}` on the 0-1000 top-left grid.
+        \\3. MACRO-BATCH DRAFT -> POLISH: Prefer generating fast drafts (`acceleration: "draft"`, `tier: "draft"`, `n` within plan `limits.drafts`) before rendering the final at `tier: "full"` of the same `aspect`. Never resubmit an identical `(prompt, seed, width, height)`.
+        \\4. PROMPT WRITER & IDEOGRAM JSON: Prefer passing a concise `brief` to `generate_image`/`edit_image` so the dedicated per-model prompt writer expands it with the official model guide (pass `prompt` directly only when supplying a ready-to-draw prompt). For `ideogram-4.6`, JSON keys MUST be in order `high_level_description`, `style_description`, `compositional_deconstruction` (no `aspect_ratio` key, uppercase `#RRGGBB` colors, 0-1000 `[y0,x0,y1,x1]` bboxes).
         \\5. BLIND AUDIT: When plan `limits.check` is true, call `audit_image` on your best candidate(s) (returns structured verdicts per checklist ID with optional 0-1000 defect `bbox`). Use `edit_image(..., region=[y0,x0,y1,x1])` for targeted local retouches and `inspect_region` before claiming subtle text/hand/face defects.
         \\6. ANTI-DRIFT & STOP RULE: Never chain more than 2 edits linearly (`depth <= 2`); restart from clean ancestor if drift occurs. Respect plan `limits.rounds` (default 3); if 2 consecutive audits reject the exact same set of failed checklist IDs, pick the best iteration or ask the user.
         \\7. SELF-ENHANCEMENT & FINISH: Optionally call `refine_image` (factual `thinking=off` re-description + low-denoise pass), then call `finish_imagine` with the winning iteration. Always write image prompts in ENGLISH; reply to the user in their language.
@@ -193,95 +194,13 @@ pub fn bboxIoU(a: [4]u32, b: [4]u32) f64 {
     return inter / uni;
 }
 
-/// Result of static pre-GPU Ideogram 4.6 JSON bbox validation (`0 ms` GPU).
-pub const IdeogramLintResult = struct {
-    valid: bool,
-    message: []u8,
+/// Result of static pre-GPU Ideogram 4 / 4.6 JSON bbox validation (`0 ms` GPU, `#61`).
+pub const IdeogramLintResult = ideo_lint.LintResult;
 
-    /// Releases owned message string.
-    pub fn deinit(self: *IdeogramLintResult, gpa: Allocator) void {
-        gpa.free(self.message);
-    }
-};
-
-/// Validates an Ideogram 4.6 JSON layout prompt before spending GPU time.
+/// Validates an Ideogram 4 / 4.6 JSON layout prompt before spending GPU time and
+/// returns silently normalized canonical JSON when valid (`#61`).
 pub fn lintIdeogramJson(gpa: Allocator, prompt: []const u8) Allocator.Error!IdeogramLintResult {
-    const trimmed = std.mem.trim(u8, prompt, " \t\r\n");
-    if (trimmed.len == 0 or trimmed[0] != '{') {
-        return .{ .valid = true, .message = try gpa.dupe(u8, "plain-text prompt (non-JSON)") };
-    }
-
-    var parsed = std.json.parseFromSlice(std.json.Value, gpa, trimmed, .{}) catch {
-        return .{ .valid = false, .message = try gpa.dupe(u8, "invalid JSON syntax in Ideogram prompt") };
-    };
-    defer parsed.deinit();
-    if (parsed.value != .object) {
-        return .{ .valid = false, .message = try gpa.dupe(u8, "Ideogram JSON prompt must be a JSON object") };
-    }
-
-    const cd_val = parsed.value.object.get("compositional_deconstruction") orelse {
-        return .{ .valid = false, .message = try gpa.dupe(u8, "missing 'compositional_deconstruction' object in Ideogram JSON prompt") };
-    };
-    if (cd_val != .object) {
-        return .{ .valid = false, .message = try gpa.dupe(u8, "'compositional_deconstruction' must be an object") };
-    }
-    const elems_val = cd_val.object.get("elements") orelse {
-        return .{ .valid = false, .message = try gpa.dupe(u8, "missing 'compositional_deconstruction.elements' array") };
-    };
-    if (elems_val != .array or elems_val.array.items.len == 0) {
-        return .{ .valid = false, .message = try gpa.dupe(u8, "'elements' must be a non-empty array") };
-    }
-
-    var text_boxes: std.ArrayList([4]u32) = .empty;
-    defer text_boxes.deinit(gpa);
-
-    for (elems_val.array.items, 0..) |ev, idx| {
-        if (ev != .object) {
-            return .{ .valid = false, .message = try gpa.print("elements[{d}] must be an object", .{idx}) };
-        }
-        const eo = ev.object;
-        const tv = eo.get("type") orelse {
-            return .{ .valid = false, .message = try gpa.print("elements[{d}] missing 'type' (\"obj\" or \"text\")", .{idx}) };
-        };
-        if (tv != .string or (!std.mem.eql(u8, tv.string, "obj") and !std.mem.eql(u8, tv.string, "text"))) {
-            return .{ .valid = false, .message = try gpa.print("elements[{d}].type must be \"obj\" or \"text\"", .{idx}) };
-        }
-        const bv = eo.get("bbox") orelse {
-            return .{ .valid = false, .message = try gpa.print("elements[{d}] missing 'bbox' [y0,x0,y1,x1]", .{idx}) };
-        };
-        if (bv != .array or bv.array.items.len != 4) {
-            return .{ .valid = false, .message = try gpa.print("elements[{d}].bbox must have 4 integers [y0,x0,y1,x1]", .{idx}) };
-        }
-        var box: [4]u32 = undefined;
-        for (bv.array.items, 0..) |coord, ci| {
-            if (coord != .integer or coord.integer < 0 or coord.integer > 1000) {
-                return .{ .valid = false, .message = try gpa.print("elements[{d}].bbox[{d}] out of 0..1000 range", .{ idx, ci }) };
-            }
-            box[ci] = @intCast(coord.integer);
-        }
-        if (box[0] >= box[2] or box[1] >= box[3]) {
-            return .{ .valid = false, .message = try gpa.print("elements[{d}].bbox must satisfy y0 < y1 and x0 < x1", .{idx}) };
-        }
-        if (std.mem.eql(u8, tv.string, "text")) {
-            const txv = eo.get("text") orelse {
-                return .{ .valid = false, .message = try gpa.print("elements[{d}] has type \"text\" but is missing 'text' field", .{idx}) };
-            };
-            if (txv != .string or std.mem.trim(u8, txv.string, " \t\r\n").len == 0) {
-                return .{ .valid = false, .message = try gpa.print("elements[{d}].text must be a non-empty string", .{idx}) };
-            }
-            for (text_boxes.items, 0..) |prev, pi| {
-                if (bboxIoU(prev, box) > 0.25) {
-                    return .{
-                        .valid = false,
-                        .message = try gpa.print("text element {d} overlaps earlier text element {d} (IoU > 0.25); separate their bboxes", .{ idx, pi }),
-                    };
-                }
-            }
-            try text_boxes.append(gpa, box);
-        }
-    }
-
-    return .{ .valid = true, .message = try gpa.print("ok ({d} elements, {d} text)", .{ elems_val.array.items.len, text_boxes.items.len }) };
+    return ideo_lint.lintAndNormalize(gpa, prompt);
 }
 
 /// Maps an artifact source ID (`"0"`/`"base"`, `"1"`..`"N"`, `"iter_01"`, `"ref_r01"`, `"final"`)
@@ -408,7 +327,7 @@ pub fn extractFirstPngFromResp(gpa: Allocator, resp_json: []const u8) ?[]u8 {
 test "lintIdeogramJson validates bboxes and catches invalid bounds and text overlaps" {
     const gpa = std.testing.allocator;
     const good =
-        \\{"aspect_ratio":"3:2","high_level_description":"Poster","compositional_deconstruction":{
+        \\{"high_level_description":"Poster","style_description":{"aesthetics":"retro","lighting":"crisp","medium":"screenprint","art_style":"aviation poster","color_palette":["#0A1A3A","#F5F5F0"]},"compositional_deconstruction":{
         \\"background":"dark navy","elements":[
         \\{"type":"obj","bbox":[200,100,800,900],"desc":"Concorde jet"},
         \\{"type":"text","bbox":[50,100,150,900],"text":"AIR FRANCE 1976","desc":"bold sans"},

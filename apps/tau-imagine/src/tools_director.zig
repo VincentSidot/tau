@@ -10,6 +10,7 @@ const dc = @import("daemon_client.zig");
 const art = @import("artifacts.zig");
 const v1 = @import("tools_v1.zig");
 const dstore = @import("director_store.zig");
+const iprefs = @import("image_prefs.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -76,6 +77,7 @@ fn execSetPlan(
         .request = args.request,
         .checklist = args.checklist,
         .limits = limits,
+        .image = ctx.tracker.imagePrefs(),
     }) catch |err| {
         return .{ .output = try gpa.print("error: failed to save plan.json: {t}", .{err}), .exit_code = 1 };
     };
@@ -401,6 +403,18 @@ fn execRefineImage(
     const desc = std.mem.trim(u8, raw_desc, " \t\r\n");
 
     const denoise: f32 = std.math.clamp(args.denoise orelse 0.32, 0.05, 0.85);
+    const parent_num = std.fmt.parseInt(u32, args.source, 10) catch null;
+    const user_img = ctx.tracker.imagePrefs();
+    const eff_aspect: []const u8 = if (iprefs.isExplicit(user_img.aspect))
+        user_img.aspect.?
+    else if (parent_num) |pn|
+        (ctx.tracker.aspectForIter(pn) orelse "1:1")
+    else
+        "1:1";
+    const full_sz = iprefs.resolveSize(ctx.caps, args.model, eff_aspect, "full");
+    const out_w: u32 = args.width orelse (if (full_sz) |sz| sz.width else 1328);
+    const out_h: u32 = args.height orelse (if (full_sz) |sz| sz.height else 1328);
+
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(gpa);
     try body.appendSlice(gpa, "{\"prompt\":");
@@ -409,8 +423,7 @@ fn execRefineImage(
         try body.appendSlice(gpa, ",\"model\":");
         try protocol.appendJsonString(gpa, &body, m);
     }
-    if (args.width) |w| try body.print(gpa, ",\"width\":{d}", .{w});
-    if (args.height) |h| try body.print(gpa, ",\"height\":{d}", .{h});
+    try body.print(gpa, ",\"width\":{d},\"height\":{d}", .{ out_w, out_h });
     try body.print(gpa, ",\"denoise\":{d:.3},\"images\":[", .{denoise});
     try protocol.appendJsonString(gpa, &body, src_uri);
     try body.appendSlice(gpa, "]}");
@@ -427,7 +440,6 @@ fn execRefineImage(
 
     const next_n = try art.nextArtifactIndex(gpa, ctx.backend, ctx.session_id, "iters");
     const parents = [_][]const u8{args.source};
-    const parent_num = std.fmt.parseInt(u32, args.source, 10) catch null;
     const ref_meta = try std.json.Stringify.valueAlloc(gpa, dstore.VersionRecord{
         .v = 1,
         .n = next_n,
@@ -435,8 +447,10 @@ fn execRefineImage(
         .parents = &parents,
         .prompt = desc,
         .model = args.model orelse "qwen-image-2.1-turbo",
-        .w = args.width orelse 1024,
-        .h = args.height orelse 1024,
+        .aspect = eff_aspect,
+        .tier = "full",
+        .w = out_w,
+        .h = out_h,
         .seed = 0,
         .depth = ctx.tracker.nextEditDepth(parent_num),
         .status = "final",
@@ -445,7 +459,7 @@ fn execRefineImage(
     const iter_n = art.saveIteration(gpa, ctx.backend, ctx.session_id, next_n, out_png, ref_meta) catch |err| {
         return .{ .output = try gpa.print("error: failed to save refined iteration: {t}", .{err}), .exit_code = 1 };
     };
-    try ctx.tracker.record(gpa, iter_n, desc, 0, args.width orelse 1024, args.height orelse 1024, parent_num);
+    try ctx.tracker.recordWithMeta(gpa, iter_n, desc, 0, out_w, out_h, parent_num, ctx.tracker.nextEditDepth(parent_num), eff_aspect);
     ctx.backend.putArtifact(gpa, ctx.session_id, "final.png", out_png) catch |err| {
         std.log.scoped(.imagine).debug("non-fatal final.png upload failed: {t}", .{err});
     };

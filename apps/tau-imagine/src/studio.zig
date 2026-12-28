@@ -14,6 +14,8 @@ const dc = @import("daemon_client.zig");
 const art = @import("artifacts.zig");
 const v1 = @import("tools_v1.zig");
 const dstore = @import("director_store.zig");
+const iprefs = @import("image_prefs.zig");
+const guides = @import("guides.zig");
 const executor = @import("executor.zig");
 
 const log = std.log.scoped(.imagine_studio);
@@ -41,6 +43,7 @@ pub const StudioConfig = struct {
     listen: protocol.HostPort,
     daemon_endpoint: protocol.Endpoint,
     taste_dir: []const u8,
+    guides_dir: ?[]const u8 = null,
 };
 
 /// Starts the blocking HTTP/1.1 + SSE Studio server on `cfg.listen`.
@@ -118,6 +121,12 @@ fn dispatch(
         const resp = try std.json.Stringify.valueAlloc(gpa, .{ .mode = mode, .prompt = prompt }, .{});
         defer gpa.free(resp);
         try req.respond(resp, .{ .status = .ok, .extra_headers = &json_headers });
+        return;
+    }
+
+    // Per-model image prompting guides CRUD (`GET /image-guides`, `GET|PUT|DELETE /image-guides/:id`, `#61`).
+    if (std.mem.eql(u8, path, "/image-guides") or std.mem.startsWith(u8, path, "/image-guides/")) {
+        try handleImageGuides(gpa, io, cfg, req, method, path);
         return;
     }
 
@@ -206,6 +215,7 @@ fn handleTurnProxy(
         .io = io,
         .session_id = sid,
         .taste_dir = cfg.taste_dir,
+        .guides_dir = cfg.guides_dir,
         .caps = &caps,
         .backend = http_be.backend(),
     };
@@ -215,22 +225,41 @@ fn handleTurnProxy(
     // from the daemon's Artifact Store before starting the turn (`#54`).
     try dstore.rebuildTrackerFromArtifacts(gpa, http_be.backend(), sid, &tool_ctx.tracker);
 
-    // Apply optional user-supplied `limits` ({drafts, check, rounds}) from the turn request:
-    // replaces `plan.json` BEFORE the first tool runs, and injects the active ceiling into
-    // the user turn content (never mutating position-0 prompt, `#57.4`).
-    const TurnMeta = struct {
-        content: []const u8 = "",
-        limits: ?dstore.PlanLimits = null,
-    };
-    if (std.json.parseFromSlice(TurnMeta, gpa, body, .{ .ignore_unknown_fields = true }) catch null) |pm| {
-        defer pm.deinit();
-        if (pm.value.limits) |lim| {
-            try dstore.applyTurnLimits(gpa, http_be.backend(), sid, &tool_ctx.tracker, lim, pm.value.content);
+    // Parse optional `limits` and `image` orders from the turn request (`#57.4`, `#60`).
+    var req_content: []const u8 = "";
+    var parsed_turn = std.json.parseFromSlice(std.json.Value, gpa, body, .{}) catch null;
+    defer if (parsed_turn) |*pt| pt.deinit();
+    if (parsed_turn) |pt| {
+        if (pt.value == .object) {
+            if (pt.value.object.get("content")) |cv| {
+                if (cv == .string) req_content = cv.string;
+            }
+            if (pt.value.object.get("image")) |img_val| {
+                var merged = try iprefs.mergeImagePrefsFromJson(gpa, tool_ctx.tracker.imagePrefs(), img_val);
+                defer merged.deinit();
+                // Validate BEFORE any model call: impossible choice -> clear 400 (`#60`).
+                if (try iprefs.validateImagePrefs(gpa, &caps, merged.prefs)) |err_msg| {
+                    defer gpa.free(err_msg);
+                    const err_json = try std.json.Stringify.valueAlloc(gpa, .{ .@"error" = err_msg }, .{});
+                    defer gpa.free(err_json);
+                    try req.respond(err_json, .{ .status = .bad_request, .extra_headers = &json_headers });
+                    return;
+                }
+                try dstore.applyTurnImagePrefs(gpa, http_be.backend(), sid, &tool_ctx.tracker, merged.prefs, req_content);
+            }
+            if (pt.value.object.get("limits")) |lim_val| {
+                const lim_raw = try std.json.Stringify.valueAlloc(gpa, lim_val, .{});
+                defer gpa.free(lim_raw);
+                if (std.json.parseFromSlice(dstore.PlanLimits, gpa, lim_raw, .{ .ignore_unknown_fields = true }) catch null) |lp| {
+                    defer lp.deinit();
+                    try dstore.applyTurnLimits(gpa, http_be.backend(), sid, &tool_ctx.tracker, lp.value, req_content);
+                }
+            }
         }
     }
 
-    // Ensure `detach: true` and append active user-limits directive to turn content (`#47`, `#54`, `#57.4`).
-    const fwd_body = try prepareTurnBody(gpa, body, tool_ctx.tracker.user_limits);
+    // Ensure `detach: true` and append active user-limits + image directives to turn content (`#47`, `#54`, `#57.4`, `#60`).
+    const fwd_body = try prepareTurnBodyWithImage(gpa, body, tool_ctx.tracker.user_limits, tool_ctx.tracker.imagePrefs(), &caps);
     defer gpa.free(fwd_body);
 
     var stream_buf: [4096]u8 = undefined;
@@ -340,6 +369,19 @@ fn submitHttpToolResult(ctx_ptr: *anyopaque, gpa: Allocator, sid: []const u8, re
 /// Rewrites a turn JSON body to ensure `detach: true` (unless explicitly set) and appends
 /// the user's active `limits` directive to `content` without mutating position-0 prompt (`#57.4`).
 pub fn prepareTurnBody(gpa: Allocator, raw_body: []const u8, active_limits: dstore.PlanLimits) Allocator.Error![]u8 {
+    const empty_caps: dc.CapabilitiesInfo = .{};
+    return prepareTurnBodyWithImage(gpa, raw_body, active_limits, .{}, &empty_caps);
+}
+
+/// Rewrites a turn JSON body with `detach: true`, active `limits` directive, and active `image`
+/// orders + compatible LoRAs list (`#57.4`, `#60`) — append-only on user turn content.
+pub fn prepareTurnBodyWithImage(
+    gpa: Allocator,
+    raw_body: []const u8,
+    active_limits: dstore.PlanLimits,
+    active_image: iprefs.ImagePrefs,
+    caps: *const dc.CapabilitiesInfo,
+) Allocator.Error![]u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -355,8 +397,9 @@ pub fn prepareTurnBody(gpa: Allocator, raw_body: []const u8, active_limits: dsto
     }
     if (obj.get("content")) |cv| {
         if (cv == .string) {
-            const dir = try dstore.formatLimitsDirective(a, active_limits);
-            const merged = try a.print("{s}{s}", .{ cv.string, dir });
+            const lim_dir = try dstore.formatLimitsDirective(a, active_limits);
+            const img_dir = try iprefs.formatImageDirective(a, active_image, caps);
+            const merged = try a.print("{s}{s}{s}", .{ cv.string, lim_dir, img_dir });
             try obj.put(a, "content", .{ .string = merged });
         }
     }
@@ -374,6 +417,116 @@ fn ensureDetachTrue(gpa: Allocator, raw_body: []const u8) Allocator.Error![]u8 {
     const inner = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t\r\n");
     if (inner.len == 0) return gpa.dupe(u8, "{\"detach\":true}");
     return gpa.print("{{{s},\"detach\":true}}", .{inner});
+}
+
+fn handleImageGuides(
+    gpa: Allocator,
+    io: std.Io,
+    cfg: StudioConfig,
+    req: *std.http.Server.Request,
+    method: std.http.Method,
+    path: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    if (std.mem.eql(u8, path, "/image-guides")) {
+        if (method != .GET) {
+            try req.respond("{\"error\":\"method not allowed\"}", .{ .status = .method_not_allowed, .extra_headers = &json_headers });
+            return;
+        }
+        var listed = try guides.listGuides(gpa, io, cfg.guides_dir);
+        defer listed.deinit();
+        const body = try std.json.Stringify.valueAlloc(gpa, .{ .guides = listed.guides }, .{});
+        defer gpa.free(body);
+        try req.respond(body, .{ .status = .ok, .extra_headers = &json_headers });
+        return;
+    }
+
+    const id = path["/image-guides/".len..];
+    if (id.len == 0 or std.mem.findScalar(u8, id, '/') != null) {
+        try req.respond("{\"error\":\"invalid guide id\"}", .{ .status = .bad_request, .extra_headers = &json_headers });
+        return;
+    }
+
+    if (method == .GET) {
+        var g = guides.loadGuide(gpa, io, cfg.guides_dir, id) catch |err| {
+            const st: std.http.Status = switch (err) {
+                error.InvalidId => .bad_request,
+                error.NotFound => .not_found,
+                else => .internal_server_error,
+            };
+            try req.respond("{\"error\":\"guide not found\"}", .{ .status = st, .extra_headers = &json_headers });
+            return;
+        };
+        defer g.deinit();
+        const body = try std.json.Stringify.valueAlloc(gpa, g.doc, .{});
+        defer gpa.free(body);
+        try req.respond(body, .{ .status = .ok, .extra_headers = &json_headers });
+        return;
+    }
+
+    if (method == .PUT) {
+        const raw = (try readBody(gpa, req)) orelse {
+            try req.respond("{\"error\":\"guide body too large\"}", .{ .status = .payload_too_large, .extra_headers = &json_headers });
+            return;
+        };
+        defer gpa.free(raw);
+
+        // Accept either raw markdown OR JSON `{"raw":"..."}` / `{"content":"..."}`.
+        const GuidePutJson = struct { raw: ?[]const u8 = null, content: ?[]const u8 = null };
+        var content: []const u8 = raw;
+        var parsed_opt: ?std.json.Parsed(GuidePutJson) = null;
+        defer if (parsed_opt) |p| p.deinit();
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len > 0 and trimmed[0] == '{') {
+            if (std.json.parseFromSlice(GuidePutJson, gpa, trimmed, .{ .ignore_unknown_fields = true }) catch null) |p| {
+                parsed_opt = p;
+                if (p.value.raw) |r| content = r else if (p.value.content) |c| content = c;
+            }
+        }
+        guides.putUserGuide(gpa, io, cfg.guides_dir, id, content) catch |err| {
+            const st: std.http.Status = if (err == error.InvalidId) .bad_request else .internal_server_error;
+            try req.respond("{\"error\":\"failed saving guide\"}", .{ .status = st, .extra_headers = &json_headers });
+            return;
+        };
+        var g = guides.loadGuide(gpa, io, cfg.guides_dir, id) catch {
+            try req.respond("{\"ok\":true}", .{ .status = .ok, .extra_headers = &json_headers });
+            return;
+        };
+        defer g.deinit();
+        const body = try std.json.Stringify.valueAlloc(gpa, g.doc, .{});
+        defer gpa.free(body);
+        try req.respond(body, .{ .status = .ok, .extra_headers = &json_headers });
+        return;
+    }
+
+    if (method == .DELETE) {
+        guides.deleteUserGuide(gpa, io, cfg.guides_dir, id) catch |err| switch (err) {
+            error.NotFound => {
+                try req.respond("{\"error\":\"no user override to delete\"}", .{ .status = .not_found, .extra_headers = &json_headers });
+                return;
+            },
+            error.InvalidId => {
+                try req.respond("{\"error\":\"invalid guide id\"}", .{ .status = .bad_request, .extra_headers = &json_headers });
+                return;
+            },
+            else => {
+                try req.respond("{\"error\":\"failed deleting guide override\"}", .{ .status = .internal_server_error, .extra_headers = &json_headers });
+                return;
+            },
+        };
+        // If embedded guide exists, return it so UI sees the restored embedded version immediately!
+        if (guides.loadGuide(gpa, io, cfg.guides_dir, id) catch null) |g_val| {
+            var g = g_val;
+            defer g.deinit();
+            const body = try std.json.Stringify.valueAlloc(gpa, g.doc, .{});
+            defer gpa.free(body);
+            try req.respond(body, .{ .status = .ok, .extra_headers = &json_headers });
+            return;
+        }
+        try req.respond("{\"ok\":true}", .{ .status = .ok, .extra_headers = &json_headers });
+        return;
+    }
+
+    try req.respond("{\"error\":\"method not allowed\"}", .{ .status = .method_not_allowed, .extra_headers = &json_headers });
 }
 
 fn handleGenericProxy(

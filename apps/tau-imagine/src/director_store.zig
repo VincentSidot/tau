@@ -5,6 +5,7 @@
 const std = @import("std");
 const dc = @import("daemon_client.zig");
 const v1 = @import("tools_v1.zig");
+const iprefs = @import("image_prefs.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -51,6 +52,13 @@ pub const PlanRecord = struct {
     request: []const u8,
     checklist: []const ChecklistItem = &.{},
     limits: PlanLimits = .{},
+    image: iprefs.ImagePrefs = .{},
+};
+
+/// Guide provenance recorded on `VersionRecord` when the prompt writer ran (`#61`).
+pub const GuideRef = struct {
+    id: []const u8,
+    version: []const u8,
 };
 
 /// Durable per-version lineage metadata stored at `iters/iter_NN.json`.
@@ -61,11 +69,20 @@ pub const VersionRecord = struct {
     op: []const u8 = "generate",
     /// Parent source IDs (`"0"`, `"1"`, `"ref_r01"`, ...).
     parents: []const []const u8 = &.{},
+    /// Optional short director brief before prompt-writer expansion (`#61`).
+    brief: ?[]const u8 = null,
     prompt: []const u8 = "",
+    /// Optional guide used by the prompt writer (`#61`).
+    guide: ?GuideRef = null,
     model: []const u8 = "unknown",
+    aspect: ?[]const u8 = null,
+    tier: ?[]const u8 = null,
     w: u32 = 1024,
     h: u32 = 1024,
     seed: i64 = 0,
+    steps: ?u32 = null,
+    rgba: ?bool = null,
+    loras: []const iprefs.VersionLora = &.{},
     /// Optional 0..1000 `[y0, x0, y1, x1]` local retouch region.
     region: ?[4]u32 = null,
     /// Linear edit depth (must stay `<= 2`).
@@ -380,6 +397,39 @@ fn buildCanonicalAudit(
     };
 }
 
+/// Replaces `image` preferences in `plan.json` (preserving `limits` and `checklist`)
+/// and updates `tracker` BEFORE the first tool runs (`#60`).
+pub fn applyTurnImagePrefs(
+    gpa: Allocator,
+    backend: dc.Backend,
+    sid: []const u8,
+    tracker: *v1.DirectorTracker,
+    merged_prefs: iprefs.ImagePrefs,
+    fallback_request: []const u8,
+) Allocator.Error!void {
+    try tracker.setImagePrefs(gpa, merged_prefs);
+
+    if (try loadPlan(gpa, backend, sid)) |plan_val| {
+        var plan = plan_val;
+        defer plan.deinit();
+        var updated = plan.record;
+        updated.image = merged_prefs;
+        savePlan(gpa, backend, sid, updated) catch |err| {
+            std.log.scoped(.imagine).debug("applyTurnImagePrefs savePlan failed: {t}", .{err});
+        };
+    } else {
+        savePlan(gpa, backend, sid, .{
+            .v = 1,
+            .request = fallback_request,
+            .checklist = &.{},
+            .limits = tracker.user_limits,
+            .image = merged_prefs,
+        }) catch |err| {
+            std.log.scoped(.imagine).debug("applyTurnImagePrefs initial plan save failed: {t}", .{err});
+        };
+    }
+}
+
 /// Replaces `limits` in `plan.json` (creating a minimal plan stub if none exists yet)
 /// BEFORE the first tool runs when a turn specifies user `limits` (`#57.4`).
 pub fn applyTurnLimits(
@@ -548,6 +598,7 @@ pub fn rebuildTrackerFromArtifacts(
         const lim = plan.record.limits.normalized();
         tracker.limits = lim;
         tracker.user_limits = lim;
+        try tracker.setImagePrefs(gpa, plan.record.image);
     }
 
     const list_json = backend.listArtifacts(gpa, sid) catch |err| switch (err) {
@@ -660,7 +711,7 @@ fn applyVersionToTracker(gpa: Allocator, tracker: *v1.DirectorTracker, rec: Vers
     else
         null;
     const seed_u64: u64 = if (rec.seed >= 0) @intCast(rec.seed) else 0;
-    try tracker.recordWithDepth(gpa, rec.n, rec.prompt, seed_u64, rec.w, rec.h, parent_iter, rec.depth);
+    try tracker.recordWithMeta(gpa, rec.n, rec.prompt, seed_u64, rec.w, rec.h, parent_iter, rec.depth, rec.aspect);
 }
 
 fn parseVersionFlexible(a: Allocator, fallback_n: u32, raw_json: []const u8) ?VersionRecord {
@@ -669,13 +720,20 @@ fn parseVersionFlexible(a: Allocator, fallback_n: u32, raw_json: []const u8) ?Ve
         n: ?u32 = null,
         op: ?[]const u8 = null,
         parents: []const []const u8 = &.{},
+        brief: ?[]const u8 = null,
         prompt: []const u8 = "",
+        guide: ?GuideRef = null,
         model: []const u8 = "unknown",
+        aspect: ?[]const u8 = null,
+        tier: ?[]const u8 = null,
         w: ?u32 = null,
         h: ?u32 = null,
         width: ?u32 = null,
         height: ?u32 = null,
         seed: i64 = 0,
+        steps: ?u32 = null,
+        rgba: ?bool = null,
+        loras: []const iprefs.VersionLora = &.{},
         region: ?[4]u32 = null,
         depth: ?u32 = null,
         status: []const u8 = "candidate",
@@ -692,11 +750,18 @@ fn parseVersionFlexible(a: Allocator, fallback_n: u32, raw_json: []const u8) ?Ve
         .n = f.n orelse fallback_n,
         .op = op,
         .parents = f.parents,
+        .brief = f.brief,
         .prompt = f.prompt,
+        .guide = f.guide,
         .model = f.model,
+        .aspect = f.aspect,
+        .tier = f.tier,
         .w = f.w orelse f.width orelse 1024,
         .h = f.h orelse f.height orelse 1024,
         .seed = f.seed,
+        .steps = f.steps,
+        .rgba = f.rgba,
+        .loras = f.loras,
         .region = f.region,
         .depth = f.depth orelse 0,
         .status = f.status,

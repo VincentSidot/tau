@@ -224,6 +224,11 @@ pub fn dispatch(
         return;
     }
 
+    if (method == .GET and (std.mem.eql(u8, path, "/v1/images/loras") or std.mem.startsWith(u8, path, "/v1/images/loras/"))) {
+        try media_routes.handleImageLorasProxy(d, req, path, query);
+        return;
+    }
+
     if (method == .POST and std.mem.eql(u8, path, "/v1/vision/score")) {
         try media_routes.handleVisionScore(d, req);
         return;

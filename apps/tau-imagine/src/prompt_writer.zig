@@ -1,0 +1,462 @@
+//! Dedicated per-model prompt writer (`POST /complete` with the target model's
+//! official guide as system prompt), verbatim quoted-text verification with
+//! 1 retry + fallback, and `(brief, model, guide)` prompt cache (`#61`).
+
+const std = @import("std");
+const dc = @import("daemon_client.zig");
+const dstore = @import("director_store.zig");
+const iprefs = @import("image_prefs.zig");
+const guides = @import("guides.zig");
+const ideo_lint = @import("ideogram_lint.zig");
+
+const Allocator = std.mem.Allocator;
+
+/// Cached written prompt keyed by `(brief, model, guide_id, guide_version, is_edit)`.
+pub const CachedPrompt = struct {
+    key_hash: u64,
+    prompt: []u8,
+    aspect: ?[]u8 = null,
+    guide_id: []u8,
+    guide_version: []u8,
+
+    /// Releases owned strings.
+    pub fn deinit(self: *CachedPrompt, gpa: Allocator) void {
+        gpa.free(self.prompt);
+        if (self.aspect) |a| gpa.free(a);
+        gpa.free(self.guide_id);
+        gpa.free(self.guide_version);
+    }
+};
+
+/// Bounded per-session prompt writer cache (`#61`).
+pub const PromptCache = struct {
+    entries: std.ArrayList(CachedPrompt) = .empty,
+
+    /// Releases all cached entries.
+    pub fn deinit(self: *PromptCache, gpa: Allocator) void {
+        for (self.entries.items) |*e| e.deinit(gpa);
+        self.entries.deinit(gpa);
+    }
+
+    fn find(self: *const PromptCache, h: u64) ?*const CachedPrompt {
+        for (self.entries.items) |*e| {
+            if (e.key_hash == h) return e;
+        }
+        return null;
+    }
+
+    fn put(self: *PromptCache, gpa: Allocator, entry: CachedPrompt) Allocator.Error!void {
+        if (self.entries.items.len >= 32) {
+            var old = self.entries.orderedRemove(0);
+            old.deinit(gpa);
+        }
+        try self.entries.append(gpa, entry);
+    }
+};
+
+/// Result returned by `writePrompt`.
+pub const WrittenPrompt = struct {
+    prompt: []u8,
+    aspect: ?[]u8 = null,
+    guide_id: []u8,
+    guide_version: []u8,
+    used_cache: bool = false,
+    used_fallback: bool = false,
+
+    /// Releases all owned strings.
+    pub fn deinit(self: *WrittenPrompt, gpa: Allocator) void {
+        gpa.free(self.prompt);
+        if (self.aspect) |a| gpa.free(a);
+        gpa.free(self.guide_id);
+        gpa.free(self.guide_version);
+    }
+};
+
+/// Input bundle passed to `writePrompt`.
+pub const WriteRequest = struct {
+    brief: []const u8,
+    model_id: ?[]const u8 = null,
+    aspect_hint: ?[]const u8 = null,
+    is_edit: bool = false,
+    transparent: bool = false,
+    loras: []const iprefs.LoraRef = &.{},
+    checklist: []const dstore.ChecklistItem = &.{},
+    edit_images: []const []const u8 = &.{},
+};
+
+/// Expands a short `brief` using the resolved model's official guide via a separate
+/// ephemeral `POST /complete` call. Verifies every quoted text from `brief`/`checklist`
+/// appears verbatim (1 retry if missing, then falls back to `brief` as-is).
+pub fn writePrompt(
+    gpa: Allocator,
+    io: std.Io,
+    backend: dc.Backend,
+    caps: *const dc.CapabilitiesInfo,
+    guides_dir: ?[]const u8,
+    cache: *PromptCache,
+    req: WriteRequest,
+) Allocator.Error!WrittenPrompt {
+    var guide = try guides.resolveGuideForModel(gpa, io, guides_dir, caps, req.model_id, req.is_edit);
+    defer guide.deinit();
+
+    const resolved_model = caps.findModel(req.model_id);
+    const model_label: []const u8 = if (resolved_model) |m| m.id else (req.model_id orelse "auto");
+    const cache_key = computeCacheKey(req.brief, model_label, guide.doc.id, guide.doc.version, req.is_edit);
+
+    if (cache.find(cache_key)) |hit| {
+        return .{
+            .prompt = try gpa.dupe(u8, hit.prompt),
+            .aspect = if (hit.aspect) |a| try gpa.dupe(u8, a) else null,
+            .guide_id = try gpa.dupe(u8, hit.guide_id),
+            .guide_version = try gpa.dupe(u8, hit.guide_version),
+            .used_cache = true,
+            .used_fallback = guide.doc.fallback,
+        };
+    }
+
+    var required_quotes: std.ArrayList([]const u8) = .empty;
+    defer required_quotes.deinit(gpa);
+    try extractQuotedTexts(gpa, req.brief, &required_quotes);
+    for (req.checklist) |item| {
+        try extractQuotedTexts(gpa, item.text, &required_quotes);
+    }
+
+    const base_user_msg = try buildWriterUserPrompt(gpa, caps, req, required_quotes.items);
+    defer gpa.free(base_user_msg);
+
+    var attempt: u32 = 0;
+    var retry_msg: ?[]u8 = null;
+    defer if (retry_msg) |rm| gpa.free(rm);
+
+    while (attempt < 2) : (attempt += 1) {
+        const user_msg = retry_msg orelse base_user_msg;
+        const reply = backend.complete(gpa, .{
+            .system = guide.doc.body,
+            .prompt = user_msg,
+            .images = req.edit_images,
+            .reasoning_effort = "low",
+            .max_tokens = 1536,
+        }) catch break;
+        defer gpa.free(reply);
+
+        var parsed = parseWriterReply(gpa, reply) orelse continue;
+        defer parsed.deinit(gpa);
+
+        // If Ideogram JSON, normalize silently.
+        var final_prompt = try gpa.dupe(u8, parsed.prompt);
+        errdefer gpa.free(final_prompt);
+        if (caps.isJsonBboxModel(req.model_id) and final_prompt.len > 0 and final_prompt[0] == '{') {
+            var lint = try ideo_lint.lintAndNormalize(gpa, final_prompt);
+            defer lint.deinit(gpa);
+            if (lint.valid) {
+                if (lint.normalized_json) |nj| {
+                    gpa.free(final_prompt);
+                    final_prompt = try gpa.dupe(u8, nj);
+                }
+            }
+        }
+
+        // Verify EVERY quoted text appears verbatim (case & spelling exact!).
+        var missing: std.ArrayList([]const u8) = .empty;
+        defer missing.deinit(gpa);
+        for (required_quotes.items) |qt| {
+            if (std.mem.find(u8, final_prompt, qt) == null) {
+                try missing.append(gpa, qt);
+            }
+        }
+        if (missing.items.len == 0) {
+            const out_aspect: ?[]u8 = if (parsed.aspect) |a| try gpa.dupe(u8, a) else null;
+            errdefer if (out_aspect) |a| gpa.free(a);
+            try cache.put(gpa, .{
+                .key_hash = cache_key,
+                .prompt = try gpa.dupe(u8, final_prompt),
+                .aspect = if (out_aspect) |a| try gpa.dupe(u8, a) else null,
+                .guide_id = try gpa.dupe(u8, guide.doc.id),
+                .guide_version = try gpa.dupe(u8, guide.doc.version),
+            });
+            return .{
+                .prompt = final_prompt,
+                .aspect = out_aspect,
+                .guide_id = try gpa.dupe(u8, guide.doc.id),
+                .guide_version = try gpa.dupe(u8, guide.doc.version),
+                .used_cache = false,
+                .used_fallback = guide.doc.fallback,
+            };
+        }
+
+        gpa.free(final_prompt);
+        if (attempt == 0) {
+            var mb: std.ArrayList(u8) = .empty;
+            defer mb.deinit(gpa);
+            try mb.print(gpa, "{s}\n\nRETRY REQUIRED — your previous prompt dropped these exact quoted strings. Include EVERY SINGLE ONE verbatim, letter for letter:\n", .{base_user_msg});
+            for (missing.items) |m| try mb.print(gpa, "- \"{s}\"\n", .{m});
+            if (retry_msg) |old| gpa.free(old);
+            retry_msg = try mb.toOwnedSlice(gpa);
+        }
+    }
+
+    // Fallback: use the original brief verbatim so no requested text is ever lost.
+    return .{
+        .prompt = try gpa.dupe(u8, req.brief),
+        .aspect = if (req.aspect_hint) |a| try gpa.dupe(u8, a) else null,
+        .guide_id = try gpa.dupe(u8, guide.doc.id),
+        .guide_version = try gpa.dupe(u8, guide.doc.version),
+        .used_cache = false,
+        .used_fallback = true,
+    };
+}
+
+/// Extracts every non-empty `"..."` literal string from `text` (preserving exact spelling/case).
+pub fn extractQuotedTexts(gpa: Allocator, text: []const u8, out: *std.ArrayList([]const u8)) Allocator.Error!void {
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == '"') {
+            const start = i + 1;
+            var j = start;
+            while (j < text.len and text[j] != '"') : (j += 1) {}
+            if (j < text.len and j > start) {
+                const slice = text[start..j];
+                var dup = false;
+                for (out.items) |existing| {
+                    if (std.mem.eql(u8, existing, slice)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) try out.append(gpa, slice);
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn buildWriterUserPrompt(
+    gpa: Allocator,
+    caps: *const dc.CapabilitiesInfo,
+    req: WriteRequest,
+    quotes: []const []const u8,
+) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.print(gpa, "Brief:\n{s}\n", .{req.brief});
+    if (req.aspect_hint) |asp| {
+        if (iprefs.isExplicit(asp)) try out.print(gpa, "\nRequested aspect: {s}\n", .{asp});
+    }
+    if (req.transparent) {
+        try out.appendSlice(gpa, "\nTransparency: RGBA transparent background required.\n");
+    }
+    if (req.checklist.len > 0) {
+        try out.appendSlice(gpa, "\nChecklist:\n");
+        for (req.checklist) |item| try out.print(gpa, "- [{s}] {s}\n", .{ item.id, item.text });
+    }
+    if (quotes.len > 0) {
+        try out.appendSlice(gpa, "\nExact texts to render verbatim (letter for letter):\n");
+        for (quotes) |q| try out.print(gpa, "- \"{s}\"\n", .{q});
+    }
+    if (req.loras.len > 0) {
+        var wrote_tw = false;
+        for (req.loras) |lr| {
+            const info = caps.findLora(lr.id) orelse continue;
+            for (info.trigger_words) |tw| {
+                if (!wrote_tw) {
+                    try out.appendSlice(gpa, "\nLoRA trigger words to weave in naturally: ");
+                    wrote_tw = true;
+                } else {
+                    try out.appendSlice(gpa, ", ");
+                }
+                try out.appendSlice(gpa, tw);
+            }
+        }
+        if (wrote_tw) try out.append(gpa, '\n');
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+const ParsedWriter = struct {
+    prompt: []u8,
+    aspect: ?[]u8 = null,
+
+    fn deinit(self: *ParsedWriter, gpa: Allocator) void {
+        gpa.free(self.prompt);
+        if (self.aspect) |a| gpa.free(a);
+    }
+};
+
+fn parseWriterReply(gpa: Allocator, raw: []const u8) ?ParsedWriter {
+    var s = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.mem.startsWith(u8, s, "```")) {
+        if (std.mem.findScalar(u8, s, '\n')) |nl| s = s[nl + 1 ..];
+        s = std.mem.trimEnd(u8, s, " \t\r\n");
+        if (std.mem.endsWith(u8, s, "```")) s = s[0 .. s.len - 3];
+        s = std.mem.trim(u8, s, " \t\r\n");
+    }
+    if (s.len == 0) return null;
+
+    var parsed = std.json.parseFromSlice(std.json.Value, gpa, s, .{}) catch {
+        // Fallback: if model returned plain prose directly, use it.
+        const dup = gpa.dupe(u8, s) catch return null;
+        return .{ .prompt = dup };
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+
+    const pv = parsed.value.object.get("prompt") orelse return null;
+    const prompt_str: []u8 = switch (pv) {
+        .string => |st| gpa.dupe(u8, std.mem.trim(u8, st, " \t\r\n")) catch return null,
+        .object => std.json.Stringify.valueAlloc(gpa, pv, .{}) catch return null,
+        else => return null,
+    };
+    if (prompt_str.len == 0) {
+        gpa.free(prompt_str);
+        return null;
+    }
+    errdefer gpa.free(prompt_str);
+
+    var asp_opt: ?[]u8 = null;
+    if (parsed.value.object.get("aspect")) |av| {
+        if (av == .string and iprefs.isExplicit(av.string)) {
+            asp_opt = gpa.dupe(u8, av.string) catch null;
+        }
+    }
+    return .{ .prompt = prompt_str, .aspect = asp_opt };
+}
+
+fn computeCacheKey(brief: []const u8, model: []const u8, guide_id: []const u8, guide_ver: []const u8, is_edit: bool) u64 {
+    var h = std.hash.Wyhash.init(0x61_61_0001);
+    h.update(brief);
+    h.update("\x00");
+    h.update(model);
+    h.update("\x00");
+    h.update(guide_id);
+    h.update("\x00");
+    h.update(guide_ver);
+    h.update(if (is_edit) "\x01" else "\x00");
+    return h.final();
+}
+
+test "prompt_writer #61: quoted text preserved via retry/fallback, cache hit, and prompt skips writer" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var caps = try dc.parseCapabilities(gpa,
+        \\{"image":{"enabled":true,"default_model":"qwen-image-2.1-turbo","models":[
+        \\  {"id":"qwen-image-2.1-turbo","family":"Qwen-Image-2.1","prompt_format":"natural_text"},
+        \\  {"id":"ideogram-4.6","family":"Ideogram-4.6","prompt_format":"json_bbox"}
+        \\]}}
+    );
+    defer caps.deinit(gpa);
+
+    // Mock backend that drops the quoted text on attempt 1, then includes it verbatim on retry (attempt 2)!
+    const RetryMock = struct {
+        calls: u32 = 0,
+        last_system: ?[]u8 = null,
+        gpa: Allocator,
+
+        fn deinit(self: *@This()) void {
+            if (self.last_system) |s| self.gpa.free(s);
+        }
+        fn noopImg(_: *anyopaque, a: Allocator, _: bool, _: []const u8) dc.BackendError![]u8 {
+            return a.dupe(u8, "{}");
+        }
+        fn noopScore(_: *anyopaque, a: Allocator, _: []const u8) dc.BackendError![]u8 {
+            return a.dupe(u8, "{}");
+        }
+        fn noopPut(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const u8) dc.BackendError!void {
+            // No-op mock artifact write.
+        }
+        fn noopGet(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8) dc.BackendError![]u8 {
+            return error.NotFound;
+        }
+        fn noopList(_: *anyopaque, a: Allocator, _: []const u8) dc.BackendError![]u8 {
+            return a.dupe(u8, "{}");
+        }
+        fn completeImpl(ctx: *anyopaque, a: Allocator, req: @import("protocol").CompleteRequest) dc.BackendError![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            if (self.last_system) |old| self.gpa.free(old);
+            self.last_system = if (req.system) |s| try self.gpa.dupe(u8, s) else null;
+            if (self.calls == 1) {
+                return a.dupe(u8, "{\"prompt\":\"A warm neon cafe sign glowing in the rain.\",\"aspect\":\"16:9\"}");
+            }
+            return a.dupe(u8, "{\"prompt\":\"A warm neon cafe sign reading \\\"LA BOULANGERIE 1924\\\" glowing in the rain.\",\"aspect\":\"16:9\"}");
+        }
+        fn backend(self: *@This()) dc.Backend {
+            return .{
+                .ctx = self,
+                .postImageFn = noopImg,
+                .postVisionScoreFn = noopScore,
+                .completeFn = completeImpl,
+                .putArtifactFn = noopPut,
+                .getArtifactFn = noopGet,
+                .listArtifactsFn = noopList,
+            };
+        }
+    };
+
+    var mock: RetryMock = .{ .gpa = gpa };
+    defer mock.deinit();
+    var cache: PromptCache = .{};
+    defer cache.deinit(gpa);
+
+    // 1. Attempt 1 drops "LA BOULANGERIE 1924" -> automatic retry -> attempt 2 includes it verbatim!
+    var w1 = try writePrompt(gpa, io, mock.backend(), &caps, null, &cache, .{
+        .brief = "Rainy Parisian storefront with neon sign \"LA BOULANGERIE 1924\"",
+        .model_id = "auto",
+    });
+    defer w1.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 2), mock.calls);
+    try std.testing.expectEqualStrings("qwen-image-2.1.draw", w1.guide_id);
+    try std.testing.expect(std.mem.find(u8, w1.prompt, "LA BOULANGERIE 1924") != null);
+    try std.testing.expect(std.mem.find(u8, mock.last_system.?, "Qwen-Image-2.1") != null);
+
+    // 2. Identical (brief, model, guide) hits cache -> 0 new LLM call!
+    var w2 = try writePrompt(gpa, io, mock.backend(), &caps, null, &cache, .{
+        .brief = "Rainy Parisian storefront with neon sign \"LA BOULANGERIE 1924\"",
+        .model_id = "auto",
+    });
+    defer w2.deinit(gpa);
+    try std.testing.expect(w2.used_cache);
+    try std.testing.expectEqual(@as(u32, 2), mock.calls);
+    try std.testing.expectEqualStrings(w1.prompt, w2.prompt);
+
+    // 3. Inside generate_image: passing `prompt` skips the writer (`complete_calls == 0`);
+    // passing `brief` calls the writer and persists `brief` + `guide` in `iters/iter_NN.json`!
+    const v1 = @import("tools_v1.zig");
+    const art = @import("artifacts.zig");
+    const pix = try gpa.alloc(u8, 4 * 4 * 3);
+    defer gpa.free(pix);
+    @memset(pix, 110);
+    const png_bytes = try art.png.encodePngRgb(gpa, .{ .width = 4, .height = 4, .pixels = pix });
+    defer gpa.free(png_bytes);
+    const enc_len = std.base64.standard.Encoder.calcSize(png_bytes.len);
+    const png_b64 = try gpa.alloc(u8, enc_len);
+    defer gpa.free(png_b64);
+    _ = std.base64.standard.Encoder.encode(png_b64, png_bytes);
+
+    var m_img: v1.MockBackend = .{
+        .gpa = gpa,
+        .png_b64 = png_b64,
+        .complete_reply = "{\"prompt\":\"A sunlit studio photograph of a ceramic teapot with \\\"TEA TIME\\\" stamped on its side.\",\"aspect\":\"4:3\"}",
+    };
+    defer m_img.deinit();
+    var tctx: v1.ToolContext = .{ .io = io, .session_id = "s-61", .taste_dir = "/tmp", .caps = &caps, .backend = m_img.backend() };
+    defer tctx.deinit(gpa);
+
+    var r_direct = try v1.execute(gpa, &tctx, "generate_image", "{\"prompt\":\"direct user prompt\"}");
+    defer r_direct.deinit(gpa);
+    try std.testing.expectEqual(@as(i32, 0), r_direct.exit_code);
+    try std.testing.expectEqual(@as(u32, 0), m_img.complete_calls);
+
+    var r_brief = try v1.execute(gpa, &tctx, "generate_image", "{\"brief\":\"ceramic teapot saying \\\"TEA TIME\\\"\"}");
+    defer r_brief.deinit(gpa);
+    try std.testing.expectEqual(@as(i32, 0), r_brief.exit_code);
+    try std.testing.expectEqual(@as(u32, 1), m_img.complete_calls);
+
+    const v2_raw = try m_img.backend().getArtifact(gpa, "s-61", "iters/iter_02.json");
+    defer gpa.free(v2_raw);
+    try std.testing.expect(std.mem.find(u8, v2_raw, "\"brief\":\"ceramic teapot") != null);
+    try std.testing.expect(std.mem.find(u8, v2_raw, "\"id\":\"qwen-image-2.1.draw\"") != null);
+    try std.testing.expect(std.mem.find(u8, v2_raw, "\"version\":\"1.0.0\"") != null);
+}

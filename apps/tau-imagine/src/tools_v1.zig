@@ -8,6 +8,8 @@ const protocol = @import("protocol");
 const dc = @import("daemon_client.zig");
 const art = @import("artifacts.zig");
 const dstore = @import("director_store.zig");
+const iprefs = @import("image_prefs.zig");
+const pwriter = @import("prompt_writer.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -24,6 +26,14 @@ pub const IterRecord = struct {
     parent_source: ?u32 = null,
     edit_depth: u32 = 0,
     accepted: bool = false,
+    aspect_buf: [16]u8 = @splat(0),
+    aspect_len: u8 = 0,
+
+    /// Returns the stored aspect ratio label (e.g. `"16:9"`), or `null` if unknown.
+    pub fn aspectSlice(self: *const IterRecord) ?[]const u8 {
+        if (self.aspect_len == 0) return null;
+        return self.aspect_buf[0..self.aspect_len];
+    }
 };
 
 /// In-memory session guardrails for an Art-Director run (rebuilt from disk every turn, `#54`).
@@ -35,10 +45,13 @@ pub const DirectorTracker = struct {
     limits: dstore.PlanLimits = .{},
     /// Hard ceiling chosen by the user (`#57.4`); model may choose less, never more.
     user_limits: dstore.PlanLimits = .{},
+    /// User-chosen image orders (`#60`) persisted in `plan.json`.
+    image_prefs_owned: ?iprefs.OwnedImagePrefs = null,
 
-    /// Releases tracked iteration records.
+    /// Releases tracked iteration records and image preferences.
     pub fn deinit(self: *DirectorTracker, gpa: Allocator) void {
         self.iters.deinit(gpa);
+        if (self.image_prefs_owned) |*p| p.deinit();
     }
 
     /// Resets tracked state while keeping capacity for cross-turn rebuild.
@@ -49,6 +62,33 @@ pub const DirectorTracker = struct {
         self.audit_rounds = 0;
         self.limits = .{};
         self.user_limits = .{};
+        if (self.image_prefs_owned) |*p| {
+            p.deinit();
+            self.image_prefs_owned = null;
+        }
+    }
+
+    /// Returns the active user `ImagePrefs` (all-null/auto when unset).
+    pub fn imagePrefs(self: *const DirectorTracker) iprefs.ImagePrefs {
+        if (self.image_prefs_owned) |p| return p.prefs;
+        return .{};
+    }
+
+    /// Replaces the stored user `ImagePrefs` with an owned deep copy.
+    pub fn setImagePrefs(self: *DirectorTracker, gpa: Allocator, next: iprefs.ImagePrefs) Allocator.Error!void {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const cloned = try iprefs.clonePrefs(arena.allocator(), next);
+        if (self.image_prefs_owned) |*old| old.deinit();
+        self.image_prefs_owned = .{ .arena = arena, .prefs = cloned };
+    }
+
+    /// Looks up the recorded aspect ratio of iteration `n`, if present.
+    pub fn aspectForIter(self: *const DirectorTracker, n: u32) ?[]const u8 {
+        for (self.iters.items) |*it| {
+            if (it.n == n) return it.aspectSlice();
+        }
+        return null;
     }
 
     /// Computes a stable 64-bit hash of `(prompt, seed, width, height)` for duplicate detection.
@@ -114,7 +154,23 @@ pub const DirectorTracker = struct {
         parent_iter: ?u32,
         depth: u32,
     ) Allocator.Error!void {
-        try self.iters.append(gpa, .{
+        try self.recordWithMeta(gpa, n, prompt, seed, width, height, parent_iter, depth, null);
+    }
+
+    /// Records an iteration with explicit `depth` and optional `aspect` label (`#60`).
+    pub fn recordWithMeta(
+        self: *DirectorTracker,
+        gpa: Allocator,
+        n: u32,
+        prompt: []const u8,
+        seed: u64,
+        width: u32,
+        height: u32,
+        parent_iter: ?u32,
+        depth: u32,
+        aspect_opt: ?[]const u8,
+    ) Allocator.Error!void {
+        var rec: IterRecord = .{
             .n = n,
             .prompt_hash = signatureHash(prompt, seed, width, height),
             .seed = seed,
@@ -122,7 +178,13 @@ pub const DirectorTracker = struct {
             .height = height,
             .parent_source = parent_iter,
             .edit_depth = depth,
-        });
+        };
+        if (aspect_opt) |asp| {
+            const len = @min(asp.len, rec.aspect_buf.len);
+            @memcpy(rec.aspect_buf[0..len], asp[0..len]);
+            rec.aspect_len = @intCast(len);
+        }
+        try self.iters.append(gpa, rec);
     }
 
     /// Records an audit outcome using a canonical hash of the failed checklist ID set (`#54`),
@@ -164,21 +226,24 @@ pub const InspectRecord = struct {
     }
 };
 
-/// Shared per-session execution context for all 13 `tau-imagine` `client_tools`.
+/// Shared per-session execution context for all `tau-imagine` `client_tools`.
 pub const ToolContext = struct {
     io: std.Io,
     session_id: []const u8,
     taste_dir: []const u8,
+    guides_dir: ?[]const u8 = null,
     caps: *const dc.CapabilitiesInfo,
     backend: dc.Backend,
     inspected: std.ArrayList(InspectRecord) = .empty,
     tracker: DirectorTracker = .{},
+    prompt_cache: pwriter.PromptCache = .{},
 
-    /// Releases recorded inspection and iteration tracking history.
+    /// Releases recorded inspection, prompt cache, and iteration tracking history.
     pub fn deinit(self: *ToolContext, gpa: Allocator) void {
         for (self.inspected.items) |*r| r.deinit(gpa);
         self.inspected.deinit(gpa);
         self.tracker.deinit(gpa);
+        self.prompt_cache.deinit(gpa);
     }
 };
 
@@ -211,10 +276,13 @@ fn execGenerateOrEdit(
     arguments_json: []const u8,
 ) Allocator.Error!art.ToolOutput {
     const Args = struct {
-        prompt: []const u8,
+        prompt: ?[]const u8 = null,
+        brief: ?[]const u8 = null,
         model: ?[]const u8 = null,
         sources: ?[]const []const u8 = null,
         region: ?[4]u32 = null,
+        aspect: ?[]const u8 = null,
+        tier: ?[]const u8 = null,
         width: ?u32 = null,
         height: ?u32 = null,
         seed: ?u64 = null,
@@ -223,6 +291,7 @@ fn execGenerateOrEdit(
         denoise: ?f32 = null,
         acceleration: ?[]const u8 = null,
         rgba: ?bool = null,
+        loras: ?[]const iprefs.LoraRef = null,
     };
     const parsed = std.json.parseFromSlice(Args, gpa, arguments_json, .{ .ignore_unknown_fields = true }) catch {
         return .{ .output = try gpa.dupe(u8, "error: invalid JSON arguments for image tool"), .exit_code = 2 };
@@ -230,22 +299,10 @@ fn execGenerateOrEdit(
     defer parsed.deinit();
     const args = parsed.value;
 
-    const prompt = std.mem.trim(u8, args.prompt, " \t\r\n");
-    if (prompt.len == 0) {
-        return .{ .output = try gpa.dupe(u8, "error: prompt must be non-empty"), .exit_code = 2 };
-    }
-
-    const req_w = args.width orelse 1024;
-    const req_h = args.height orelse 1024;
-    if (args.seed) |sd| {
-        if ((args.n orelse 1) == 1) {
-            if (ctx.tracker.findDuplicate(prompt, sd, req_w, req_h)) |dup_n| {
-                return .{
-                    .output = try gpa.print("error: identical (prompt, seed={d}, {d}x{d}) already rendered as iteration {d}; change prompt or seed.", .{ sd, req_w, req_h, dup_n }),
-                    .exit_code = 2,
-                };
-            }
-        }
+    const raw_prompt_or_brief = args.prompt orelse args.brief orelse "";
+    const base_prompt = std.mem.trim(u8, raw_prompt_or_brief, " \t\r\n");
+    if (base_prompt.len == 0) {
+        return .{ .output = try gpa.dupe(u8, "error: prompt (or brief) must be non-empty"), .exit_code = 2 };
     }
 
     var primary_parent_iter: ?u32 = null;
@@ -265,16 +322,86 @@ fn execGenerateOrEdit(
         }
     }
 
-    if (ctx.caps.isJsonBboxModel(args.model) or prompt[0] == '{') {
-        var lint = try art.lintIdeogramJson(gpa, prompt);
-        defer lint.deinit(gpa);
-        if (!lint.valid) {
-            return .{
-                .output = try gpa.print("error: Ideogram JSON bbox lint failed (0 ms GPU spent): {s}", .{lint.message}),
-                .exit_code = 2,
-            };
+    // Apply user `image` orders as hard overrides over model arguments (`#60`).
+    const user_img = ctx.tracker.imagePrefs();
+    var user_notes: std.ArrayList(u8) = .empty;
+    defer user_notes.deinit(gpa);
+
+    const eff_loras: []const iprefs.LoraRef = if (user_img.loras) |ul| ul else (args.loras orelse &.{});
+    const eff_rgba: ?bool = if (user_img.transparent) |ut| ut else args.rgba;
+    const eff_seed: ?u64 = if (user_img.seed) |us| us else args.seed;
+    const eff_accel: ?[]const u8 = if (iprefs.isExplicit(user_img.quality)) user_img.quality else args.acceleration;
+
+    const eff_model: ?[]const u8 = if (iprefs.isExplicit(user_img.model)) blk: {
+        if (args.model) |am| {
+            if (!std.ascii.eqlIgnoreCase(am, user_img.model.?)) {
+                try user_notes.print(gpa, " (model {s} chosen by the user)", .{user_img.model.?});
+            }
+        }
+        break :blk user_img.model;
+    } else if (eff_loras.len > 0 or (eff_rgba orelse false)) blk: {
+        const tmp_p: iprefs.ImagePrefs = .{ .model = "auto", .transparent = eff_rgba, .loras = eff_loras };
+        break :blk iprefs.pickAutoModelForPrefs(ctx.caps, tmp_p) orelse args.model;
+    } else args.model;
+
+    // Validate model-proposed LoRAs / transparent compatibility before spending GPU time.
+    if (eff_loras.len > 0 or (eff_rgba orelse false)) {
+        if (try iprefs.validateImagePrefs(gpa, ctx.caps, .{
+            .model = eff_model,
+            .transparent = eff_rgba,
+            .loras = eff_loras,
+        })) |err_msg| {
+            defer gpa.free(err_msg);
+            return .{ .output = try gpa.print("error: {s}", .{err_msg}), .exit_code = 2 };
         }
     }
+
+    // Resolve aspect & tier ("draft small, finish large"; edits inherit parent ratio unless specified).
+    const is_draft_call = (args.n orelse 1) > 1 or
+        (if (eff_accel) |a| std.ascii.eqlIgnoreCase(a, "draft") else false);
+    const eff_tier: []const u8 = if (iprefs.isExplicit(user_img.tier))
+        user_img.tier.?
+    else if (iprefs.isExplicit(args.tier))
+        args.tier.?
+    else if (is_draft_call)
+        "draft"
+    else
+        "full";
+
+    const parent_aspect: ?[]const u8 = if (is_edit) blk: {
+        if (primary_parent_iter) |pid| break :blk ctx.tracker.aspectForIter(pid);
+        break :blk null;
+    } else null;
+
+    var eff_aspect: ?[]const u8 = null;
+    if (iprefs.isExplicit(user_img.aspect)) {
+        eff_aspect = user_img.aspect.?;
+        if (args.aspect) |aa| {
+            if (!std.mem.eql(u8, aa, eff_aspect.?)) {
+                try user_notes.print(gpa, " (format {s} chosen by the user)", .{eff_aspect.?});
+            }
+        } else if (args.width != null or args.height != null) {
+            try user_notes.print(gpa, " (format {s} chosen by the user)", .{eff_aspect.?});
+        }
+    } else if (iprefs.isExplicit(args.aspect)) {
+        eff_aspect = args.aspect.?;
+    } else if (parent_aspect) |pa| {
+        eff_aspect = pa;
+    } else if (args.width == null and args.height == null) {
+        eff_aspect = "1:1";
+    }
+
+    var req_w: u32 = args.width orelse 1024;
+    var req_h: u32 = args.height orelse 1024;
+    var preset_steps: ?u32 = null;
+    if (eff_aspect) |asp| {
+        if (iprefs.resolveSize(ctx.caps, eff_model, asp, eff_tier)) |sz| {
+            req_w = sz.width;
+            req_h = sz.height;
+            preset_steps = sz.steps;
+        }
+    }
+    const eff_steps: ?u32 = args.steps orelse preset_steps;
 
     var ref_uris: std.ArrayList([]u8) = .empty;
     defer {
@@ -297,6 +424,75 @@ fn execGenerateOrEdit(
         }
     }
 
+    // Prompt writer (`#61`): runs ONLY when `brief` is given without explicit `prompt`.
+    // When `prompt` is given directly, the writer is skipped completely.
+    var written_opt: ?pwriter.WrittenPrompt = null;
+    defer if (written_opt) |*w| w.deinit(gpa);
+    var used_brief: ?[]const u8 = null;
+    var used_guide: ?dstore.GuideRef = null;
+    var active_text: []const u8 = base_prompt;
+
+    if (args.prompt == null and args.brief != null) {
+        used_brief = base_prompt;
+        var plan_opt = try dstore.loadPlan(gpa, ctx.backend, ctx.session_id);
+        defer if (plan_opt) |*p| p.deinit();
+        const edit_imgs_const: []const []const u8 = @ptrCast(ref_uris.items);
+        written_opt = try pwriter.writePrompt(gpa, ctx.io, ctx.backend, ctx.caps, ctx.guides_dir, &ctx.prompt_cache, .{
+            .brief = base_prompt,
+            .model_id = eff_model,
+            .aspect_hint = eff_aspect,
+            .is_edit = is_edit,
+            .transparent = eff_rgba orelse false,
+            .loras = eff_loras,
+            .checklist = if (plan_opt) |p| p.record.checklist else &.{},
+            .edit_images = if (is_edit) edit_imgs_const else &.{},
+        });
+        active_text = written_opt.?.prompt;
+        used_guide = .{ .id = written_opt.?.guide_id, .version = written_opt.?.guide_version };
+        // User aspect always wins; writer's suggested aspect applies only if user & model left it auto.
+        if (!iprefs.isExplicit(user_img.aspect) and !iprefs.isExplicit(args.aspect) and parent_aspect == null) {
+            if (written_opt.?.aspect) |wa| {
+                if (iprefs.resolveSize(ctx.caps, eff_model, wa, eff_tier)) |sz| {
+                    eff_aspect = wa;
+                    req_w = sz.width;
+                    req_h = sz.height;
+                    preset_steps = sz.steps;
+                }
+            }
+        }
+    }
+
+    // Inject any missing LoRA trigger words into the prompt (`#60`).
+    var prompt_owned = try iprefs.injectLoraTriggerWords(gpa, active_text, ctx.caps, eff_loras);
+    defer gpa.free(prompt_owned);
+
+    if (ctx.caps.isJsonBboxModel(eff_model) or (prompt_owned.len > 0 and prompt_owned[0] == '{')) {
+        var lint = try art.lintIdeogramJson(gpa, prompt_owned);
+        defer lint.deinit(gpa);
+        if (!lint.valid) {
+            return .{
+                .output = try gpa.print("error: Ideogram JSON bbox lint failed (0 ms GPU spent): {s}", .{lint.message}),
+                .exit_code = 2,
+            };
+        }
+        if (lint.normalized_json) |nj| {
+            gpa.free(prompt_owned);
+            prompt_owned = try gpa.dupe(u8, nj);
+        }
+    }
+    const prompt = prompt_owned;
+
+    if (eff_seed) |sd| {
+        if ((args.n orelse 1) == 1) {
+            if (ctx.tracker.findDuplicate(prompt, sd, req_w, req_h)) |dup_n| {
+                return .{
+                    .output = try gpa.print("error: identical (prompt, seed={d}, {d}x{d}) already rendered as iteration {d}; change prompt or seed.", .{ sd, req_w, req_h, dup_n }),
+                    .exit_code = 2,
+                };
+            }
+        }
+    }
+
     if (args.region) |reg| {
         if (reg[0] >= reg[2] or reg[1] >= reg[3] or reg[2] > 1000 or reg[3] > 1000) {
             return .{ .output = try gpa.dupe(u8, "error: region must be [y0,x0,y1,x1] within 0..1000 with y0<y1 and x0<x1"), .exit_code = 2 };
@@ -307,27 +503,36 @@ fn execGenerateOrEdit(
     defer body.deinit(gpa);
     try body.appendSlice(gpa, "{\"prompt\":");
     try protocol.appendJsonString(gpa, &body, prompt);
-    if (args.model) |m| {
+    if (eff_model) |m| {
         if (m.len > 0) {
             try body.appendSlice(gpa, ",\"model\":");
             try protocol.appendJsonString(gpa, &body, m);
         }
     }
-    if (args.width) |w| try body.print(gpa, ",\"width\":{d}", .{w});
-    if (args.height) |h| try body.print(gpa, ",\"height\":{d}", .{h});
-    if (args.seed) |sd| try body.print(gpa, ",\"seed\":{d}", .{sd});
+    try body.print(gpa, ",\"width\":{d},\"height\":{d}", .{ req_w, req_h });
+    if (eff_seed) |sd| try body.print(gpa, ",\"seed\":{d}", .{sd});
     if (args.n) |n_cnt| try body.print(gpa, ",\"n\":{d}", .{@min(n_cnt, ctx.tracker.limits.drafts)});
-    if (args.steps) |st| try body.print(gpa, ",\"steps\":{d}", .{st});
+    if (eff_steps) |st| try body.print(gpa, ",\"steps\":{d}", .{st});
     if (args.denoise) |dn| try body.print(gpa, ",\"denoise\":{d:.3}", .{dn});
-    if (args.rgba) |rg| try body.print(gpa, ",\"rgba\":{}", .{rg});
+    if (eff_rgba) |rg| try body.print(gpa, ",\"rgba\":{}", .{rg});
+    if (eff_loras.len > 0) {
+        try body.appendSlice(gpa, ",\"loras\":[");
+        for (eff_loras, 0..) |lr, li| {
+            if (li > 0) try body.append(gpa, ',');
+            try body.appendSlice(gpa, "{\"id\":");
+            try protocol.appendJsonString(gpa, &body, lr.id);
+            try body.print(gpa, ",\"strength\":{d:.2}}}", .{lr.strength});
+        }
+        try body.append(gpa, ']');
+    }
     if (is_edit) {
         if (args.region) |reg| {
-            if (ctx.caps.supportsRegionEdit(args.model)) {
+            if (ctx.caps.supportsRegionEdit(eff_model)) {
                 try body.print(gpa, ",\"region\":[{d},{d},{d},{d}]", .{ reg[0], reg[1], reg[2], reg[3] });
             }
         }
     }
-    if (args.acceleration) |acc| {
+    if (eff_accel) |acc| {
         if (std.mem.eql(u8, acc, "draft")) {
             try body.appendSlice(gpa, ",\"dicache\":\"fast\"");
         }
@@ -398,16 +603,30 @@ fn execGenerateOrEdit(
         const depth = ctx.tracker.nextEditDepth(primary_parent_iter);
         const op_name: []const u8 = if (is_edit) (if (args.region != null) "region" else "edit") else "generate";
         const parents_slice: []const []const u8 = args.sources orelse &.{};
+        var ver_loras: std.ArrayList(iprefs.VersionLora) = .empty;
+        defer ver_loras.deinit(gpa);
+        for (eff_loras) |lr| {
+            const title: []const u8 = if (ctx.caps.findLora(lr.id)) |li| li.title else lr.id;
+            try ver_loras.append(gpa, .{ .id = lr.id, .title = title, .strength = lr.strength });
+        }
+
         const rec: dstore.VersionRecord = .{
             .v = 1,
             .n = next_iter,
             .op = op_name,
             .parents = parents_slice,
+            .brief = used_brief,
             .prompt = prompt,
+            .guide = used_guide,
             .model = model_used,
+            .aspect = eff_aspect,
+            .tier = eff_tier,
             .w = if (out_w > 0) @intCast(out_w) else req_w,
             .h = if (out_h > 0) @intCast(out_h) else req_h,
             .seed = item_seed,
+            .steps = eff_steps,
+            .rgba = eff_rgba,
+            .loras = ver_loras.items,
             .region = if (is_edit) args.region else null,
             .depth = depth,
             .status = "candidate",
@@ -418,11 +637,11 @@ fn execGenerateOrEdit(
             return .{ .output = try gpa.print("error: failed to save iteration: {t}", .{err}), .exit_code = 1 };
         };
         next_iter += 1;
-        try ctx.tracker.record(gpa, iter_n, prompt, if (item_seed >= 0) @intCast(item_seed) else 0, req_w, req_h, primary_parent_iter);
+        try ctx.tracker.recordWithMeta(gpa, iter_n, prompt, if (item_seed >= 0) @intCast(item_seed) else 0, req_w, req_h, primary_parent_iter, depth, eff_aspect);
         try out_imgs.append(gpa, try art.encodePngDataUri(gpa, png_bytes));
         if (idx > 0) try summary.append(gpa, '\n');
-        try summary.print(gpa, "saved iteration {d} (iters/iter_{d:0>2}.png, model={s}, {d}x{d}, seed={d}) — image attached for visual inspection", .{
-            iter_n, iter_n, model_used, out_w, out_h, item_seed,
+        try summary.print(gpa, "saved iteration {d} (iters/iter_{d:0>2}.png, model={s}, {d}x{d}, tier={s}, seed={d}){s} — image attached for visual inspection", .{
+            iter_n, iter_n, model_used, rec.w, rec.h, eff_tier, item_seed, user_notes.items,
         });
     }
 
@@ -569,10 +788,12 @@ pub const MockBackend = struct {
     complete_reply: []const u8 = "{\"accepted\":true,\"verdicts\":[{\"id\":\"c1\",\"pass\":true,\"note\":\"ok\",\"bbox\":null}],\"summary\":\"good\",\"recommended_op\":\"accept\"}",
     complete_calls: u32 = 0,
     image_calls: u32 = 0,
+    last_image_body: ?[]u8 = null,
     files: std.StringHashMapUnmanaged([]u8) = .empty,
 
     /// Releases all stored in-memory artifacts.
     pub fn deinit(self: *MockBackend) void {
+        if (self.last_image_body) |b| self.gpa.free(b);
         var it = self.files.iterator();
         while (it.next()) |e| {
             self.gpa.free(e.key_ptr.*);
@@ -594,9 +815,11 @@ pub const MockBackend = struct {
         };
     }
 
-    fn postImageImpl(ctx: *anyopaque, gpa: Allocator, _: bool, _: []const u8) dc.BackendError![]u8 {
+    fn postImageImpl(ctx: *anyopaque, gpa: Allocator, _: bool, body: []const u8) dc.BackendError![]u8 {
         const self: *MockBackend = @ptrCast(@alignCast(ctx));
         self.image_calls += 1;
+        if (self.last_image_body) |old| self.gpa.free(old);
+        self.last_image_body = try self.gpa.dupe(u8, body);
         return try gpa.print(
             "{{\"model\":\"qwen-image-2.1-turbo\",\"width\":4,\"height\":4,\"seed\":42,\"data\":[{{\"b64_json\":\"{s}\",\"seed\":42}}]}}",
             .{self.png_b64},

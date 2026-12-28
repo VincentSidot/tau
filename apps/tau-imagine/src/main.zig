@@ -13,6 +13,10 @@ const dc = @import("daemon_client.zig");
 const art = @import("artifacts.zig");
 const v1 = @import("tools_v1.zig");
 const dstore = @import("director_store.zig");
+const iprefs = @import("image_prefs.zig");
+const guides = @import("guides.zig");
+const ideo_lint = @import("ideogram_lint.zig");
+const pwriter = @import("prompt_writer.zig");
 const director = @import("tools_director.zig");
 const v2 = @import("tools_v2.zig");
 const executor = @import("executor.zig");
@@ -30,6 +34,9 @@ pub const std_options: std.Options = .{
 pub const Command = union(enum) {
     help,
     version,
+    guides: struct {
+        check: bool = false,
+    },
     studio: struct {
         listen: []const u8 = "127.0.0.1:7430",
         socket: ?[]const u8 = null,
@@ -66,6 +73,18 @@ pub fn parseArgs(args: []const []const u8) ParseError!Command {
     if (args.len == 0) return .help;
     if (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h") or std.mem.eql(u8, args[0], "help")) return .help;
     if (std.mem.eql(u8, args[0], "--version") or std.mem.eql(u8, args[0], "-V") or std.mem.eql(u8, args[0], "version")) return .version;
+
+    if (std.mem.eql(u8, args[0], "guides")) {
+        var check = false;
+        if (args.len > 1) {
+            if (std.mem.eql(u8, args[1], "check")) {
+                check = true;
+            } else if (!std.mem.eql(u8, args[1], "list")) {
+                return error.UnknownFlag;
+            }
+        }
+        return .{ .guides = .{ .check = check } };
+    }
 
     if (std.mem.eql(u8, args[0], "studio") or std.mem.eql(u8, args[0], "serve")) {
         var listen: []const u8 = "127.0.0.1:7430";
@@ -221,6 +240,11 @@ pub fn main(init: std.process.Init) u8 {
             writeStdout(init.io, line);
             return 0;
         },
+        .guides => |gopt| {
+            const gdir = guides.defaultGuidesDir(init.gpa, init.environ_map) catch return 1;
+            defer init.gpa.free(gdir);
+            return runGuidesCmd(init.gpa, init.io, gdir, gopt.check);
+        },
         .studio => |st| {
             if (st.log_level) |spec| protocol.logging.configure(spec);
             var ep = protocol.resolveDaemonEndpoint(init.gpa, init.environ_map, st.socket, st.host) catch {
@@ -234,10 +258,13 @@ pub fn main(init: std.process.Init) u8 {
             };
             const taste_dir = executor.defaultTasteDir(init.gpa, init.environ_map) catch return 1;
             defer init.gpa.free(taste_dir);
+            const guides_dir = guides.defaultGuidesDir(init.gpa, init.environ_map) catch return 1;
+            defer init.gpa.free(guides_dir);
             return studio.serve(init.gpa, init.io, .{
                 .listen = listen_hp,
                 .daemon_endpoint = ep.endpoint,
                 .taste_dir = taste_dir,
+                .guides_dir = guides_dir,
             });
         },
         .run => |opt| {
@@ -249,9 +276,47 @@ pub fn main(init: std.process.Init) u8 {
             defer ep.deinit(init.gpa);
             const taste_dir = executor.defaultTasteDir(init.gpa, init.environ_map) catch return 1;
             defer init.gpa.free(taste_dir);
-            return runCliTurn(init.gpa, init.io, ep.endpoint, taste_dir, opt);
+            const guides_dir = guides.defaultGuidesDir(init.gpa, init.environ_map) catch return 1;
+            defer init.gpa.free(guides_dir);
+            return runCliTurn(init.gpa, init.io, ep.endpoint, taste_dir, guides_dir, opt);
         },
     }
+}
+
+fn runGuidesCmd(gpa: Allocator, io: std.Io, guides_dir: []const u8, do_check: bool) u8 {
+    if (!do_check) {
+        var listed = guides.listGuides(gpa, io, guides_dir) catch return 1;
+        defer listed.deinit();
+        var buf: [256]u8 = undefined;
+        for (listed.guides) |g| {
+            const line = std.mem.print(&buf, "{s}\tfamily={s}\tv={s}\tchecked={s}\toverridden={}\n", .{
+                g.id, g.family, g.version, g.checked, g.overridden,
+            }) catch continue;
+            writeStdout(io, line);
+        }
+        return 0;
+    }
+    const CurlCtx = struct {
+        io: std.Io,
+        fn fetch(raw: *anyopaque, a: Allocator, url: []const u8) ?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return guides.fetchUrlWithCurl(self.io, a, url);
+        }
+    };
+    var cctx: CurlCtx = .{ .io = io };
+    const entries = guides.checkGuideSources(gpa, io, guides_dir, .{ .ctx = &cctx, .fetchFn = CurlCtx.fetch }) catch return 1;
+    defer {
+        for (entries) |*e| e.deinit(gpa);
+        gpa.free(entries);
+    }
+    var buf: [512]u8 = undefined;
+    for (entries) |e| {
+        const line = std.mem.print(&buf, "[{s}] {s} <- {s} ({d} bytes; read-only, nothing auto-applied)\n", .{
+            @tagName(e.status), e.guide_id, e.url, e.bytes,
+        }) catch continue;
+        writeStdout(io, line);
+    }
+    return 0;
 }
 
 fn runCliTurn(
@@ -259,6 +324,7 @@ fn runCliTurn(
     io: std.Io,
     endpoint: protocol.Endpoint,
     taste_dir: []const u8,
+    guides_dir: []const u8,
     opt: anytype,
 ) u8 {
     var http_be: dc.HttpBackend = .{ .io = io, .endpoint = endpoint };
@@ -334,6 +400,7 @@ fn runCliTurn(
         .io = io,
         .session_id = sid,
         .taste_dir = taste_dir,
+        .guides_dir = guides_dir,
         .caps = &caps,
         .backend = http_be.backend(),
     };
@@ -525,6 +592,10 @@ test {
     _ = dc;
     _ = art;
     _ = dstore;
+    _ = iprefs;
+    _ = guides;
+    _ = ideo_lint;
+    _ = pwriter;
     _ = v1;
     _ = director;
     _ = v2;

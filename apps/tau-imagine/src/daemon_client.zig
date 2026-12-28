@@ -14,6 +14,44 @@ const Allocator = std.mem.Allocator;
 /// Maximum response body accepted from `/v1/images/*` (64 MiB for multi-seed base64 PNGs).
 pub const max_image_response_bytes: usize = 64 << 20;
 
+/// One size preset advertised by a model under Neutrino `#177`.
+pub const SizePreset = struct {
+    aspect: []u8,
+    tier: []u8,
+    width: u32,
+    height: u32,
+    steps: ?u32 = null,
+
+    /// Releases owned strings.
+    pub fn deinit(self: *SizePreset, gpa: Allocator) void {
+        gpa.free(self.aspect);
+        gpa.free(self.tier);
+    }
+};
+
+/// Metadata for one image LoRA advertised by `GET /capabilities` or `GET /v1/images/loras` (`#60`).
+pub const LoraInfo = struct {
+    id: []u8,
+    title: []u8,
+    family: []u8 = &.{},
+    models: [][]u8 = &.{},
+    trigger_words: [][]u8 = &.{},
+    note: []u8 = &.{},
+    default_strength: f32 = 1.0,
+
+    /// Releases all owned strings and slices.
+    pub fn deinit(self: *LoraInfo, gpa: Allocator) void {
+        gpa.free(self.id);
+        gpa.free(self.title);
+        if (self.family.len > 0) gpa.free(self.family);
+        for (self.models) |m| gpa.free(m);
+        if (self.models.len > 0) gpa.free(self.models);
+        for (self.trigger_words) |t| gpa.free(t);
+        if (self.trigger_words.len > 0) gpa.free(self.trigger_words);
+        if (self.note.len > 0) gpa.free(self.note);
+    }
+};
+
 /// Metadata for one image generation model advertised by `GET /capabilities`.
 pub const ImageModelInfo = struct {
     id: []u8,
@@ -22,13 +60,17 @@ pub const ImageModelInfo = struct {
     supports_rgba: bool = false,
     supports_denoise: bool = false,
     supports_region: bool = false,
+    supports_lora: bool = false,
     default_steps: u32 = 6,
+    sizes: []SizePreset = &.{},
 
-    /// Releases all owned strings.
+    /// Releases all owned strings and size presets.
     pub fn deinit(self: *ImageModelInfo, gpa: Allocator) void {
         gpa.free(self.id);
         gpa.free(self.family);
         gpa.free(self.prompt_format);
+        for (self.sizes) |*sz| sz.deinit(gpa);
+        if (self.sizes.len > 0) gpa.free(self.sizes);
     }
 };
 
@@ -37,47 +79,63 @@ pub const CapabilitiesInfo = struct {
     vision: bool = false,
     vision_vqa_score: bool = false,
     image_enabled: bool = false,
+    loras_configured: bool = false,
     default_image_model: ?[]u8 = null,
     image_models: []ImageModelInfo = &.{},
+    loras: []LoraInfo = &.{},
 
     /// Releases all owned strings and slices.
     pub fn deinit(self: *CapabilitiesInfo, gpa: Allocator) void {
         if (self.default_image_model) |m| gpa.free(m);
         for (self.image_models) |*im| im.deinit(gpa);
         if (self.image_models.len > 0) gpa.free(self.image_models);
+        for (self.loras) |*lr| lr.deinit(gpa);
+        if (self.loras.len > 0) gpa.free(self.loras);
         self.* = .{};
+    }
+
+    /// Finds an `ImageModelInfo` by `requested_model` (or `default_image_model` when null/`"auto"`).
+    pub fn findModel(self: *const CapabilitiesInfo, requested_model: ?[]const u8) ?ImageModelInfo {
+        const target = if (requested_model) |rm|
+            if (rm.len > 0 and !std.ascii.eqlIgnoreCase(rm, "auto")) rm else (self.default_image_model orelse "")
+        else
+            (self.default_image_model orelse "");
+        for (self.image_models) |im| {
+            if (std.ascii.eqlIgnoreCase(im.id, target) or std.ascii.eqlIgnoreCase(im.family, target) or
+                (target.len > 0 and im.id.len >= target.len and std.ascii.eqlIgnoreCase(im.id[0..target.len], target)))
+            {
+                return im;
+            }
+        }
+        return null;
+    }
+
+    /// Finds a `LoraInfo` by exact or case-insensitive `id`.
+    pub fn findLora(self: *const CapabilitiesInfo, id: []const u8) ?LoraInfo {
+        for (self.loras) |l| {
+            if (std.ascii.eqlIgnoreCase(l.id, id)) return l;
+        }
+        return null;
+    }
+
+    /// True if at least one configured model advertises `supports_lora == true`.
+    pub fn anyLoraModel(self: *const CapabilitiesInfo) bool {
+        for (self.image_models) |im| {
+            if (im.supports_lora) return true;
+        }
+        return false;
     }
 
     /// Returns `true` if `requested_model` (or default when null) advertises `supports_region` (`neutrino#172`).
     pub fn supportsRegionEdit(self: *const CapabilitiesInfo, requested_model: ?[]const u8) bool {
-        const target = if (requested_model) |rm|
-            if (rm.len > 0 and !std.ascii.eqlIgnoreCase(rm, "auto")) rm else (self.default_image_model orelse "")
-        else
-            (self.default_image_model orelse "");
-        for (self.image_models) |im| {
-            if (std.ascii.eqlIgnoreCase(im.id, target) or std.ascii.eqlIgnoreCase(im.family, target) or
-                (target.len > 0 and im.id.len >= target.len and std.ascii.eqlIgnoreCase(im.id[0..target.len], target)))
-            {
-                return im.supports_region;
-            }
-        }
-        return false;
+        const im = self.findModel(requested_model) orelse return false;
+        return im.supports_region;
     }
 
     /// Returns `true` if `requested_model` (or default when null) uses Ideogram `"json_bbox"` prompting.
     pub fn isJsonBboxModel(self: *const CapabilitiesInfo, requested_model: ?[]const u8) bool {
-        const target = if (requested_model) |rm|
-            if (rm.len > 0 and !std.ascii.eqlIgnoreCase(rm, "auto")) rm else (self.default_image_model orelse "")
-        else
-            (self.default_image_model orelse "");
-        for (self.image_models) |im| {
-            if (std.ascii.eqlIgnoreCase(im.id, target) or std.ascii.eqlIgnoreCase(im.family, target) or
-                (target.len > 0 and im.id.len >= target.len and std.ascii.eqlIgnoreCase(im.id[0..target.len], target)))
-            {
-                return std.mem.eql(u8, im.prompt_format, "json_bbox");
-            }
-        }
-        return false;
+        const im = self.findModel(requested_model) orelse return false;
+        return std.mem.eql(u8, im.prompt_format, "json_bbox");
     }
 };
 
@@ -110,9 +168,17 @@ pub fn parseCapabilities(gpa: Allocator, raw_json: []const u8) Allocator.Error!C
             if (iv.object.get("enabled")) |ev| {
                 if (ev == .bool) out.image_enabled = ev.bool;
             }
+            if (iv.object.get("loras_configured")) |lcv| {
+                if (lcv == .bool) out.loras_configured = lcv.bool;
+            }
             if (iv.object.get("default_model")) |dm| {
                 if (dm == .string and dm.string.len > 0) {
                     out.default_image_model = try gpa.dupe(u8, dm.string);
+                }
+            }
+            if (iv.object.get("loras")) |lv| {
+                if (lv == .array) {
+                    out.loras = try parseLoraArray(gpa, lv.array.items);
                 }
             }
             if (iv.object.get("models")) |mv| {
@@ -132,6 +198,7 @@ pub fn parseCapabilities(gpa: Allocator, raw_json: []const u8) Allocator.Error!C
                         const rgba = if (eo.get("supports_rgba")) |v| (if (v == .bool) v.bool else false) else false;
                         const denoise = if (eo.get("supports_denoise")) |v| (if (v == .bool) v.bool else false) else false;
                         const region = if (eo.get("supports_region")) |v| (if (v == .bool) v.bool else false) else false;
+                        const sup_lora = if (eo.get("supports_lora")) |v| (if (v == .bool) v.bool else false) else false;
                         const steps: u32 = if (eo.get("default_steps")) |v|
                             (if (v == .integer and v.integer > 0) @intCast(v.integer) else 6)
                         else
@@ -142,6 +209,14 @@ pub fn parseCapabilities(gpa: Allocator, raw_json: []const u8) Allocator.Error!C
                         errdefer gpa.free(fam_dup);
                         const pf_dup = try gpa.dupe(u8, pf_s);
                         errdefer gpa.free(pf_dup);
+                        const sizes: []SizePreset = if (eo.get("sizes")) |szv|
+                            (if (szv == .array) try parseSizesArray(gpa, szv.array.items) else &.{})
+                        else
+                            &.{};
+                        errdefer {
+                            for (sizes) |*sz| sz.deinit(gpa);
+                            if (sizes.len > 0) gpa.free(sizes);
+                        }
                         try list.append(gpa, .{
                             .id = id_dup,
                             .family = fam_dup,
@@ -149,7 +224,9 @@ pub fn parseCapabilities(gpa: Allocator, raw_json: []const u8) Allocator.Error!C
                             .supports_rgba = rgba,
                             .supports_denoise = denoise,
                             .supports_region = region,
+                            .supports_lora = sup_lora,
                             .default_steps = steps,
+                            .sizes = sizes,
                         });
                     }
                     out.image_models = try list.toOwnedSlice(gpa);
@@ -158,6 +235,90 @@ pub fn parseCapabilities(gpa: Allocator, raw_json: []const u8) Allocator.Error!C
         }
     }
     return out;
+}
+
+fn parseLoraArray(gpa: Allocator, items: []const std.json.Value) Allocator.Error![]LoraInfo {
+    var list: std.ArrayList(LoraInfo) = .empty;
+    errdefer {
+        for (list.items) |*l| l.deinit(gpa);
+        list.deinit(gpa);
+    }
+    for (items) |entry| {
+        if (entry == .string and entry.string.len > 0) {
+            const id_dup = try gpa.dupe(u8, entry.string);
+            errdefer gpa.free(id_dup);
+            const title_dup = try gpa.dupe(u8, entry.string);
+            errdefer gpa.free(title_dup);
+            try list.append(gpa, .{ .id = id_dup, .title = title_dup });
+        } else if (entry == .object) {
+            const eo = entry.object;
+            const id_s = if (eo.get("id")) |v| (if (v == .string) v.string else "") else "";
+            if (id_s.len == 0) continue;
+            const title_s = if (eo.get("title")) |v| (if (v == .string and v.string.len > 0) v.string else id_s) else id_s;
+            const fam_s = if (eo.get("family")) |v| (if (v == .string) v.string else "") else "";
+            const note_s = if (eo.get("note")) |v| (if (v == .string) v.string else "") else "";
+            const def_str: f32 = if (eo.get("default_strength")) |v| switch (v) {
+                .float => |f| @floatCast(f),
+                .integer => |n| @floatFromInt(n),
+                else => 1.0,
+            } else 1.0;
+
+            var info: LoraInfo = .{
+                .id = try gpa.dupe(u8, id_s),
+                .title = try gpa.dupe(u8, title_s),
+                .default_strength = def_str,
+            };
+            errdefer info.deinit(gpa);
+            if (fam_s.len > 0) info.family = try gpa.dupe(u8, fam_s);
+            if (note_s.len > 0) info.note = try gpa.dupe(u8, note_s);
+            if (eo.get("models")) |mv| {
+                if (mv == .array) info.models = try dupStringArray(gpa, mv.array.items);
+            }
+            if (eo.get("trigger_words")) |tv| {
+                if (tv == .array) info.trigger_words = try dupStringArray(gpa, tv.array.items);
+            }
+            try list.append(gpa, info);
+        }
+    }
+    return list.toOwnedSlice(gpa);
+}
+
+fn parseSizesArray(gpa: Allocator, items: []const std.json.Value) Allocator.Error![]SizePreset {
+    var list: std.ArrayList(SizePreset) = .empty;
+    errdefer {
+        for (list.items) |*s| s.deinit(gpa);
+        list.deinit(gpa);
+    }
+    for (items) |entry| {
+        if (entry != .object) continue;
+        const eo = entry.object;
+        const asp = if (eo.get("aspect")) |v| (if (v == .string) v.string else "") else "";
+        const tier = if (eo.get("tier")) |v| (if (v == .string) v.string else "full") else "full";
+        const w: u32 = if (eo.get("width")) |v| (if (v == .integer and v.integer > 0) @intCast(v.integer) else 0) else 0;
+        const h: u32 = if (eo.get("height")) |v| (if (v == .integer and v.integer > 0) @intCast(v.integer) else 0) else 0;
+        if (asp.len == 0 or w == 0 or h == 0) continue;
+        const steps: ?u32 = if (eo.get("steps")) |v| (if (v == .integer and v.integer > 0) @intCast(v.integer) else null) else null;
+        const asp_dup = try gpa.dupe(u8, asp);
+        errdefer gpa.free(asp_dup);
+        const tier_dup = try gpa.dupe(u8, tier);
+        errdefer gpa.free(tier_dup);
+        try list.append(gpa, .{ .aspect = asp_dup, .tier = tier_dup, .width = w, .height = h, .steps = steps });
+    }
+    return list.toOwnedSlice(gpa);
+}
+
+fn dupStringArray(gpa: Allocator, items: []const std.json.Value) Allocator.Error![][]u8 {
+    var list: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (list.items) |s| gpa.free(s);
+        list.deinit(gpa);
+    }
+    for (items) |it| {
+        if (it == .string and it.string.len > 0) {
+            try list.append(gpa, try gpa.dupe(u8, it.string));
+        }
+    }
+    return list.toOwnedSlice(gpa);
 }
 
 /// Errors returned by `Backend` calls.
