@@ -62,7 +62,7 @@ pub fn handleComplete(
         .nodes = nodes_buf[0..node_count],
         .tool_mode = "none",
         .reasoning_effort = cr.reasoning_effort,
-        .temperature = cr.temperature orelse 0.7,
+        .temperature = cr.temperature,
         .cache_policy = "ephemeral",
         .max_tokens = cr.max_tokens orelse 1024,
     }, null, &cancel) catch |err| {

@@ -76,8 +76,8 @@ pub const LiveAgentStrip = struct {
             std.mem.print(&right_buf, "⚡ {d} sub · Alt+A", .{self.running_subagents}) catch "Alt+A"
         else
             "Alt+A agents";
-        const right_w: u16 = @intCast(@min(unicode.displayWidth(right_txt) + 2, surf.width() / 2));
-        const right_x: u16 = surf.width() -| right_w;
+        const right_w: u16 = @intCast(@min(unicode.displayWidth(right_txt), surf.width() / 2));
+        const right_x: u16 = surf.width() -| right_w -| 1;
 
         if (self.prefill.phase == .prefilling) {
             self.renderPrefillBar(surf, theme, bg, right_x, right_txt);
@@ -100,7 +100,7 @@ pub const LiveAgentStrip = struct {
             if (self.phase == .thinking and !self.show_thoughts and std.mem.eql(u8, self.agent_id, "main")) {
                 _ = surf.putText(x, 0, unicode.truncateToWidth("reasoning… (Ctrl+T to peek)", room).slice, theme.thought.withBg(bg));
             } else {
-                var clean_buf: [192]u8 = undefined;
+                var clean_buf: [1024]u8 = undefined;
                 const snippet = extractOneLineTail(&clean_buf, self.live_tail, room);
                 if (snippet.len > 0) {
                     const snip_st = switch (self.phase) {
@@ -146,7 +146,7 @@ pub const LiveAgentStrip = struct {
 
         const clamped_done = @min(p.prefill_done, p.prefill_total);
         const pct: u64 = @min(@as(u64, 100), (clamped_done * 100) / p.prefill_total);
-        const bar_cells: u16 = 8;
+        const bar_cells: u16 = if (surf.width() >= 110) 16 else if (surf.width() >= 76) 12 else 8;
         const filled: u16 = @intCast(@min(@as(u64, bar_cells), (clamped_done * bar_cells) / p.prefill_total));
 
         x += surf.putText(x, 0, "PREFILL ", bold_accent);
@@ -421,10 +421,14 @@ fn statusIcon(status: protocol.TaskStatus, spinner: u21) u21 {
     };
 }
 
-fn extractOneLineTail(buf: *[192]u8, src: []const u8, max_cols: u16) []const u8 {
+fn extractOneLineTail(buf: *[1024]u8, src: []const u8, max_cols: u16) []const u8 {
     if (src.len == 0 or max_cols == 0) return "";
-    // Normalize the last <=192 bytes into a single printable line.
-    const start = if (src.len > buf.len) src.len - buf.len else 0;
+    // Normalize the last <=1024 bytes into a single printable line.
+    const start = if (src.len > buf.len) blk: {
+        var s = src.len - buf.len;
+        while (s < src.len and (src[s] & 0xC0) == 0x80) : (s += 1) {}
+        break :blk s;
+    } else 0;
     var n: usize = 0;
     var prev_space = false;
     for (src[start..]) |b| {
@@ -444,10 +448,19 @@ fn extractOneLineTail(buf: *[192]u8, src: []const u8, max_cols: u16) []const u8 
     const clean = std.mem.trim(u8, buf[0..n], " ");
     const w = unicode.displayWidth(clean);
     if (w <= max_cols) return clean;
-    // Keep the rightmost `max_cols` bytes (aligned on a UTF-8 char boundary).
-    var cut = clean.len -| @as(usize, max_cols);
-    while (cut < clean.len and (clean[cut] & 0xC0) == 0x80) : (cut += 1) {}
-    return clean[cut..];
+    // Walk backward from the end accumulating exact UTF-8 display column width so
+    // wide terminals and multi-byte UTF-8 text fill the entire available width cleanly.
+    var cols_used: usize = 0;
+    var pos: usize = clean.len;
+    while (pos > 0) {
+        var char_start = pos - 1;
+        while (char_start > 0 and (clean[char_start] & 0xC0) == 0x80) : (char_start -= 1) {}
+        const cw = unicode.displayWidth(clean[char_start..pos]);
+        if (cols_used + cw > max_cols) break;
+        cols_used += cw;
+        pos = char_start;
+    }
+    return clean[pos..];
 }
 
 fn renderWrappedTail(surf: buffer.Surface, y0: u16, y1: u16, src: []const u8, st: style.Style) void {
@@ -536,4 +549,42 @@ test "LiveAgentStrip and AgentInspector render live phase, trace tail, and steer
     try std.testing.expect(std.mem.find(u8, out, "TOOL CALL") != null);
     try std.testing.expect(std.mem.find(u8, out, "Checking leak counters...") != null);
     try std.testing.expect(std.mem.find(u8, out, "Steer t-1> also check daemon routes") != null);
+}
+
+test "LiveAgentStrip fills full wide terminal width with UTF-8 live transcript (#39)" {
+    const gpa = std.testing.allocator;
+    var screen = buffer.Screen.init(gpa);
+    defer screen.deinit();
+    const wide_w: u16 = 220;
+    try screen.resize(wide_w, 2);
+    screen.beginFrame();
+
+    // Long French multi-byte transcript (>350 bytes) that used to truncate at 192 bytes.
+    const long_tail =
+        "Vérification complète de l'implémentation du streaming SSE, des résultats d'outils, " ++
+        "de la mémoire /void/self/scratch et du rendu plein écran sur terminal large avec " ++
+        "accents français éàçùêîô et un marqueur de fin très précis: END_WIDE_MARKER_220.";
+    const strip: LiveAgentStrip = .{
+        .active = true,
+        .agent_id = "main",
+        .phase = .generating,
+        .live_tail = long_tail,
+        .running_subagents = 0,
+        .show_thoughts = true,
+    };
+    strip.render(screen.surface().sub(.{ .x = 0, .y = 0, .w = wide_w, .h = 1 }), style.Theme.dark);
+    _ = try screen.diffToSlice();
+
+    const row = try screen.frontRowTextAlloc(gpa, 0);
+    defer gpa.free(row);
+    try std.testing.expect(std.mem.find(u8, row, "END_WIDE_MARKER_220.") != null);
+    try std.testing.expect(std.mem.find(u8, row, "Alt+A agents") != null);
+    // Verify the live snippet actually used >170 columns (not capped at old ~130-160 cols).
+    const trimmed_end = std.mem.trimEnd(u8, row, " ");
+    try std.testing.expect(unicode.displayWidth(trimmed_end) >= wide_w - 2);
+    // Verify full background fill across 0..wide_w.
+    const expected_bg = style.Theme.dark.code_block.bg;
+    for (0..wide_w) |x| {
+        try std.testing.expectEqual(expected_bg, screen.front.items[x].style.bg);
+    }
 }

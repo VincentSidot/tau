@@ -1,7 +1,7 @@
 ---
 id: 38
 title: Support !cmd inline shell escape in tau chat composer (run local bash command directly like other harnesses)
-status: OPEN
+status: CLOSED
 priority: medium
 area: tui
 target: bang-shell
@@ -20,6 +20,8 @@ Allow the user to type `!<command>` directly in the `tau chat` composer (just li
 ## Log
 
 - 2026-12-27 created (OPEN)
+- 2026-12-28 note: Implemented #38: !cmd inline shell escape in tau chat composer (src/cli/chat_shell.zig + chat_tui.zig) with $ prompt / shell (!cmd) indicator, async execution in session cwd, Esc/Ctrl+C cancellation, and fenced copyable .shell transcript cards. Unit tests added in chat_shell.zig and chat_tui_test.zig.
+- 2026-12-28 OPEN -> CLOSED
 
 ## Attachments
 

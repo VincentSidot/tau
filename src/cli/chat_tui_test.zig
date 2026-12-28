@@ -791,3 +791,40 @@ test "ChatTuiModel supports Enter steer, inline /queue anywhere, Ctrl+X p promot
     _ = try harness.send(.{ .key = .{ .code = .{ .char = 'p' }, .mods = .{ .alt = true } } });
     try std.testing.expect(!model.palette.open);
 }
+
+test "ChatTuiModel executes !cmd inline shell escape and copies fenced output via Ctrl+X c (#37 #38)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var st = try makeMockState(gpa, io, "s-bang");
+    defer st.deinit();
+    var model = chat_tui.ChatTuiModel.init(gpa, &st);
+    defer model.deinit(io);
+    model.enable_network = false;
+
+    var harness = try tui.app.TestHarness(chat_tui.ChatTuiModel).init(gpa, io, &model, 90, 24, false);
+    defer harness.deinit();
+    harness.start();
+
+    // Typing `!` flips the composer prompt to shell mode (`$ ` / `shell (!cmd)`).
+    _ = try harness.send(.{ .key = .{ .code = .{ .char = '!' } } });
+    try std.testing.expectEqualStrings("$ ", model.editor.prompt);
+    try std.testing.expectEqualStrings("shell (!cmd)", model.editor.title);
+
+    // Submit `!echo bang_line_1 && echo bang_line_2` -> executes locally and renders copyable code block.
+    for ("echo bang_line_1 && echo bang_line_2") |c| {
+        _ = try harness.send(.{ .key = .{ .code = .{ .char = c } } });
+    }
+    _ = try harness.send(.{ .key = .{ .code = .enter } });
+
+    try std.testing.expectEqual(@as(usize, 1), model.entries.items.len);
+    try std.testing.expectEqual(chat_tui.ChatEntry.Role.shell, model.entries.items[0].role);
+    try std.testing.expect(std.mem.find(u8, model.entries.items[0].meta.items, "(exit=0)") != null);
+    try std.testing.expect(model.scroll.latestCodeBlock() != null);
+    try std.testing.expectEqualStrings("bang_line_1\nbang_line_2", model.scroll.latestCodeBlock().?);
+
+    // `Ctrl+X c` copies the latest code block without touching the mouse (`#37`).
+    _ = try harness.send(.{ .key = .{ .code = .{ .char = 'x' }, .mods = .{ .ctrl = true } } });
+    _ = try harness.send(.{ .key = .{ .code = .{ .char = 'c' } } });
+    try std.testing.expect(std.mem.find(u8, model.toast_buf[0..model.toast_len], "copied code block") != null);
+}

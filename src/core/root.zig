@@ -382,7 +382,7 @@ pub const Engine = struct {
                 .reasoning_effort = step_effort,
                 .thinking_budget_tokens = auto_thinking.budget_tokens,
                 .include_entropy = auto_thinking.include_entropy and steps == 0,
-                .temperature = req.temperature orelse defaultTemperatureForEffort(step_effort),
+                .temperature = req.temperature,
                 .max_tokens = req.max_tokens orelse llm.default_max_tokens,
                 .max_context_images = req.max_context_images,
                 .cache_namespace = owned_refs.refs.neutrino_ns,

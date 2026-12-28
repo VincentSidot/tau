@@ -58,12 +58,28 @@ pub const MathRegion = struct {
 /// Which hover action button on a math block is targeted.
 pub const MathButton = enum { none, latex, png, mode };
 
-/// Action returned by `ScrollView.handleMouse` when hovering, clicking math, or drag-selecting text.
+/// Interactive fenced code block region inside `ScrollView` supporting `[Copy]` click-to-copy (`#37`).
+pub const CodeRegion = struct {
+    header_row: usize,
+    row_count: u16,
+    indent_cols: u16 = 2,
+    code_start: u32,
+    code_len: u32,
+};
+
+/// Screen-space clickable `[Copy]` button hitbox recorded for one visible `CodeRegion`.
+pub const CodeHit = struct {
+    region_idx: usize,
+    btn_copy: buffer.Rect,
+};
+
+/// Action returned by `ScrollView.handleMouse` when hovering, clicking math/code, or drag-selecting text.
 pub const MathMouseEvent = union(enum) {
     none,
     hover_changed,
     selection_changed,
     copy_selection,
+    copy_code: []const u8,
     copy_latex: []const u8,
     copy_png: []const u8,
     cycle_mode: u64,
@@ -88,20 +104,28 @@ pub const MathHit = struct {
 pub const ScrollView = struct {
     /// Maximum number of visible interactive math hitboxes tracked per frame.
     pub const max_math_hits: usize = 16;
+    /// Maximum number of visible fenced code block `[Copy]` hitboxes tracked per frame.
+    pub const max_code_hits: usize = 32;
 
     text_pool: std.ArrayList(u8) = .empty,
     runs: std.ArrayList(RunSpan) = .empty,
     lines: std.ArrayList(LineEntry) = .empty,
     images: std.ArrayList(ImageAnchor) = .empty,
     math_regions: std.ArrayList(MathRegion) = .empty,
+    code_regions: std.ArrayList(CodeRegion) = .empty,
 
     /// Screen-space hitboxes populated during the latest `render()` call.
     math_hits: [max_math_hits]MathHit = undefined,
     math_hit_count: u8 = 0,
+    code_hits: [max_code_hits]CodeHit = undefined,
+    code_hit_count: u8 = 0,
     hovered_math_idx: ?usize = null,
     hovered_btn: MathButton = .none,
+    hovered_code_idx: ?usize = null,
     copied_flash_idx: ?usize = null,
     copied_flash_until_tick: u64 = 0,
+    code_copied_flash_idx: ?usize = null,
+    code_copied_flash_until_tick: u64 = 0,
     last_click_idx: ?usize = null,
     last_click_tick: u64 = 0,
 
@@ -125,6 +149,7 @@ pub const ScrollView = struct {
         self.lines.deinit(gpa);
         self.images.deinit(gpa);
         self.math_regions.deinit(gpa);
+        self.code_regions.deinit(gpa);
     }
 
     /// Clears all lines and images while retaining allocated buffer capacity (0 steady-state allocs).
@@ -134,7 +159,9 @@ pub const ScrollView = struct {
         self.lines.clearRetainingCapacity();
         self.images.clearRetainingCapacity();
         self.math_regions.clearRetainingCapacity();
+        self.code_regions.clearRetainingCapacity();
         self.math_hit_count = 0;
+        self.code_hit_count = 0;
     }
 
     /// Starts a new visual line and returns its index.
@@ -279,18 +306,57 @@ pub const ScrollView = struct {
         });
     }
 
+    /// Registers a copyable fenced code block region storing its raw un-wrapped contents (`#37`).
+    pub fn pushCodeRegion(
+        self: *ScrollView,
+        gpa: Allocator,
+        header_row: usize,
+        row_count: u16,
+        indent_cols: u16,
+        raw_code: []const u8,
+    ) Allocator.Error!void {
+        const start: u32 = @intCast(self.text_pool.items.len);
+        try self.text_pool.appendSlice(gpa, raw_code);
+        try self.code_regions.append(gpa, .{
+            .header_row = header_row,
+            .row_count = row_count,
+            .indent_cols = indent_cols,
+            .code_start = start,
+            .code_len = @intCast(raw_code.len),
+        });
+    }
+
+    /// Returns the raw un-wrapped text of the most recent fenced code block, or `null` if none.
+    pub fn latestCodeBlock(self: *const ScrollView) ?[]const u8 {
+        if (self.code_regions.items.len == 0) return null;
+        const reg = self.code_regions.items[self.code_regions.items.len - 1];
+        return self.text_pool.items[reg.code_start .. reg.code_start + reg.code_len];
+    }
+
     /// Advances transient copy-flash timer on animation ticks, returning `true` if redraw needed.
     pub fn tick(self: *ScrollView, current_tick: u64) bool {
+        var dirty = false;
         if (self.copied_flash_idx != null and current_tick >= self.copied_flash_until_tick) {
             self.copied_flash_idx = null;
-            return true;
+            dirty = true;
         }
-        return false;
+        if (self.code_copied_flash_idx != null and current_tick >= self.code_copied_flash_until_tick) {
+            self.code_copied_flash_idx = null;
+            dirty = true;
+        }
+        return dirty;
     }
 
     /// Handles mouse hover & click events over interactive math blocks (action buttons + double-click).
     pub fn handleMouse(self: *ScrollView, m: input.MouseEvent, current_tick: u64) MathMouseEvent {
         if (m.kind == .move) {
+            var next_code_idx: ?usize = null;
+            for (self.code_hits[0..self.code_hit_count]) |chit| {
+                if (rectContains(chit.btn_copy, m.col, m.row)) {
+                    next_code_idx = chit.region_idx;
+                    break;
+                }
+            }
             var next_idx: ?usize = null;
             var next_btn: MathButton = .none;
             for (self.math_hits[0..self.math_hit_count]) |hit| {
@@ -312,15 +378,25 @@ pub const ScrollView = struct {
                     break;
                 }
             }
-            if (next_idx != self.hovered_math_idx or next_btn != self.hovered_btn) {
+            if (next_idx != self.hovered_math_idx or next_btn != self.hovered_btn or next_code_idx != self.hovered_code_idx) {
                 self.hovered_math_idx = next_idx;
                 self.hovered_btn = next_btn;
+                self.hovered_code_idx = next_code_idx;
                 return .hover_changed;
             }
             return .none;
         }
 
         if (m.kind == .press and m.button == .left) {
+            for (self.code_hits[0..self.code_hit_count]) |chit| {
+                if (chit.region_idx >= self.code_regions.items.len) continue;
+                if (rectContains(chit.btn_copy, m.col, m.row)) {
+                    const reg = self.code_regions.items[chit.region_idx];
+                    self.code_copied_flash_idx = chit.region_idx;
+                    self.code_copied_flash_until_tick = current_tick + 18;
+                    return .{ .copy_code = self.text_pool.items[reg.code_start .. reg.code_start + reg.code_len] };
+                }
+            }
             for (self.math_hits[0..self.math_hit_count]) |hit| {
                 if (hit.region_idx >= self.math_regions.items.len) continue;
                 const reg = self.math_regions.items[hit.region_idx];
@@ -578,10 +654,43 @@ pub const ScrollView = struct {
             }
         }
 
-        // Record screen-space hitboxes and paint hover/copy toolbar on visible math blocks.
+        // Record screen-space hitboxes and paint `[Copy]` pills on visible fenced code blocks (`#37`).
         const mut_self: *ScrollView = @constCast(self);
-        mut_self.math_hit_count = 0;
+        mut_self.code_hit_count = 0;
         const bg = theme.code_block.bg;
+        for (self.code_regions.items, 0..) |creg, c_idx| {
+            const rel_hdr: i32 = @as(i32, @intCast(creg.header_row)) - @as(i32, @intCast(start_line));
+            if (rel_hdr < 0 or rel_hdr >= @as(i32, surf.height())) continue;
+            const hy: u16 = @intCast(rel_hdr);
+            const is_flashed = self.code_copied_flash_idx == c_idx;
+            const is_hovered = self.hovered_code_idx == c_idx;
+            const lbl: []const u8 = if (is_flashed) "✓ Copied" else "[Copy]";
+            const lbl_w: u16 = @intCast(unicode.displayWidth(lbl));
+            if (content_w <= creg.indent_cols + lbl_w + 8) continue;
+            const bx: u16 = content_w -| (lbl_w + 1);
+            const btn_st = if (is_flashed)
+                theme.success.withBg(bg)
+            else if (is_hovered)
+                theme.accent.merge(.{ .attrs = .{ .bold = true, .reverse = true } }).withBg(bg)
+            else
+                theme.accent_soft.withBg(bg);
+            _ = content.putText(bx, hy, lbl, btn_st);
+            if (mut_self.code_hit_count < max_code_hits) {
+                mut_self.code_hits[mut_self.code_hit_count] = .{
+                    .region_idx = c_idx,
+                    .btn_copy = .{
+                        .x = surf.clip.x + bx,
+                        .y = surf.clip.y + hy,
+                        .w = lbl_w,
+                        .h = 1,
+                    },
+                };
+                mut_self.code_hit_count += 1;
+            }
+        }
+
+        // Record screen-space hitboxes and paint hover/copy toolbar on visible math blocks.
+        mut_self.math_hit_count = 0;
         for (self.math_regions.items, 0..) |reg, r_idx| {
             const rel_start: i32 = @as(i32, @intCast(reg.start_row)) - @as(i32, @intCast(start_line));
             const rel_end: i32 = rel_start + @as(i32, reg.row_count);

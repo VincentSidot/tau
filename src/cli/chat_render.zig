@@ -333,6 +333,35 @@ pub fn rebuildTranscript(
                 try appendEntryImages(gpa, scroll, entry.images.items, max_w, cell_metrics, kitty_on, &placement_seq);
                 try scroll.pushBlank(gpa);
             },
+            .shell => {
+                const hdr = if (entry.meta.items.len > 0) entry.meta.items else "$";
+                const hdr_st = if (std.mem.find(u8, hdr, "(exit=0)") != null)
+                    theme.success
+                else if (std.mem.find(u8, hdr, "(exit=") != null)
+                    theme.err
+                else
+                    theme.warning;
+                try scroll.pushLine(gpa, hdr, hdr_st);
+                if (entry.text.items.len > 0) {
+                    try tui.widgets.markdown.appendMarkdownWithOptions(
+                        gpa,
+                        scroll,
+                        entry.text.items,
+                        max_w,
+                        "  ",
+                        theme,
+                        .{
+                            .math_mode = math_mode,
+                            .math_cache = math_cache,
+                            .io = io,
+                            .kitty_graphics = kitty_on,
+                            .cell_metrics = cell_metrics,
+                            .placement_seq = &placement_seq,
+                        },
+                    );
+                }
+                try scroll.pushBlank(gpa);
+            },
         }
     }
 }

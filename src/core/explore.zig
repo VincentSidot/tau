@@ -279,7 +279,7 @@ pub fn runEphemeralExplorationOpts(
             .latent_steps = opts.latent_steps,
             .response_format_json = opts.response_format_json,
             .request_id = opts.request_id,
-            .temperature = core.defaultTemperatureForEffort(eff_step),
+            .temperature = null,
             .cache_namespace = eff_ns,
             .cache_policy = "ephemeral",
             .no_disk_cache = no_disk_cache,
@@ -423,7 +423,7 @@ pub fn runEphemeralExplorationOpts(
             .thinking_budget_tokens = opts.thinking_budget_tokens,
             .response_format_json = opts.response_format_json,
             .request_id = opts.request_id,
-            .temperature = core.defaultTemperatureForEffort(synth_eff),
+            .temperature = null,
             .cache_namespace = eff_ns,
             .cache_policy = "ephemeral",
             .no_disk_cache = no_disk_cache,
@@ -639,7 +639,7 @@ test "runEphemeralExploration strips orphan trailing tool_calls, grounds prompt 
     const InspectingLlm = struct {
         saw_orphan_before_user: bool = false,
         saw_grounded_prompt: bool = false,
-        saw_temp_one: bool = false,
+        saw_temp_omitted: bool = false,
         step_idx: u32 = 0,
 
         fn client(self: *@This()) llm.Client {
@@ -669,7 +669,7 @@ test "runEphemeralExploration strips orphan trailing tool_calls, grounds prompt 
                         }
                     }
                 }
-                if (@abs(req.temperature - 1.0) < 0.001) self.saw_temp_one = true;
+                if (req.temperature == null) self.saw_temp_omitted = true;
                 self.step_idx += 1;
                 return llm.mock.singleToolCallResult(alloc, "tc_verify", "bash", "{\"cmd\":\"echo verified_vad\"}");
             }
@@ -699,7 +699,7 @@ test "runEphemeralExploration strips orphan trailing tool_calls, grounds prompt 
 
     try std.testing.expect(!inspector.saw_orphan_before_user);
     try std.testing.expect(inspector.saw_grounded_prompt);
-    try std.testing.expect(inspector.saw_temp_one);
+    try std.testing.expect(inspector.saw_temp_omitted);
     try std.testing.expectEqual(@as(u32, 1), res.tool_calls_executed);
     try std.testing.expectEqualStrings("Verified: verified_vad", res.summary);
 

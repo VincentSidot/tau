@@ -49,7 +49,7 @@ pub const AgentPanelState = struct {
 
     /// Live phase and rolling 256-byte tail for the main turn (`IDLE`/`THINKING`/`GENERATING`/`TOOL CALL`).
     main_phase: protocol.TaskPhase = .idle,
-    main_live_buf: [256]u8 = @splat(0),
+    main_live_buf: [1024]u8 = @splat(0),
     main_live_len: usize = 0,
     main_goal_buf: [128]u8 = @splat(0),
     main_goal_len: usize = 0,
@@ -546,6 +546,18 @@ pub fn handleScrollMathMouse(
                 model.setToast(.success, tmsg);
             }
             model.scroll.clearSelection();
+            ctx.markDirty();
+        },
+        .copy_code => |code| {
+            try ctx.screen.queueOsc52Copy(code);
+            _ = model.editor.clipboard_provider.writeText(ctx.io, code);
+            var line_cnt: usize = 1;
+            for (code) |b| {
+                if (b == '\n') line_cnt += 1;
+            }
+            var tbuf: [64]u8 = undefined;
+            const tmsg = std.mem.print(&tbuf, "copied code block ({d} lines, {d} B)", .{ line_cnt, code.len }) catch "copied code block";
+            model.setToast(.success, tmsg);
             ctx.markDirty();
         },
         .copy_latex => |latex| {

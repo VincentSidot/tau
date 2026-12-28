@@ -12,6 +12,7 @@ const chat_stream = @import("chat_stream.zig");
 const chat_agents = @import("chat_agents.zig");
 const chat_models = @import("chat_models.zig");
 const chat_perms = @import("chat_perms.zig");
+const chat_shell = @import("chat_shell.zig");
 const chat_tui_keys = @import("chat_tui_keys.zig");
 const chat_tui_view = @import("chat_tui_view.zig");
 
@@ -84,6 +85,10 @@ pub const ChatTuiModel = struct {
     turn_cancel: std.atomic.Value(bool) = .init(false),
     /// Active SSE turn future (canceled on `Esc` / `Ctrl+C` / exit).
     turn_future: ?std.Io.Future(void) = null,
+    /// Inline `!cmd` local shell execution state (`#38`).
+    shell_running: bool = false,
+    shell_cancel: std.atomic.Value(bool) = .init(false),
+    shell_future: ?std.Io.Future(void) = null,
     /// Reusable document layout tracking so `view()` stays zero-alloc when unchanged.
     doc_version: u64 = 1,
     rendered_version: u64 = 0,
@@ -108,6 +113,7 @@ pub const ChatTuiModel = struct {
             fut.cancel(io);
             self.telemetry_future = null;
         }
+        self.cancelActiveShell(io);
         self.cancelActiveTurn(io, false);
         if (self.pending_steer) |*ps| ps.deinit(self.gpa);
         if (self.pending_immediate) |*pi| pi.deinit(self.gpa);
@@ -181,7 +187,7 @@ pub const ChatTuiModel = struct {
                     }
                 }
                 if (self.scroll.tick(self.tick_count)) ctx.markDirty();
-                if (self.streaming or self.telemetry.running_tasks > 0 or self.model_ui.isLoading()) {
+                if (self.streaming or self.shell_running or self.telemetry.running_tasks > 0 or self.model_ui.isLoading()) {
                     self.spinner.advance();
                     ctx.markDirty();
                 }
@@ -375,6 +381,27 @@ pub const ChatTuiModel = struct {
                 self.model_ui.applyActionDone(self, mev);
                 ctx.markDirty();
             },
+            .shell_done => |sev_val| {
+                var sev = sev_val;
+                defer sev.deinit(self.gpa);
+                self.shell_running = false;
+                if (self.shell_future) |*fut| {
+                    fut.await(ctx.io);
+                    self.shell_future = null;
+                }
+                const entry = try chat_shell.buildShellEntry(self.gpa, sev.cmd, sev.output, sev.exit_code, sev.cancelled);
+                try self.entries.append(self.gpa, entry);
+                self.scroll.scrollToBottom();
+                self.doc_version +%= 1;
+                var tbuf: [64]u8 = undefined;
+                if (sev.cancelled) {
+                    self.setToast(.warning, "shell command cancelled");
+                } else {
+                    const tmsg = std.mem.print(&tbuf, "! exited {d}", .{sev.exit_code}) catch "! finished";
+                    self.setToast(if (sev.exit_code == 0) .success else .warning, tmsg);
+                }
+                ctx.markDirty();
+            },
         }
     }
 
@@ -458,6 +485,10 @@ pub const ChatTuiModel = struct {
         defer self.gpa.free(qdir.cleaned);
 
         if (!qdir.is_queue) {
+            if (chat_shell.parseBangCommand(trimmed)) |bang_cmd| {
+                try self.launchLocalShell(bang_cmd, ctx);
+                return;
+            }
             if (slash.parseSlashCommand(trimmed)) |cmd| {
                 try chat_agents.handleSlashTui(self, cmd, ctx);
                 return;
@@ -714,6 +745,61 @@ pub const ChatTuiModel = struct {
         };
     }
 
+    /// Executes an inline `!cmd` local shell command in `self.state.cwd` without calling the LLM (`#38`).
+    pub fn launchLocalShell(
+        self: *ChatTuiModel,
+        cmd: []const u8,
+        ctx: *tui.app.Context(CustomEvent),
+    ) Allocator.Error!void {
+        if (cmd.len == 0) {
+            self.setToast(.info, "usage: !<command> (runs locally in session cwd)");
+            return;
+        }
+        if (self.shell_running) {
+            self.setToast(.warning, "shell command already running (Esc / Ctrl+C to cancel)");
+            return;
+        }
+        if (!self.enable_network) {
+            var res = try chat_shell.runLocalShellSync(self.gpa, ctx.io, self.state.cwd, cmd);
+            defer res.deinit(self.gpa);
+            const entry = try chat_shell.buildShellEntry(self.gpa, res.cmd, res.output, res.exit_code, res.cancelled);
+            try self.entries.append(self.gpa, entry);
+            self.scroll.scrollToBottom();
+            self.doc_version +%= 1;
+            var tbuf: [64]u8 = undefined;
+            const tmsg = std.mem.print(&tbuf, "! exited {d}", .{res.exit_code}) catch "! finished";
+            self.setToast(if (res.exit_code == 0) .success else .warning, tmsg);
+            return;
+        }
+        const cwd_dup = try self.gpa.dupe(u8, self.state.cwd);
+        errdefer self.gpa.free(cwd_dup);
+        const cmd_dup = try self.gpa.dupe(u8, cmd);
+        errdefer self.gpa.free(cmd_dup);
+
+        self.shell_cancel.store(false, .release);
+        self.shell_running = true;
+        self.setToast(.info, "running local shell command…");
+        self.shell_future = ctx.io.concurrent(chat_shell.runLocalShellWorker, .{
+            self.gpa, ctx.io, cwd_dup, cmd_dup, &self.shell_cancel, ctx.queue,
+        }) catch {
+            self.gpa.free(cwd_dup);
+            self.gpa.free(cmd_dup);
+            self.shell_running = false;
+            self.setToast(.err, "concurrency unavailable for shell command");
+            return;
+        };
+    }
+
+    /// Cancels any active `!cmd` local shell execution (`#38`).
+    pub fn cancelActiveShell(self: *ChatTuiModel, io: std.Io) void {
+        self.shell_cancel.store(true, .release);
+        if (self.shell_future) |*fut| {
+            fut.cancel(io);
+            self.shell_future = null;
+        }
+        self.shell_running = false;
+    }
+
     /// Cancels any active streaming turn and optionally notifies `POST /sessions/:id/cancel`.
     pub fn cancelActiveTurn(self: *ChatTuiModel, io: std.Io, notify_daemon: bool) void {
         self.turn_cancel.store(true, .release);
@@ -788,4 +874,5 @@ pub fn runInteractive(st: *chat.ChatState) u8 {
 
 test {
     _ = @import("chat_tui_test.zig");
+    _ = @import("chat_shell.zig");
 }

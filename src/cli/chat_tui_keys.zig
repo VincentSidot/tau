@@ -81,6 +81,7 @@ pub const palette_commands = [_]tui.widgets.command_palette.PaletteItem{
     .{ .id = "fork_branch", .label = "Fork session branch", .description = "Create a CoW branch from current head", .keybind = "/fork" },
     .{ .id = "compact_ctx", .label = "Compact session context", .description = "Summarize context & reclaim KV cache", .keybind = "/compact" },
     .{ .id = "paste_clip", .label = "Paste clipboard (image or text)", .description = "Attach PNG or long text chip", .keybind = "Ctrl+V" },
+    .{ .id = "copy_code", .label = "Copy latest code block", .description = "Copy raw un-wrapped latest fenced code block", .keybind = "Ctrl+X c" },
 };
 
 /// Chat TUI keyboard actions compiled at `comptime` via `tui.keymap.Keymap`.
@@ -203,7 +204,7 @@ pub fn handleKey(
     }
     if (k.code == .char and k.mods.ctrl and !k.mods.alt and !k.mods.shift and (k.code.char == 'x' or k.code.char == 'X')) {
         self.leader_pending = true;
-        self.setToast(.info, "^X: s send-now · p promote · q clear · e edit · a agents · l model · u usage · : palette");
+        self.setToast(.info, "^X: c copy-code · s send-now · p promote · q clear · e edit · a agents · l model · u usage · : palette");
         ctx.markDirty();
         return;
     }
@@ -276,7 +277,11 @@ pub fn handleKey(
     if (chat_keys.match(k)) |act| {
         switch (act) {
             .cancel_or_quit => {
-                if (self.streaming) {
+                if (self.shell_running) {
+                    self.cancelActiveShell(ctx.io);
+                    self.setToast(.warning, "shell command cancelled");
+                    ctx.markDirty();
+                } else if (self.streaming) {
                     self.cancelActiveTurn(ctx.io, true);
                     self.setToast(.warning, "turn cancelled");
                     ctx.markDirty();
@@ -292,6 +297,10 @@ pub fn handleKey(
             .escape => {
                 if (self.autocomplete_open) {
                     self.autocomplete_open = false;
+                    ctx.markDirty();
+                } else if (self.shell_running) {
+                    self.cancelActiveShell(ctx.io);
+                    self.setToast(.warning, "shell command cancelled");
                     ctx.markDirty();
                 } else if (self.streaming) {
                     self.cancelActiveTurn(ctx.io, true);
@@ -445,6 +454,7 @@ fn handleLeaderSecondKey(
     }
     const ch = std.ascii.toLower(@as(u8, @truncate(k.code.char)));
     switch (ch) {
+        'c' => try executePaletteCommand(self, "copy_code", ctx),
         's' => try self.sendSteerNow(ctx),
         'p' => try self.promoteQueueToSteer(ctx),
         'q' => self.clearQueue(),
@@ -531,6 +541,20 @@ pub fn executePaletteCommand(
         if (res == .changed) {
             try self.ensureActivePopoverUploaded(ctx);
             self.setToast(.success, "pasted from clipboard");
+        }
+    } else if (std.mem.eql(u8, cmd_id, "copy_code")) {
+        if (self.scroll.latestCodeBlock()) |code| {
+            try ctx.screen.queueOsc52Copy(code);
+            _ = self.editor.clipboard_provider.writeText(ctx.io, code);
+            var line_cnt: usize = 1;
+            for (code) |b| {
+                if (b == '\n') line_cnt += 1;
+            }
+            var tbuf: [64]u8 = undefined;
+            const tmsg = std.mem.print(&tbuf, "copied code block ({d} lines, {d} B)", .{ line_cnt, code.len }) catch "copied code block";
+            self.setToast(.success, tmsg);
+        } else {
+            self.setToast(.info, "no code block in transcript");
         }
     } else {
         _ = slash;

@@ -1,7 +1,7 @@
 ---
 id: 39
 title: Fix bottom live-transcript / status bar not spanning full terminal width in tau chat TUI
-status: OPEN
+status: CLOSED
 priority: medium
 area: tui
 target: status-bar-width
@@ -20,6 +20,8 @@ In `tau chat` TUI, the bottom live-transcript / status bar does not span the ful
 ## Log
 
 - 2026-12-27 created (OPEN)
+- 2026-12-28 note: Implemented #39: raised main_live_buf & LiveAgentStrip one-line tail buffer from 192/256 B to 1024 B, switched tail clipping to exact UTF-8 display column width, aligned right hint with StatusBar, and added responsive prefill bar width + wide-terminal (220 cols) UTF-8 test.
+- 2026-12-28 OPEN -> CLOSED
 
 ## Attachments
 

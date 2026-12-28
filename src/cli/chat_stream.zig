@@ -12,6 +12,7 @@ const chat_agents = @import("chat_agents.zig");
 const chat_models = @import("chat_models.zig");
 const chat_autonomy = @import("chat_autonomy.zig");
 const chat_perms = @import("chat_perms.zig");
+const chat_shell = @import("chat_shell.zig");
 
 const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.chat);
@@ -99,6 +100,7 @@ pub const ChatEntry = struct {
         user,
         assistant,
         system,
+        shell,
     };
 
     /// Appends a streaming reasoning delta to the active `.thought` block or opens a new one.
@@ -343,6 +345,7 @@ pub const ChatAsyncEvent = union(enum) {
     approval_required: chat_perms.ApprovalEvent,
     models_snapshot: chat_models.OwnedModelsSnapshot,
     model_action_done: chat_models.ModelActionEvent,
+    shell_done: chat_shell.ShellResultEvent,
 };
 
 /// Background `std.Io.concurrent` worker streaming one turn's SSE events into `queue`.

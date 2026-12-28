@@ -11,8 +11,10 @@ const Allocator = std.mem.Allocator;
 pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: llm.ChatRequest) Allocator.Error!void {
     try out.appendSlice(gpa, "{\"model\":");
     try protocol.appendJsonString(gpa, out, req.model);
-    try out.appendSlice(gpa, ",\"stream\":true,\"temperature\":");
-    try out.print(gpa, "{d:.3}", .{req.temperature});
+    try out.appendSlice(gpa, ",\"stream\":true");
+    if (req.temperature) |temp| {
+        try out.print(gpa, ",\"temperature\":{d:.3}", .{temp});
+    }
     try out.print(gpa, ",\"max_tokens\":{d}", .{req.max_tokens});
 
     if (req.reasoning_effort) |re| {
@@ -332,4 +334,43 @@ test "encodeChatRequestBody renders heard-boundary interruption on UTF-8 boundar
     try std.testing.expectEqualStrings("Complete reply", msgs[2].object.get("content").?.string);
     const m3 = msgs[3].object.get("content").?.string;
     try std.testing.expect(std.mem.find(u8, m3, "before hearing any") != null);
+}
+
+test "encodeChatRequestBody omits temperature by default and serializes explicit overrides (#33)" {
+    const gpa = std.testing.allocator;
+    const nodes = [_]protocol.SessionNode{
+        .{ .id = "n1", .kind = .user, .content = "Hello" },
+    };
+    {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        try encodeChatRequestBody(gpa, &out, .{ .model = "qwen4-35b-a3b", .nodes = &nodes });
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("temperature") == null);
+    }
+    {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        try encodeChatRequestBody(gpa, &out, .{
+            .model = "qwen4-35b-a3b",
+            .nodes = &nodes,
+            .temperature = 0.0,
+        });
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
+        defer parsed.deinit();
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0), parsed.value.object.get("temperature").?.float, 0.001);
+    }
+    {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        try encodeChatRequestBody(gpa, &out, .{
+            .model = "qwen4-35b-a3b",
+            .nodes = &nodes,
+            .temperature = 0.2,
+        });
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
+        defer parsed.deinit();
+        try std.testing.expectApproxEqAbs(@as(f64, 0.2), parsed.value.object.get("temperature").?.float, 0.001);
+    }
 }

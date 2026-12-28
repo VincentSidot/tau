@@ -1,7 +1,7 @@
 ---
 id: 37
 title: Add copy action/button on fenced code blocks in tau chat TUI (OSC 52 / clipboard) for multi-line snippets
-status: OPEN
+status: CLOSED
 priority: medium
 area: tui
 target: code-block-copy
@@ -20,6 +20,8 @@ In `tau chat` TUI, copying multi-line fenced code blocks from the terminal is aw
 ## Log
 
 - 2026-12-27 created (OPEN)
+- 2026-12-28 note: Implemented #37: clickable [Copy] pill (SGR mouse hit-testing + ✓ Copied flash) on every fenced code block in ScrollView/markdown.zig + Ctrl+X c / Command Palette copy_code action copying raw un-wrapped multi-line code via OSC 52 + clipboard provider. Unit tests added in markdown.zig and chat_tui_test.zig.
+- 2026-12-28 OPEN -> CLOSED
 
 ## Attachments
 

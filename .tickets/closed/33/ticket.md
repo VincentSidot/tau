@@ -1,7 +1,7 @@
 ---
 id: 33
 title: Omit default temperature in LLM requests so Neutrino preset sampling takes precedence (only send explicit overrides)
-status: OPEN
+status: CLOSED
 priority: medium
 area: core
 target: neutrino-contract
@@ -25,6 +25,8 @@ This silently overrides any model-specific / effort-specific sampling defaults c
 ## Log
 
 - 2026-12-26 created (OPEN)
+- 2026-12-28 note: Implemented #33: ChatRequest.temperature is now ?f32 = null; encodeChatRequestBody omits temperature when null so Neutrino preset sampling takes precedence while explicit overrides (including 0.0) are preserved. Unit tests added in src/llm/encode.zig and src/core/explore.zig.
+- 2026-12-28 OPEN -> CLOSED
 
 ## Attachments
 

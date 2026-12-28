@@ -63,6 +63,9 @@ pub fn appendMarkdownWithOptions(
     var in_code = false;
     var code_lang: syntax.Lang = .plain;
     var code_paren_depth: u8 = 0;
+    var code_header_row: usize = 0;
+    var code_buf: std.ArrayList(u8) = .empty;
+    defer code_buf.deinit(gpa);
 
     var raw_lines: std.ArrayList([]const u8) = .empty;
     defer raw_lines.deinit(gpa);
@@ -83,7 +86,8 @@ pub fn appendMarkdownWithOptions(
                 const raw_lang = std.mem.trim(u8, trimmed[3..], " \t");
                 code_lang = syntax.detectLang(raw_lang);
                 code_paren_depth = 0;
-                _ = try sv.beginLine(gpa, theme.code_block.bg);
+                code_buf.clearRetainingCapacity();
+                code_header_row = try sv.beginLine(gpa, theme.code_block.bg);
                 if (indent.len > 0) try sv.pushRun(gpa, indent, theme.code_block);
                 try sv.pushRun(gpa, "╭─ ", theme.border.withBg(theme.code_block.bg));
                 try sv.pushRun(gpa, if (raw_lang.len > 0) raw_lang else "code", theme.accent_soft.withBg(theme.code_block.bg));
@@ -94,12 +98,19 @@ pub fn appendMarkdownWithOptions(
                 _ = try sv.beginLine(gpa, theme.code_block.bg);
                 if (indent.len > 0) try sv.pushRun(gpa, indent, theme.code_block);
                 try sv.pushRun(gpa, "╰───", theme.border.withBg(theme.code_block.bg));
+                const span_rows: u16 = @intCast(@min(sv.lines.items.len -| code_header_row, std.math.maxInt(u16)));
+                if (code_buf.items.len > 0) {
+                    try sv.pushCodeRegion(gpa, code_header_row, span_rows, indent_w, code_buf.items);
+                }
+                code_buf.clearRetainingCapacity();
             }
             idx += 1;
             continue;
         }
 
         if (in_code) {
+            if (code_buf.items.len > 0) try code_buf.append(gpa, '\n');
+            try code_buf.appendSlice(gpa, line);
             try emitCodeLine(gpa, sv, line, inner_w, indent, code_lang, &code_paren_depth, theme);
             idx += 1;
             continue;
@@ -224,6 +235,12 @@ pub fn appendMarkdownWithOptions(
 
         try appendInlineWrapped(gpa, sv, trimmed, inner_w, indent, "", theme.text, theme);
         idx += 1;
+    }
+
+    // Also register unclosed/streaming fenced code block so `[Copy]` works immediately.
+    if (in_code and code_buf.items.len > 0) {
+        const span_rows: u16 = @intCast(@min(sv.lines.items.len -| code_header_row, std.math.maxInt(u16)));
+        try sv.pushCodeRegion(gpa, code_header_row, span_rows, indent_w, code_buf.items);
     }
 }
 
@@ -706,4 +723,54 @@ test "appendMarkdown renders headings, tables, checkboxes, links, strike, and sy
     try std.testing.expect(std.mem.find(u8, sv.text_pool.items, "Zig") != null);
     try std.testing.expect(std.mem.find(u8, sv.text_pool.items, "tau") != null);
     try std.testing.expect(std.mem.find(u8, sv.text_pool.items, "pub") != null);
+}
+
+test "fenced code blocks render clickable [Copy] pill and return raw un-wrapped multi-line code (#37)" {
+    const gpa = std.testing.allocator;
+    var sv: scroll_view.ScrollView = .{};
+    defer sv.deinit(gpa);
+
+    const long_line = "const very_long_identifier_name = \"alpha beta gamma delta epsilon\";";
+    const md =
+        \\Here is code:
+        \\```zig
+        \\const very_long_identifier_name = "alpha beta gamma delta epsilon";
+        \\const second = 42;
+        \\```
+    ;
+    // Narrow 42-col viewport forces soft wrapping on line 1, while raw copy stays un-wrapped.
+    try appendMarkdown(gpa, &sv, md, 40, "  ", style.Theme.dark);
+    try std.testing.expectEqual(@as(usize, 1), sv.code_regions.items.len);
+    const expected_raw = long_line ++ "\nconst second = 42;";
+    try std.testing.expectEqualStrings(expected_raw, sv.latestCodeBlock().?);
+
+    const buffer_mod = @import("../buffer.zig");
+    var screen = buffer_mod.Screen.init(gpa);
+    defer screen.deinit();
+    try screen.resize(44, 10);
+    sv.last_viewport_rows = 10;
+    screen.beginFrame();
+    sv.render(screen.surface(), style.Theme.dark);
+    _ = try screen.diffToSlice();
+
+    try std.testing.expectEqual(@as(u8, 1), sv.code_hit_count);
+    const btn = sv.code_hits[0].btn_copy;
+    try std.testing.expect(btn.w >= 6);
+
+    const hdr_row = try screen.frontRowTextAlloc(gpa, btn.y);
+    defer gpa.free(hdr_row);
+    try std.testing.expect(std.mem.find(u8, hdr_row, "[Copy]") != null);
+
+    // Click inside `[Copy]` returns the exact un-wrapped multi-line raw code and flashes `✓ Copied`.
+    const ev = sv.handleMouse(.{ .kind = .press, .button = .left, .col = btn.x + 1, .row = btn.y }, 10);
+    switch (ev) {
+        .copy_code => |copied| try std.testing.expectEqualStrings(expected_raw, copied),
+        else => return error.TestUnexpectedResult,
+    }
+    screen.beginFrame();
+    sv.render(screen.surface(), style.Theme.dark);
+    _ = try screen.diffToSlice();
+    const flashed_row = try screen.frontRowTextAlloc(gpa, btn.y);
+    defer gpa.free(flashed_row);
+    try std.testing.expect(std.mem.find(u8, flashed_row, "✓ Copied") != null);
 }

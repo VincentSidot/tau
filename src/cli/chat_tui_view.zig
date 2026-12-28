@@ -165,11 +165,14 @@ pub fn renderView(self: *const chat_tui.ChatTuiModel, surf: tui.buffer.Surface, 
 
     if (!rects.toast.isEmpty()) toast.render(surf.sub(rects.toast), theme);
     if (!rects.live.isEmpty()) live_strip.render(surf.sub(rects.live), theme);
-    mut_self.editor.busy_spinner = if (self.streaming) self.spinner.glyph() else null;
+    const is_bang_shell = std.mem.startsWith(u8, std.mem.trimStart(u8, self.editor.slice(), " \t"), "!");
+    mut_self.editor.prompt = if (is_bang_shell) "$ " else "❯ ";
+    mut_self.editor.title = if (is_bang_shell) "shell (!cmd)" else "";
+    mut_self.editor.busy_spinner = if (self.streaming or self.shell_running) self.spinner.glyph() else null;
     mut_self.editor.placeholder = if (self.streaming)
-        "Steer next step (Enter) · /queue · Shift+Enter newline · Ctrl+X s send now · Ctrl+P"
+        "Steer next step (Enter) · !cmd shell · /queue · Shift+Enter newline · Ctrl+P"
     else
-        "Message tau… (Enter send, Shift+Enter newline, Ctrl+V paste, Ctrl+P commands)";
+        "Message tau… (Enter send, !cmd shell, Shift+Enter newline, Ctrl+V paste, Ctrl+P)";
     if (!rects.input.isEmpty()) self.editor.render(surf.sub(rects.input), theme);
     if (!rects.status.isEmpty()) status.render(surf.sub(rects.status), theme);
 

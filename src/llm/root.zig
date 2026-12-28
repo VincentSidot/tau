@@ -95,7 +95,8 @@ pub const ChatRequest = struct {
     kv_key_id: ?[]const u8 = null,
     /// When `true`, Neutrino returns `423 Locked` instead of RAM-only fallback when `kv_key_id` is missing.
     kv_key_strict: bool = false,
-    temperature: f32 = 1.0,
+    /// Optional explicit sampling temperature override (`null` = omit so Neutrino preset sampling applies, `#33`).
+    temperature: ?f32 = null,
     max_tokens: u32 = default_max_tokens,
     max_context_images: ?u32 = null,
 };
