@@ -90,6 +90,9 @@ pub const EnterOptions = struct {
     /// Left alone when `null`, without 256 colors, or when the terminal does not answer.
     ground_dark: ?[3]u8 = null,
     ground_light: ?[3]u8 = null,
+    /// Color of the block cursor over our own background, given back with it.
+    cursor_dark: [3]u8 = .{ 0xF5, 0xF5, 0xF0 },
+    cursor_light: [3]u8 = .{ 0x05, 0x05, 0x05 },
 
     /// Fills the color and distance fields from `env`.
     pub fn withEnv(self: EnterOptions, env: TermEnv) EnterOptions {
@@ -202,10 +205,12 @@ pub const RawTerminal = struct {
         guard.arm(leaveSequence(&leave_buf, opts, caps, ours != null), orig);
         if (ours) |g| {
             var gbuf: [32]u8 = undefined;
-            const seq = groundSequence(&gbuf, g);
-            stdout_f.writeStreamingAll(io, seq) catch |err| {
-                log.warn("failed to set the terminal background: {t}", .{err});
-            };
+            var cbuf: [48]u8 = undefined;
+            for ([_][]const u8{ groundSequence(&gbuf, g), cursorSequence(&cbuf, if (caps.isLight()) opts.cursor_light else opts.cursor_dark) }) |seq| {
+                stdout_f.writeStreamingAll(io, seq) catch |err| {
+                    log.warn("failed to set the terminal background: {t}", .{err});
+                };
+            }
         }
 
         const pipe_fds = setupSigwinchPipe();
@@ -320,7 +325,7 @@ fn leaveSequence(buf: *[256]u8, opts: EnterOptions, caps: TermCaps, ground_set: 
     var pos: usize = 0;
     if (caps.sync_output) pushSeq(buf, &pos, "\x1b[?2026l");
     if (caps.kitty_graphics) pushSeq(buf, &pos, "\x1b_Ga=d,d=A,q=2\x1b\\");
-    if (ground_set) pushSeq(buf, &pos, "\x1b]111\x07");
+    if (ground_set) pushSeq(buf, &pos, "\x1b]111\x07\x1b]112\x07\x1b[0 q");
     if (opts.enable_mouse) pushSeq(buf, &pos, "\x1b[?1006l\x1b[?1003l\x1b[?1000l");
     if (opts.enable_focus) pushSeq(buf, &pos, "\x1b[?1004l");
     if (opts.enable_paste) pushSeq(buf, &pos, "\x1b[?2004l");
@@ -333,6 +338,11 @@ fn leaveSequence(buf: *[256]u8, opts: EnterOptions, caps: TermCaps, ground_set: 
 /// `OSC 11` sequence setting the terminal background to `g`.
 pub fn groundSequence(buf: *[32]u8, g: [3]u8) []const u8 {
     return std.mem.print(buf, "\x1b]11;#{x:0>2}{x:0>2}{x:0>2}\x07", .{ g[0], g[1], g[2] }) catch "";
+}
+
+/// `OSC 12` and `DECSCUSR` sequence: a still block cursor of color `c`.
+fn cursorSequence(buf: *[48]u8, c: [3]u8) []const u8 {
+    return std.mem.print(buf, "\x1b]12;#{x:0>2}{x:0>2}{x:0>2}\x07\x1b[2 q", .{ c[0], c[1], c[2] }) catch "";
 }
 
 fn pushSeq(buf: *[256]u8, pos: *usize, seq: []const u8) void {
@@ -455,10 +465,12 @@ test "TermCaps.isLight follows the reported ground" {
 test "leaveSequence gives the ground back only when it was ours" {
     var buf: [256]u8 = undefined;
     const with = leaveSequence(&buf, .{}, .{}, true);
-    try std.testing.expect(std.mem.find(u8, with, "\x1b]111\x07") != null);
+    try std.testing.expect(std.mem.find(u8, with, "\x1b]111\x07\x1b]112\x07\x1b[0 q") != null);
     try std.testing.expect(std.mem.endsWith(u8, with, "\x1b[?25h\x1b[?1049l"));
     const without = leaveSequence(&buf, .{}, .{}, false);
     try std.testing.expect(std.mem.find(u8, without, "\x1b]111\x07") == null);
     var gbuf: [32]u8 = undefined;
     try std.testing.expectEqualStrings("\x1b]11;#0a0b0c\x07", groundSequence(&gbuf, .{ 0x0A, 0x0B, 0x0C }));
+    var cbuf: [48]u8 = undefined;
+    try std.testing.expectEqualStrings("\x1b]12;#c8ff16\x07\x1b[2 q", cursorSequence(&cbuf, .{ 0xC8, 0xFF, 0x16 }));
 }

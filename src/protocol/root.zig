@@ -15,6 +15,8 @@ pub const truncateUtf8 = fmt.truncateUtf8;
 pub const formatAsyncTaskReport = fmt.formatAsyncTaskReport;
 /// Minimal zero-allocation PNG signature and `IHDR` dimension parser.
 pub const png_meta = @import("png_meta.zig");
+/// PNG codec shared by the drawing tools and the terminal.
+pub const png = @import("png.zig");
 /// Generation stop diagnostics (`StopReason`, `LoopMetrics`, `#30`).
 pub const stop = @import("stop.zig");
 /// Wire types for `/loop` (`#28`) and `cron/*` (`#29`) autonomy features.
@@ -983,6 +985,7 @@ test {
     _ = wire;
     _ = fmt;
     _ = png_meta;
+    _ = png;
     _ = stop;
     _ = autonomy;
     _ = prompts;

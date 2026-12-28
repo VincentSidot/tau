@@ -8,7 +8,7 @@ const buffer = @import("buffer.zig");
 const Allocator = std.mem.Allocator;
 
 /// Errors returned by `Bitmap.pngAlloc`.
-pub const PngError = Allocator.Error || std.Io.Writer.Error;
+pub const PngError = protocol.png.Writer.WriteError;
 
 /// Pixels holding `0` (nothing) or an ink from `1` to `3`.
 pub const Bitmap = struct {
@@ -52,31 +52,17 @@ pub const Bitmap = struct {
 
     /// Encodes the drawing with `inks[0]` as ink 1 and so on (caller owns the bytes).
     pub fn pngAlloc(self: *const Bitmap, gpa: Allocator, inks: []const [3]u8) PngError![]u8 {
-        var out: std.Io.Writer.Allocating = .init(gpa);
-        errdefer out.deinit();
-        const w = &out.writer;
-        try w.writeAll(&protocol.png_meta.signature);
-
         var head: [13]u8 = undefined;
         std.mem.writeInt(u32, head[0..4], self.w, .big);
         std.mem.writeInt(u32, head[4..8], self.h, .big);
         head[8..13].* = .{ 2, 3, 0, 0, 0 }; // two bits, palette
-        try chunk(w, "IHDR", &head);
-
+        var file: protocol.png.Writer = try .init(gpa, &head);
+        defer file.deinit(gpa);
         var palette: [12]u8 = @splat(0);
         for (inks[0..@min(inks.len, 3)], 1..) |c, i| palette[i * 3 ..][0..3].* = c;
-        try chunk(w, "PLTE", &palette);
-        try chunk(w, "tRNS", &.{0});
+        try file.writeChunk("PLTE", &palette);
+        try file.writeChunk("tRNS", &.{0});
 
-        var body: std.Io.Writer.Allocating = try .initCapacity(gpa, 4096);
-        defer body.deinit();
-        const flate = std.compress.flate;
-        // The compressor holds more than 200 kB: not something for a worker's stack.
-        const z = try gpa.create(flate.Compress);
-        defer gpa.destroy(z);
-        const window = try gpa.alloc(u8, flate.max_window_len);
-        defer gpa.free(window);
-        z.* = try .init(&body.writer, window, .zlib, .level_4);
         const row = try gpa.alloc(u8, 1 + (self.w + 3) / 4);
         defer gpa.free(row);
         for (0..self.h) |y| {
@@ -84,12 +70,9 @@ pub const Bitmap = struct {
             for (self.px[y * self.w ..][0..self.w], 0..) |v, x| {
                 row[1 + x / 4] |= (v & 3) << @intCast(6 - 2 * (x % 4));
             }
-            try z.writer.writeAll(row);
+            try file.writeRow(row);
         }
-        try z.finish();
-        try chunk(w, "IDAT", body.written());
-        try chunk(w, "IEND", "");
-        return out.toOwnedSlice();
+        return file.finish();
     }
 };
 
@@ -149,16 +132,6 @@ pub const PictureCache = struct {
         return id;
     }
 };
-
-fn chunk(w: *std.Io.Writer, kind: *const [4]u8, body: []const u8) std.Io.Writer.Error!void {
-    try w.writeInt(u32, @intCast(body.len), .big);
-    try w.writeAll(kind);
-    try w.writeAll(body);
-    var crc = std.hash.Crc32.init();
-    crc.update(kind);
-    crc.update(body);
-    try w.writeInt(u32, crc.final(), .big);
-}
 
 fn round(v: f32) i32 {
     return @intFromFloat(@floor(v + 0.5));

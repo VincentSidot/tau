@@ -1,5 +1,5 @@
-//! Minimal pure-Zig 8-bit RGB/RGBA PNG codec + crop/zoom & side-by-side A/B
-//! compositor for `tau imagine` (`inspect_region` and `compare_images`, `tau#12`).
+//! Crop/zoom, layers and side-by-side A/B compositor over the shared PNG codec
+//! (`protocol.png`) for `tau imagine` (`inspect_region` and `compare_images`, `tau#12`).
 //! Zero external dependencies; cross-compiles cleanly on Linux & macOS.
 
 const std = @import("std");
@@ -7,27 +7,17 @@ const protocol = @import("protocol");
 const Allocator = std.mem.Allocator;
 
 /// Decoded 8-bit RGB image buffer (`[height * width * 3]`).
-pub const RgbImage = struct {
-    width: u32,
-    height: u32,
-    pixels: []u8,
-
-    /// Releases pixel buffer.
-    pub fn deinit(self: *RgbImage, gpa: Allocator) void {
-        gpa.free(self.pixels);
-        self.* = undefined;
-    }
-};
-
+pub const RgbImage = protocol.png.RgbImage;
+/// Decoded 8-bit RGBA image buffer (`[height * width * 4]`).
+pub const RgbaImage = protocol.png.RgbaImage;
 /// Errors returned by PNG decoding or image operations.
-pub const Error = error{
-    InvalidPng,
-    UnsupportedFormat,
-    InvalidDimensions,
-    OutOfMemory,
-};
-
-const png_sig = protocol.png_meta.signature;
+pub const Error = protocol.png.Error;
+/// Decodes an 8-bit RGB, RGBA or grayscale PNG into an `RgbImage`.
+pub const decodePngRgb = protocol.png.decodeRgb;
+/// Decodes an 8-bit RGB, RGBA or grayscale PNG into an `RgbaImage`.
+pub const decodePngRgba = protocol.png.decodeRgba;
+/// Encodes an `RgbImage` as PNG (caller frees).
+pub const encodePngRgb = protocol.png.encodeRgb;
 
 /// Reads `(width, height)` directly from a PNG's IHDR header without decompressing pixels (`#74`).
 pub fn readPngDimensions(data: []const u8) ?struct { width: u32, height: u32 } {
@@ -53,198 +43,6 @@ pub fn resizeToMultiple16(gpa: Allocator, src: RgbImage) Error!RgbImage {
     const out_w: u32 = @max(@as(u32, 16), ((src.width + 8) / 16) * 16);
     const out_h: u32 = @max(@as(u32, 16), ((src.height + 8) / 16) * 16);
     return resizeRgb(gpa, src, out_w, out_h);
-}
-
-/// Decodes an 8-bit RGB or RGBA (or grayscale) PNG into an `RgbImage`.
-pub fn decodePngRgb(gpa: Allocator, data: []const u8) Error!RgbImage {
-    if (data.len < 33 or !protocol.png_meta.hasSignature(data)) return error.InvalidPng;
-
-    var pos: usize = 8;
-    var width: u32 = 0;
-    var height: u32 = 0;
-    var bit_depth: u8 = 0;
-    var color_type: u8 = 0;
-    var idat: std.ArrayList(u8) = .empty;
-    defer idat.deinit(gpa);
-
-    while (pos + 12 <= data.len) {
-        const chunk_len = std.mem.readInt(u32, data[pos..][0..4], .big);
-        const ctype = data[pos + 4 ..][0..4];
-        const body_start = pos + 8;
-        if (body_start + chunk_len + 4 > data.len) return error.InvalidPng;
-        const body = data[body_start..][0..chunk_len];
-        pos = body_start + chunk_len + 4;
-
-        if (std.mem.eql(u8, ctype, "IHDR")) {
-            if (chunk_len < 13) return error.InvalidPng;
-            width = std.mem.readInt(u32, body[0..4], .big);
-            height = std.mem.readInt(u32, body[4..8], .big);
-            bit_depth = body[8];
-            color_type = body[9];
-            if (body[12] != 0) return error.UnsupportedFormat; // interlaced unsupported
-        } else if (std.mem.eql(u8, ctype, "IDAT")) {
-            try idat.appendSlice(gpa, body);
-        } else if (std.mem.eql(u8, ctype, "IEND")) {
-            break;
-        }
-    }
-
-    if (width == 0 or height == 0 or width > 8192 or height > 8192) return error.InvalidDimensions;
-    if (bit_depth != 8) return error.UnsupportedFormat;
-    const channels: usize = switch (color_type) {
-        0 => 1,
-        2 => 3,
-        6 => 4,
-        else => return error.UnsupportedFormat,
-    };
-
-    const row_bytes: usize = @as(usize, width) * channels;
-    const expected_raw: usize = @as(usize, height) * (1 + row_bytes);
-    if (expected_raw > 128 << 20) return error.InvalidDimensions;
-
-    var in_reader = std.Io.Reader.fixed(idat.items);
-    const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
-    defer gpa.free(window);
-    var decomp = std.compress.flate.Decompress.init(&in_reader, .zlib, window);
-    const raw = decomp.reader.allocRemaining(gpa, .limited(expected_raw + 64)) catch return error.InvalidPng;
-    defer gpa.free(raw);
-    if (raw.len < expected_raw) return error.InvalidPng;
-
-    const prev = try gpa.alloc(u8, row_bytes);
-    defer gpa.free(prev);
-    @memset(prev, 0);
-    const cur = try gpa.alloc(u8, row_bytes);
-    defer gpa.free(cur);
-
-    const out = try gpa.alloc(u8, @as(usize, width) * height * 3);
-    errdefer gpa.free(out);
-
-    for (0..height) |y| {
-        const src = raw[y * (1 + row_bytes) ..][0 .. 1 + row_bytes];
-        const filter = src[0];
-        const scan = src[1..];
-        for (0..row_bytes) |i| {
-            const a: u8 = if (i >= channels) cur[i - channels] else 0;
-            const b: u8 = prev[i];
-            const c: u8 = if (i >= channels) prev[i - channels] else 0;
-            cur[i] = switch (filter) {
-                0 => scan[i],
-                1 => scan[i] +% a,
-                2 => scan[i] +% b,
-                3 => scan[i] +% @as(u8, @intCast((@as(u16, a) + @as(u16, b)) >> 1)),
-                4 => scan[i] +% paeth(a, b, c),
-                else => return error.InvalidPng,
-            };
-        }
-        @memcpy(prev, cur);
-
-        const dst_row = out[y * @as(usize, width) * 3 ..];
-        for (0..width) |x| {
-            switch (channels) {
-                1 => {
-                    const g = cur[x];
-                    dst_row[x * 3 + 0] = g;
-                    dst_row[x * 3 + 1] = g;
-                    dst_row[x * 3 + 2] = g;
-                },
-                3 => {
-                    dst_row[x * 3 + 0] = cur[x * 3 + 0];
-                    dst_row[x * 3 + 1] = cur[x * 3 + 1];
-                    dst_row[x * 3 + 2] = cur[x * 3 + 2];
-                },
-                4 => {
-                    dst_row[x * 3 + 0] = cur[x * 4 + 0];
-                    dst_row[x * 3 + 1] = cur[x * 4 + 1];
-                    dst_row[x * 3 + 2] = cur[x * 4 + 2];
-                },
-                else => unreachable,
-            }
-        }
-    }
-    return .{ .width = width, .height = height, .pixels = out };
-}
-
-fn paeth(a: u8, b: u8, c: u8) u8 {
-    const ai: i32 = a;
-    const bi: i32 = b;
-    const ci: i32 = c;
-    const p = ai + bi - ci;
-    const pa = @abs(p - ai);
-    const pb = @abs(p - bi);
-    const pc = @abs(p - ci);
-    if (pa <= pb and pa <= pc) return a;
-    if (pb <= pc) return b;
-    return c;
-}
-
-/// Encodes an 8-bit RGB image into RFC-2083 compliant PNG bytes (stored-block zlib).
-pub fn encodePngRgb(gpa: Allocator, img: RgbImage) Error![]u8 {
-    if (img.width == 0 or img.height == 0) return error.InvalidDimensions;
-    const row_bytes: usize = @as(usize, img.width) * 3;
-    const raw_len: usize = @as(usize, img.height) * (1 + row_bytes);
-    const raw = try gpa.alloc(u8, raw_len);
-    defer gpa.free(raw);
-    for (0..img.height) |y| {
-        const dst = raw[y * (1 + row_bytes) ..][0 .. 1 + row_bytes];
-        dst[0] = 0;
-        @memcpy(dst[1..], img.pixels[y * row_bytes ..][0..row_bytes]);
-    }
-
-    const max_block: usize = 65535;
-    const n_blocks: usize = @max(1, (raw.len + max_block - 1) / max_block);
-    const zlib_len: usize = 2 + raw.len + n_blocks * 5 + 4;
-    const zlib = try gpa.alloc(u8, zlib_len);
-    defer gpa.free(zlib);
-    var zp: usize = 0;
-    zlib[zp] = 0x78;
-    zlib[zp + 1] = 0x01;
-    zp += 2;
-    var off: usize = 0;
-    while (off < raw.len) {
-        const blen: u16 = @intCast(@min(max_block, raw.len - off));
-        const is_final: u8 = if (off + blen >= raw.len) 1 else 0;
-        zlib[zp] = is_final;
-        zp += 1;
-        std.mem.writeInt(u16, zlib[zp..][0..2], blen, .little);
-        zp += 2;
-        std.mem.writeInt(u16, zlib[zp..][0..2], ~blen, .little);
-        zp += 2;
-        @memcpy(zlib[zp..][0..blen], raw[off..][0..blen]);
-        zp += blen;
-        off += blen;
-    }
-    std.mem.writeInt(u32, zlib[zp..][0..4], std.hash.Adler32.hash(raw), .big);
-    zp += 4;
-
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    try out.appendSlice(gpa, &png_sig);
-    var ihdr: [13]u8 = undefined;
-    std.mem.writeInt(u32, ihdr[0..4], img.width, .big);
-    std.mem.writeInt(u32, ihdr[4..8], img.height, .big);
-    ihdr[8] = 8;
-    ihdr[9] = 2; // RGB
-    ihdr[10] = 0;
-    ihdr[11] = 0;
-    ihdr[12] = 0;
-    try appendChunk(gpa, &out, "IHDR", &ihdr);
-    try appendChunk(gpa, &out, "IDAT", zlib[0..zp]);
-    try appendChunk(gpa, &out, "IEND", &.{});
-    return try out.toOwnedSlice(gpa);
-}
-
-fn appendChunk(gpa: Allocator, out: *std.ArrayList(u8), ctype: *const [4]u8, body: []const u8) Allocator.Error!void {
-    var len_b: [4]u8 = undefined;
-    std.mem.writeInt(u32, &len_b, @intCast(body.len), .big);
-    try out.appendSlice(gpa, &len_b);
-    try out.appendSlice(gpa, ctype);
-    try out.appendSlice(gpa, body);
-    var crc = std.hash.Crc32.init();
-    crc.update(ctype);
-    crc.update(body);
-    var crc_b: [4]u8 = undefined;
-    std.mem.writeInt(u32, &crc_b, crc.final(), .big);
-    try out.appendSlice(gpa, &crc_b);
 }
 
 /// Crops `[y_min, x_min, y_max, x_max]` on the `0..1000` grid and resizes via bilinear
@@ -324,131 +122,6 @@ fn blitScaled(dst: []u8, dst_w: u32, x_off: u32, out_w: u32, out_h: u32, src: Rg
             dst[dp + 2] = src.pixels[sp + 2];
         }
     }
-}
-
-/// Decoded 8-bit RGBA image buffer (`[height * width * 4]`) for non-destructive RGBA layer compositing (`tau#16`).
-pub const RgbaImage = struct {
-    width: u32,
-    height: u32,
-    pixels: []u8,
-
-    /// Releases pixel buffer.
-    pub fn deinit(self: *RgbaImage, gpa: Allocator) void {
-        gpa.free(self.pixels);
-        self.* = undefined;
-    }
-};
-
-/// Decodes an 8-bit RGB, RGBA, or grayscale PNG into an `RgbaImage` (preserving alpha when present).
-pub fn decodePngRgba(gpa: Allocator, data: []const u8) Error!RgbaImage {
-    if (data.len < 33 or !protocol.png_meta.hasSignature(data)) return error.InvalidPng;
-
-    var pos: usize = 8;
-    var width: u32 = 0;
-    var height: u32 = 0;
-    var bit_depth: u8 = 0;
-    var color_type: u8 = 0;
-    var idat: std.ArrayList(u8) = .empty;
-    defer idat.deinit(gpa);
-
-    while (pos + 12 <= data.len) {
-        const chunk_len = std.mem.readInt(u32, data[pos..][0..4], .big);
-        const ctype = data[pos + 4 ..][0..4];
-        const body_start = pos + 8;
-        if (body_start + chunk_len + 4 > data.len) return error.InvalidPng;
-        const body = data[body_start..][0..chunk_len];
-        pos = body_start + chunk_len + 4;
-
-        if (std.mem.eql(u8, ctype, "IHDR")) {
-            if (chunk_len < 13) return error.InvalidPng;
-            width = std.mem.readInt(u32, body[0..4], .big);
-            height = std.mem.readInt(u32, body[4..8], .big);
-            bit_depth = body[8];
-            color_type = body[9];
-            if (body[12] != 0) return error.UnsupportedFormat;
-        } else if (std.mem.eql(u8, ctype, "IDAT")) {
-            try idat.appendSlice(gpa, body);
-        } else if (std.mem.eql(u8, ctype, "IEND")) {
-            break;
-        }
-    }
-
-    if (width == 0 or height == 0 or width > 8192 or height > 8192) return error.InvalidDimensions;
-    if (bit_depth != 8) return error.UnsupportedFormat;
-    const channels: usize = switch (color_type) {
-        0 => 1,
-        2 => 3,
-        6 => 4,
-        else => return error.UnsupportedFormat,
-    };
-
-    const row_bytes: usize = @as(usize, width) * channels;
-    const expected_raw: usize = @as(usize, height) * (1 + row_bytes);
-    if (expected_raw > 128 << 20) return error.InvalidDimensions;
-
-    var in_reader = std.Io.Reader.fixed(idat.items);
-    const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
-    defer gpa.free(window);
-    var decomp = std.compress.flate.Decompress.init(&in_reader, .zlib, window);
-    const raw = decomp.reader.allocRemaining(gpa, .limited(expected_raw + 64)) catch return error.InvalidPng;
-    defer gpa.free(raw);
-    if (raw.len < expected_raw) return error.InvalidPng;
-
-    const prev = try gpa.alloc(u8, row_bytes);
-    defer gpa.free(prev);
-    @memset(prev, 0);
-    const cur = try gpa.alloc(u8, row_bytes);
-    defer gpa.free(cur);
-
-    const out = try gpa.alloc(u8, @as(usize, width) * height * 4);
-    errdefer gpa.free(out);
-
-    for (0..height) |y| {
-        const src = raw[y * (1 + row_bytes) ..][0 .. 1 + row_bytes];
-        const filter = src[0];
-        const scan = src[1..];
-        for (0..row_bytes) |i| {
-            const a: u8 = if (i >= channels) cur[i - channels] else 0;
-            const b: u8 = prev[i];
-            const c: u8 = if (i >= channels) prev[i - channels] else 0;
-            cur[i] = switch (filter) {
-                0 => scan[i],
-                1 => scan[i] +% a,
-                2 => scan[i] +% b,
-                3 => scan[i] +% @as(u8, @intCast((@as(u16, a) + @as(u16, b)) >> 1)),
-                4 => scan[i] +% paeth(a, b, c),
-                else => return error.InvalidPng,
-            };
-        }
-        @memcpy(prev, cur);
-
-        const dst_row = out[y * @as(usize, width) * 4 ..];
-        for (0..width) |x| {
-            switch (channels) {
-                1 => {
-                    const g = cur[x];
-                    dst_row[x * 4 + 0] = g;
-                    dst_row[x * 4 + 1] = g;
-                    dst_row[x * 4 + 2] = g;
-                    dst_row[x * 4 + 3] = 255;
-                },
-                3 => {
-                    dst_row[x * 4 + 0] = cur[x * 3 + 0];
-                    dst_row[x * 4 + 1] = cur[x * 3 + 1];
-                    dst_row[x * 4 + 2] = cur[x * 3 + 2];
-                    dst_row[x * 4 + 3] = 255;
-                },
-                4 => {
-                    dst_row[x * 4 + 0] = cur[x * 4 + 0];
-                    dst_row[x * 4 + 1] = cur[x * 4 + 1];
-                    dst_row[x * 4 + 2] = cur[x * 4 + 2];
-                    dst_row[x * 4 + 3] = cur[x * 4 + 3];
-                },
-                else => unreachable,
-            }
-        }
-    }
-    return .{ .width = width, .height = height, .pixels = out };
 }
 
 /// Alpha-over composites an `RgbaImage` foreground onto `dst` (`RgbImage`) at normalized

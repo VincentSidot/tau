@@ -1043,6 +1043,7 @@ pub fn termOptions(env: tui.term.TermEnv) tui.term.EnterOptions {
     const opts: tui.term.EnterOptions = .{
         .ground_dark = .{ 0x05, 0x05, 0x05 },
         .ground_light = .{ 0xEC, 0xEC, 0xE9 },
+        .cursor_dark = .{ 0xC4, 0xFF, 0x1F },
     };
     return opts.withEnv(env);
 }
