@@ -10,7 +10,7 @@ const protocol = @import("protocol");
 const voice_mod = @import("voice");
 
 /// Zero-libc PipeWire/PulseAudio/macOS audio capture & playback streams.
-pub const audio = @import("audio.zig");
+pub const audio = @import("devices").audio;
 /// Re-export of shared `voice.splitter` for compatibility.
 pub const splitter = voice_mod.splitter;
 /// Voice-specific keymap and status-header adapter over `src/tui/`.

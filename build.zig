@@ -38,6 +38,13 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "protocol", .module = protocol_mod }},
     });
 
+    const devices_mod = b.createModule(.{
+        .root_source_file = b.path("src/devices/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "voice", .module = voice_mod }},
+    });
+
     // ---- `tau` kernel modules (`src/` NEVER imports `apps/*`) -----------------
     const store_mod = b.createModule(.{
         .root_source_file = b.path("src/store/root.zig"),
@@ -113,6 +120,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "daemon", .module = daemon_mod },
             .{ .name = "http", .module = http_mod },
             .{ .name = "tui", .module = tui_mod },
+            .{ .name = "devices", .module = devices_mod },
         },
     });
 
@@ -154,6 +162,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "http", .module = http_mod },
             .{ .name = "tui", .module = tui_mod },
             .{ .name = "voice", .module = voice_mod },
+            .{ .name = "devices", .module = devices_mod },
         },
     });
     const assistant_lib_mod = b.createModule(.{
@@ -165,6 +174,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "http", .module = http_mod },
             .{ .name = "tui", .module = tui_mod },
             .{ .name = "voice", .module = voice_mod },
+            .{ .name = "devices", .module = devices_mod },
         },
     });
     const assistant_exe = b.addExecutable(.{
@@ -276,6 +286,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "voidfs", .mod = voidfs_mod },
         .{ .name = "core", .mod = core_mod },
         .{ .name = "voice", .mod = voice_mod },
+        .{ .name = "devices", .mod = devices_mod },
         .{ .name = "daemon", .mod = daemon_mod },
         .{ .name = "http", .mod = http_mod },
         .{ .name = "tui", .mod = tui_mod },
@@ -355,6 +366,7 @@ pub fn build(b: *std.Build) void {
             },
         });
         const h_mod = b.createModule(.{ .root_source_file = b.path("src/cli/http.zig"), .target = rt, .optimize = optimize, .imports = &.{.{ .name = "protocol", .module = p_mod }} });
+        const dev_mod = b.createModule(.{ .root_source_file = b.path("src/devices/root.zig"), .target = rt, .optimize = optimize, .imports = &.{.{ .name = "voice", .module = v_mod }} });
         const tu_mod = b.createModule(.{ .root_source_file = b.path("src/tui/root.zig"), .target = rt, .optimize = optimize, .imports = &.{.{ .name = "protocol", .module = p_mod }} });
         const cl_mod = b.createModule(.{
             .root_source_file = b.path("src/cli/root.zig"),
@@ -365,6 +377,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "daemon", .module = d_mod },
                 .{ .name = "http", .module = h_mod },
                 .{ .name = "tui", .module = tu_mod },
+                .{ .name = "devices", .module = dev_mod },
             },
         });
         const chk_tau = b.addExecutable(.{
@@ -397,6 +410,7 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "http", .module = h_mod },
                     .{ .name = "tui", .module = tu_mod },
                     .{ .name = "voice", .module = v_mod },
+                    .{ .name = "devices", .module = dev_mod },
                 },
             }),
             .linkage = if (tq.macos) .dynamic else .static,

@@ -6,7 +6,7 @@ const builtin = @import("builtin");
 const protocol = @import("protocol");
 const http = @import("http");
 const voice_mod = @import("voice");
-const audio = @import("audio.zig");
+const audio = @import("devices").audio;
 const app_mod = @import("root.zig");
 
 const Allocator = std.mem.Allocator;

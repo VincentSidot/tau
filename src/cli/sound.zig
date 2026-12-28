@@ -5,7 +5,7 @@
 //! rest, nothing waits for it, and a machine that cannot play is only silent.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const audio = @import("devices").audio;
 const codec = @import("sound_codec.zig");
 
 const Io = std.Io;
@@ -49,16 +49,6 @@ const ahead_ms = 80;
 const linger_blocks = 1500 / block_ms;
 /// Samples over which a sound that is cut dies: no click.
 const fade = codec.rate / 60;
-
-const rate_text = std.fmt.comptimePrint("{d}", .{codec.rate});
-/// What can play, the first one that is there.
-const players: []const []const []const u8 = if (builtin.os.tag == .macos)
-    &.{&.{ "play", "-q", "-t", "raw", "-r", rate_text, "-c", "2", "-b", "16", "-e", "signed-integer", "-L", "-" }}
-else
-    &.{
-        &.{ "pw-cat", "--playback", "--raw", "--rate", rate_text, "--channels", "2", "--format", "s16", "--latency", "40ms", "-" },
-        &.{ "pacat", "--playback", "--raw", "--rate=" ++ rate_text, "--channels=2", "--format=s16le", "--latency-msec=40" },
-    };
 
 const Voice = struct {
     sound: Sound,
@@ -178,9 +168,7 @@ pub const Speaker = struct {
 
     /// Returns `false` when it could not play, or was told to stop.
     fn session(self: *Speaker, io: Io) bool {
-        var child = for (players) |argv| {
-            break std.process.spawn(io, .{ .argv = argv, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore }) catch continue;
-        } else return false;
+        var child = audio.spawnPlayback(io, 2, 40) catch return false;
         // What is not waited for below is stopped here.
         defer child.kill(io);
         const start = Io.Timestamp.now(io, .awake);

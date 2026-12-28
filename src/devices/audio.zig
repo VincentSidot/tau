@@ -1,8 +1,9 @@
 //! Zero-C-dependency PipeWire (`pw-cat`) / PulseAudio (`parec`/`pacat`) / macOS (`sox`)
-//! audio I/O adapter for `tau-assistant` (`#76`).
+//! audio I/O adapter for `tau chat` and `tau-assistant` (`#76`).
 //!
 //! All DSP, VAD, ring buffering, and WAV encoding live in `src/voice/`; this file
 //! solely owns OS subprocess audio capture (`MicStream`) and playback (`Player`).
+//! Nothing is ever opened by a unit test: there both only fail.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -16,7 +17,7 @@ pub const capture_sample_rate: u32 = voice_mod.dsp.capture_sample_rate;
 /// Playback sample rate (`24 kHz` mono s16le).
 pub const playback_sample_rate: u32 = voice_mod.dsp.playback_sample_rate;
 /// Configured PipeWire playback buffer latency in milliseconds (`#79`: 20 ms).
-pub const playback_latency_ms: u64 = 20;
+pub const playback_latency_ms: u32 = 20;
 
 /// Errors returned while capturing or playing audio.
 pub const AudioError = error{
@@ -97,7 +98,7 @@ pub const Player = struct {
 
     /// Spawns a low-latency streaming playback sink (`24 kHz` mono s16le).
     pub fn start(io: std.Io) AudioError!Player {
-        const child = spawnPlayback(io) catch return error.SpawnFailed;
+        const child = spawnPlayback(io, 1, playback_latency_ms) catch return error.SpawnFailed;
         return .{ .io = io, .child = child };
     }
 
@@ -161,6 +162,7 @@ pub const Player = struct {
 };
 
 fn spawnCapture(io: std.Io) std.process.SpawnError!std.process.Child {
+    if (comptime builtin.is_test) return error.FileNotFound;
     if (comptime builtin.os.tag == .macos) {
         return std.process.spawn(io, .{
             .argv = &.{
@@ -218,52 +220,23 @@ fn spawnCapture(io: std.Io) std.process.SpawnError!std.process.Child {
     });
 }
 
-fn spawnPlayback(io: std.Io) std.process.SpawnError!std.process.Child {
-    if (comptime builtin.os.tag == .macos) {
-        return std.process.spawn(io, .{
-            .argv = &.{
-                "play", "-q",             "--buffer", "1024",
-                "-t",   "raw",            "-r",       "24000",
-                "-c",   "1",              "-b",       "16",
-                "-e",   "signed-integer", "-L",       "-",
-            },
-            .stdin = .pipe,
-            .stdout = .ignore,
-            .stderr = .ignore,
-        }) catch std.process.spawn(io, .{
-            .argv = &.{
-                "sox", "-q",             "--buffer", "1024",
-                "-t",  "raw",            "-r",       "24000",
-                "-c",  "1",              "-b",       "16",
-                "-e",  "signed-integer", "-L",       "-",
-                "-d",
-            },
-            .stdin = .pipe,
-            .stdout = .ignore,
-            .stderr = .ignore,
-        });
+/// Starts a program of the system that plays `s16le` at 24 kHz from its stdin.
+pub fn spawnPlayback(io: std.Io, comptime channels: u8, comptime latency_ms: u32) std.process.SpawnError!std.process.Child {
+    if (comptime builtin.is_test) return error.FileNotFound;
+    const rate = std.fmt.comptimePrint("{d}", .{playback_sample_rate});
+    const count = std.fmt.comptimePrint("{d}", .{channels});
+    const late = std.fmt.comptimePrint("{d}", .{latency_ms});
+    const programs: []const []const []const u8 = if (comptime builtin.os.tag == .macos) &.{
+        &.{ "play", "-q", "--buffer", "1024", "-t", "raw", "-r", rate, "-c", count, "-b", "16", "-e", "signed-integer", "-L", "-" },
+        &.{ "sox", "-q", "--buffer", "1024", "-t", "raw", "-r", rate, "-c", count, "-b", "16", "-e", "signed-integer", "-L", "-", "-d" },
+    } else &.{
+        &.{ "pw-cat", "--playback", "--raw", "--rate", rate, "--channels", count, "--format", "s16", "--latency", late ++ "ms", "-" },
+        &.{ "pacat", "--playback", "--raw", "--rate=" ++ rate, "--channels=" ++ count, "--format=s16le", "--latency-msec=" ++ late },
+    };
+    for (programs[0 .. programs.len - 1]) |argv| {
+        return std.process.spawn(io, .{ .argv = argv, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore }) catch continue;
     }
-    return std.process.spawn(io, .{
-        .argv = &.{
-            "pw-cat",    "--playback", "--raw",
-            "--rate",    "24000",      "--channels",
-            "1",         "--format",   "s16",
-            "--latency", "20ms",       "-",
-        },
-        .stdin = .pipe,
-        .stdout = .ignore,
-        .stderr = .ignore,
-    }) catch std.process.spawn(io, .{
-        .argv = &.{
-            "pacat",             "--playback",
-            "--raw",             "--rate=24000",
-            "--channels=1",      "--format=s16le",
-            "--latency-msec=20",
-        },
-        .stdin = .pipe,
-        .stdout = .ignore,
-        .stderr = .ignore,
-    });
+    return std.process.spawn(io, .{ .argv = programs[programs.len - 1], .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
 }
 
 fn readFd(fd: std.posix.fd_t, buf: []u8) ?usize {
