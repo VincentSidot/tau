@@ -1,13 +1,11 @@
-//! Streaming sentence/clause splitter, speech sanitizer, and exact UTF-8
-//! `heard_bytes` mapper for `tau voice`.
+//! Streaming sentence/clause splitter, speech sanitizer, expressive `[style]` tag
+//! filter, and exact UTF-8 `heard_bytes` mapper shared across voice hosts (`#76`).
 //!
 //! Splits streamed assistant tokens into low-latency speakable chunks:
-//! - The first chunk flushes early on a clause break (`,` / `—` / `;` / `:` after
-//!   20+ bytes) so Time-to-First-Audio stays minimal.
-//! - Subsequent chunks flush on sentence boundaries (`.`, `!`, `?`, `\n`), avoiding
-//!   false splits inside decimals (`3.14`).
+//! - Emits micro-clauses (preserving French liaisons) so Time-to-First-Audio stays minimal.
+//! - Strips markdown, code fences, URLs, and control tags so TTS receives clean prose.
 //! - Maps playback position (`played_ms`) back to exact UTF-8 byte offsets in the
-//!   original assistant text for `PATCH /sessions/:id/heard` and TUI barge-in cuts.
+//!   original assistant text for `PATCH /sessions/:id/heard` and barge-in cuts.
 
 const std = @import("std");
 
@@ -307,14 +305,11 @@ fn isFrenchLiaisonWord(word: []const u8) bool {
 }
 
 fn findWordBatchBoundary(pending: []const u8, is_first: bool) ?usize {
-    // Emit micro-clauses (4-8 words, or punctuation after >= 2-3 words) so French
-    // liaisons and clause-level intonation in espeak-ng stay natural while keeping TTFA low.
     const target_words: usize = if (is_first) 4 else 8;
     const max_defer_words: usize = target_words + 2;
     const min_bytes: usize = if (is_first) 16 else 32;
     const min_punct_words: usize = if (is_first) 2 else 3;
 
-    // Avoid flushing while inside an incomplete `[mood: ...]` or `[style]` tag.
     if (std.mem.find(u8, pending, "[mood:")) |m_start| {
         if (std.mem.findScalarPos(u8, pending, m_start, ']') == null) return null;
     }
@@ -426,7 +421,6 @@ pub const Splitter = struct {
     }
 };
 
-/// Finds the earliest speakable boundary inside `pending` (returns relative end offset).
 fn findBoundary(pending: []const u8, allow_clause: bool) ?usize {
     if (hasUnclosedStyleTag(pending)) return null;
     const min_clause_bytes: usize = 10;
@@ -445,29 +439,20 @@ fn findBoundary(pending: []const u8, allow_clause: bool) ?usize {
             words_seen += 1;
         } else if (is_sp and in_word) {
             in_word = false;
-            // Fallback for comma-less first sentences (`#79`): flush after 6 words
-            // once at least 24 bytes are buffered so TTFA never stalls on a long clause.
             if (allow_clause and words_seen >= first_chunk_max_words and i >= first_chunk_min_word_bytes) {
                 return i;
             }
         }
-        // Hard newline boundary.
         if (c == '\n') {
             if (i >= min_sentence_bytes) return i + 1;
             continue;
         }
-        // Sentence terminators followed by whitespace (avoid cutting decimals like `3.14`
-        // or still-streaming ellipsis `...`).
         if ((c == '.' or c == '!' or c == '?') and i + 1 < pending.len and isAsciiSpace(pending[i + 1])) {
             if (c == '.' and i > 0 and std.ascii.isDigit(pending[i - 1])) {
-                // Decimal or numbered list item (`1. `): skip decimal if next non-space isn't alpha,
-                // and skip short list prefix (`1. `).
                 if (i <= 2) continue;
             }
             if (i >= min_sentence_bytes) return i + 1;
         }
-        // First-chunk early clause break (`,`, `;`, `:`, or UTF-8 em-dash `—` = E2 80 94)
-        // to minimize Time-to-First-Audio.
         if (allow_clause and i >= min_clause_bytes) {
             if ((c == ',' or c == ';' or c == ':') and i + 1 < pending.len and isAsciiSpace(pending[i + 1])) {
                 return i + 1;
@@ -495,7 +480,6 @@ pub fn cleanForSpeech(gpa: Allocator, raw: []const u8) Allocator.Error![]u8 {
     var i: usize = 0;
     var at_line_start = true;
     while (i < raw.len) {
-        // Skip fenced code blocks (```...```) so code syntax is never read aloud.
         if (std.mem.startsWith(u8, raw[i..], "```")) {
             if (std.mem.findPos(u8, raw, i + 3, "```")) |close_fence| {
                 i = close_fence + 3;
@@ -507,8 +491,6 @@ pub fn cleanForSpeech(gpa: Allocator, raw: []const u8) Allocator.Error![]u8 {
             }
             continue;
         }
-        // Strip `[mood: ...]` and known `[style]` control tags (`tau#7`),
-        // collapse Markdown links `[label](url)` to `label`, leaving unknown `[foo]` intact.
         if (raw[i] == '[') {
             if (std.mem.startsWith(u8, raw[i..], "[mood:")) {
                 if (std.mem.findScalarPos(u8, raw, i + 1, ']')) |close| {
@@ -533,7 +515,6 @@ pub fn cleanForSpeech(gpa: Allocator, raw: []const u8) Allocator.Error![]u8 {
                 }
             }
         }
-        // Omit bare `http://` or `https://` URLs so TTS does not spell out web addresses.
         if (std.mem.startsWith(u8, raw[i..], "https://") or std.mem.startsWith(u8, raw[i..], "http://")) {
             while (i < raw.len and !isAsciiSpace(raw[i]) and raw[i] != ')' and raw[i] != ']') : (i += 1) {}
             continue;
@@ -572,7 +553,6 @@ pub fn cleanForSpeech(gpa: Allocator, raw: []const u8) Allocator.Error![]u8 {
         i += 1;
     }
 
-    // Trim trailing spaces.
     while (out.items.len > 0 and out.items[out.items.len - 1] == ' ') {
         _ = out.pop();
     }
@@ -605,6 +585,15 @@ pub const HeardMapper = struct {
     /// Appends or updates the timing window of a spoken chunk.
     pub fn record(self: *HeardMapper, gpa: Allocator, span: SpokenSpan) Allocator.Error!void {
         try self.spans.append(gpa, span);
+    }
+
+    /// Clones recorded spans into a detached copy (used to preserve the interrupted turn's
+    /// map when a post-cut `played` position arrives from a WebSocket client, `#77`).
+    pub fn cloneAlloc(self: *const HeardMapper, gpa: Allocator) Allocator.Error!HeardMapper {
+        var copy: HeardMapper = .{};
+        errdefer copy.deinit(gpa);
+        try copy.spans.appendSlice(gpa, self.spans.items);
+        return copy;
     }
 
     /// Computes the exact UTF-8 char-boundary byte offset heard at `played_ms`.
@@ -683,14 +672,12 @@ test "WordFeeder flushes micro-clauses (4-8 words or punctuation) and preserves 
         chunks.deinit(gpa);
     }
 
-    // "est" (word 4) and "le" (word 5) are French proclitics/liaison words -> deferred to "cœur" (word 6).
     try wf.pushDelta(gpa, "Le noyau Linux est le cœur du système d'exploitation moderne.", &chunks);
     try std.testing.expect(chunks.items.len >= 1);
     try std.testing.expectEqualStrings("Le noyau Linux est le cœur", chunks.items[0].text);
     try wf.finish(gpa, &chunks);
     try std.testing.expect(chunks.items[chunks.items.len - 1].src_end == "Le noyau Linux est le cœur du système d'exploitation moderne.".len);
 
-    // Explicit liaison test: "les" at word 4 must stay attached to "experts".
     var wf2: WordFeeder = .{};
     defer wf2.deinit(gpa);
     var c2: std.ArrayList(SpeechChunk) = .empty;
@@ -719,7 +706,6 @@ test "HeardMapper interpolates playback time on valid UTF-8 boundaries" {
 
     const mid = hm.heardBytesAt(txt, 1000);
     try std.testing.expect(mid > 0 and mid < txt.len);
-    // Must land on a valid UTF-8 start byte (never a 10xxxxxx continuation byte).
     try std.testing.expect((txt[mid] & 0xC0) != 0x80);
     try std.testing.expectEqual(@as(usize, 0), hm.heardBytesAt(txt, 0));
     try std.testing.expectEqual(txt.len, hm.heardBytesAt(txt, 3000));
@@ -729,12 +715,10 @@ test "StyleTagFilter parses complete, split, mid-turn, and unknown tags with zer
     var f: StyleTagFilter = .{};
     var out_buf: [256]u8 = undefined;
 
-    // 1. Complete tag at turn start.
     const n1 = f.pushSlice("[warm] Salut ! ", &out_buf);
     try std.testing.expectEqual(VoiceStyle.warm, f.active_style.?);
     try std.testing.expectEqualStrings("Salut ! ", out_buf[0..n1]);
 
-    // 2. Mid-turn style shift split across SSE deltas (`[ca` + `lm] `).
     const n2a = f.pushSlice("[ca", &out_buf);
     try std.testing.expectEqual(@as(usize, 0), n2a);
     try std.testing.expectEqual(VoiceStyle.warm, f.active_style.?);
@@ -742,12 +726,10 @@ test "StyleTagFilter parses complete, split, mid-turn, and unknown tags with zer
     try std.testing.expectEqual(VoiceStyle.calm, f.active_style.?);
     try std.testing.expectEqualStrings("Tout va bien.", out_buf[0..n2b]);
 
-    // 3. Unknown bracketed text preserved verbatim without changing active_style.
     const n3 = f.pushSlice(" [foo] garde ça.", &out_buf);
     try std.testing.expectEqual(VoiceStyle.calm, f.active_style.?);
     try std.testing.expectEqualStrings(" [foo] garde ça.", out_buf[0..n3]);
 
-    // 4. Unclosed tag at end-of-turn flushed verbatim.
     const n4 = f.pushSlice(" [exci", &out_buf);
     try std.testing.expectEqualStrings(" ", out_buf[0..n4]);
     const n5 = f.flushSlice(&out_buf);

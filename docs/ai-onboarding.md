@@ -82,10 +82,11 @@ Read [AGENTS.md](../AGENTS.md) and [docs/SPEC.md](SPEC.md) before modifying code
 - `src/lisp/` — pure-Zig Clojure-EDN data-oriented runtime (bounded arenas, linear NFA regex, first-class `ImageRef`, 4-budget preemptible eval).
 - `src/voidfs/` — in-RAM `/void/` VFS & `/proc`-style multi-agent workspace (`/void/manual`, `/void/self`, `/void/agents`, `/void/groups`, refcounted `MediaStore`, staleness-aware `ValueStore`, streaming `history/`).
 - `src/core/` — pure agent loop + `TaskManager` + `thinking=auto` router (no HTTP, no terminal).
-- `src/daemon/` — multi-threaded HTTP/1.1 + SSE server + `client_tools` + `/complete`, `/v1/audio/*`, `/v1/images/*`, `/v1/vision/score`, `/sessions/:id/artifacts*`.
+- `src/voice/` — shared host-agnostic voice conversation module (`VoiceSession`, VAD/DSP, Jev EOU/barge-in, `WordFeeder`, `HeardMapper`, voice catalog).
+- `src/daemon/` — multi-threaded HTTP/1.1 + SSE + WebSocket server + `client_tools` + `/complete`, `/v1/audio/*`, `/voices`, `/sessions/:id/voice`, `/v1/images/*`, `/v1/vision/score`, `/sessions/:id/artifacts*`.
 - `src/tui/` — shared pure-Zig ANSI/input/transcript renderer (`tau chat` + `tau-assistant`).
 - `src/cli/` — stateless CLI (`args.zig`, `http.zig`, `render.zig`, `chat.zig`, `slash.zig`).
-- `apps/tau-assistant/` — standalone voice assistant binary (imports only `protocol`, `http`, `tui`).
+- `apps/tau-assistant/` — standalone voice assistant binary (imports only `protocol`, `http`, `tui`, `voice`).
 - `apps/tau-imagine/` — standalone Art-Director CLI & Studio Web UI binary (imports only `protocol`, `http`) + CPU verifier sidecar.
 - `apps/tau-lang/` — standalone non-LLM `tau-lang` CLI & REPL binary (imports only `protocol`, `lisp`, `voidfs`).
 - `apps/tau-desktop/` — standalone client-side Wayland/Hyprland Computer Use driver & local IPC service (imports only `protocol`, `http`).

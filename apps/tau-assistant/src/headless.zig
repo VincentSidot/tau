@@ -1,49 +1,36 @@
-//! Headless `tau voice` entrypoints (`--once` one-shot and `--bench-text`/`--bench-wav`
-//! TTFA latency benchmark) plus daemon HTTP helpers extracted from `src/voice/root.zig`.
+//! Headless `tau-assistant` entrypoints (`--once` one-shot and `--bench-text`/`--bench-wav`
+//! TTFA latency benchmark) plus daemon session creation helper (`#76`).
 
 const std = @import("std");
 const builtin = @import("builtin");
 const protocol = @import("protocol");
 const http = @import("http");
+const voice_mod = @import("voice");
 const audio = @import("audio.zig");
-const tts_worker = @import("tts_worker.zig");
-const turn = @import("turn.zig");
-const voice = @import("root.zig");
+const app_mod = @import("root.zig");
 
-const log = std.log.scoped(.voice);
 const Allocator = std.mem.Allocator;
-const VoiceApp = voice.VoiceApp;
-const VoiceOptions = voice.VoiceOptions;
+const VoiceApp = app_mod.VoiceApp;
+const VoiceOptions = app_mod.VoiceOptions;
 
-/// Headless one-shot mode (`tau voice --once`): records until Enter, transcribes,
+/// Headless one-shot mode (`tau-assistant --once`): records until Enter, transcribes,
 /// streams reply to speakers, prints transcript to stdout, and exits.
 pub fn runOnce(gpa: Allocator, io: std.Io, opts: VoiceOptions, sid: []u8) u8 {
-    var app = VoiceApp.init(gpa, io, opts, sid);
-    defer app.deinit();
+    const app = VoiceApp.create(gpa, io, opts, sid) catch {
+        gpa.free(sid);
+        return 1;
+    };
+    defer app.destroy();
+    app.startSession() catch return 1;
 
-    app.tts_thread = std.Thread.spawn(.{}, tts_worker.ttsWorkerMain, .{&app}) catch return 1;
     writeErr("tau voice --once: recording... press Enter to send\n");
     app.startRecording();
-    if (app.recorder == null) return 1;
+    if (!app.ptt_mic_open.load(.acquire)) return 1;
 
     var buf: [16]u8 = undefined;
     readStdinOnce(&buf);
     app.stopRecordingAndSubmit();
-
-    if (app.turn_thread) |t| {
-        t.join();
-        app.turn_thread = null;
-    }
-    while (true) {
-        app.tts_mu.lockUncancelable(io);
-        const q_empty = app.tts_queue.isEmpty();
-        app.tts_mu.unlock(io);
-        app.mu.lockUncancelable(io);
-        const idle = (app.state == .idle);
-        app.mu.unlock(io);
-        if (q_empty and idle) break;
-        io.sleep(.fromMilliseconds(25), .awake) catch break;
-    }
+    app.session.waitIdle(120_000);
 
     app.mu.lockUncancelable(io);
     defer app.mu.unlock(io);
@@ -56,76 +43,31 @@ pub fn runOnce(gpa: Allocator, io: std.Io, opts: VoiceOptions, sid: []u8) u8 {
     return 0;
 }
 
-/// Reproducible headless TTFA benchmark (`--bench-text` / `--bench-wav`, `#78`):
-/// executes the exact `VoiceApp` pipeline and prints a structured hop-by-hop latency
-/// breakdown to stdout.
+/// Reproducible headless TTFA benchmark (`--bench-text` / `--bench-wav`):
+/// executes the exact shared `voice.VoiceSession` pipeline and prints a structured
+/// hop-by-hop latency breakdown to stdout.
 pub fn runBench(gpa: Allocator, io: std.Io, opts: VoiceOptions, sid: []u8) u8 {
-    var app = VoiceApp.init(gpa, io, opts, sid);
-    defer app.deinit();
-
-    app.tts_thread = std.Thread.spawn(.{}, tts_worker.ttsWorkerMain, .{&app}) catch return 1;
+    const app = VoiceApp.create(gpa, io, opts, sid) catch {
+        gpa.free(sid);
+        return 1;
+    };
+    defer app.destroy();
+    app.startSession() catch return 1;
     app.triggerTtsWarmAsync();
 
-    var clip: audio.RecordedClip = .{
-        .wav = gpa.alloc(u8, 0) catch return 1,
-        .duration_ms = 0,
-        .has_speech = true,
-    };
-    var preset_text: ?[]u8 = null;
-
     if (opts.bench_wav) |wav_path| {
-        gpa.free(clip.wav);
-        clip.wav = std.Io.Dir.cwd().readFileAlloc(io, wav_path, gpa, .limited(32 << 20)) catch {
+        const wav = std.Io.Dir.cwd().readFileAlloc(io, wav_path, gpa, .limited(32 << 20)) catch {
             writeErr("tau voice --bench-wav: failed reading WAV file\n");
             return 1;
         };
+        defer gpa.free(wav);
+        const dur_ms: u64 = if (wav.len > 44) ((wav.len - 44) / 2) * 1000 / voice_mod.dsp.capture_sample_rate else 0;
+        app.session.submitWav(wav, dur_ms);
     } else if (opts.bench_text) |txt| {
-        preset_text = gpa.dupe(u8, txt) catch {
-            clip.deinit(gpa);
-            return 1;
-        };
+        app.session.submitText(txt, null, null);
     }
 
-    const new_epoch = app.epoch.fetchAdd(1, .acq_rel) + 1;
-    app.turn_cancel.store(false, .release);
-    app.mu.lockUncancelable(io);
-    app.state = if (preset_text != null) .thinking else .transcribing;
-    app.turn_stream_done = false;
-    app.heard_mapper.reset();
-    app.mu.unlock(io);
-
-    const ctx = gpa.create(turn.TurnCtx) catch {
-        clip.deinit(gpa);
-        if (preset_text) |pt| gpa.free(pt);
-        return 1;
-    };
-    ctx.* = .{
-        .app = &app,
-        .clip = clip,
-        .preset_text = preset_text,
-        .epoch = new_epoch,
-    };
-    app.turn_thread = std.Thread.spawn(.{}, turn.turnWorkerMain, .{ctx}) catch {
-        ctx.clip.deinit(gpa);
-        if (ctx.preset_text) |pt| gpa.free(pt);
-        gpa.destroy(ctx);
-        return 1;
-    };
-
-    if (app.turn_thread) |t| {
-        t.join();
-        app.turn_thread = null;
-    }
-    while (true) {
-        app.tts_mu.lockUncancelable(io);
-        const q_empty = app.tts_queue.isEmpty();
-        app.tts_mu.unlock(io);
-        app.mu.lockUncancelable(io);
-        const idle = (app.state == .idle);
-        app.mu.unlock(io);
-        if (q_empty and idle) break;
-        io.sleep(.fromMilliseconds(10), .awake) catch break;
-    }
+    app.session.waitIdle(120_000);
 
     app.mu.lockUncancelable(io);
     defer app.mu.unlock(io);
@@ -193,39 +135,6 @@ pub fn createVoiceSession(
     const parsed = std.json.parseFromSlice(protocol.SessionSummary, gpa, resp.body, .{ .ignore_unknown_fields = true }) catch return error.RequestFailed;
     defer parsed.deinit();
     return try gpa.dupe(u8, parsed.value.id);
-}
-
-/// Notifies `tau daemon` of an interrupted turn (`POST /cancel`) and optional `PATCH /heard`.
-pub fn sendDaemonCancelAndHeard(
-    gpa: Allocator,
-    io: std.Io,
-    endpoint: protocol.Endpoint,
-    sid: []const u8,
-    heard_opt: ?usize,
-) void {
-    const cancel_path = gpa.print("/sessions/{s}/cancel", .{sid}) catch return;
-    defer gpa.free(cancel_path);
-    if (http.requestJson(gpa, io, endpoint, "POST", cancel_path, "{}")) |*r_const| {
-        var r = r_const.*;
-        r.deinit(gpa);
-    } else |err| {
-        log.warn("voice cancel notify failed: {t}", .{err});
-    }
-
-    if (heard_opt) |hb| {
-        const heard_path = gpa.print("/sessions/{s}/heard", .{sid}) catch return;
-        defer gpa.free(heard_path);
-        const hbody = std.json.Stringify.valueAlloc(gpa, protocol.HeardRequest{
-            .heard_bytes = hb,
-        }, .{ .emit_null_optional_fields = false }) catch return;
-        defer gpa.free(hbody);
-        if (http.requestJson(gpa, io, endpoint, "PATCH", heard_path, hbody)) |*r_const| {
-            var r = r_const.*;
-            r.deinit(gpa);
-        } else |err| {
-            log.warn("voice heard notify failed: {t}", .{err});
-        }
-    }
 }
 
 fn readStdinOnce(buf: []u8) void {

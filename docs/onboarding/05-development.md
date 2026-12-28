@@ -19,12 +19,13 @@ src/                             # Core single static binary (`tau`)
 ├── lisp/       # Pure-Zig Clojure-EDN data-oriented runtime (bounded eval, linear NFA regex, ImageRef)
 ├── voidfs/     # In-RAM /void/ VFS & /proc multi-agent workspace (MediaStore, ValueStore, streaming history)
 ├── core/       # Pure agent loop + TaskManager + thinking=auto router (no HTTP, no terminal)
-├── daemon/     # Multi-threaded HTTP/1.1 + SSE server + client_tools + /complete + media/audio proxies
+├── voice/      # Shared host-agnostic voice conversation engine (VAD/DSP, EOU/barge-in, WordFeeder, HeardMapper)
+├── daemon/     # Multi-threaded HTTP/1.1 + SSE + WebSocket server + client_tools + /complete + media/audio/voice
 ├── tui/        # Shared pure-Zig ANSI/input/transcript library (tau chat + tau-assistant)
 └── cli/        # Thin stateless CLI, tau chat, and reusable `http` daemon client
 
 apps/                            # Standalone suite binaries
-├── apps/tau-assistant/   # Voice & hands-free assistant (imports only protocol, http, tui)
+├── apps/tau-assistant/   # Voice & hands-free assistant (imports only protocol, http, tui, voice)
 ├── apps/tau-imagine/     # Art-Director CLI + Studio Web UI (imports only protocol, http) + CPU verifier sidecar
 ├── apps/tau-lang/        # Standalone non-LLM tau-lang CLI & REPL (imports only protocol, lisp, voidfs)
 └── apps/tau-desktop/     # Client-side Wayland/Hyprland Computer Use driver & IPC service (imports only protocol, http)

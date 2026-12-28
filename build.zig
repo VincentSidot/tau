@@ -31,6 +31,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "protocol", .module = protocol_mod }},
     });
+    const voice_mod = b.createModule(.{
+        .root_source_file = b.path("src/voice/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "protocol", .module = protocol_mod }},
+    });
 
     // ---- `tau` kernel modules (`src/` NEVER imports `apps/*`) -----------------
     const store_mod = b.createModule(.{
@@ -95,6 +101,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "llm", .module = llm_mod },
             .{ .name = "tools", .module = tools_mod },
             .{ .name = "core", .module = core_mod },
+            .{ .name = "voice", .module = voice_mod },
         },
     });
     const cli_mod = b.createModule(.{
@@ -145,6 +152,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "protocol", .module = protocol_mod },
             .{ .name = "http", .module = http_mod },
             .{ .name = "tui", .module = tui_mod },
+            .{ .name = "voice", .module = voice_mod },
         },
     });
     const assistant_lib_mod = b.createModule(.{
@@ -155,6 +163,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "protocol", .module = protocol_mod },
             .{ .name = "http", .module = http_mod },
             .{ .name = "tui", .module = tui_mod },
+            .{ .name = "voice", .module = voice_mod },
         },
     });
     const assistant_exe = b.addExecutable(.{
@@ -265,6 +274,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "lisp", .mod = lisp_mod },
         .{ .name = "voidfs", .mod = voidfs_mod },
         .{ .name = "core", .mod = core_mod },
+        .{ .name = "voice", .mod = voice_mod },
         .{ .name = "daemon", .mod = daemon_mod },
         .{ .name = "http", .mod = http_mod },
         .{ .name = "tui", .mod = tui_mod },
@@ -329,6 +339,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "voidfs", .module = voidfs_rt_mod },
             },
         });
+        const v_mod = b.createModule(.{ .root_source_file = b.path("src/voice/root.zig"), .target = rt, .optimize = optimize, .imports = &.{.{ .name = "protocol", .module = p_mod }} });
         const d_mod = b.createModule(.{
             .root_source_file = b.path("src/daemon/root.zig"),
             .target = rt,
@@ -339,6 +350,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "llm", .module = l_mod },
                 .{ .name = "tools", .module = tl_mod },
                 .{ .name = "core", .module = c_mod },
+                .{ .name = "voice", .module = v_mod },
             },
         });
         const h_mod = b.createModule(.{ .root_source_file = b.path("src/cli/http.zig"), .target = rt, .optimize = optimize, .imports = &.{.{ .name = "protocol", .module = p_mod }} });
@@ -382,6 +394,7 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "protocol", .module = p_mod },
                     .{ .name = "http", .module = h_mod },
                     .{ .name = "tui", .module = tu_mod },
+                    .{ .name = "voice", .module = v_mod },
                 },
             }),
             .linkage = if (tq.macos) .dynamic else .static,

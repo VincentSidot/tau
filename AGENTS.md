@@ -33,10 +33,11 @@ current milestone status. For quick agent setup/operation see
   - `src/lisp/` — pure-Zig Clojure-EDN data-oriented runtime (bounded arenas, linear NFA regex, first-class `ImageRef`, 4-budget preemptible eval).
   - `src/voidfs/` — in-RAM `/void/` VFS & `/proc`-style multi-agent workspace (`/void/manual`, `/void/self`, `/void/agents`, `/void/groups`, refcounted `MediaStore`, staleness-aware `ValueStore`, streaming `history/`).
   - `src/core/` — pure agent loop + `TaskManager` + `thinking=auto` router (`Store` + `Llm` + `Tools` -> `Events`); knows neither HTTP nor terminal.
-  - `src/daemon/` — HTTP/1.1 + SSE server over Unix socket (or TCP), `client_tools`, `/complete`, `/v1/audio/*`, `/v1/images/*`, `/v1/vision/score`, `/sessions/:id/artifacts*`.
+  - `src/voice/` — host-agnostic voice conversation engine (`VoiceSession`, `ContinuousRing` VAD, DSP, Jev EOU & smart barge-in, `WordFeeder`/`StyleTagFilter`/`HeardMapper`, voice catalog); zero terminal, PipeWire, or HTTP dependencies.
+  - `src/daemon/` — HTTP/1.1 + SSE + WebSocket server over Unix socket (or TCP), `client_tools`, `/complete`, `/v1/audio/*`, `/voices`, `/sessions/:id/voice`, `/v1/images/*`, `/v1/vision/score`, `/sessions/:id/artifacts*`.
   - `src/tui/` — shared pure-Zig `comptime` + `std.Io` TUI engine (128-bit cell diff, 2-pass intrinsic layout, Kitty keyboard & graphics, widgets) used by `tau chat` and `apps/tau-assistant`.
   - `src/cli/` — stateless CLI client, `tau chat`, `tau watch`, and reusable `http` daemon client; never auto-starts the daemon.
-  - `apps/tau-assistant/` — standalone voice & hands-free assistant binary (imports only `protocol`, `http`, `tui`).
+  - `apps/tau-assistant/` — standalone voice & hands-free assistant binary (imports only `protocol`, `http`, `tui`, `voice`).
   - `apps/tau-imagine/` — standalone Art-Director CLI & Studio Web UI binary (imports only `protocol`, `http`) + CPU System-1 MCP sidecar (`sidecars/image_verifier/`).
   - `apps/tau-lang/` — standalone non-LLM `tau-lang` CLI & interactive REPL binary (imports only `protocol`, `lisp`, `voidfs`, `tui`, zero duplicated runtime logic).
   - `apps/tau-desktop/` — standalone client-side Wayland/Hyprland Computer Use driver & local IPC service (`tau-desktop.sock`, imports only `protocol`, `http`, keeping `tau daemon` headless & remote-ready).

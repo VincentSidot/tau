@@ -1,24 +1,22 @@
 //! Interactive `tui.app.App` glue for `tau-assistant`: maps `tui.input.KeyEvent`
-//! and mouse wheel scrolling into `VoiceApp` state transitions and renders live
-//! voice snapshots onto `tui.buffer.Surface`.
+//! and mouse wheel scrolling into `VoiceApp` / `voice.VoiceSession` transitions
+//! and renders live voice snapshots onto `tui.buffer.Surface` (`#76`).
 
 const std = @import("std");
 const protocol = @import("protocol");
 const http = @import("http");
 const tui_lib = @import("tui");
 const ui = @import("ui.zig");
-const voice = @import("root.zig");
+const app_mod = @import("root.zig");
 const headless = @import("headless.zig");
-const tts_worker = @import("tts_worker.zig");
-const turn = @import("turn.zig");
-const hands_free = @import("hands_free.zig");
+const bg_workers = @import("bg_workers.zig");
 
 const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.voice);
 
 /// MVU model adapter connecting `VoiceApp` to `tui.app.App(VoiceTuiModel)`.
 pub const VoiceTuiModel = struct {
-    app: *voice.VoiceApp,
+    app: *app_mod.VoiceApp,
     kitty_seen: bool = false,
 
     /// No custom async queue events needed (audio/telemetry threads update `VoiceApp` under mutex + 33 ms tick).
@@ -69,25 +67,13 @@ pub const VoiceTuiModel = struct {
 
 /// Snapshots `app` state and renders one frame onto `surf`.
 pub fn renderAppToSurface(
-    app: *voice.VoiceApp,
+    app: *app_mod.VoiceApp,
     surf: tui_lib.buffer.Surface,
     theme: tui_lib.style.Theme,
     kitty_seen: bool,
 ) void {
-    var vu: u32 = 0;
-    var rec_ms: u64 = 0;
-    if (app.recorder) |r| {
-        vu = r.vuMilli();
-        rec_ms = r.durationMs();
-    } else if (app.hands_free.load(.acquire)) {
-        app.mic_mu.lockUncancelable(app.io);
-        if (app.continuous_mic) |m| {
-            const vs = m.snapshot();
-            vu = vs.vu_milli;
-            rec_ms = vs.speech_ms;
-        }
-        app.mic_mu.unlock(app.io);
-    }
+    const vu = app.session.vuMilli();
+    const rec_ms = app.session.listeningMs();
 
     app.mu.lockUncancelable(app.io);
     defer app.mu.unlock(app.io);
@@ -121,7 +107,7 @@ pub fn renderAppToSurface(
 }
 
 /// Applies one voice `ui.KeyEvent` to `app`. Returns `true` when the user requested exit.
-pub fn handleVoiceKey(app: *voice.VoiceApp, key: ui.KeyEvent) bool {
+pub fn handleVoiceKey(app: *app_mod.VoiceApp, key: ui.KeyEvent) bool {
     const io = app.io;
     switch (key) {
         .quit => {
@@ -132,20 +118,20 @@ pub fn handleVoiceKey(app: *voice.VoiceApp, key: ui.KeyEvent) bool {
             if (app.hands_free.load(.acquire)) {
                 app.toggleHandsFreeMute();
             } else if (app.force_toggle) {
-                if (app.recorder != null) app.stopRecordingAndSubmit() else app.startRecording();
+                if (app.ptt_mic_open.load(.acquire)) app.stopRecordingAndSubmit() else app.startRecording();
             } else {
                 app.startRecording();
             }
         },
         .space_release => {
-            if (!app.hands_free.load(.acquire) and !app.force_toggle and app.recorder != null) {
+            if (!app.hands_free.load(.acquire) and !app.force_toggle and app.ptt_mic_open.load(.acquire)) {
                 app.stopRecordingAndSubmit();
             }
         },
         .space_legacy => {
             if (app.hands_free.load(.acquire)) {
                 app.toggleHandsFreeMute();
-            } else if (app.recorder != null) {
+            } else if (app.ptt_mic_open.load(.acquire)) {
                 app.stopRecordingAndSubmit();
             } else {
                 app.startRecording();
@@ -153,32 +139,40 @@ pub fn handleVoiceKey(app: *voice.VoiceApp, key: ui.KeyEvent) bool {
         },
         .cycle_thinking => {
             app.mu.lockUncancelable(io);
-            app.thinking_idx = (app.thinking_idx + 1) % voice.thinking_levels.len;
+            app.thinking_idx = (app.thinking_idx + 1) % app_mod.thinking_levels.len;
+            const lvl = app.currentThinkingLocked();
             var nbuf: [48]u8 = undefined;
-            app.setNoticeLocked(std.mem.print(&nbuf, "thinking: {s}", .{app.currentThinkingLocked()}) catch "thinking updated");
+            app.setNoticeLocked(std.mem.print(&nbuf, "thinking: {s}", .{lvl}) catch "thinking updated");
             app.mu.unlock(io);
+            app.session.setThinking(lvl);
         },
         .speed_up => {
             app.mu.lockUncancelable(io);
             app.speed = @min(1.5, @round((app.speed + 0.1) * 10.0) / 10.0);
+            const spd = app.speed;
             var nbuf: [48]u8 = undefined;
-            app.setNoticeLocked(std.mem.print(&nbuf, "speed: {d:.1}x", .{app.speed}) catch "speed updated");
+            app.setNoticeLocked(std.mem.print(&nbuf, "speed: {d:.1}x", .{spd}) catch "speed updated");
             app.mu.unlock(io);
+            app.session.setSpeed(spd);
         },
         .speed_down => {
             app.mu.lockUncancelable(io);
             app.speed = @max(0.5, @round((app.speed - 0.1) * 10.0) / 10.0);
+            const spd = app.speed;
             var nbuf: [48]u8 = undefined;
-            app.setNoticeLocked(std.mem.print(&nbuf, "speed: {d:.1}x", .{app.speed}) catch "speed updated");
+            app.setNoticeLocked(std.mem.print(&nbuf, "speed: {d:.1}x", .{spd}) catch "speed updated");
             app.mu.unlock(io);
+            app.session.setSpeed(spd);
         },
         .cycle_voice => {
             app.mu.lockUncancelable(io);
             app.custom_voice = null;
-            app.voice_idx = (app.voice_idx + 1) % voice.available_voices.len;
+            app.voice_idx = (app.voice_idx + 1) % app_mod.available_voices.len;
+            const vname = app.currentVoiceLocked();
             var nbuf: [48]u8 = undefined;
-            app.setNoticeLocked(std.mem.print(&nbuf, "voice: {s}", .{app.currentVoiceLocked()}) catch "voice updated");
+            app.setNoticeLocked(std.mem.print(&nbuf, "voice: {s}", .{vname}) catch "voice updated");
             app.mu.unlock(io);
+            app.session.setVoice(vname);
         },
         .toggle_screen => {
             app.mu.lockUncancelable(io);
@@ -187,17 +181,7 @@ pub fn handleVoiceKey(app: *voice.VoiceApp, key: ui.KeyEvent) bool {
             app.mu.unlock(io);
         },
         .toggle_hands_free => {
-            const next = !app.hands_free.load(.acquire);
-            app.hands_free.store(next, .release);
-            app.mic_muted.store(false, .release);
-            app.mu.lockUncancelable(io);
-            if (!next and app.hf_recording) {
-                app.hf_recording = false;
-                app.eou_holding = false;
-                if (app.state == .recording) app.state = .idle;
-            }
-            app.setNoticeLocked(if (next) "hands-free: ON ([SPACE] mute)" else "hands-free: OFF (PTT)");
-            app.mu.unlock(io);
+            app.setHandsFreeEnabled(!app.hands_free.load(.acquire));
         },
         .toggle_thoughts => {
             app.mu.lockUncancelable(io);
@@ -235,9 +219,9 @@ fn openTuiLogFile(io: std.Io, path_opt: ?[]const u8) ?std.Io.File {
     return std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true }) catch null;
 }
 
-/// Runs the interactive `tau voice` TUI (or `--once` headless one-shot mode) and
-/// returns a POSIX exit code (`0` OK, `1` runtime error).
-pub fn run(gpa: Allocator, io: std.Io, opts: voice.VoiceOptions) u8 {
+/// Runs the interactive `tau-assistant` TUI (or `--once` / `--bench-*` headless mode)
+/// and returns a POSIX exit code (`0` OK, `1` runtime error).
+pub fn run(gpa: Allocator, io: std.Io, opts: app_mod.VoiceOptions) u8 {
     var health = http.requestJson(gpa, io, opts.endpoint, "GET", "/health", null) catch {
         headless.writeErr("tau voice: daemon is not running (start with: tau daemon)\n");
         return 1;
@@ -251,7 +235,7 @@ pub fn run(gpa: Allocator, io: std.Io, opts: voice.VoiceOptions) u8 {
     const sid = if (opts.session_id) |existing|
         gpa.dupe(u8, existing) catch return 1
     else
-        headless.createVoiceSession(gpa, io, opts.endpoint, opts.cwd, opts.persona orelse voice.default_voice_persona) catch {
+        headless.createVoiceSession(gpa, io, opts.endpoint, opts.cwd, opts.persona orelse app_mod.default_voice_persona) catch {
             headless.writeErr("tau voice: failed to create voice session on tau daemon\n");
             return 1;
         };
@@ -270,19 +254,21 @@ pub fn run(gpa: Allocator, io: std.Io, opts: voice.VoiceOptions) u8 {
         protocol.logging.enterTuiMode(f.handle);
     }
 
-    var app = voice.VoiceApp.init(gpa, io, opts, sid);
-    defer app.deinit();
-
-    app.tts_thread = std.Thread.spawn(.{}, tts_worker.ttsWorkerMain, .{&app}) catch {
-        headless.writeErr("tau voice: failed to start TTS worker thread\n");
+    const app = app_mod.VoiceApp.create(gpa, io, opts, sid) catch {
+        gpa.free(sid);
         return 1;
     };
-    app.events_thread = std.Thread.spawn(.{}, turn.eventsWorkerMain, .{&app}) catch null;
-    app.stats_thread = std.Thread.spawn(.{}, turn.statsWorkerMain, .{&app}) catch null;
-    app.hands_free_thread = std.Thread.spawn(.{}, hands_free.handsFreeWorkerMain, .{&app}) catch null;
+    defer app.destroy();
+
+    app.startSession() catch {
+        headless.writeErr("tau voice: failed to start voice session workers\n");
+        return 1;
+    };
+    app.events_thread = std.Thread.spawn(.{}, bg_workers.eventsWorkerMain, .{app}) catch null;
+    app.stats_thread = std.Thread.spawn(.{}, bg_workers.statsWorkerMain, .{app}) catch null;
     app.triggerTtsWarmAsync();
 
-    var model: VoiceTuiModel = .{ .app = &app };
+    var model: VoiceTuiModel = .{ .app = app };
     tui_lib.app.App(VoiceTuiModel).run(gpa, io, &model, .{
         .tick_interval_ms = 33,
         .frame_budget_ms = 25,
@@ -304,13 +290,13 @@ test "VoiceTuiModel drives headless TestHarness with keymap toggles and scroll" 
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const sid = try gpa.dupe(u8, "s-voice-tui-test");
-    var app = voice.VoiceApp.init(gpa, io, .{
+    const app = try app_mod.VoiceApp.create(gpa, io, .{
         .endpoint = .{ .unix = "/tmp/nonexistent-tau-test.sock" },
         .no_play = true,
     }, sid);
-    defer app.deinit();
+    defer app.destroy();
 
-    var model: VoiceTuiModel = .{ .app = &app };
+    var model: VoiceTuiModel = .{ .app = app };
     var harness = try tui_lib.app.TestHarness(VoiceTuiModel).init(gpa, io, &model, 100, 24, false);
     defer harness.deinit();
     harness.start();

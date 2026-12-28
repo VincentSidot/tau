@@ -1,9 +1,41 @@
-//! Pure offline voice DSP & RIFF WAV encoding for `tau-assistant`:
+//! Pure offline voice DSP & RIFF WAV encoding shared across `tau-assistant`
+//! and `tau daemon` WebSocket voice (`#76`, `#77`):
 //! VU metering, DC-offset removal, silence trimming, peak normalization, and PCM16 WAV framing.
 
 const std = @import("std");
 
 const Allocator = std.mem.Allocator;
+
+/// Capture sample rate expected by Cohere Transcribe 2.0 Nano STT (`16 kHz` mono s16le).
+pub const capture_sample_rate: u32 = 16_000;
+/// Playback sample rate emitted by VoXtream3 + Mimi TTS (`24 kHz` mono s16le).
+pub const playback_sample_rate: u32 = 24_000;
+
+/// Result of finishing a voice capture segment.
+pub const RecordedClip = struct {
+    /// Complete PCM16 mono 16 kHz RIFF WAV bytes ready for STT.
+    wav: []u8,
+    /// Original recorded duration in milliseconds (before silence trim).
+    duration_ms: u64,
+    /// True if the clip contained audible speech energy above the noise floor.
+    has_speech: bool,
+
+    /// Releases the WAV byte buffer.
+    pub fn deinit(self: *RecordedClip, gpa: Allocator) void {
+        gpa.free(self.wav);
+    }
+};
+
+/// Returns current monotonic `awake` clock timestamp in nanoseconds.
+pub fn nowNs(io: std.Io) i96 {
+    return std.Io.Clock.awake.now(io).nanoseconds;
+}
+
+/// Returns elapsed milliseconds since `start_ns` (clamped at 0).
+pub fn elapsedMs(io: std.Io, start_ns: i96) u64 {
+    const now = nowNs(io);
+    return if (now > start_ns) @intCast(@divTrunc(now - start_ns, std.time.ns_per_ms)) else 0;
+}
 
 /// Computes a smoothed `[0..1000]` VU meter reading from a block of s16 samples.
 pub fn computeVuMilli(samples: []const i16) u32 {
@@ -114,6 +146,25 @@ pub fn encodePcm16Wav(gpa: Allocator, samples: []const i16, sample_rate: u32) Al
         off += 2;
     }
     return out;
+}
+
+/// Decodes raw little-endian s16le bytes into `out` samples (carrying any trailing odd byte).
+pub fn decodePcm16Le(bytes: []const u8, carry: *?u8, out: []i16) usize {
+    if (bytes.len == 0 or out.len == 0) return 0;
+    var s_count: usize = 0;
+    var pos: usize = 0;
+    if (carry.*) |lo| {
+        out[s_count] = std.mem.readInt(i16, &.{ lo, bytes[0] }, .little);
+        s_count += 1;
+        pos = 1;
+        carry.* = null;
+    }
+    while (pos + 1 < bytes.len and s_count < out.len) : (pos += 2) {
+        out[s_count] = std.mem.readInt(i16, bytes[pos .. pos + 2][0..2], .little);
+        s_count += 1;
+    }
+    if (pos < bytes.len) carry.* = bytes[pos];
+    return s_count;
 }
 
 test "encodePcm16Wav writes valid 44-byte RIFF header and samples" {
