@@ -85,6 +85,22 @@ pub fn dispatch(
         return;
     }
 
+    if (method == .POST and std.mem.startsWith(u8, path, "/mcp/")) {
+        const rest = path["/mcp/".len..];
+        if (std.mem.endsWith(u8, rest, "/reload")) {
+            const raw_name = rest[0 .. rest.len - "/reload".len];
+            if (raw_name.len == 0 or std.mem.findScalar(u8, raw_name, '/') != null) {
+                try respondError(ra, req, .bad_request, "invalid mcp server name");
+                return;
+            }
+            const name = try protocol.urlDecode(ra, raw_name);
+            const marked = d.engine.mcp_pool.markReload(name);
+            const ReloadResp = struct { ok: bool = true, marked: usize };
+            try respondJson(ra, req, .ok, ReloadResp{ .marked = marked });
+            return;
+        }
+    }
+
     if (method == .GET and std.mem.eql(u8, path, "/skills")) {
         try session_routes.handleListSkills(d, req, query);
         return;

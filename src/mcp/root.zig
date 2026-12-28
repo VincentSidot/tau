@@ -3,6 +3,8 @@
 //! newline-delimited JSON on stdin/stdout with zero external dependencies.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const protocol = @import("protocol");
 
 const log = std.log.scoped(.mcp);
 const Allocator = std.mem.Allocator;
@@ -21,18 +23,30 @@ pub const ToolInfo = struct {
     }
 };
 
+/// Optional per-call metadata and revision tracking parameters (`#62`).
+pub const CallOptions = struct {
+    /// Optional raw JSON object attached as `params._meta` on `tools/call`.
+    meta_json: ?[]const u8 = null,
+    /// Optional key inspected inside `result._meta` for instruction revision tracking
+    /// (e.g. `"kerr/instructions_rev"`). When `null`, matches `"*/instructions_rev"`.
+    instructions_rev_key: ?[]const u8 = null,
+};
+
 /// Multimodal response returned by `Client.callToolMultimodal`.
 pub const CallResult = struct {
     output: []u8,
     images: [][]u8 = &.{},
     /// True when the MCP server flagged a tool-level error via `result.isError: true` (`#58`).
     is_error: bool = false,
+    /// Optional `result._meta["<server>/instructions_rev"]` returned by the server (`#62`).
+    instructions_rev: ?[]u8 = null,
 
-    /// Releases owned text output and any `data:<mime>;base64,...` image URIs.
+    /// Releases owned text output, image URIs, and optional `instructions_rev`.
     pub fn deinit(self: *CallResult, gpa: Allocator) void {
         gpa.free(self.output);
         for (self.images) |img| gpa.free(img);
         if (self.images.len > 0) gpa.free(self.images);
+        if (self.instructions_rev) |rev| gpa.free(rev);
     }
 };
 
@@ -57,6 +71,10 @@ pub const Client = struct {
     read_end: usize = 0,
     /// Optional server-provided instructions (e.g. `kerr` essential knowledge).
     instructions: ?[]u8 = null,
+    /// Optional instruction revision from `initialize` `result._meta` (`#62`).
+    instructions_rev: ?[]u8 = null,
+    /// Set to `true` when `notifications/tools/list_changed` is observed from the server (`#62`).
+    tools_list_changed: bool = false,
 
     /// Spawns `argv` in `cwd` and completes the MCP `initialize` handshake.
     pub fn connect(gpa: Allocator, io: std.Io, argv: []const []const u8, cwd: []const u8) Error!Client {
@@ -77,8 +95,9 @@ pub const Client = struct {
         errdefer c.deinit();
 
         const init_params =
-            \\{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"tau","version":"0.2.0"}}
-        ;
+            "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"tau\",\"version\":\"" ++
+            protocol.version ++
+            "\"}}";
         const resp_line = try c.rpc("initialize", init_params);
         defer gpa.free(resp_line);
 
@@ -95,6 +114,7 @@ pub const Client = struct {
                             c.instructions = try gpa.dupe(u8, iv.string);
                         }
                     }
+                    c.instructions_rev = try extractInstructionsRev(gpa, res.object, null);
                 }
             }
         }
@@ -110,11 +130,60 @@ pub const Client = struct {
             self.gpa.free(inst);
             self.instructions = null;
         }
+        if (self.instructions_rev) |rev| {
+            self.gpa.free(rev);
+            self.instructions_rev = null;
+        }
         if (self.child.stdin) |f| {
             f.close(self.io);
             self.child.stdin = null;
         }
         self.child.kill(self.io);
+    }
+
+    /// Returns and clears whether the server emitted `notifications/tools/list_changed` (`#62`).
+    pub fn takeToolsListChanged(self: *Client) bool {
+        const changed = self.tools_list_changed;
+        self.tools_list_changed = false;
+        return changed;
+    }
+
+    /// Non-blocking check for any asynchronous JSON-RPC notifications already queued on
+    /// stdout (e.g. `notifications/tools/list_changed` pushed while idle, `#62`).
+    pub fn pollNotifications(self: *Client) void {
+        if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return;
+        const stdout_f = self.child.stdout orelse return;
+        var guard: usize = 0;
+        while (guard < 64) : (guard += 1) {
+            if (std.mem.findScalar(u8, self.read_buf[self.read_pos..self.read_end], '\n')) |nl| {
+                const seg = self.read_buf[self.read_pos .. self.read_pos + nl];
+                self.read_pos += nl + 1;
+                const trimmed = std.mem.trim(u8, seg, " \t\r");
+                if (trimmed.len > 0) self.handleNotificationLine(trimmed);
+                continue;
+            }
+            var pfd = [_]std.posix.pollfd{.{
+                .fd = stdout_f.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const ready = std.posix.poll(&pfd, 0) catch return;
+            if (ready <= 0 or (pfd[0].revents & std.posix.POLL.IN) == 0) return;
+
+            if (self.read_pos > 0 and self.read_pos < self.read_end) {
+                const rem = self.read_end - self.read_pos;
+                std.mem.copyForwards(u8, self.read_buf[0..rem], self.read_buf[self.read_pos..self.read_end]);
+                self.read_pos = 0;
+                self.read_end = rem;
+            } else if (self.read_pos >= self.read_end) {
+                self.read_pos = 0;
+                self.read_end = 0;
+            }
+            if (self.read_end >= self.read_buf.len) return;
+            const n = stdout_f.readStreaming(self.io, &.{self.read_buf[self.read_end..]}) catch return;
+            if (n == 0) return;
+            self.read_end += n;
+        }
     }
 
     /// Fetches available tools via `tools/list`. Caller owns slice and each `ToolInfo`.
@@ -172,16 +241,33 @@ pub const Client = struct {
         const res = try self.callToolMultimodal(tool_name, arguments_json);
         for (res.images) |img| self.gpa.free(img);
         if (res.images.len > 0) self.gpa.free(res.images);
+        if (res.instructions_rev) |rev| self.gpa.free(rev);
         return res.output;
     }
 
     /// Invokes `tools/call` and extracts both text blocks and MCP `type: "image"` blocks
     /// (converted to `data:<mimeType>;base64,<data>` URIs for VLM tool nodes).
     pub fn callToolMultimodal(self: *Client, tool_name: []const u8, arguments_json: []const u8) Error!CallResult {
+        return self.callToolWithOptions(tool_name, arguments_json, .{});
+    }
+
+    /// Invokes `tools/call` with optional `params._meta` and `result._meta` revision extraction (`#62`).
+    pub fn callToolWithOptions(
+        self: *Client,
+        tool_name: []const u8,
+        arguments_json: []const u8,
+        options: CallOptions,
+    ) Error!CallResult {
         const args_slice = if (std.mem.trim(u8, arguments_json, " \t\r\n").len > 0) arguments_json else "{}";
         const name_json = try std.json.Stringify.valueAlloc(self.gpa, tool_name, .{});
         defer self.gpa.free(name_json);
-        const params = try self.gpa.print("{{\"name\":{s},\"arguments\":{s}}}", .{ name_json, args_slice });
+        const params = if (options.meta_json) |mj|
+            (if (mj.len > 0)
+                try self.gpa.print("{{\"name\":{s},\"arguments\":{s},\"_meta\":{s}}}", .{ name_json, args_slice, mj })
+            else
+                try self.gpa.print("{{\"name\":{s},\"arguments\":{s}}}", .{ name_json, args_slice }))
+        else
+            try self.gpa.print("{{\"name\":{s},\"arguments\":{s}}}", .{ name_json, args_slice });
         defer self.gpa.free(params);
 
         const resp_line = try self.rpc("tools/call", params);
@@ -208,6 +294,8 @@ pub const Client = struct {
             (ie == .bool and ie.bool)
         else
             false;
+        const instructions_rev = try extractInstructionsRev(self.gpa, res.object, options.instructions_rev_key);
+        errdefer if (instructions_rev) |rev| self.gpa.free(rev);
 
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(self.gpa);
@@ -256,6 +344,7 @@ pub const Client = struct {
             .output = text_owned,
             .images = try imgs.toOwnedSlice(self.gpa),
             .is_error = is_error,
+            .instructions_rev = instructions_rev,
         };
     }
 
@@ -287,11 +376,28 @@ pub const Client = struct {
             if (parsed.value == .object) {
                 if (parsed.value.object.get("id")) |idv| {
                     if (idv == .integer and idv.integer == id) return line;
+                } else {
+                    self.recordNotification(parsed.value.object);
                 }
             }
             self.gpa.free(line);
         }
         return error.ProtocolError;
+    }
+
+    fn handleNotificationLine(self: *Client, trimmed: []const u8) void {
+        const parsed = std.json.parseFromSlice(std.json.Value, self.gpa, trimmed, .{}) catch return;
+        defer parsed.deinit();
+        if (parsed.value == .object and parsed.value.object.get("id") == null) {
+            self.recordNotification(parsed.value.object);
+        }
+    }
+
+    fn recordNotification(self: *Client, obj: std.json.ObjectMap) void {
+        const mv = obj.get("method") orelse return;
+        if (mv == .string and std.mem.eql(u8, mv.string, "notifications/tools/list_changed")) {
+            self.tools_list_changed = true;
+        }
     }
 
     fn writeLine(self: *Client, line: []const u8) Error!void {
@@ -332,6 +438,38 @@ pub const Client = struct {
         return out.toOwnedSlice(self.gpa);
     }
 };
+
+fn extractInstructionsRev(
+    gpa: Allocator,
+    result_obj: std.json.ObjectMap,
+    expected_key: ?[]const u8,
+) Allocator.Error!?[]u8 {
+    const meta_val = result_obj.get("_meta") orelse return null;
+    if (meta_val != .object) return null;
+
+    if (expected_key) |k| {
+        const val = meta_val.object.get(k) orelse return null;
+        return formatRevValue(gpa, val);
+    }
+    var it = meta_val.object.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (std.mem.eql(u8, key, "instructions_rev") or std.mem.endsWith(u8, key, "/instructions_rev")) {
+            return formatRevValue(gpa, entry.value_ptr.*);
+        }
+    }
+    return null;
+}
+
+fn formatRevValue(gpa: Allocator, val: std.json.Value) Allocator.Error!?[]u8 {
+    return switch (val) {
+        .string => |s| if (s.len > 0) try gpa.dupe(u8, s) else null,
+        .integer => |n| try gpa.print("{d}", .{n}),
+        .number_string => |s| if (s.len > 0) try gpa.dupe(u8, s) else null,
+        .float => |f| try gpa.print("{d}", .{f}),
+        else => null,
+    };
+}
 
 test "MCP stdio Client completes initialize, tools/list, and tools/call against shell mock" {
     const gpa = std.testing.allocator;
@@ -422,4 +560,53 @@ test "MCP callToolMultimodal propagates result.isError without protocol error (#
     defer res.deinit(gpa);
     try std.testing.expect(res.is_error);
     try std.testing.expectEqualStrings("dlp_violation", res.output);
+}
+
+test "MCP Client sends clientInfo/version, params._meta, reads instructions_rev and list_changed (#62)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const mock_script =
+        \\while IFS= read -r line; do
+        \\  case "$line" in
+        \\    *'"method":"initialize"'*)
+        \\      case "$line" in
+        \\        *'"clientInfo":{"name":"tau","version":"'*)
+        \\          printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","instructions":"v1","_meta":{"kerr/instructions_rev":"1"}}}\n'
+        \\          ;;
+        \\        *)
+        \\          printf '{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"missing clientInfo"}}\n'
+        \\          ;;
+        \\      esac
+        \\      ;;
+        \\    *'"method":"tools/call"'*)
+        \\      printf '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n'
+        \\      case "$line" in
+        \\        *'"_meta":{"kerr/source":{"kind":"tau-session","id":"s-1","model":"qwen4"}}'*)
+        \\          printf '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"meta-ok"}],"_meta":{"kerr/instructions_rev":2}}}\n'
+        \\          ;;
+        \\        *)
+        \\          printf '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"no-meta"}]}}\n'
+        \\          ;;
+        \\      esac
+        \\      ;;
+        \\  esac
+        \\done
+    ;
+
+    var client = try Client.connect(gpa, io, &.{ "/bin/sh", "-c", mock_script }, "/tmp");
+    defer client.deinit();
+    try std.testing.expectEqualStrings("v1", client.instructions.?);
+    try std.testing.expectEqualStrings("1", client.instructions_rev.?);
+    try std.testing.expect(!client.takeToolsListChanged());
+
+    var res = try client.callToolWithOptions("propose", "{}", .{
+        .meta_json = "{\"kerr/source\":{\"kind\":\"tau-session\",\"id\":\"s-1\",\"model\":\"qwen4\"}}",
+        .instructions_rev_key = "kerr/instructions_rev",
+    });
+    defer res.deinit(gpa);
+    try std.testing.expectEqualStrings("meta-ok", res.output);
+    try std.testing.expectEqualStrings("2", res.instructions_rev.?);
+    try std.testing.expect(client.takeToolsListChanged());
+    try std.testing.expect(!client.takeToolsListChanged());
 }

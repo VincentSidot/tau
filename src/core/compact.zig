@@ -339,7 +339,10 @@ fn reinjectMcpInstructions(
     head_id: *[]u8,
 ) core.Error!void {
     if (cfg.mcp_servers.len == 0) return;
-    var mcp_bridge = try McpBridge.fromPool(gpa, &engine.mcp_pool, cfg.mcp_servers, cwd);
+    var mcp_bridge = try McpBridge.fromPoolWithContext(gpa, &engine.mcp_pool, cfg.mcp_servers, cwd, .{
+        .session_id = session_id,
+        .allow_reload = true,
+    });
     defer mcp_bridge.deinit(gpa);
     if (mcp_bridge.instructions.items.len == 0) return;
 

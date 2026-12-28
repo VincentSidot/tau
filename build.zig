@@ -55,6 +55,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/mcp/root.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{.{ .name = "protocol", .module = protocol_mod }},
     });
     const lisp_mod = b.createModule(.{
         .root_source_file = b.path("src/lisp/root.zig"),
@@ -294,7 +295,12 @@ pub fn build(b: *std.Build) void {
         const s_mod = b.createModule(.{ .root_source_file = b.path("src/store/root.zig"), .target = rt, .optimize = optimize, .imports = &.{.{ .name = "protocol", .module = p_mod }} });
         const l_mod = b.createModule(.{ .root_source_file = b.path("src/llm/root.zig"), .target = rt, .optimize = optimize, .imports = &.{.{ .name = "protocol", .module = p_mod }} });
         const tl_mod = b.createModule(.{ .root_source_file = b.path("src/tools/root.zig"), .target = rt, .optimize = optimize, .imports = &.{.{ .name = "protocol", .module = p_mod }} });
-        const m_mod = b.createModule(.{ .root_source_file = b.path("src/mcp/root.zig"), .target = rt, .optimize = optimize });
+        const m_mod = b.createModule(.{
+            .root_source_file = b.path("src/mcp/root.zig"),
+            .target = rt,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "protocol", .module = p_mod }},
+        });
         const lisp_rt_mod = b.createModule(.{ .root_source_file = b.path("src/lisp/root.zig"), .target = rt, .optimize = optimize });
         const chk_lisp = b.addObject(.{ .name = b.fmt("tau-lisp-{s}", .{tq.suffix}), .root_module = lisp_rt_mod });
         check_targets_step.dependOn(&chk_lisp.step);

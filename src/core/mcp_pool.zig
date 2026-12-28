@@ -4,11 +4,47 @@
 //! and cleanly terminates all children on `Engine.deinit()` / `Daemon.deinit()`.
 
 const std = @import("std");
+const protocol = @import("protocol");
 const tools = @import("tools");
 const mcp = @import("mcp");
 
 const log = std.log.scoped(.mcp);
 const Allocator = std.mem.Allocator;
+
+/// Session attribution passed to `tools/call` when an MCP server opts in via `.source` (`#62`).
+/// Private sessions (`p-*`) never emit `_meta`, and session titles are never included.
+pub const CallContext = struct {
+    session_id: []const u8 = "",
+    model: []const u8 = "",
+};
+
+/// Options controlling `McpPool.syncAndSnapshotOpts` (`#62`).
+pub const SnapshotOptions = struct {
+    /// When `true` (e.g. a new session or post-compaction), stale servers are
+    /// re-initialized before snapshotting. Running sessions pass `false` so
+    /// their instructions and prompt KV cache stay unchanged.
+    allow_reload: bool = true,
+};
+
+/// Formats `params._meta` JSON for a session-attributed MCP `tools/call` (`#62`).
+/// Returns `null` when `source_key` is empty, `ctx.session_id` is empty, or the
+/// session is private (`p-*`).
+pub fn buildSourceMetaJson(gpa: Allocator, source_key: ?[]const u8, ctx: CallContext) Allocator.Error!?[]u8 {
+    const sk = source_key orelse return null;
+    if (sk.len == 0 or ctx.session_id.len == 0) return null;
+    if (protocol.isPrivateSessionId(ctx.session_id)) return null;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.append(gpa, '{');
+    try protocol.appendJsonString(gpa, &out, sk);
+    try out.appendSlice(gpa, ":{\"kind\":\"tau-session\",\"id\":");
+    try protocol.appendJsonString(gpa, &out, ctx.session_id);
+    try out.appendSlice(gpa, ",\"model\":");
+    try protocol.appendJsonString(gpa, &out, ctx.model);
+    try out.appendSlice(gpa, "}}");
+    return try out.toOwnedSlice(gpa);
+}
 
 /// Cached tool catalog entry discovered from a pooled MCP server.
 pub const PoolToolEntry = struct {
@@ -34,15 +70,23 @@ const PooledServer = struct {
     cwd: []u8,
     exec: [][]u8,
     mode: tools.config.McpMode,
+    source_meta_key: ?[]u8 = null,
+    /// Per-server mutex serializing RPCs & re-initialization without blocking
+    /// other servers or `markReload()` (`#62`).
+    call_mu: std.Io.Mutex = .init,
     client: ?mcp.Client = null,
     instructions: ?[]u8 = null,
+    instructions_rev: ?[]u8 = null,
     tools: std.ArrayList(PoolToolEntry) = .empty,
     discovered: bool = false,
+    needs_reload: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     reconnect_count: u32 = 0,
 
     fn deinit(self: *PooledServer, gpa: Allocator) void {
         if (self.client) |*c| c.deinit();
         if (self.instructions) |ins| gpa.free(ins);
+        if (self.instructions_rev) |rev| gpa.free(rev);
+        if (self.source_meta_key) |sk| gpa.free(sk);
         for (self.tools.items) |*t| t.deinit(gpa);
         self.tools.deinit(gpa);
         for (self.exec) |arg| gpa.free(arg);
@@ -70,7 +114,7 @@ pub const McpPool = struct {
     gpa: Allocator,
     io: std.Io,
     mu: std.Io.Mutex = .init,
-    servers: std.ArrayList(PooledServer) = .empty,
+    servers: std.ArrayList(*PooledServer) = .empty,
 
     /// Initializes an empty MCP server pool.
     pub fn init(gpa: Allocator, io: std.Io) McpPool {
@@ -81,8 +125,27 @@ pub const McpPool = struct {
     pub fn deinit(self: *McpPool) void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        for (self.servers.items) |*s| s.deinit(self.gpa);
+        for (self.servers.items) |s| {
+            s.deinit(self.gpa);
+            self.gpa.destroy(s);
+        }
         self.servers.deinit(self.gpa);
+    }
+
+    /// Marks every pooled instance named `server_name` to re-initialize before the next
+    /// new session without interrupting any calls currently in progress (`#62`).
+    /// Returns the number of matching pooled server instances marked.
+    pub fn markReload(self: *McpPool, server_name: []const u8) usize {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        var marked: usize = 0;
+        for (self.servers.items) |srv| {
+            if (std.mem.eql(u8, srv.name, server_name)) {
+                srv.needs_reload.store(true, .release);
+                marked += 1;
+            }
+        }
+        return marked;
     }
 
     /// Ensures every configured server in `specs` is registered and discovered lazily,
@@ -93,6 +156,17 @@ pub const McpPool = struct {
         specs: []const tools.config.McpServerSpec,
         cwd: []const u8,
     ) Allocator.Error!TurnMcpSnapshot {
+        return self.syncAndSnapshotOpts(gpa, specs, cwd, .{ .allow_reload = true });
+    }
+
+    /// Ensures configured servers are discovered and optionally reloads stale ones (`#62`).
+    pub fn syncAndSnapshotOpts(
+        self: *McpPool,
+        gpa: Allocator,
+        specs: []const tools.config.McpServerSpec,
+        cwd: []const u8,
+        opts: SnapshotOptions,
+    ) Allocator.Error!TurnMcpSnapshot {
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
         const a = arena.allocator();
@@ -102,19 +176,24 @@ pub const McpPool = struct {
         var inst_buf: std.ArrayList(u8) = .empty;
         errdefer inst_buf.deinit(a);
 
-        self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
-
         for (specs) |spec| {
-            const sidx = try self.ensureServerLocked(spec, cwd);
-            var srv = &self.servers.items[sidx];
+            const srv = try self.ensureServer(spec, cwd);
+            srv.call_mu.lockUncancelable(self.io);
+            defer srv.call_mu.unlock(self.io);
+
             srv.mode = spec.mode;
-            if (!srv.discovered) {
+            try self.syncSourceMetaKeyLocked(srv, spec.source);
+            if (srv.client) |*c| {
+                c.pollNotifications();
+                if (c.takeToolsListChanged()) srv.needs_reload.store(true, .release);
+            }
+
+            if (!srv.discovered or (opts.allow_reload and srv.needs_reload.load(.acquire))) {
                 self.connectAndDiscoverLocked(srv) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => {
                         log.warn("mcp pool server '{s}' connect failed: {t}", .{ srv.name, err });
-                        continue;
+                        if (!srv.discovered) continue;
                     },
                 };
             }
@@ -150,10 +229,36 @@ pub const McpPool = struct {
         exposed_name: []const u8,
         arguments_json: []const u8,
     ) Allocator.Error!tools.ToolResult {
-        self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
+        return self.callToolWithContext(gpa, exposed_name, arguments_json, .{});
+    }
 
-        for (self.servers.items) |*srv| {
+    /// Calls `exposed_name` with optional session attribution `_meta` and tracks
+    /// `result._meta["<server>/instructions_rev"]` & `notifications/tools/list_changed` (`#62`).
+    pub fn callToolWithContext(
+        self: *McpPool,
+        gpa: Allocator,
+        exposed_name: []const u8,
+        arguments_json: []const u8,
+        call_ctx: CallContext,
+    ) Allocator.Error!tools.ToolResult {
+        var cands: [32]*PooledServer = undefined;
+        var cand_len: usize = 0;
+        {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            for (self.servers.items) |srv| {
+                if (cand_len >= cands.len) break;
+                if (matchesExposedPrefix(exposed_name, srv.name)) {
+                    cands[cand_len] = srv;
+                    cand_len += 1;
+                }
+            }
+        }
+
+        for (cands[0..cand_len]) |srv| {
+            srv.call_mu.lockUncancelable(self.io);
+            defer srv.call_mu.unlock(self.io);
+
             var matched_remote: ?[]u8 = null;
             for (srv.tools.items) |t| {
                 if (std.mem.eql(u8, t.exposed_name, exposed_name)) {
@@ -164,6 +269,12 @@ pub const McpPool = struct {
             const remote_name = matched_remote orelse continue;
             defer gpa.free(remote_name);
 
+            const meta_json = try buildSourceMetaJson(gpa, srv.source_meta_key, call_ctx);
+            defer if (meta_json) |mj| gpa.free(mj);
+
+            var rev_key_buf: [160]u8 = undefined;
+            const rev_key: ?[]const u8 = std.mem.print(&rev_key_buf, "{s}/instructions_rev", .{srv.name}) catch null;
+
             var attempt: u8 = 0;
             while (attempt < 2) : (attempt += 1) {
                 if (srv.client == null) {
@@ -172,7 +283,23 @@ pub const McpPool = struct {
                         else => return .{ .output = try gpa.print("error: mcp '{s}' reconnect failed: {t}", .{ exposed_name, err }), .exit_code = 1 },
                     };
                 }
-                if (srv.client.?.callToolMultimodal(remote_name, arguments_json)) |res| {
+                if (srv.client.?.callToolWithOptions(remote_name, arguments_json, .{
+                    .meta_json = meta_json,
+                    .instructions_rev_key = rev_key,
+                })) |res| {
+                    if (srv.client.?.takeToolsListChanged()) {
+                        srv.needs_reload.store(true, .release);
+                    }
+                    if (res.instructions_rev) |rev| {
+                        const changed = if (srv.instructions_rev) |known| !std.mem.eql(u8, known, rev) else true;
+                        if (changed) {
+                            if (srv.instructions_rev) |old| self.gpa.free(old);
+                            srv.instructions_rev = rev;
+                            srv.needs_reload.store(true, .release);
+                        } else {
+                            self.gpa.free(rev);
+                        }
+                    }
                     return .{
                         .output = res.output,
                         .images = res.images,
@@ -197,15 +324,34 @@ pub const McpPool = struct {
         return self.servers.items.len;
     }
 
-    fn ensureServerLocked(self: *McpPool, spec: tools.config.McpServerSpec, cwd: []const u8) Allocator.Error!usize {
+    fn syncSourceMetaKeyLocked(self: *McpPool, srv: *PooledServer, desired: ?[]const u8) Allocator.Error!void {
+        if (desired) |d| {
+            if (srv.source_meta_key) |cur| {
+                if (std.mem.eql(u8, cur, d)) return;
+                const dup = try self.gpa.dupe(u8, d);
+                self.gpa.free(cur);
+                srv.source_meta_key = dup;
+            } else {
+                srv.source_meta_key = try self.gpa.dupe(u8, d);
+            }
+        } else if (srv.source_meta_key) |cur| {
+            self.gpa.free(cur);
+            srv.source_meta_key = null;
+        }
+    }
+
+    fn ensureServer(self: *McpPool, spec: tools.config.McpServerSpec, cwd: []const u8) Allocator.Error!*PooledServer {
         const effective_cwd: []const u8 = switch (spec.scope) {
             .global => "",
             .cwd => cwd,
         };
         const key = try makeServerKey(self.gpa, spec, effective_cwd);
         defer self.gpa.free(key);
-        for (self.servers.items, 0..) |s, i| {
-            if (std.mem.eql(u8, s.key, key)) return i;
+
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        for (self.servers.items) |s| {
+            if (std.mem.eql(u8, s.key, key)) return s;
         }
         const key_dup = try self.gpa.dupe(u8, key);
         errdefer self.gpa.free(key_dup);
@@ -213,6 +359,8 @@ pub const McpPool = struct {
         errdefer self.gpa.free(name_dup);
         const cwd_dup = try self.gpa.dupe(u8, effective_cwd);
         errdefer self.gpa.free(cwd_dup);
+        const src_dup: ?[]u8 = if (spec.source) |sk| try self.gpa.dupe(u8, sk) else null;
+        errdefer if (src_dup) |sk| self.gpa.free(sk);
         const exec_dup = try self.gpa.alloc([]u8, spec.exec.len);
         var built: usize = 0;
         errdefer {
@@ -223,14 +371,18 @@ pub const McpPool = struct {
             exec_dup[i] = try self.gpa.dupe(u8, arg);
             built = i + 1;
         }
-        try self.servers.append(self.gpa, .{
+        const srv = try self.gpa.create(PooledServer);
+        errdefer self.gpa.destroy(srv);
+        srv.* = .{
             .key = key_dup,
             .name = name_dup,
             .cwd = cwd_dup,
             .exec = exec_dup,
             .mode = spec.mode,
-        });
-        return self.servers.items.len - 1;
+            .source_meta_key = src_dup,
+        };
+        try self.servers.append(self.gpa, srv);
+        return srv;
     }
 
     fn connectAndDiscoverLocked(self: *McpPool, srv: *PooledServer) !void {
@@ -247,6 +399,11 @@ pub const McpPool = struct {
         }
         if (srv.instructions) |old| self.gpa.free(old);
         srv.instructions = if (client.instructions) |ins| try self.gpa.dupe(u8, ins) else null;
+        if (client.instructions_rev) |rev| {
+            const rev_dup = try self.gpa.dupe(u8, rev);
+            if (srv.instructions_rev) |old| self.gpa.free(old);
+            srv.instructions_rev = rev_dup;
+        }
 
         for (srv.tools.items) |*old| old.deinit(self.gpa);
         srv.tools.clearRetainingCapacity();
@@ -273,8 +430,16 @@ pub const McpPool = struct {
         if (srv.client) |*old| old.deinit();
         srv.client = client;
         srv.discovered = true;
+        srv.needs_reload.store(false, .release);
     }
 };
+
+fn matchesExposedPrefix(exposed_name: []const u8, server_name: []const u8) bool {
+    if (!std.mem.startsWith(u8, exposed_name, "mcp_")) return false;
+    const rest = exposed_name["mcp_".len..];
+    if (!std.mem.startsWith(u8, rest, server_name)) return false;
+    return rest.len > server_name.len and rest[server_name.len] == '_';
+}
 
 fn makeServerKey(gpa: Allocator, spec: tools.config.McpServerSpec, effective_cwd: []const u8) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;

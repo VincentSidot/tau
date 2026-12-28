@@ -20,15 +20,27 @@ pub const Entry = struct {
     mode: tools.config.McpMode = .direct,
 };
 
+/// Options passed when constructing a turn-scoped `McpBridge` from `McpPool` (`#62`).
+pub const PoolBridgeOptions = struct {
+    session_id: []const u8 = "",
+    model: []const u8 = "",
+    /// When `true` (new session / post-compaction), stale servers are re-initialized.
+    allow_reload: bool = true,
+};
+
 /// Active set of MCP server connections for a single agent turn
 /// (either standalone or backed by the daemon's persistent `McpPool`).
 pub const McpBridge = struct {
     clients: std.ArrayList(mcp.Client) = .empty,
+    client_sources: std.ArrayList(?[]u8) = .empty,
     entries: std.ArrayList(Entry) = .empty,
     /// Aggregated `instructions` strings returned by MCP servers during `initialize`.
     instructions: std.ArrayList(u8) = .empty,
     /// Optional backing persistent pool (`null` in standalone `init` mode).
     pool: ?*mcp_pool_mod.McpPool = null,
+    /// Session attribution context forwarded on `tools/call` when `.source` is configured (`#62`).
+    session_id: ?[]u8 = null,
+    model: ?[]u8 = null,
 
     /// Populates a turn-scoped `McpBridge` view backed by the persistent `McpPool` (`#24`).
     pub fn fromPool(
@@ -37,11 +49,24 @@ pub const McpBridge = struct {
         servers: []const tools.config.McpServerSpec,
         cwd: []const u8,
     ) Allocator.Error!McpBridge {
+        return fromPoolWithContext(gpa, pool, servers, cwd, .{});
+    }
+
+    /// Populates a turn-scoped `McpBridge` view with session attribution & reload control (`#62`).
+    pub fn fromPoolWithContext(
+        gpa: Allocator,
+        pool: *mcp_pool_mod.McpPool,
+        servers: []const tools.config.McpServerSpec,
+        cwd: []const u8,
+        opts: PoolBridgeOptions,
+    ) Allocator.Error!McpBridge {
         var b: McpBridge = .{ .pool = pool };
         errdefer b.deinit(gpa);
+        if (opts.session_id.len > 0) b.session_id = try gpa.dupe(u8, opts.session_id);
+        if (opts.model.len > 0) b.model = try gpa.dupe(u8, opts.model);
         if (servers.len == 0) return b;
 
-        var snap = try pool.syncAndSnapshot(gpa, servers, cwd);
+        var snap = try pool.syncAndSnapshotOpts(gpa, servers, cwd, .{ .allow_reload = opts.allow_reload });
         defer snap.deinit();
 
         if (snap.instructions.len > 0) {
@@ -106,6 +131,9 @@ pub const McpBridge = struct {
             }
 
             const cidx = b.clients.items.len;
+            const src_dup: ?[]u8 = if (srv.source) |sk| try gpa.dupe(u8, sk) else null;
+            errdefer if (src_dup) |sk| gpa.free(sk);
+            try b.client_sources.append(gpa, src_dup);
             try b.clients.append(gpa, client);
             for (list) |t| {
                 const exposed = try gpa.print("mcp_{s}_{s}", .{ srv.name, t.name });
@@ -131,6 +159,8 @@ pub const McpBridge = struct {
 
     /// Terminates all child MCP servers and frees all bridge memory.
     pub fn deinit(self: *McpBridge, gpa: Allocator) void {
+        if (self.session_id) |sid| gpa.free(sid);
+        if (self.model) |m| gpa.free(m);
         self.instructions.deinit(gpa);
         for (self.entries.items) |e| {
             gpa.free(e.exposed_name);
@@ -139,6 +169,10 @@ pub const McpBridge = struct {
             gpa.free(e.schema_json);
         }
         self.entries.deinit(gpa);
+        for (self.client_sources.items) |sk| {
+            if (sk) |s| gpa.free(s);
+        }
+        self.client_sources.deinit(gpa);
         for (self.clients.items) |*c| c.deinit();
         self.clients.deinit(gpa);
     }
@@ -153,14 +187,24 @@ pub const McpBridge = struct {
 
     /// Invokes the matching MCP tool and returns its multimodal output as a `tools.ToolResult`.
     pub fn call(self: *McpBridge, gpa: Allocator, name: []const u8, arguments_json: []const u8) Allocator.Error!tools.ToolResult {
+        const call_ctx: mcp_pool_mod.CallContext = .{
+            .session_id = self.session_id orelse "",
+            .model = self.model orelse "",
+        };
         if (self.pool) |p| {
-            return p.callTool(gpa, name, arguments_json);
+            return p.callToolWithContext(gpa, name, arguments_json, call_ctx);
         }
         for (self.entries.items) |e| {
             if (std.mem.eql(u8, e.exposed_name, name)) {
-                const res = self.clients.items[e.client_idx].callToolMultimodal(e.remote_name, arguments_json) catch |err| {
+                const src_key = if (e.client_idx < self.client_sources.items.len) self.client_sources.items[e.client_idx] else null;
+                const meta_json = try mcp_pool_mod.buildSourceMetaJson(gpa, src_key, call_ctx);
+                defer if (meta_json) |mj| gpa.free(mj);
+                const res = self.clients.items[e.client_idx].callToolWithOptions(e.remote_name, arguments_json, .{
+                    .meta_json = meta_json,
+                }) catch |err| {
                     return .{ .output = try gpa.print("error: mcp tool '{s}' failed: {t}", .{ name, err }), .exit_code = 1 };
                 };
+                if (res.instructions_rev) |rev| gpa.free(rev);
                 return .{
                     .output = res.output,
                     .images = res.images,

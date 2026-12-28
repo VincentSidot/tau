@@ -788,3 +788,140 @@ test "Daemon externalizes turn images to sidecar media and serves GET /sessions/
     defer gpa.free(b_resp);
     try std.testing.expect(std.mem.find(u8, b_resp, "400 Bad Request") != null);
 }
+
+test "Daemon POST /mcp/:name/reload refreshes instructions for next new session only (#62)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_abs);
+
+    const tau_dir = try gpa.print("{s}/.tau", .{tmp_abs});
+    defer gpa.free(tau_dir);
+    try std.Io.Dir.cwd().createDirPath(io, tau_dir);
+
+    const rev_file = try gpa.print("{s}/rev.txt", .{tmp_abs});
+    defer gpa.free(rev_file);
+    const write_f = struct {
+        fn run(io_: std.Io, p: []const u8, body: []const u8) !void {
+            var f = try std.Io.Dir.cwd().createFile(io_, p, .{ .truncate = true });
+            defer f.close(io_);
+            var buf: [2048]u8 = undefined;
+            var wr = f.writer(io_, &buf);
+            try wr.interface.writeAll(body);
+            try wr.interface.flush();
+        }
+    }.run;
+    try write_f(io, rev_file, "v1");
+
+    const mock_sh = try gpa.print("{s}/kerr_reload.sh", .{tmp_abs});
+    defer gpa.free(mock_sh);
+    const script = try gpa.print(
+        \\#!/bin/sh
+        \\while IFS= read -r line; do
+        \\  v=$(cat '{s}')
+        \\  case "$line" in
+        \\    *'"method":"initialize"'*)
+        \\      printf '%s%s%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2024-11-05","instructions":"Guide ' "$v" '"}}}}'
+        \\      ;;
+        \\    *'"method":"tools/list"'*)
+        \\      printf '{{"jsonrpc":"2.0","id":2,"result":{{"tools":[]}}}}\n'
+        \\      ;;
+        \\  esac
+        \\done
+        \\
+    , .{rev_file});
+    defer gpa.free(script);
+    try write_f(io, mock_sh, script);
+
+    const mcp_zon_path = try gpa.print("{s}/mcp.zon", .{tau_dir});
+    defer gpa.free(mcp_zon_path);
+    const mcp_zon = try gpa.print(
+        \\.{{
+        \\    .servers = .{{
+        \\        .{{
+        \\            .name = "kerr",
+        \\            .exec = .{{ "/bin/sh", "{s}" }},
+        \\            .mode = .eval,
+        \\            .scope = .global,
+        \\        }},
+        \\    }},
+        \\}}
+        \\
+    , .{mock_sh});
+    defer gpa.free(mcp_zon);
+    try write_f(io, mcp_zon_path, mcp_zon);
+
+    const sock_path = try gpa.print("{s}/tau.sock", .{tmp_abs});
+    defer gpa.free(sock_path);
+    const sess_dir = try gpa.print("{s}/sessions", .{tmp_abs});
+    defer gpa.free(sess_dir);
+
+    const replies = [_]llm.MockReply{
+        .{ .content = "Answer 1" },
+        .{ .content = "Answer 2" },
+    };
+    var mock: llm.MockClient = .{ .io = io, .replies = &replies };
+    var d = try daemon_mod.Daemon.bind(gpa, io, .{
+        .endpoint = .{ .unix = sock_path },
+        .sessions_dir = sess_dir,
+        .llm_override = mock.client(),
+    });
+    defer d.deinit();
+
+    const ua = try std.Io.net.UnixAddress.init(sock_path);
+    const ServerCtx = struct {
+        d: *daemon_mod.Daemon,
+        fn run(self: @This()) void {
+            for (0..7) |_| _ = self.d.serveOne();
+        }
+    };
+    const srv = try std.Thread.spawn(.{}, ServerCtx.run, .{ServerCtx{ .d = &d }});
+    defer srv.join();
+
+    // 1. Session 1 gets Guide v1.
+    const create_req = try gpa.print("{{\"cwd\":\"{s}\"}}", .{tmp_abs});
+    defer gpa.free(create_req);
+    const c1 = try test_http.postJson(gpa, io, ua, "/sessions", create_req);
+    defer gpa.free(c1);
+    const p1 = try std.json.parseFromSlice(protocol.SessionSummary, gpa, test_http.bodyOf(c1).?, .{ .ignore_unknown_fields = true });
+    defer p1.deinit();
+    const t1_path = try gpa.print("/sessions/{s}/turns", .{p1.value.id});
+    defer gpa.free(t1_path);
+    const t1_resp = try test_http.postJson(gpa, io, ua, t1_path, "{\"content\":\"Hi 1\"}");
+    defer gpa.free(t1_resp);
+
+    // 2. Update server instructions to v2 and POST /mcp/kerr/reload.
+    try write_f(io, rev_file, "v2");
+    const rel_resp = try test_http.postJson(gpa, io, ua, "/mcp/kerr/reload", "{}");
+    defer gpa.free(rel_resp);
+    try std.testing.expect(std.mem.find(u8, rel_resp, "200 OK") != null);
+    try std.testing.expect(std.mem.find(u8, rel_resp, "\"marked\":1") != null);
+
+    // 3. Session 2 gets Guide v2.
+    const c2 = try test_http.postJson(gpa, io, ua, "/sessions", create_req);
+    defer gpa.free(c2);
+    const p2 = try std.json.parseFromSlice(protocol.SessionSummary, gpa, test_http.bodyOf(c2).?, .{ .ignore_unknown_fields = true });
+    defer p2.deinit();
+    const t2_path = try gpa.print("/sessions/{s}/turns", .{p2.value.id});
+    defer gpa.free(t2_path);
+    const t2_resp = try test_http.postJson(gpa, io, ua, t2_path, "{\"content\":\"Hi 2\"}");
+    defer gpa.free(t2_resp);
+
+    // 4. Inspect both sessions via GET /sessions/:id.
+    const g1_path = try gpa.print("/sessions/{s}", .{p1.value.id});
+    defer gpa.free(g1_path);
+    const g1_resp = try test_http.get(gpa, io, ua, g1_path);
+    defer gpa.free(g1_resp);
+    try std.testing.expect(std.mem.find(u8, g1_resp, "Guide v1") != null);
+    try std.testing.expect(std.mem.find(u8, g1_resp, "Guide v2") == null);
+
+    const g2_path = try gpa.print("/sessions/{s}", .{p2.value.id});
+    defer gpa.free(g2_path);
+    const g2_resp = try test_http.get(gpa, io, ua, g2_path);
+    defer gpa.free(g2_resp);
+    try std.testing.expect(std.mem.find(u8, g2_resp, "Guide v2") != null);
+    try std.testing.expect(std.mem.find(u8, g2_resp, "Guide v1") == null);
+}

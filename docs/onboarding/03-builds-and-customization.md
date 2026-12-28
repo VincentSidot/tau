@@ -53,7 +53,7 @@ Execution contract: JSON args on `stdin`, `TAU_SESSION_ID` / `TAU_CWD` in env, `
 ```
 
 ### MCP Servers (`mcp.zon`)
-Zero-dep JSON-RPC 2.0 MCP stdio servers (`initialize`, `tools/list`, server `instructions` capture & post-compaction re-injection, multimodal `tools/call` supporting `text` + `image` content blocks and `result.isError` propagation).
+Zero-dep JSON-RPC 2.0 MCP stdio servers (`initialize` with `clientInfo`, `tools/list`, server `instructions` capture & post-compaction re-injection, dynamic instruction reload via `result._meta["<server>/instructions_rev"]` / `notifications/tools/list_changed` / `POST /mcp/:name/reload`, optional opt-in session attribution `params._meta` via `.source`, multimodal `tools/call` supporting `text` + `image` content blocks and `result.isError` propagation).
 
 ```zig
 // ~/.config/tau/mcp.zon (or project override in <cwd>/.tau/mcp.zon)
@@ -62,8 +62,9 @@ Zero-dep JSON-RPC 2.0 MCP stdio servers (`initialize`, `tools/list`, server `ins
         .{
             .name = "kerr",
             .exec = .{ "kerr", "mcp" },
-            .mode = .eval,     // .direct (default) | .eval (Lisp mcp/* only) | .both
-            .scope = .global,  // .cwd (default, per-dir child) | .global (one shared warm child)
+            .mode = .eval,            // .direct (default) | .eval (Lisp mcp/* only) | .both
+            .scope = .global,         // .cwd (default, per-dir child) | .global (one shared warm child)
+            .source = "kerr/source",  // optional: sends params._meta (never for private p-* sessions or titles)
         },
     },
 }

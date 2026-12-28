@@ -266,7 +266,11 @@ pub const Engine = struct {
         var cfg = try self.tools_reg.loadConfig(gpa, owned_refs.refs.cwd);
         defer cfg.deinit();
 
-        var mcp_bridge = try McpBridge.fromPool(gpa, &self.mcp_pool, cfg.mcp_servers, owned_refs.refs.cwd);
+        var mcp_bridge = try McpBridge.fromPoolWithContext(gpa, &self.mcp_pool, cfg.mcp_servers, owned_refs.refs.cwd, .{
+            .session_id = session_id,
+            .model = owned_refs.refs.model,
+            .allow_reload = owned_refs.refs.next_seq == 2,
+        });
         defer mcp_bridge.deinit(gpa);
         const vfs_init = try self.workspaces.getOrCreate(session_id);
         try vfs_init.setScriptDirs(owned_refs.refs.cwd, self.tools_reg.global_config_dir);
@@ -905,4 +909,5 @@ test {
     _ = @import("tests_eval_agents.zig");
     _ = @import("tests_permissions.zig");
     _ = @import("tests_autonomy.zig");
+    _ = @import("tests_mcp.zig");
 }

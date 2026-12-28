@@ -106,7 +106,11 @@ pub fn runCronEvalJob(
     };
     defer cfg.deinit();
 
-    var mcp_bridge = core.mcp_bridge_mod.McpBridge.fromPool(gpa, &engine.mcp_pool, cfg.mcp_servers, owned_refs.refs.cwd) catch return .{
+    var mcp_bridge = core.mcp_bridge_mod.McpBridge.fromPoolWithContext(gpa, &engine.mcp_pool, cfg.mcp_servers, owned_refs.refs.cwd, .{
+        .session_id = session_id,
+        .model = owned_refs.refs.model,
+        .allow_reload = false,
+    }) catch return .{
         .ok = false,
         .summary = gpa.dupe(u8, "mcp bridge failed") catch null,
     };
