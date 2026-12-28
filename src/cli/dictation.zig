@@ -28,7 +28,9 @@ const settle_at_last = 60 * rate;
 /// Less than this is no word.
 const shortest = rate / 4;
 /// A microphone that gave nothing for so long never will. Some need a moment to wake up.
-const mute_after_ms = 3000;
+const mute_after_ms = 10_000;
+/// Then one says so already.
+const silent_after_ms = 1400;
 /// Nothing was said for so long: the microphone was forgotten.
 const forgotten = 60 * rate;
 
@@ -102,6 +104,13 @@ pub const Dictation = struct {
     hush: usize = 0,
     /// Something came out of the microphone.
     alive: bool = false,
+    /// And it was not only zeros.
+    sounds: bool = false,
+    /// Since when words are asked for, in milliseconds.
+    reads_since: ?i64 = null,
+    /// What is wrong now, for the page.
+    trouble: [120]u8 = undefined,
+    trouble_len: usize = 0,
     closed: std.atomic.Value(bool) = .init(false),
     /// Nobody waits for the words any more.
     gone: std.atomic.Value(bool) = .init(false),
@@ -130,6 +139,42 @@ pub const Dictation = struct {
         self.gpa.destroy(self);
     }
 
+    /// How it goes.
+    pub const Look = struct {
+        /// The microphone gives something.
+        opened: bool = false,
+        /// How long the words have been asked for.
+        waits_ms: i64 = 0,
+        trouble: ?[]const u8 = null,
+    };
+
+    /// How it goes now. What is wrong is copied in `buf`.
+    pub fn look(self: *Dictation, buf: []u8) Look {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const n = @min(buf.len, self.trouble_len);
+        @memcpy(buf[0..n], self.trouble[0..n]);
+        return .{
+            .opened = self.alive,
+            .waits_ms = if (self.reads_since) |t| self.nowMs() - t else 0,
+            .trouble = if (n > 0) buf[0..n] else null,
+        };
+    }
+
+    fn nowMs(self: *const Dictation) i64 {
+        return @intCast(@divTrunc(Io.Timestamp.now(self.io, .awake).nanoseconds, std.time.ns_per_ms));
+    }
+
+    /// Says what is wrong; with no `why` all is well again.
+    fn complain(self: *Dictation, what: []const u8, why: []const u8) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.trouble_len = 0;
+        if (why.len == 0) return;
+        const cut = protocol.truncateUtf8(why, self.trouble.len - what.len);
+        self.trouble_len = (std.mem.print(&self.trouble, "{s}{s}", .{ what, cut }) catch return).len;
+    }
+
     /// How loud the last moments were.
     pub fn hearing(self: *Dictation) Levels {
         self.mutex.lockUncancelable(self.io);
@@ -145,6 +190,10 @@ pub const Dictation = struct {
             defer self.mutex.unlock(self.io);
             self.sound.appendSlice(self.gpa, samples) catch return;
             self.alive = true;
+            if (!self.sounds and std.mem.findNone(i16, samples, &.{0}) != null) {
+                self.sounds = true;
+                self.trouble_len = 0;
+            }
             const loud = self.levels.add(samples);
             if (loud > quiet) {
                 self.spoke = true;
@@ -165,7 +214,8 @@ pub const Dictation = struct {
         };
         var shown: []u8 = &.{};
         defer self.gpa.free(shown);
-        var turns: usize = 0;
+        var turns: usize = 1;
+        var named = false;
         while (true) : (turns += 1) {
             const waited = self.ended.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(every_ms), .clock = .awake } });
             if (waited) |_| break else |err| switch (err) {
@@ -175,7 +225,13 @@ pub const Dictation = struct {
                     return;
                 },
             }
-            const now = self.look(shown.len > 0);
+            const now = self.sofar(shown.len > 0);
+            if (now.silent and !named and turns * every_ms >= silent_after_ms) {
+                named = true;
+                const name = devices.audio.microphoneName(self.gpa, io);
+                defer if (name) |s| self.gpa.free(s);
+                self.complain("No sound from ", name orelse "the microphone");
+            }
             if (now.forgotten or (!now.alive and turns * every_ms > mute_after_ms)) break;
             const n = now.samples orelse continue;
             const words = self.read(n) catch continue;
@@ -193,7 +249,7 @@ pub const Dictation = struct {
 
         if (self.gone.load(.acquire)) return;
         const left = self.sound.items.len;
-        if (!self.alive) return self.tell(&settled, "", .no_sound);
+        if (!self.sounds and named) return self.tell(&settled, "", .no_sound);
         if (left < shortest or (!self.spoke and shown.len == 0)) return self.tell(&settled, shown, .well);
         const last = self.read(left) catch |err| {
             log.debug("the last words were not written down: {t}", .{err});
@@ -203,14 +259,14 @@ pub const Dictation = struct {
         self.tell(&settled, last, .well);
     }
 
-    const Look = struct { alive: bool = true, samples: ?usize = null, settles: bool = false, forgotten: bool = false };
+    const Sofar = struct { alive: bool = true, silent: bool = false, samples: ?usize = null, settles: bool = false, forgotten: bool = false };
 
-    fn look(self: *Dictation, has_words: bool) Look {
+    fn sofar(self: *Dictation, has_words: bool) Sofar {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.hush > forgotten) return .{ .forgotten = true };
         const n = self.sound.items.len;
-        if (n < shortest) return .{ .alive = self.alive };
+        if (n < shortest or !self.sounds) return .{ .alive = self.alive, .silent = !self.sounds };
         // A silence says nothing, and long ones are not kept.
         if (!self.spoke and !has_words) {
             if (self.hush > settle_after) self.sound.replaceRangeAssumeCapacity(0, n - rate, &.{});
@@ -234,12 +290,27 @@ pub const Dictation = struct {
         const wav = blk: {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
+            self.reads_since = self.nowMs();
             break :blk try voice.dsp.encodePcm16Wav(gpa, self.sound.items[0..n], rate);
         };
         defer gpa.free(wav);
-        var resp = http.postAudioWav(gpa, self.io, self.endpoint, "/v1/audio/transcriptions", wav, null) catch return error.NotRead;
+        defer {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            self.reads_since = null;
+        }
+        var resp = http.postAudioWav(gpa, self.io, self.endpoint, "/v1/audio/transcriptions", wav, null) catch {
+            self.complain("Not written down: ", "the daemon does not answer");
+            return error.NotRead;
+        };
         defer resp.deinit(gpa);
-        return wordsOf(gpa, resp.status, resp.body);
+        const words = wordsOf(gpa, resp.status, resp.body) catch |err| {
+            var buf: [96]u8 = undefined;
+            self.complain("Not written down: ", reasonIn(gpa, resp.status, resp.body, &buf));
+            return err;
+        };
+        self.complain("", "");
+        return words;
     }
 
     /// Says all that was heard so far.
@@ -272,6 +343,22 @@ fn wordsOf(gpa: Allocator, status: u16, body: []const u8) Dictation.ReadError![]
     return out;
 }
 
+/// Why the daemon refused, in its own words when it has some.
+fn reasonIn(gpa: Allocator, status: u16, body: []const u8, buf: []u8) []const u8 {
+    const plain = std.mem.print(buf, "the daemon answers {d}", .{status}) catch "the daemon refused";
+    const parsed = std.json.parseFromSlice(struct { @"error": std.json.Value = .null }, gpa, body, .{ .ignore_unknown_fields = true }) catch return plain;
+    defer parsed.deinit();
+    const said = switch (parsed.value.@"error") {
+        .string => |s| s,
+        .object => |o| if (o.get("message")) |v| (if (v == .string) v.string else return plain) else return plain,
+        else => return plain,
+    };
+    const cut = protocol.truncateUtf8(said, buf.len);
+    if (cut.len == 0) return plain;
+    @memcpy(buf[0..cut.len], cut);
+    return buf[0..cut.len];
+}
+
 /// What to say when no microphone could be opened.
 pub const no_microphone = if (builtin.os.tag == .macos)
     "No microphone: sox or ffmpeg is needed"
@@ -293,6 +380,10 @@ test "the words of the daemon are one clean line" {
     defer gpa.free(got);
     try std.testing.expectEqualStrings("open the file.", got);
     try std.testing.expectError(error.NotRead, wordsOf(gpa, 503, "{\"error\":\"no\"}"));
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("no ear here", reasonIn(gpa, 503, "{\"error\":\"no ear here\"}", &buf));
+    try std.testing.expectEqualStrings("not enough memory", reasonIn(gpa, 503, "{\"error\":{\"message\":\"not enough memory\"}}", &buf));
+    try std.testing.expectEqualStrings("the daemon answers 502", reasonIn(gpa, 502, "<html>", &buf));
 }
 
 test "without a microphone a dictation ends and says why" {

@@ -239,6 +239,33 @@ pub fn spawnPlayback(io: std.Io, comptime channels: u8, comptime latency_ms: u32
     return std.process.spawn(io, .{ .argv = programs[programs.len - 1], .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
 }
 
+/// What the system calls the microphone it would open, when it tells.
+pub fn microphoneName(gpa: Allocator, io: std.Io) ?[]u8 {
+    if (comptime builtin.is_test or builtin.os.tag != .linux) return null;
+    const told = std.process.run(gpa, io, .{
+        .argv = &.{ "wpctl", "inspect", "@DEFAULT_AUDIO_SOURCE@" },
+        .stdout_limit = .limited(1 << 16),
+        .stderr_limit = .limited(1 << 12),
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake } },
+    }) catch return null;
+    defer gpa.free(told.stdout);
+    defer gpa.free(told.stderr);
+    const name = describedIn(told.stdout) orelse return null;
+    return gpa.dupe(u8, name) catch null;
+}
+
+fn describedIn(text: []const u8) ?[]const u8 {
+    const key = "node.description = \"";
+    const at = std.mem.find(u8, text, key) orelse return null;
+    const rest = text[at + key.len ..];
+    return rest[0 .. std.mem.findScalar(u8, rest, '"') orelse return null];
+}
+
+test "the microphone has the name the system gives it" {
+    try std.testing.expectEqualStrings("Desk Mic", describedIn("id 57\n  * node.description = \"Desk Mic\"\n    node.name = \"x\"").?);
+    try std.testing.expectEqual(null, describedIn("node.description = \"cut"));
+}
+
 fn readFd(fd: std.posix.fd_t, buf: []u8) ?usize {
     if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
         while (true) {

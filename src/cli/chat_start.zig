@@ -187,7 +187,7 @@ pub fn render(p: *Page) bool {
     var y: u16 = if (big) @max(4, p.h * 17 / 100) else if (p.h > 20) 3 else 2;
     const rows: u16 = if (big) 3 else 2;
     const space = chat_spaces.current(m);
-    headline.title(&m.horizon.pictures, m.gpa, s, t, text_x, y, rows, switch (space) {
+    headline.title(&m.horizon.pictures, m.gpa, s, t, text_x, y, rows, if (m.dictate.isOn()) Page.dictating(m) else switch (space) {
         .chat => .thread,
         .imagine => .picture,
         .sessions => .sessions,
@@ -196,7 +196,17 @@ pub fn render(p: *Page) bool {
     });
     y += rows + 1;
     switch (space) {
-        .chat, .imagine => y = sentence(p, y),
+        .chat, .imagine => {
+            const first = y;
+            y = sentence(p, y);
+            if (m.dictate.isOn()) {
+                // It keeps its place: nothing moves under the words that are said.
+                const at: tui.buffer.Rect = .{ .x = 0, .y = first -| 1, .w = p.w, .h = y + 2 - (first -| 1) };
+                s.occludeImages(at);
+                s.fill(.{ .x = 0, .y = first, .w = p.w, .h = y + 1 - first }, ' ', .{});
+                p.hearing(first);
+            }
+        },
         .sessions => _ = s.putText(text_x, y, "All that was said, to read again or to go on with.", t.muted),
         .models => if (m.telemetry.vram_total_mib == 0) {
             _ = s.putText(text_x, y, "The card does not say what it holds.", t.muted);

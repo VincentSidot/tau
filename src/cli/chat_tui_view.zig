@@ -208,11 +208,22 @@ pub const Page = struct {
 
     // -- bottom
 
-    /// Where one writes.
+    /// Where one writes, under what the microphone does.
     fn writing(p: *Page) void {
+        const m = p.m;
         const rows = p.writingRows();
         p.top = p.h - 2 - rows;
         p.write(p.top, rows);
+        if (!m.dictate.isOn()) return;
+        const large = p.top >= 10;
+        p.top -|= if (large) 5 else 2;
+        if (large) tui.widgets.headline.title(&m.horizon.pictures, m.gpa, p.surf, p.theme, text_x, p.top, 2, dictating(m));
+        p.hearing(p.top + if (large) @as(u16, 3) else 0);
+    }
+
+    /// The word for what the microphone does.
+    pub fn dictating(m: *const Model) tui.widgets.headline.Title {
+        return if (m.dictate.phase == .listening) .listening else .writing;
     }
 
     /// The same on the start screen, from row `y`. Returns the row under it.
@@ -263,7 +274,7 @@ pub const Page = struct {
         const state = m.lineState();
         const sign_st = if (shell) t.ink(.run) else if (words.len > 0) t.text else if (!p.surf.screen.kitty_graphics and state != .rest) t.ink(state.hue()) else t.muted;
         _ = p.surf.putText(margin_x, y, sign, sign_st);
-        m.editor.placeholder = if (m.dictate.phase == .listening) "Listening" else if (m.dictate.phase == .writing) "Writing it down" else if (m.streaming) "Steer it, or wait" else if (p.starting) (if (m.imagine.on) "Say what to draw" else if (m.state.term_env.remote) "Write the first line" else "Write the first line, or hold space and say it") else "Say something";
+        m.editor.placeholder = if (m.dictate.phase == .listening) "Speak now" else if (m.dictate.phase == .writing) "Writing it down" else if (m.streaming) "Steer it, or wait" else if (p.starting) (if (m.imagine.on) "Say what to draw" else if (m.state.term_env.remote) "Write the first line" else "Write the first line, or hold space and say it") else "Say something";
         m.editor.focused = !m.usage_modal_open and !(m.agents.open and m.agents.focused);
         m.editor.render(at, t);
         if (p.surf.screen.cursor_visible) p.caret = p.surf.screen.cursor_x -| p.surf.clip.x;
@@ -548,7 +559,7 @@ pub const Page = struct {
         const end = p.edge -| tui.widgets.horizon.ball_cols;
         var buf: [48]u8 = undefined;
         if (m.dictate.isOn()) {
-            p.microphone(if (start != null) @min(y + 1, p.h - 1) else y);
+            // Said above the line, large.
         } else if (start != null) {
             if (p.keys.len > 0 and y + 1 < p.h) _ = p.surf.putText(text_x, y + 1, p.keys, t.muted);
         } else if (m.approval_modal.open) {
@@ -581,12 +592,11 @@ pub const Page = struct {
         m.horizon.render(m.gpa, p.surf, t, ln);
     }
 
-    /// The microphone is open: that is always said, on a solid block.
-    fn microphone(p: *Page, y: u16) void {
+    /// The microphone is open: that is always said, on a solid block, with what to do or what is wrong.
+    pub fn hearing(p: *Page, y: u16) void {
         const m = p.m;
         const t = p.theme;
         const d = &m.dictate;
-        p.surf.fill(.{ .x = 0, .y = y, .w = p.w, .h = 1 }, ' ', .{});
         const word: []const u8 = if (d.phase == .listening) " MIC " else " WRITE ";
         var x = text_x + p.surf.putText(text_x, y, word, if (d.phase == .listening) t.selection else t.fill(.write)) + 1;
         if (d.phase == .listening) {
@@ -594,7 +604,9 @@ pub const Page = struct {
             const s: u64 = @intCast(@max(0, @divTrunc(m.now_ms - d.since_ms, 1000)));
             x += p.surf.putText(x, y, std.mem.print(&buf, "{d}:{d:0>2}", .{ s / 60, s % 60 }) catch "", t.soft) + 2;
         }
-        _ = p.surf.putText(x + 1, y, chat_dictate.keys(m), t.muted);
+        var buf: [120]u8 = undefined;
+        const now = chat_dictate.status(m, &buf);
+        _ = p.surf.putText(x + 1, y, clip(now.text, p.edge -| (x + 1)).slice, if (now.wrong) t.ink(.ask) else t.muted);
     }
 
     fn usualKeys(p: *Page) []const u8 {
