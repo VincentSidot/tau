@@ -175,6 +175,8 @@ fn handleLock(
     req: *std.http.Server.Request,
 ) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
     d.grants.revokeAll(d.gpa, d.io);
+    d.runs.dropAllOnVaultLock();
+    d.notify.scrubOnVaultLock();
     d.engine.store.vaultLock();
     _ = d.engine.clearVaultKeyOnNeutrino(d.gpa, d.activeLlmClient());
     try handleStatus(d, req, false);

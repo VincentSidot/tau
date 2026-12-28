@@ -7,10 +7,13 @@ const daemon_mod = @import("root.zig");
 const audio_routes = @import("audio_routes.zig");
 const media_routes = @import("media_routes.zig");
 const session_routes = @import("session_routes.zig");
+const meta_routes = @import("meta_routes.zig");
+const mode_routes = @import("mode_routes.zig");
 const turn_routes = @import("turn_routes.zig");
 const model_routes = @import("model_routes.zig");
 const autonomy_routes = @import("autonomy_routes.zig");
 const vault_routes = @import("vault_routes.zig");
+const notify_mod = @import("notify.zig");
 const grants = @import("grants.zig");
 
 const Allocator = std.mem.Allocator;
@@ -158,6 +161,14 @@ pub fn dispatch(
         if (try grants.dispatchShare(d, req, path, query)) return;
     }
 
+    if (std.mem.eql(u8, path, "/modes") or std.mem.startsWith(u8, path, "/modes/")) {
+        if (try mode_routes.dispatchModes(d, req, method, path)) return;
+    }
+
+    if (std.mem.startsWith(u8, path, "/profiles/")) {
+        if (try mode_routes.dispatchProfiles(d, req, method, path)) return;
+    }
+
     if (method == .GET and std.mem.eql(u8, path, "/models")) {
         try model_routes.handleListModels(d, req);
         return;
@@ -218,9 +229,12 @@ pub fn dispatch(
         return;
     }
 
+    if (try autonomy_routes.dispatchGlobalCrons(d, req, method, path)) return;
+    if (try notify_mod.dispatch(d, req, method, path, query, client_fd)) return;
+
     if (std.mem.eql(u8, path, "/sessions")) {
         if (method == .GET) {
-            try session_routes.handleListSessions(d, req);
+            try session_routes.handleListSessions(d, req, query);
             return;
         }
         if (method == .POST) {
@@ -238,8 +252,20 @@ pub fn dispatch(
                 try turn_routes.handleTurn(d, req, sid, client_fd);
                 return;
             }
+            if (method == .GET and std.mem.eql(u8, action, "run")) {
+                try turn_routes.handleGetRun(d, req, sid);
+                return;
+            }
+            if (method == .GET and std.mem.eql(u8, action, "run/events")) {
+                try turn_routes.handleRunEvents(d, req, sid, query, client_fd);
+                return;
+            }
             if (method == .POST and std.mem.eql(u8, action, "tool_result")) {
                 try turn_routes.handleToolResult(d, req, sid);
+                return;
+            }
+            if (method == .POST and std.mem.eql(u8, action, "title")) {
+                try meta_routes.handleAutoTitle(d, req, sid);
                 return;
             }
             if (method == .POST and std.mem.eql(u8, action, "fork")) {
@@ -282,6 +308,10 @@ pub fn dispatch(
                 try session_routes.handleApprove(d, req, sid);
                 return;
             }
+            if (method == .GET and std.mem.eql(u8, action, "approvals")) {
+                try session_routes.handleListApprovals(d, req, sid);
+                return;
+            }
             if (std.mem.eql(u8, action, "permissions") and (method == .GET or method == .POST)) {
                 try session_routes.handlePermissions(d, req, sid, method);
                 return;
@@ -313,6 +343,10 @@ pub fn dispatch(
         } else if (rest.len > 0) {
             if (method == .GET) {
                 try session_routes.handleGetSession(d, req, rest);
+                return;
+            }
+            if (method == .PATCH) {
+                try meta_routes.handlePatchSession(d, req, rest);
                 return;
             }
             if (method == .DELETE) {

@@ -519,7 +519,7 @@ const ChatSseRenderer = struct {
                     }
                 }
             },
-            .progress, .steer_applied, .approval_required, .usage => {},
+            .progress, .steer_applied, .approval_required, .approval_resolved, .resync, .image_plan, .image_version, .image_audit, .image_kept, .usage => {},
             .tool_end => {
                 const code = ev.exit_code orelse 0;
                 const col = if (code == 0) ansi.green else ansi.red;
@@ -671,6 +671,7 @@ fn sendTurnWithSource(
         .reasoning_effort = st.reasoning,
         .source = source,
         .task_id = task_id,
+        .approvals = "deny",
     }, .{ .emit_null_optional_fields = false }) catch return;
     defer st.gpa.free(body);
 

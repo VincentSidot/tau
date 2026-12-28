@@ -38,6 +38,10 @@ pub const ApprovalModal = struct {
     deny_reason_buf: [192]u8 = undefined,
     deny_reason_len: usize = 0,
     selected_idx: u8 = 0,
+    /// Total deadline in milliseconds (`null` = wait indefinitely without deadline, `#44`).
+    timeout_ms: ?u32 = null,
+    /// Live remaining milliseconds updated by the TUI tick (`#44`).
+    remaining_ms: ?u32 = null,
 
     /// Populates and opens the modal for a newly arrived `approval_required` SSE event.
     pub fn show(
@@ -48,15 +52,42 @@ pub const ApprovalModal = struct {
         reason: []const u8,
         judge_verdict: []const u8,
     ) void {
+        self.showWithDeadline(approval_id, cmd, needs, reason, judge_verdict, null);
+    }
+
+    /// Populates and opens the modal with an optional deadline countdown (`#44`).
+    pub fn showWithDeadline(
+        self: *ApprovalModal,
+        approval_id: []const u8,
+        cmd: []const u8,
+        needs: []const u8,
+        reason: []const u8,
+        judge_verdict: []const u8,
+        timeout_ms: ?u32,
+    ) void {
         self.open = true;
         self.deny_input_active = false;
         self.deny_reason_len = 0;
         self.selected_idx = 0;
+        self.timeout_ms = timeout_ms;
+        self.remaining_ms = timeout_ms;
         self.approval_id_len = copyTrunc(&self.approval_id_buf, approval_id);
         self.cmd_len = copyTrunc(&self.cmd_buf, cmd);
         self.needs_len = copyTrunc(&self.needs_buf, needs);
         self.reason_len = copyTrunc(&self.reason_buf, reason);
         self.judge_len = copyTrunc(&self.judge_buf, judge_verdict);
+    }
+
+    /// Advances the countdown by `dt_ms` while open; returns `true` if displayed seconds changed.
+    pub fn tickCountdown(self: *ApprovalModal, dt_ms: u32) bool {
+        if (!self.open) return false;
+        if (self.remaining_ms) |rem| {
+            const prev_s = (rem + 999) / 1000;
+            const next = rem -| dt_ms;
+            self.remaining_ms = next;
+            return ((next + 999) / 1000) != prev_s;
+        }
+        return false;
     }
 
     /// Closes the modal and resets inline deny-reason state.
@@ -65,6 +96,8 @@ pub const ApprovalModal = struct {
         self.deny_input_active = false;
         self.deny_reason_len = 0;
         self.selected_idx = 0;
+        self.timeout_ms = null;
+        self.remaining_ms = null;
     }
 
     /// Returns the active `approval_id` slice.
@@ -202,11 +235,17 @@ pub const ApprovalModal = struct {
         const full: buffer.Rect = .{ .x = 0, .y = 0, .w = surf.width(), .h = surf.height() };
         surf.occludeImages(full);
         surf.fill(full, ' ', card_st);
+        var title_buf: [80]u8 = undefined;
+        const base_title: []const u8 = if (is_high_risk) "sandbox elevation · HUMAN ONLY" else "sandbox elevation required";
+        const box_title: []const u8 = if (self.remaining_ms) |rem|
+            std.mem.print(&title_buf, "{s} · {d}s left", .{ base_title, (rem + 999) / 1000 }) catch base_title
+        else
+            base_title;
         surf.drawBox(
             full,
             .rounded,
             if (is_high_risk) err_st else warn_st,
-            if (is_high_risk) "sandbox elevation · HUMAN ONLY" else "sandbox elevation required",
+            box_title,
             if (is_high_risk) err_st else warn_st,
         );
 

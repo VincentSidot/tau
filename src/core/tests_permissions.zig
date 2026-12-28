@@ -40,6 +40,7 @@ test "bash elevation #26: guard=auto judge ALLOW, DENY + 1-max escalation, stric
         mock_allow.client(),
         null,
         &cancel,
+        .{},
     );
     defer r_ok.deinit(gpa);
     try std.testing.expectEqual(@as(i32, 0), r_ok.exit_code);
@@ -61,6 +62,7 @@ test "bash elevation #26: guard=auto judge ALLOW, DENY + 1-max escalation, stric
         mock_deny.client(),
         null,
         &cancel,
+        .{},
     );
     defer r_deny.deinit(gpa);
     try std.testing.expectEqual(@as(i32, 126), r_deny.exit_code);
@@ -79,6 +81,7 @@ test "bash elevation #26: guard=auto judge ALLOW, DENY + 1-max escalation, stric
         mock_allow.client(),
         null,
         &cancel,
+        .{},
     );
     defer r_afk.deinit(gpa);
     try std.testing.expectEqual(@as(i32, 126), r_afk.exit_code);
@@ -98,6 +101,7 @@ test "bash elevation #26: guard=auto judge ALLOW, DENY + 1-max escalation, stric
         mock_allow.client(),
         null,
         &cancel,
+        .{},
     );
     defer r_strict.deinit(gpa);
     try std.testing.expectEqual(@as(i32, 126), r_strict.exit_code);
@@ -152,6 +156,7 @@ test "bash elevation #26: interactive approval_required SSE -> allow_session & d
         mock.client(),
         deny_sink,
         &cancel,
+        .{},
     );
     defer r_deny.deinit(gpa);
     try std.testing.expect(deny_ctx.seen);
@@ -171,6 +176,7 @@ test "bash elevation #26: interactive approval_required SSE -> allow_session & d
         mock.client(),
         allow_sink,
         &cancel,
+        .{},
     );
     defer r_allow.deinit(gpa);
     try std.testing.expect(allow_ctx.seen);
@@ -201,28 +207,28 @@ test "file_guard #26: confines host read/edit to workspace and protects control-
     var cancel = std.atomic.Value(bool).init(false);
 
     // 1. Inside workspace -> allowed (`null`).
-    const ok_in = try core.file_guard_mod.checkHostFileAccess(&eng, gpa, sid, root_path, "read", "read", "{\"path\":\"foo.zig\"}", mock.client(), null, &cancel);
+    const ok_in = try core.file_guard_mod.checkHostFileAccess(&eng, gpa, sid, root_path, "read", "read", "{\"path\":\"foo.zig\"}", mock.client(), null, &cancel, .{});
     try std.testing.expect(ok_in == null);
 
     // 2. System RO path on read -> allowed (`null`).
-    const ok_sys = try core.file_guard_mod.checkHostFileAccess(&eng, gpa, sid, root_path, "read", "read", "{\"path\":\"/etc/os-release\"}", mock.client(), null, &cancel);
+    const ok_sys = try core.file_guard_mod.checkHostFileAccess(&eng, gpa, sid, root_path, "read", "read", "{\"path\":\"/etc/os-release\"}", mock.client(), null, &cancel, .{});
     try std.testing.expect(ok_sys == null);
 
     // 3. Control-plane edit -> hard denied by :policy.
-    var deny_cp = (try core.file_guard_mod.checkHostFileAccess(&eng, gpa, sid, root_path, "edit", "edit", "{\"path\":\".tau/permissions.zon\"}", mock.client(), null, &cancel)).?;
+    var deny_cp = (try core.file_guard_mod.checkHostFileAccess(&eng, gpa, sid, root_path, "edit", "edit", "{\"path\":\".tau/permissions.zon\"}", mock.client(), null, &cancel, .{})).?;
     defer deny_cp.deinit(gpa);
     try std.testing.expectEqual(@as(i32, 126), deny_cp.exit_code);
     try std.testing.expect(std.mem.find(u8, deny_cp.output, "denied by :policy") != null);
 
     // 4. Personal home file outside workspace under AFK -> denied by :afk.
-    var deny_home = (try core.file_guard_mod.checkHostFileAccess(&eng, gpa, sid, root_path, "read", "read", "{\"path\":\"/home/vsidot/.zshrc\"}", mock.client(), null, &cancel)).?;
+    var deny_home = (try core.file_guard_mod.checkHostFileAccess(&eng, gpa, sid, root_path, "read", "read", "{\"path\":\"/home/vsidot/.zshrc\"}", mock.client(), null, &cancel, .{})).?;
     defer deny_home.deinit(gpa);
     try std.testing.expectEqual(@as(i32, 126), deny_home.exit_code);
     try std.testing.expect(std.mem.find(u8, deny_home.output, "denied by :afk") != null);
 
     // 5. guard=disabled bypasses checks & emits append-only transition notices on disabled <-> active.
     try eng.perms.updateSettings(sid, root_path, null, .disabled, null, null, false);
-    const ok_dis = try core.file_guard_mod.checkHostFileAccess(&eng, gpa, sid, root_path, "edit", "edit", "{\"path\":\".tau/permissions.zon\"}", mock.client(), null, &cancel);
+    const ok_dis = try core.file_guard_mod.checkHostFileAccess(&eng, gpa, sid, root_path, "edit", "edit", "{\"path\":\".tau/permissions.zon\"}", mock.client(), null, &cancel, .{});
     try std.testing.expect(ok_dis == null);
 
     const n_on = (try eng.perms.consumeGuardTransitionNoticeAlloc(gpa, sid, root_path)).?;
@@ -245,4 +251,143 @@ test "file_guard #26: confines host read/edit to workspace and protects control-
     const default_schemas = try eng.buildToolSchemas(gpa, &cfg, &empty_mcp, &.{});
     defer gpa.free(default_schemas);
     try std.testing.expectEqual(@as(usize, 4), default_schemas.len);
+}
+
+test "approvals #44: deny/timeout/wait modes, cancel during wait, wrong session, double answer & pending list" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_path);
+
+    var eng = try core.Engine.init(gpa, io, root_path, root_path);
+    defer eng.deinit();
+    const sid = try eng.store.createSession(root_path, "qwen4-35b-a3b", "sys");
+    defer gpa.free(sid);
+    try eng.perms.updateSettings(sid, root_path, false, .ask, null, null, false);
+
+    var mock: llm.MockClient = .{ .replies = &.{} };
+    var cancel = std.atomic.Value(bool).init(false);
+
+    const CaptureSink = struct {
+        seen_req: bool = false,
+        seen_timeout_ms: ?u32 = 999999,
+        seen_resolved: bool = false,
+        resolved_decider_buf: [16]u8 = @splat(0),
+        resolved_decider_len: usize = 0,
+
+        fn emit(raw: *anyopaque, ev: protocol.TurnEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (ev.type == .approval_required) {
+                self.seen_req = true;
+                self.seen_timeout_ms = ev.timeout_ms;
+            } else if (ev.type == .approval_resolved) {
+                self.seen_resolved = true;
+                if (ev.decider) |d| {
+                    const n = @min(d.len, self.resolved_decider_buf.len);
+                    @memcpy(self.resolved_decider_buf[0..n], d[0..n]);
+                    self.resolved_decider_len = n;
+                }
+            }
+        }
+    };
+
+    // 1. Mode `deny`: refuses immediately without emitting approval_required.
+    var deny_cap: CaptureSink = .{};
+    var r_imm = try judge.executeSandboxedBash(
+        &eng,
+        gpa,
+        sid,
+        root_path,
+        "fetch",
+        "{\"cmd\":\"echo hi\",\"elevation\":{\"need\":[\"net:example.org\"],\"reason\":\"test\"}}",
+        mock.client(),
+        .{ .ctx = &deny_cap, .emitFn = CaptureSink.emit },
+        &cancel,
+        judge.ApprovalPolicy.fromRequest("deny", null),
+    );
+    defer r_imm.deinit(gpa);
+    try std.testing.expect(!deny_cap.seen_req);
+    try std.testing.expectEqual(@as(i32, 126), r_imm.exit_code);
+    try std.testing.expect(std.mem.find(u8, r_imm.output, "denied by :afk") != null);
+
+    // 2. Mode `timeout` (short 60 ms): emits timeout_ms=60, distinct timeout output, and approval_resolved(timeout).
+    var to_cap: CaptureSink = .{};
+    var r_to = try judge.executeSandboxedBash(
+        &eng,
+        gpa,
+        sid,
+        root_path,
+        "fetch",
+        "{\"cmd\":\"echo hi\",\"elevation\":{\"need\":[\"net:example.org\"],\"reason\":\"test\"}}",
+        mock.client(),
+        .{ .ctx = &to_cap, .emitFn = CaptureSink.emit },
+        &cancel,
+        judge.ApprovalPolicy.fromRequest("timeout", 60),
+    );
+    defer r_to.deinit(gpa);
+    try std.testing.expect(to_cap.seen_req);
+    try std.testing.expectEqual(@as(?u32, 60), to_cap.seen_timeout_ms);
+    try std.testing.expect(to_cap.seen_resolved);
+    try std.testing.expectEqualStrings("timeout", to_cap.resolved_decider_buf[0..to_cap.resolved_decider_len]);
+    try std.testing.expect(std.mem.find(u8, r_to.output, "timed out") != null);
+    try std.testing.expect(std.mem.find(u8, r_to.output, "denied by :user") == null);
+
+    // 3. PendingApprovals session check, listForSession, double-answer rejection, and reason preservation.
+    const aid1 = try eng.approvals.registerFull(sid, "curl https://x", "net:x", "need fetch", "UNCERTAIN", null);
+    defer gpa.free(aid1);
+
+    const listed = try eng.approvals.listForSession(gpa, sid);
+    defer {
+        for (listed) |*it| it.deinit(gpa);
+        gpa.free(listed);
+    }
+    try std.testing.expectEqual(@as(usize, 1), listed.len);
+    try std.testing.expectEqualStrings(aid1, listed[0].approval_id);
+    try std.testing.expect(listed[0].timeout_ms == null);
+    try std.testing.expect(listed[0].remaining_ms == null);
+
+    // Wrong session -> false (404).
+    try std.testing.expect(!(try eng.approvals.resolveForSession("s-wrong", aid1, .deny, "no")));
+    // Right session -> true, second answer -> false (404).
+    try std.testing.expect(try eng.approvals.resolveForSession(sid, aid1, .deny, "not now"));
+    try std.testing.expect(!(try eng.approvals.resolveForSession(sid, aid1, .allow_once, null)));
+    var rep1 = try eng.approvals.awaitDecision(gpa, aid1, null, &cancel);
+    defer rep1.deinit(gpa);
+    try std.testing.expectEqual(judge.ApprovalOutcome.decided, rep1.outcome);
+    try std.testing.expectEqualStrings("not now", rep1.user_reason);
+
+    // 4. Mode `wait` cancelled by cancel_flag wakes up immediately and omits timeout_ms on event.
+    var wait_cap: CaptureSink = .{};
+    var cancel_wait = std.atomic.Value(bool).init(false);
+    const Canceller = struct {
+        flag: *std.atomic.Value(bool),
+        io: std.Io,
+        fn run(self: @This()) void {
+            self.io.sleep(.fromMilliseconds(40), .awake) catch return;
+            self.flag.store(true, .release);
+        }
+    };
+    const c_th = try std.Thread.spawn(.{}, Canceller.run, .{Canceller{ .flag = &cancel_wait, .io = io }});
+    defer c_th.join();
+
+    var r_wait = try judge.executeSandboxedBash(
+        &eng,
+        gpa,
+        sid,
+        root_path,
+        "fetch",
+        "{\"cmd\":\"echo hi\",\"elevation\":{\"need\":[\"net:example.org\"],\"reason\":\"test\"}}",
+        mock.client(),
+        .{ .ctx = &wait_cap, .emitFn = CaptureSink.emit },
+        &cancel_wait,
+        judge.ApprovalPolicy.fromRequest("wait", null),
+    );
+    defer r_wait.deinit(gpa);
+    try std.testing.expect(wait_cap.seen_req);
+    try std.testing.expect(wait_cap.seen_timeout_ms == null);
+    try std.testing.expect(wait_cap.seen_resolved);
+    try std.testing.expectEqualStrings("cancel", wait_cap.resolved_decider_buf[0..wait_cap.resolved_decider_len]);
+    try std.testing.expectEqual(@as(i32, 130), r_wait.exit_code);
 }

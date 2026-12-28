@@ -167,6 +167,12 @@ pub const Command = union(enum) {
         session_id: ?[]const u8 = null,
         interval_ms: u64 = 800,
     },
+    modes: ConnOpts,
+    profiles: struct {
+        conn: ConnOpts = .{},
+        model: []const u8,
+    },
+    crons: ConnOpts,
 };
 
 /// Errors returned while parsing CLI arguments.
@@ -192,7 +198,7 @@ pub fn parseArgs(args: []const []const u8) ParseError!Command {
     if (std.mem.eql(u8, sub, "tools")) return parseToolsArgs(args[1..]);
     if (std.mem.eql(u8, sub, "skills")) return parseSkillsArgs(args[1..]);
     if (std.mem.eql(u8, sub, "vram")) return parseVramArgs(args[1..]);
-    if (std.mem.eql(u8, sub, "ls")) return .{ .ls = try parseSimpleConn(args[1..]) };
+    if (std.mem.eql(u8, sub, "ls") or std.mem.eql(u8, sub, "sessions")) return .{ .ls = try parseSimpleConn(args[1..]) };
     if (std.mem.eql(u8, sub, "new")) return parseNewArgs(args[1..]);
     if (std.mem.eql(u8, sub, "tree")) return parseSessionOnlyArgs(args[1..], .tree);
     if (std.mem.eql(u8, sub, "show")) return parseNodePairArgs(args[1..], .show);
@@ -211,6 +217,9 @@ pub fn parseArgs(args: []const []const u8) ParseError!Command {
     if (std.mem.eql(u8, sub, "chat")) return parseChatArgs(args[1..]);
     if (std.mem.eql(u8, sub, "vault")) return parseVaultArgs(args[1..]);
     if (std.mem.eql(u8, sub, "watch")) return parseWatchArgs(args[1..]);
+    if (std.mem.eql(u8, sub, "modes")) return .{ .modes = try parseSimpleConn(args[1..]) };
+    if (std.mem.eql(u8, sub, "profiles")) return parseProfilesArgs(args[1..]);
+    if (std.mem.eql(u8, sub, "crons")) return .{ .crons = try parseSimpleConn(args[1..]) };
 
     return error.UnknownCommand;
 }
@@ -880,6 +889,21 @@ fn parseVaultArgs(rest: []const []const u8) ParseError!Command {
         }
     }
     return .{ .vault = .{ .conn = conn, .opts = opts } };
+}
+
+fn parseProfilesArgs(rest: []const []const u8) ParseError!Command {
+    var conn: ConnOpts = .{};
+    var model: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        if (try tryParseConnFlag(rest, &i, &conn)) continue;
+        const f = rest[i];
+        if (std.mem.eql(u8, f, "--help") or std.mem.eql(u8, f, "-h")) return .help;
+        if (f.len > 0 and f[0] != '-' and model == null) {
+            model = f;
+        } else return error.UnknownFlag;
+    }
+    return .{ .profiles = .{ .conn = conn, .model = model orelse return error.MissingValue } };
 }
 
 fn parseWatchArgs(rest: []const []const u8) ParseError!Command {

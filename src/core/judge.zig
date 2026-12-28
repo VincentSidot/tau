@@ -7,6 +7,22 @@ const protocol = @import("protocol");
 const llm = @import("llm");
 const tools = @import("tools");
 const core = @import("root.zig");
+const approvals_mod = @import("approvals.zig");
+
+/// Re-exported default approval wait timeout (`120 s`).
+pub const default_approval_timeout_ms = approvals_mod.default_approval_timeout_ms;
+/// Re-exported interactive approval decision enum.
+pub const ApprovalDecision = approvals_mod.ApprovalDecision;
+/// Re-exported per-turn approval waiting policy (`#44`).
+pub const ApprovalPolicy = approvals_mod.ApprovalPolicy;
+/// Re-exported approval wait outcome enum (`#44`).
+pub const ApprovalOutcome = approvals_mod.ApprovalOutcome;
+/// Re-exported approval reply struct.
+pub const ApprovalReply = approvals_mod.ApprovalReply;
+/// Re-exported pending approval snapshot (`#44`).
+pub const OwnedPendingApproval = approvals_mod.OwnedPendingApproval;
+/// Re-exported thread-safe pending approvals registry.
+pub const PendingApprovals = approvals_mod.PendingApprovals;
 
 const Allocator = std.mem.Allocator;
 const perms = tools.permissions;
@@ -106,162 +122,6 @@ pub fn callJudge(
         .obfuscated = parsed.value.obfuscated,
     };
 }
-
-/// Interactive user approval decision returned by `POST /sessions/:id/approve`.
-pub const ApprovalDecision = enum {
-    allow_once,
-    allow_session,
-    allow_project,
-    deny,
-
-    /// Parses wire decision string.
-    pub fn parse(raw: []const u8) ?ApprovalDecision {
-        if (std.mem.eql(u8, raw, "allow_once")) return .allow_once;
-        if (std.mem.eql(u8, raw, "allow_session")) return .allow_session;
-        if (std.mem.eql(u8, raw, "allow_project")) return .allow_project;
-        if (std.mem.eql(u8, raw, "deny")) return .deny;
-        return null;
-    }
-};
-
-/// Resolved approval decision + optional user denial explanation.
-pub const ApprovalReply = struct {
-    decision: ApprovalDecision = .deny,
-    user_reason: []u8,
-
-    /// Releases owned `user_reason`.
-    pub fn deinit(self: *ApprovalReply, gpa: Allocator) void {
-        gpa.free(self.user_reason);
-    }
-};
-
-const PendingSlot = struct {
-    id: []u8,
-    resolved: bool = false,
-    decision: ApprovalDecision = .deny,
-    reason: []u8,
-
-    fn deinit(self: *PendingSlot, gpa: Allocator) void {
-        gpa.free(self.id);
-        gpa.free(self.reason);
-    }
-};
-
-/// Thread-safe registry of in-flight interactive elevation approvals blocked on `std.Io.Condition`.
-pub const PendingApprovals = struct {
-    gpa: Allocator,
-    io: std.Io,
-    mu: std.Io.Mutex = .init,
-    cond: std.Io.Condition = .init,
-    next_seq: u64 = 1,
-    slots: std.ArrayList(PendingSlot) = .empty,
-
-    /// Initializes an empty approval waiter registry.
-    pub fn init(gpa: Allocator, io: std.Io) PendingApprovals {
-        return .{ .gpa = gpa, .io = io };
-    }
-
-    /// Cancels and releases all pending approval slots.
-    pub fn deinit(self: *PendingApprovals) void {
-        self.mu.lockUncancelable(self.io);
-        for (self.slots.items) |*s| s.deinit(self.gpa);
-        self.slots.deinit(self.gpa);
-        self.cond.broadcast(self.io);
-        self.mu.unlock(self.io);
-    }
-
-    /// Registers a new approval slot and returns its unique `approval_id` (caller frees).
-    pub fn register(self: *PendingApprovals) Allocator.Error![]u8 {
-        self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
-        const seq = self.next_seq;
-        self.next_seq += 1;
-        const id = try self.gpa.print("apr-{d}", .{seq});
-        errdefer self.gpa.free(id);
-        const id_slot = try self.gpa.dupe(u8, id);
-        errdefer self.gpa.free(id_slot);
-        const empty_r = try self.gpa.dupe(u8, "");
-        errdefer self.gpa.free(empty_r);
-        try self.slots.append(self.gpa, .{ .id = id_slot, .reason = empty_r });
-        return id;
-    }
-
-    /// Resolves `approval_id` from `POST /sessions/:id/approve` and wakes the waiting turn.
-    pub fn resolve(
-        self: *PendingApprovals,
-        approval_id: []const u8,
-        decision: ApprovalDecision,
-        reason: ?[]const u8,
-    ) Allocator.Error!bool {
-        self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
-        for (self.slots.items) |*s| {
-            if (std.mem.eql(u8, s.id, approval_id)) {
-                s.decision = decision;
-                const rcopy = try self.gpa.dupe(u8, reason orelse "");
-                self.gpa.free(s.reason);
-                s.reason = rcopy;
-                s.resolved = true;
-                self.cond.broadcast(self.io);
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /// Blocks until `approval_id` resolves, times out, or `cancel_flag` trips, then removes the slot.
-    pub fn awaitDecision(
-        self: *PendingApprovals,
-        gpa: Allocator,
-        approval_id: []const u8,
-        timeout_ms: u64,
-        cancel_flag: *const std.atomic.Value(bool),
-    ) Allocator.Error!ApprovalReply {
-        const start_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
-        const timeout_ns: i96 = @as(i96, @intCast(timeout_ms)) * std.time.ns_per_ms;
-
-        self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
-
-        while (!cancel_flag.load(.acquire)) {
-            if (self.findSlotIdxLocked(approval_id)) |idx| {
-                if (self.slots.items[idx].resolved) {
-                    const dec = self.slots.items[idx].decision;
-                    const r = try gpa.dupe(u8, self.slots.items[idx].reason);
-                    var removed = self.slots.orderedRemove(idx);
-                    removed.deinit(self.gpa);
-                    return .{ .decision = dec, .user_reason = r };
-                }
-            } else break;
-
-            const elapsed_ns = std.Io.Clock.awake.now(self.io).nanoseconds - start_ns;
-            if (elapsed_ns >= timeout_ns) break;
-            const rem_ns = timeout_ns - elapsed_ns;
-            const slice_ms: i64 = @intCast(@min(@as(i96, 50), @max(@as(i96, 1), @divTrunc(rem_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms))));
-            self.cond.waitTimeout(self.io, &self.mu, .{
-                .duration = .{ .raw = .fromMilliseconds(slice_ms), .clock = .awake },
-            }) catch |err| switch (err) {
-                error.Timeout => continue,
-                error.Canceled => break,
-            };
-        }
-        if (self.findSlotIdxLocked(approval_id)) |idx| {
-            var removed = self.slots.orderedRemove(idx);
-            removed.deinit(self.gpa);
-        }
-        return .{
-            .decision = .deny,
-            .user_reason = try gpa.dupe(u8, if (cancel_flag.load(.acquire)) "cancelled" else "approval timed out"),
-        };
-    }
-
-    fn findSlotIdxLocked(self: *const PendingApprovals, approval_id: []const u8) ?usize {
-        for (self.slots.items, 0..) |s, i| {
-            if (std.mem.eql(u8, s.id, approval_id)) return i;
-        }
-        return null;
-    }
-};
 
 const SessionPermEntry = struct {
     session_id: []u8,
@@ -528,6 +388,7 @@ pub fn executeSandboxedBash(
     client: llm.Client,
     sink: ?core.EventSink,
     cancel_flag: *const std.atomic.Value(bool),
+    approval_policy: ApprovalPolicy,
 ) Allocator.Error!tools.ToolResult {
     const ElevObj = struct {
         need: []const []const u8 = &.{},
@@ -668,8 +529,13 @@ pub fn executeSandboxedBash(
         };
     }
 
-    const apr_id = try engine.approvals.register();
-    defer gpa.free(apr_id);
+    if (approval_policy.mode == .deny or sink == null) {
+        // Unattended / non-interactive turn cannot prompt a human (`#44`).
+        return .{
+            .output = try gpa.dupe(u8, "error: elevation denied by :afk (no interactive client attached to approve elevation)"),
+            .exit_code = 126,
+        };
+    }
 
     var needs_joined: std.ArrayList(u8) = .empty;
     errdefer needs_joined.deinit(aa);
@@ -678,25 +544,64 @@ pub fn executeSandboxedBash(
         try needs_joined.appendSlice(aa, n);
     }
 
-    if (sink) |s| {
-        s.emit(.{
-            .type = .approval_required,
-            .approval_id = apr_id,
+    const deadline_ms = approval_policy.deadlineMs();
+    const apr_id = try engine.approvals.registerFull(
+        session_id,
+        parsed.value.cmd,
+        needs_joined.items,
+        reason,
+        judge_verdict_label,
+        deadline_ms,
+    );
+    defer gpa.free(apr_id);
+
+    sink.?.emit(.{
+        .type = .approval_required,
+        .approval_id = apr_id,
+        .cmd = parsed.value.cmd,
+        .needs = needs_joined.items,
+        .reason = reason,
+        .judge_verdict = judge_verdict_label,
+        .timeout_ms = deadline_ms,
+    });
+
+    var reply = try engine.approvals.awaitDecision(gpa, apr_id, deadline_ms, cancel_flag);
+    defer reply.deinit(gpa);
+
+    const decider_label: []const u8 = switch (reply.outcome) {
+        .decided => "user",
+        .timed_out => "timeout",
+        .cancelled => "cancel",
+    };
+    sink.?.emit(.{
+        .type = .approval_resolved,
+        .approval_id = apr_id,
+        .decision = @tagName(reply.decision),
+        .decider = decider_label,
+        .reason = if (reply.user_reason.len > 0) reply.user_reason else null,
+    });
+
+    if (reply.outcome == .timed_out) {
+        perms.appendApprovalLog(gpa, engine.tools_reg.io, log_dir, .{
+            .ts = now_s,
+            .session_id = session_id,
             .cmd = parsed.value.cmd,
-            .needs = needs_joined.items,
-            .reason = reason,
-            .judge_verdict = judge_verdict_label,
+            .needs = needs,
+            .decision = "timeout",
+            .decider = "timeout",
+            .reason = "no answer before deadline",
         });
-    } else {
-        // Headless non-interactive turn with no SSE listener cannot prompt a human.
         return .{
-            .output = try gpa.dupe(u8, "error: elevation denied by :afk (no interactive client attached to approve elevation)"),
+            .output = try gpa.dupe(u8, "error: elevation approval timed out (nobody answered within the deadline; the user did not explicitly refuse)"),
             .exit_code = 126,
         };
     }
-
-    var reply = try engine.approvals.awaitDecision(gpa, apr_id, 120_000, cancel_flag);
-    defer reply.deinit(gpa);
+    if (reply.outcome == .cancelled) {
+        return .{
+            .output = try gpa.dupe(u8, "error: elevation approval cancelled"),
+            .exit_code = 130,
+        };
+    }
 
     if (reply.decision == .deny) {
         perms.appendApprovalLog(gpa, engine.tools_reg.io, log_dir, .{

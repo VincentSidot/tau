@@ -23,8 +23,8 @@ pub const default_max_iters: u32 = 50;
 pub const hard_max_iters: u32 = 10_000;
 /// Consecutive error threshold before auto-pausing a job.
 pub const max_consecutive_errors: u32 = 3;
-/// Bounded per-job execution history ring capacity.
-pub const max_history_per_job: usize = 8;
+/// Bounded per-job execution history ring capacity (`#56`: last 20 runs).
+pub const max_history_per_job: usize = 20;
 
 /// Result returned by a daemon-provided cron job executor (`:eval` or `:turn`).
 pub const ExecOutcome = struct {
@@ -32,11 +32,13 @@ pub const ExecOutcome = struct {
     woke: bool = false,
     wake_msg: ?[]u8 = null,
     summary: ?[]u8 = null,
+    error_msg: ?[]u8 = null,
 
     /// Releases owned outcome strings.
     pub fn deinit(self: *ExecOutcome, gpa: Allocator) void {
         if (self.wake_msg) |m| gpa.free(m);
         if (self.summary) |s| gpa.free(s);
+        if (self.error_msg) |e| gpa.free(e);
     }
 };
 
@@ -56,6 +58,8 @@ pub const ExecutorBridge = struct {
     ) ExecOutcome,
     onWakeFn: ?*const fn (ctx: *anyopaque, session_id: []const u8, job_id: []const u8, msg: []const u8) void = null,
     onVoidSyncFn: ?*const fn (ctx: *anyopaque, session_id: []const u8, view_text: []const u8) void = null,
+    onFiredFn: ?*const fn (ctx: *anyopaque, session_id: []const u8, job_id: []const u8) void = null,
+    onDoneFn: ?*const fn (ctx: *anyopaque, session_id: []const u8, job_id: []const u8, ok: bool, duration_ms: u64, summary: []const u8) void = null,
 };
 
 /// Errors returned by `CronScheduler` mutation APIs.
@@ -94,13 +98,16 @@ pub const OwnedCronView = struct {
 pub const RunRecordOwned = struct {
     iter: u32,
     ts: i64,
+    duration_ms: u64 = 0,
     ok: bool,
     woke: bool,
     summary: []u8,
+    error_msg: ?[]u8 = null,
 
-    /// Releases the owned summary string.
+    /// Releases the owned summary and optional error strings.
     pub fn deinit(self: *RunRecordOwned, gpa: Allocator) void {
         gpa.free(self.summary);
+        if (self.error_msg) |e| gpa.free(e);
     }
 };
 
@@ -150,9 +157,11 @@ pub const CronJob = struct {
             hist[i] = .{
                 .iter = h.iter,
                 .ts = h.ts,
+                .duration_ms = h.duration_ms,
                 .ok = h.ok,
                 .woke = h.woke,
                 .summary = try a.dupe(u8, h.summary),
+                .@"error" = if (h.error_msg) |e| try a.dupe(u8, e) else null,
             };
         }
         return .{
@@ -506,6 +515,34 @@ pub const CronScheduler = struct {
         return .{ .arena = arena, .jobs = try out.toOwnedSlice(a) };
     }
 
+    /// Lists all scheduled jobs across every session (`GET /crons`, `#56`).
+    pub fn listAllJobs(self: *CronScheduler, gpa: Allocator) Allocator.Error!OwnedCronList {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+
+        var out: std.ArrayList(autonomy.CronJobView) = .empty;
+        errdefer out.deinit(a);
+        for (self.jobs.items) |*j| {
+            try out.append(a, try j.toView(a));
+        }
+        return .{ .arena = arena, .jobs = try out.toOwnedSlice(a) };
+    }
+
+    /// Finds the owning `session_id` for a global `job_id` (caller frees returned slice, `#56`).
+    pub fn findSessionForJob(self: *CronScheduler, gpa: Allocator, job_id: []const u8) Allocator.Error!?[]u8 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        for (self.jobs.items) |j| {
+            if (std.mem.eql(u8, j.id, job_id)) {
+                return try gpa.dupe(u8, j.session_id);
+            }
+        }
+        return null;
+    }
+
     /// Returns one job snapshot by ID, or `null` if absent.
     pub fn getJob(self: *CronScheduler, gpa: Allocator, session_id: []const u8, job_id: []const u8) Allocator.Error!?OwnedCronView {
         self.mu.lockUncancelable(self.io);
@@ -626,11 +663,18 @@ pub const CronScheduler = struct {
         self.mu.unlock(self.io);
         const br = bridge orelse return;
 
+        if (br.onFiredFn) |fired_fn| {
+            fired_fn(br.ctx, disp.session_id, disp.job_id);
+        }
+        const t0_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
         var outcome: ExecOutcome = switch (disp.mode) {
             .eval => br.execEvalFn(br.ctx, self.gpa, disp.session_id, disp.job_id, disp.code),
             .turn => br.execTurnFn(br.ctx, self.gpa, disp.session_id, disp.job_id, disp.target, disp.on_busy, disp.prompt, disp.reasoning_effort),
         };
         defer outcome.deinit(self.gpa);
+        const elapsed_ns = std.Io.Clock.awake.now(self.io).nanoseconds - t0_ns;
+        const dur_ms: u64 = if (elapsed_ns > 0) @intCast(@divTrunc(elapsed_ns, std.time.ns_per_ms)) else 0;
+        const summary_str: []const u8 = outcome.summary orelse if (outcome.ok) "ok" else "error";
 
         self.mu.lockUncancelable(self.io);
         if (self.findJobIndexLocked(disp.session_id, disp.job_id)) |idx| {
@@ -647,15 +691,28 @@ pub const CronScheduler = struct {
                 var dropped = j.history.orderedRemove(0);
                 dropped.deinit(self.gpa);
             }
-            const sum_dup = self.gpa.dupe(u8, outcome.summary orelse if (outcome.ok) "ok" else "error") catch null;
+            const sum_dup = self.gpa.dupe(u8, summary_str) catch null;
+            const err_dup: ?[]u8 = if (outcome.error_msg) |em|
+                (self.gpa.dupe(u8, em) catch null)
+            else if (!outcome.ok)
+                (self.gpa.dupe(u8, summary_str) catch null)
+            else
+                null;
             if (sum_dup) |s| {
                 j.history.append(self.gpa, .{
                     .iter = j.iter,
                     .ts = @divFloor(now_ms, 1000),
+                    .duration_ms = dur_ms,
                     .ok = outcome.ok,
                     .woke = outcome.woke,
                     .summary = s,
-                }) catch self.gpa.free(s);
+                    .error_msg = err_dup,
+                }) catch {
+                    self.gpa.free(s);
+                    if (err_dup) |ed| self.gpa.free(ed);
+                };
+            } else if (err_dup) |ed| {
+                self.gpa.free(ed);
             }
             // Note: job may have self-cancelled, self-paused, or self-updated during execution!
             if (j.status == .active) {
@@ -675,6 +732,9 @@ pub const CronScheduler = struct {
         self.mu.unlock(self.io);
 
         self.writePersistAndSync(disp.session_id, persist_json, void_text, br);
+        if (br.onDoneFn) |done_fn| {
+            done_fn(br.ctx, disp.session_id, disp.job_id, outcome.ok, dur_ms, summary_str);
+        }
         if (outcome.woke) {
             if (br.onWakeFn) |wake_fn| {
                 wake_fn(br.ctx, disp.session_id, disp.job_id, outcome.wake_msg orelse "cron wake");

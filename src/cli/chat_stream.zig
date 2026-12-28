@@ -44,6 +44,9 @@ pub const slash_catalog = [_]tui.widgets.select.Item{
     .{ .label = "/agents", .detail = "toggle live agent inspector (Alt+A)" },
     .{ .label = "/queue ", .detail = "queue message for after current turn (usable anywhere in prompt)" },
     .{ .label = "/tasks", .detail = "list background async tasks" },
+    .{ .label = "/title ", .detail = "rename current session title" },
+    .{ .label = "/mode ", .detail = "list modes or switch session mode" },
+    .{ .label = "/profile ", .detail = "list profiles or select model profile" },
     .{ .label = "/new", .detail = "start a fresh session" },
     .{ .label = "/quit", .detail = "exit tau chat" },
 };
@@ -344,6 +347,7 @@ pub const ChatAsyncEvent = union(enum) {
     turn_finished: bool,
     system_note: []u8,
     approval_required: chat_perms.ApprovalEvent,
+    approval_resolved: []u8,
     models_snapshot: chat_models.OwnedModelsSnapshot,
     model_action_done: chat_models.ModelActionEvent,
     shell_done: chat_shell.ShellResultEvent,
@@ -435,6 +439,10 @@ pub fn sseTurnWorker(
                     var aev = chat_perms.ApprovalEvent.fromTurnEvent(self.gpa, ev) catch return;
                     self.queue.putOneUncancelable(self.io, .{ .custom = .{ .approval_required = aev } }) catch aev.deinit(self.gpa);
                 },
+                .approval_resolved => {
+                    const aid = self.gpa.dupe(u8, ev.approval_id orelse "") catch return;
+                    self.queue.putOneUncancelable(self.io, .{ .custom = .{ .approval_resolved = aid } }) catch self.gpa.free(aid);
+                },
                 .tool_end => {
                     const code = ev.exit_code orelse 0;
                     const icon = if (code == 0) "✓" else "✗";
@@ -484,6 +492,7 @@ pub fn sseTurnWorker(
                     const msg = self.gpa.dupe(u8, ev.message orelse "unknown error") catch return;
                     self.queue.putOneUncancelable(self.io, .{ .custom = .{ .turn_error = msg } }) catch self.gpa.free(msg);
                 },
+                .resync, .image_plan, .image_version, .image_audit, .image_kept => {},
                 .usage => {
                     const pt = ev.prompt_tokens orelse 0;
                     const gen = ev.completion_tokens orelse 0;
@@ -631,6 +640,60 @@ pub fn execDaemonSlash(
                 return .{ .toast = "started fresh session", .toast_level = .success, .reset_entries = true };
             }
             return .{ .toast = "failed to create new session", .toast_level = .err };
+        },
+        .title => |arg_opt| {
+            const new_title = arg_opt orelse return .{ .toast = "usage: /title <new title>", .toast_level = .warning };
+            const path = try gpa.print("/sessions/{s}", .{st.session_id});
+            defer gpa.free(path);
+            const body = try std.json.Stringify.valueAlloc(gpa, .{ .title = new_title }, .{});
+            defer gpa.free(body);
+            var resp = http.requestJson(gpa, io, st.endpoint, "PATCH", path, body) catch
+                return .{ .toast = "failed to rename session", .toast_level = .err };
+            defer resp.deinit(gpa);
+            return if (resp.status == 200)
+                .{ .toast = "session renamed", .toast_level = .success }
+            else
+                .{ .toast = "failed to rename session", .toast_level = .err };
+        },
+        .mode_cmd => |arg_opt| {
+            if (arg_opt) |mid| {
+                const path = try gpa.print("/sessions/{s}", .{st.session_id});
+                defer gpa.free(path);
+                const body = try std.json.Stringify.valueAlloc(gpa, .{ .mode = mid }, .{});
+                defer gpa.free(body);
+                var resp = http.requestJson(gpa, io, st.endpoint, "PATCH", path, body) catch
+                    return .{ .toast = "failed to update mode", .toast_level = .err };
+                defer resp.deinit(gpa);
+                return if (resp.status == 200)
+                    .{ .toast = "mode updated (tools/profile)", .toast_level = .success }
+                else
+                    .{ .toast = "failed to update mode", .toast_level = .err };
+            }
+            var resp = http.requestJson(gpa, io, st.endpoint, "GET", "/modes", null) catch
+                return .{ .toast = "failed to query /modes", .toast_level = .err };
+            defer resp.deinit(gpa);
+            return .{ .system_body = try gpa.dupe(u8, resp.body) };
+        },
+        .profile_cmd => |arg_opt| {
+            if (arg_opt) |pid| {
+                const path = try gpa.print("/sessions/{s}", .{st.session_id});
+                defer gpa.free(path);
+                const body = try std.json.Stringify.valueAlloc(gpa, .{ .profile = pid }, .{});
+                defer gpa.free(body);
+                var resp = http.requestJson(gpa, io, st.endpoint, "PATCH", path, body) catch
+                    return .{ .toast = "failed to update profile", .toast_level = .err };
+                defer resp.deinit(gpa);
+                return if (resp.status == 200)
+                    .{ .toast = "profile updated", .toast_level = .success }
+                else
+                    .{ .toast = "failed to update profile", .toast_level = .err };
+            }
+            const path = try gpa.print("/profiles/{s}", .{st.model orelse "default"});
+            defer gpa.free(path);
+            var resp = http.requestJson(gpa, io, st.endpoint, "GET", path, null) catch
+                return .{ .toast = "failed to query /profiles", .toast_level = .err };
+            defer resp.deinit(gpa);
+            return .{ .system_body = try gpa.dupe(u8, resp.body) };
         },
         .vram => {
             var resp = http.requestJson(gpa, io, st.endpoint, "GET", "/vram", null) catch

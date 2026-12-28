@@ -19,6 +19,10 @@ pub const autonomy = @import("autonomy.zig");
 pub const prompts = @import("prompts.zig");
 /// Client-side Computer Use IPC types and `desktop` `client_tool` schema (`#41`).
 pub const desktop = @import("desktop.zig");
+/// Named modes and per-model execution profiles wire types (`#52`).
+pub const modes = @import("modes.zig");
+/// Daemon-wide events and notification wire types (`#56`).
+pub const notify = @import("notify.zig");
 /// Encrypted-at-rest session vault & Neutrino L3 KV key wire types (`#32`).
 pub const vault = @import("vault.zig");
 /// Granular termination reason (`Neutrino #156` / `tau #30`).
@@ -168,15 +172,20 @@ pub const SessionRefs = struct {
     neutrino_ns: []const u8,
     created_ts: i64,
     client_tools: []const ClientToolDef = &.{},
-    /// Optional UI session metadata persisted inside `<sid>.refs.json(.enc)`.
+    /// Optional UI session metadata persisted inside `<sid>.refs.json(.enc)` (`#49`).
     title: ?[]const u8 = null,
+    title_source: ?[]const u8 = null,
     project: ?[]const u8 = null,
     ui_pinned: ?bool = null,
     archived: ?bool = null,
     kind: ?[]const u8 = null,
+    updated_ts: ?i64 = null,
+    /// Optional named mode & per-model profile persisted in refs (`#52`).
+    mode: ?[]const u8 = null,
+    profile: ?[]const u8 = null,
 };
 
-/// Summary entry returned by `POST /sessions` and `GET /sessions`.
+/// Summary entry returned by `POST /sessions`, `PATCH /sessions/:id`, and `GET /sessions`.
 pub const SessionSummary = struct {
     id: []const u8,
     cwd: []const u8,
@@ -185,10 +194,21 @@ pub const SessionSummary = struct {
     branch: []const u8 = "main",
     node_count: u32,
     created_ts: i64,
+    updated_ts: i64 = 0,
     /// When `true`, session lives strictly in daemon RAM (`--private`) with zero disk persistence.
     private: bool = false,
     /// When `true`, session is stored AEAD-encrypted at rest (`#32`).
     encrypted: bool = false,
+    title: ?[]const u8 = null,
+    title_source: ?[]const u8 = null,
+    project: ?[]const u8 = null,
+    pinned: bool = false,
+    archived: bool = false,
+    kind: ?[]const u8 = null,
+    mode: ?[]const u8 = null,
+    profile: ?[]const u8 = null,
+    /// Optional note returned by `PATCH /sessions/:id` when switching mode mid-session (`#52`).
+    mode_note: ?[]const u8 = null,
 };
 
 /// Returns `true` when `session_id` identifies a RAM-only `--private` session (`p-...`).
@@ -223,6 +243,10 @@ pub const CreateSessionRequest = struct {
     skills: []const []const u8 = &.{},
     /// Optional frontend `client_tools` registered directly on the session (`#41`).
     client_tools: ?[]const ClientToolDef = null,
+    /// Optional named mode ID (`#52`) applied at session creation (position-0 prompt + tools + skills).
+    mode: ?[]const u8 = null,
+    /// Optional per-model profile ID (`#52`) stored in session refs.
+    profile: ?[]const u8 = null,
 };
 
 /// Public metadata for one discovered Agent Skill (`SKILL.md`).
@@ -260,6 +284,24 @@ pub const InjectSkillResponse = struct {
     name: []const u8,
 };
 
+/// Approval waiting policy for interactive elevation prompts (`#44`).
+pub const ApprovalMode = enum {
+    /// Wait indefinitely until answered or cancelled (no timeout deadline).
+    wait,
+    /// Wait up to `approval_timeout_ms` (default 120 s) before timing out.
+    timeout,
+    /// Refuse immediately without prompting (for unattended / non-interactive clients).
+    deny,
+
+    /// Parses `"wait"`, `"timeout"`, or `"deny"` (case-insensitive), returning `null` if unknown.
+    pub fn parse(raw: []const u8) ?ApprovalMode {
+        if (std.ascii.eqlIgnoreCase(raw, "wait")) return .wait;
+        if (std.ascii.eqlIgnoreCase(raw, "timeout")) return .timeout;
+        if (std.ascii.eqlIgnoreCase(raw, "deny")) return .deny;
+        return null;
+    }
+};
+
 /// Request body for `POST /sessions/:id/turns`.
 pub const TurnRequest = struct {
     content: []const u8,
@@ -269,12 +311,21 @@ pub const TurnRequest = struct {
     allowed_tools: ?[]const []const u8 = null,
     reasoning_effort: ?[]const u8 = null,
     temperature: ?f32 = null,
+    top_p: ?f32 = null,
+    top_k: ?u32 = null,
+    min_p: ?f32 = null,
     max_steps: ?u32 = null,
     max_tokens: ?u32 = null,
     /// Optional sliding window capping recent images serialized to the LLM (`null` = keep all).
     max_context_images: ?u32 = null,
     source: ?[]const u8 = null,
     task_id: ?[]const u8 = null,
+    /// Interactive approval policy (`"wait"`, `"timeout"`, or `"deny"`; default `"timeout"` 120 s, `#44`).
+    approvals: ?[]const u8 = null,
+    /// Custom approval wait deadline in milliseconds when `approvals == "timeout"` (`#44`).
+    approval_timeout_ms: ?u32 = null,
+    /// When `true`, client disconnect detaches without cancelling the daemon-owned run (`#47`).
+    detach: bool = false,
 };
 
 /// Request body for `POST /sessions/:id/fork`.
@@ -296,6 +347,9 @@ pub const DistillRequest = struct {
     allowed_tools: ?[]const []const u8 = null,
     reasoning_effort: ?[]const u8 = null,
     temperature: ?f32 = null,
+    top_p: ?f32 = null,
+    top_k: ?u32 = null,
+    min_p: ?f32 = null,
     max_steps: ?u32 = null,
     max_tokens: ?u32 = null,
 };
@@ -433,7 +487,12 @@ pub const CompleteRequest = struct {
     model: ?[]const u8 = null,
     reasoning_effort: ?[]const u8 = null,
     temperature: ?f32 = null,
+    top_p: ?f32 = null,
+    top_k: ?u32 = null,
+    min_p: ?f32 = null,
     max_tokens: ?u32 = null,
+    /// Optional raw JSON `response_format` (`json_schema` / `json_object`, `#54`).
+    response_format_json: ?[]const u8 = null,
 };
 
 /// Response body for stateless ephemeral 1-shot `POST /complete`.
@@ -507,6 +566,8 @@ pub const TurnEvent = struct {
     needs: ?[]const u8 = null,
     reason: ?[]const u8 = null,
     judge_verdict: ?[]const u8 = null,
+    decision: ?[]const u8 = null,
+    decider: ?[]const u8 = null,
     stop_reason: ?StopReason = null,
     thinking_budget_hit: ?bool = null,
     loop_metrics: ?LoopMetrics = null,
@@ -523,19 +584,72 @@ pub const EventKind = enum {
     tool_start,
     tool_call_request,
     approval_required,
+    approval_resolved,
     tool_end,
     turn_done,
     task_progress,
     task_done,
+    resync,
+    image_plan,
+    image_version,
+    image_audit,
+    image_kept,
     @"error",
 };
 
-/// Request body for `POST /sessions/:id/approve` (`#26`).
+/// Kind of daemon-owned session run tracked by `RunRegistry` (`#47`).
+pub const RunKind = enum {
+    turn,
+    loop,
+    cron,
+};
+
+/// Lifecycle state of a daemon-owned session run (`#47`).
+pub const RunStatus = enum {
+    running,
+    done,
+    failed,
+    cancelled,
+};
+
+/// Metadata snapshot returned by `GET /sessions/:id/run` (`#47`).
+pub const RunInfo = struct {
+    run_id: []const u8,
+    session_id: []const u8,
+    kind: RunKind,
+    status: RunStatus,
+    prompt: []const u8 = "",
+    last_seq: u64 = 0,
+    started_ts: i64 = 0,
+    finished_ts: ?i64 = null,
+    detach: bool = false,
+    subscribers: u32 = 0,
+};
+
+/// Request body for `POST /sessions/:id/approve` (`#26`, `#44`).
 pub const ApproveRequest = struct {
     approval_id: []const u8,
     /// `"allow_once"`, `"allow_session"`, `"allow_project"`, or `"deny"`.
     decision: []const u8,
     reason: ?[]const u8 = null,
+};
+
+/// One pending elevation approval returned by `GET /sessions/:id/approvals` (`#44`).
+pub const PendingApprovalItem = struct {
+    approval_id: []const u8,
+    session_id: []const u8,
+    cmd: []const u8,
+    needs: []const u8,
+    reason: []const u8 = "",
+    judge_verdict: ?[]const u8 = null,
+    age_ms: u64 = 0,
+    timeout_ms: ?u32 = null,
+    remaining_ms: ?u64 = null,
+};
+
+/// Response body for `GET /sessions/:id/approvals` (`#44`).
+pub const ApprovalsListResponse = struct {
+    approvals: []const PendingApprovalItem = &.{},
 };
 
 /// Request body for `POST /sessions/:id/permissions` (`#26`, `#40`).
@@ -842,5 +956,7 @@ test {
     _ = autonomy;
     _ = prompts;
     _ = desktop;
+    _ = modes;
+    _ = notify;
     _ = vault;
 }

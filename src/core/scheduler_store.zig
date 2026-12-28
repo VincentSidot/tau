@@ -104,12 +104,18 @@ fn cloneViewToJob(gpa: Allocator, v: autonomy.CronJobView) Allocator.Error!sched
     }
     for (v.history) |h| {
         if (hist.items.len >= scheduler.max_history_per_job) break;
+        const sum_dup = try gpa.dupe(u8, h.summary);
+        errdefer gpa.free(sum_dup);
+        const err_dup: ?[]u8 = if (h.@"error") |e| try gpa.dupe(u8, e) else null;
+        errdefer if (err_dup) |ed| gpa.free(ed);
         try hist.append(gpa, .{
             .iter = h.iter,
             .ts = h.ts,
+            .duration_ms = h.duration_ms,
             .ok = h.ok,
             .woke = h.woke,
-            .summary = try gpa.dupe(u8, h.summary),
+            .summary = sum_dup,
+            .error_msg = err_dup,
         });
     }
     const id_dup = try gpa.dupe(u8, v.id);

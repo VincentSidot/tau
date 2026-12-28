@@ -49,6 +49,8 @@ pub const EvalContext = struct {
     cron_wake_out: ?*std.ArrayList(u8) = null,
     /// Optional staged compaction slot populated by `(ctx/compact {...})` and committed post-batch (`#36`).
     pending_compact: ?*?eval_ctx.PendingCompact = null,
+    /// Per-turn interactive approval waiting policy (`#44`).
+    approval_policy: core.judge_mod.ApprovalPolicy = .{},
 };
 
 const EvalArgs = struct {

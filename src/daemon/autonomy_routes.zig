@@ -21,9 +21,65 @@ pub fn startScheduler(d: *daemon_mod.Daemon) void {
         .execTurnFn = execCronTurn,
         .onWakeFn = onCronWake,
         .onVoidSyncFn = onCronVoidSync,
+        .onFiredFn = onCronFired,
+        .onDoneFn = onCronDone,
     });
     d.engine.crons.loadAllFromDisk();
     d.engine.crons.startWorker();
+}
+
+/// Dispatches global scheduled-job endpoints: `GET /crons` and `GET/PATCH/DELETE /crons/:job_id` (`#56`).
+pub fn dispatchGlobalCrons(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    method: std.http.Method,
+    path: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!bool {
+    if (std.mem.eql(u8, path, "/crons")) {
+        if (method != .GET) {
+            try routes.respondError(d.gpa, req, .method_not_allowed, "method not allowed");
+            return true;
+        }
+        var list = try d.engine.crons.listAllJobs(d.gpa);
+        defer list.deinit();
+
+        var arena = std.heap.ArenaAllocator.init(d.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const locked = d.isVaultLocked();
+        const enriched = try a.alloc(autonomy.CronJobView, list.jobs.len);
+        for (list.jobs, 0..) |job, i| {
+            enriched[i] = job;
+            if (!locked) {
+                if (d.engine.store.loadRefs(job.session_id) catch null) |refs_val| {
+                    var refs = refs_val;
+                    defer refs.deinit();
+                    if (refs.refs.title) |t| {
+                        enriched[i].session_title = try a.dupe(u8, t);
+                    }
+                }
+            }
+        }
+        try routes.respondJson(d.gpa, req, .ok, autonomy.CronListResponse{ .jobs = enriched });
+        return true;
+    }
+
+    if (!std.mem.startsWith(u8, path, "/crons/")) return false;
+    const job_id = path["/crons/".len..];
+    if (job_id.len == 0 or std.mem.findScalar(u8, job_id, '/') != null) {
+        try routes.respondError(d.gpa, req, .bad_request, "invalid cron job id");
+        return true;
+    }
+    const sid = (try d.engine.crons.findSessionForJob(d.gpa, job_id)) orelse {
+        try routes.respondError(d.gpa, req, .not_found, "cron job not found");
+        return true;
+    };
+    defer d.gpa.free(sid);
+
+    const action = try d.gpa.print("crons/{s}", .{job_id});
+    defer d.gpa.free(action);
+    try handleCrons(d, req, method, sid, action);
+    return true;
 }
 
 /// Handles `POST /sessions/:id/loop`, `GET /sessions/:id/loop`, and `DELETE /sessions/:id/loop`.
@@ -57,7 +113,8 @@ pub fn handleLoop(
         try routes.respondError(d.gpa, req, .payload_too_large, "request body too large");
         return;
     };
-    defer d.gpa.free(body);
+    var body_owned = true;
+    defer if (body_owned) d.gpa.free(body);
 
     const parsed = std.json.parseFromSlice(autonomy.LoopStartRequest, d.gpa, body, .{
         .ignore_unknown_fields = true,
@@ -65,69 +122,91 @@ pub fn handleLoop(
         try routes.respondError(d.gpa, req, .bad_request, "invalid /loop JSON payload");
         return;
     };
-    defer parsed.deinit();
+    var parsed_owned = true;
+    defer if (parsed_owned) parsed.deinit();
 
     if (std.mem.trim(u8, parsed.value.goal, " \t\r\n").len == 0) {
         try routes.respondError(d.gpa, req, .bad_request, "goal must not be empty");
         return;
     }
 
-    var cancel_flag = std.atomic.Value(bool).init(false);
-    d.registerActiveTurn(sid, &cancel_flag) catch |err| switch (err) {
+    const detach = parsed.value.detach;
+    const is_enc_or_priv = protocol.isPrivateSessionId(sid) or d.engine.store.vaultFlags().initialized;
+    const run = d.runs.beginRun(sid, .loop, parsed.value.goal, detach, is_enc_or_priv) catch |err| switch (err) {
         error.SessionBusy => {
             try routes.respondError(d.gpa, req, .conflict, "session already has an active turn or loop");
             return;
         },
         error.OutOfMemory => return error.OutOfMemory,
     };
-    defer d.unregisterActiveTurn(sid);
+    defer run.release();
 
-    var write_buf: [4096]u8 = undefined;
-    var bw = req.respondStreaming(&write_buf, .{
-        .respond_options = .{
-            .status = .ok,
-            .extra_headers = &.{
-                .{ .name = "content-type", .value = "text/event-stream; charset=utf-8" },
-                .{ .name = "cache-control", .value = "no-cache" },
-                .{ .name = "connection", .value = "close" },
-            },
-        },
-    }) catch return;
+    const LoopJob = struct {
+        daemon: *daemon_mod.Daemon,
+        run: *daemon_mod.runs_mod.SessionRun,
+        parsed: std.json.Parsed(autonomy.LoopStartRequest),
+        raw_body: []u8,
 
-    var emitter: turn_routes.SseEmitter = .{
-        .gpa = d.gpa,
-        .io = d.io,
-        .bw = &bw,
-        .cancel_flag = &cancel_flag,
-        .client_fd = client_fd,
-    };
-    const sink: core.EventSink = .{ .ctx = &emitter, .emitFn = turn_routes.SseEmitter.emit };
-
-    var outcome = d.engine.loops.runLoop(&d.engine, d.gpa, sid, parsed.value, d.activeLlmClient(), sink, &cancel_flag) catch |err| {
-        if (err != error.Cancelled) {
-            var ebuf: [160]u8 = undefined;
-            const emsg = std.mem.print(&ebuf, "loop error: {t}", .{err}) catch "loop error";
-            turn_routes.SseEmitter.emit(&emitter, .{ .type = .@"error", .message = emsg });
+        fn runWorker(job: *@This()) void {
+            defer {
+                const gpa = job.daemon.gpa;
+                job.parsed.deinit();
+                gpa.free(job.raw_body);
+                job.run.release();
+                gpa.destroy(job);
+            }
+            const dd = job.daemon;
+            const r = job.run;
+            var outcome = dd.engine.loops.runLoop(&dd.engine, dd.gpa, r.session_id, job.parsed.value, dd.activeLlmClient(), r.asEventSink(), &r.cancel_flag) catch |err| {
+                if (err != error.Cancelled) {
+                    var ebuf: [160]u8 = undefined;
+                    const emsg = std.mem.print(&ebuf, "loop error: {t}", .{err}) catch "loop error";
+                    r.pushEvent(.{ .type = .@"error", .message = emsg });
+                }
+                const st: protocol.RunStatus = if (err == error.Cancelled) .cancelled else .failed;
+                dd.runs.completeRun(r, st);
+                if (st == .failed) {
+                    const dur_s = elapsedRunSec(dd.io, r.started_ts);
+                    dd.notify.maybeNotify(.run_failed, r.session_id, r.run_id, r.prompt, dur_s, r.detach, dd.isVaultLocked());
+                }
+                return;
+            };
+            defer outcome.deinit();
+            var sbuf: [256]u8 = undefined;
+            const done_msg = std.mem.print(&sbuf, "[loop {s} after {d}/{d} iter(s)]{s}{s}", .{
+                outcome.info.status.label(),
+                outcome.info.iter,
+                outcome.info.max_iters,
+                if (outcome.info.summary != null) ": " else "",
+                outcome.info.summary orelse "",
+            }) catch "[loop finished]";
+            r.pushEvent(.{ .type = .task_done, .task_id = "loop", .status = outcome.info.status.label(), .message = done_msg });
+            dd.runs.completeRun(r, .done);
+            const dur_s = elapsedRunSec(dd.io, r.started_ts);
+            dd.notify.maybeNotify(.answer_ready, r.session_id, r.run_id, outcome.info.summary orelse r.prompt, dur_s, r.detach, dd.isVaultLocked());
         }
-        bw.end() catch |end_err| {
-            log.debug("SSE loop error end ignored: {t}", .{end_err});
-        };
+    };
+
+    const job = try d.gpa.create(LoopJob);
+    run.retain();
+    job.* = .{ .daemon = d, .run = run, .parsed = parsed, .raw_body = body };
+    body_owned = false;
+    parsed_owned = false;
+
+    const th = std.Thread.spawn(.{}, LoopJob.runWorker, .{job}) catch {
+        d.runs.completeRun(run, .failed);
+        job.parsed.deinit();
+        d.gpa.free(job.raw_body);
+        run.release();
+        d.gpa.destroy(job);
+        try routes.respondError(d.gpa, req, .internal_server_error, "failed to spawn loop worker");
         return;
     };
-    defer outcome.deinit();
+    run.mu.lockUncancelable(d.io);
+    run.thread = th;
+    run.mu.unlock(d.io);
 
-    var sbuf: [256]u8 = undefined;
-    const done_msg = std.mem.print(&sbuf, "[loop {s} after {d}/{d} iter(s)]{s}{s}", .{
-        outcome.info.status.label(),
-        outcome.info.iter,
-        outcome.info.max_iters,
-        if (outcome.info.summary != null) ": " else "",
-        outcome.info.summary orelse "",
-    }) catch "[loop finished]";
-    turn_routes.SseEmitter.emit(&emitter, .{ .type = .task_done, .task_id = "loop", .status = outcome.info.status.label(), .message = done_msg });
-    bw.end() catch |end_err| {
-        log.debug("SSE loop end ignored: {t}", .{end_err});
-    };
+    try turn_routes.attachRunStream(d, req, run, 0, !detach, client_fd);
 }
 
 /// Handles `GET/POST /sessions/:id/crons` and `GET/PATCH/DELETE /sessions/:id/crons/:job_id`.
@@ -262,8 +341,8 @@ fn execCronTurn(
         return .{ .ok = true, .summary = gpa.print("spawned {s}", .{tid}) catch null };
     }
 
-    var cancel_flag = std.atomic.Value(bool).init(false);
-    d.registerActiveTurn(session_id, &cancel_flag) catch |err| switch (err) {
+    const is_enc_or_priv = protocol.isPrivateSessionId(session_id) or d.engine.store.vaultFlags().initialized;
+    const run = d.runs.beginRun(session_id, .cron, tagged, true, is_enc_or_priv) catch |err| switch (err) {
         error.SessionBusy => {
             if (on_busy == .steer or on_busy == .queue) {
                 if (d.engine.workspaces.getOrCreate(session_id)) |vfs| {
@@ -278,17 +357,20 @@ fn execCronTurn(
         },
         error.OutOfMemory => return .{ .ok = false },
     };
-    defer d.unregisterActiveTurn(session_id);
+    defer run.release();
 
+    // `#47`: cron turns on main session get a real sink so subscribers can follow & approve.
     var outcome = d.engine.runTurn(gpa, session_id, .{
         .content = tagged,
         .reasoning_effort = reasoning_effort,
         .source = "cron",
-    }, d.activeLlmClient(), null, &cancel_flag) catch |err| {
+    }, d.activeLlmClient(), run.asEventSink(), &run.cancel_flag) catch |err| {
         log.warn("cron turn failed ({s}): {t}", .{ job_id, err });
+        d.runs.completeRun(run, if (err == error.Cancelled) .cancelled else .failed);
         return .{ .ok = false, .summary = gpa.print("turn failed: {t}", .{err}) catch null };
     };
     defer outcome.deinit(gpa);
+    d.runs.completeRun(run, .done);
     return .{ .ok = true, .summary = gpa.print("head={s} steps={d}", .{ outcome.head, outcome.steps }) catch null };
 }
 
@@ -304,4 +386,24 @@ fn onCronVoidSync(raw: *anyopaque, session_id: []const u8, view_text: []const u8
             log.debug("cron void sync skipped: {t}", .{err});
         };
     }
+}
+
+fn onCronFired(raw: *anyopaque, session_id: []const u8, job_id: []const u8) void {
+    const d: *daemon_mod.Daemon = @ptrCast(@alignCast(raw));
+    d.notify.emitCronFired(session_id, job_id);
+}
+
+fn onCronDone(raw: *anyopaque, session_id: []const u8, job_id: []const u8, ok: bool, duration_ms: u64, summary: []const u8) void {
+    const d: *daemon_mod.Daemon = @ptrCast(@alignCast(raw));
+    const locked = d.isVaultLocked();
+    d.notify.emitCronDone(session_id, job_id, ok, duration_ms, summary, locked);
+    const kind: protocol.notify.NotifyKind = if (ok) .cron_done else .run_failed;
+    const dur_s: u32 = @intCast(@min(duration_ms / 1000, std.math.maxInt(u32)));
+    d.notify.maybeNotify(kind, session_id, job_id, summary, dur_s, true, locked);
+}
+
+fn elapsedRunSec(io: std.Io, started_ts: i64) u32 {
+    const now_s: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
+    if (now_s <= started_ts) return 0;
+    return @intCast(@min(now_s - started_ts, std.math.maxInt(u32)));
 }

@@ -42,6 +42,9 @@ pub const SlashCommand = union(enum) {
     usage,
     agents,
     tasks,
+    title: ?[]const u8,
+    mode_cmd: ?[]const u8,
+    profile_cmd: ?[]const u8,
     new_session,
     unknown: []const u8,
 };
@@ -81,6 +84,9 @@ pub fn parseSlashCommand(line: []const u8) ?SlashCommand {
     if (std.mem.eql(u8, cmd, "usage") or std.mem.eql(u8, cmd, "stats")) return .usage;
     if (std.mem.eql(u8, cmd, "agents") or std.mem.eql(u8, cmd, "agent")) return .agents;
     if (std.mem.eql(u8, cmd, "tasks")) return .tasks;
+    if (std.mem.eql(u8, cmd, "title") or std.mem.eql(u8, cmd, "rename")) return .{ .title = arg };
+    if (std.mem.eql(u8, cmd, "mode") or std.mem.eql(u8, cmd, "modes")) return .{ .mode_cmd = arg };
+    if (std.mem.eql(u8, cmd, "profile") or std.mem.eql(u8, cmd, "profiles")) return .{ .profile_cmd = arg };
     if (std.mem.eql(u8, cmd, "new")) return .new_session;
     if (std.mem.eql(u8, cmd, "image") or std.mem.eql(u8, cmd, "img")) {
         const a = arg orelse return .{ .unknown = trimmed };
@@ -128,6 +134,9 @@ pub fn handleSlash(st: *ChatState, cmd: SlashCommand) bool {
         .usage => handleUsageRepl(st),
         .agents => handleTasks(st),
         .tasks => handleTasks(st),
+        .title => |arg_opt| handleTitleRepl(st, arg_opt),
+        .mode_cmd => |arg_opt| handleModeOrProfileRepl(st, true, arg_opt),
+        .profile_cmd => |arg_opt| handleModeOrProfileRepl(st, false, arg_opt),
         .new_session => handleNewSession(st),
         .unknown => |name| {
             var buf: [160]u8 = undefined;
@@ -138,6 +147,55 @@ pub fn handleSlash(st: *ChatState, cmd: SlashCommand) bool {
         },
     }
     return true;
+}
+
+fn handleModeOrProfileRepl(st: *ChatState, is_mode: bool, arg_opt: ?[]const u8) void {
+    if (arg_opt) |val| {
+        const path = st.gpa.print("/sessions/{s}", .{st.session_id}) catch return;
+        defer st.gpa.free(path);
+        const body = (if (is_mode)
+            std.json.Stringify.valueAlloc(st.gpa, .{ .mode = val }, .{})
+        else
+            std.json.Stringify.valueAlloc(st.gpa, .{ .profile = val }, .{})) catch return;
+        defer st.gpa.free(body);
+        var resp = http.requestJson(st.gpa, st.io, st.endpoint, "PATCH", path, body) catch |err| {
+            chat.reportErr(st.io, err);
+            return;
+        };
+        defer resp.deinit(st.gpa);
+        render.writeStdout(st.io, resp.body);
+        render.writeStdout(st.io, "\n");
+        return;
+    }
+    const list_path = if (is_mode)
+        st.gpa.dupe(u8, "/modes") catch return
+    else
+        st.gpa.print("/profiles/{s}", .{st.model orelse "default"}) catch return;
+    defer st.gpa.free(list_path);
+    var resp = http.requestJson(st.gpa, st.io, st.endpoint, "GET", list_path, null) catch |err| {
+        chat.reportErr(st.io, err);
+        return;
+    };
+    defer resp.deinit(st.gpa);
+    render.writeStdout(st.io, resp.body);
+    render.writeStdout(st.io, "\n");
+}
+
+fn handleTitleRepl(st: *ChatState, arg_opt: ?[]const u8) void {
+    const new_title = arg_opt orelse {
+        render.writeStderr(st.io, "usage: /title <new title>\n");
+        return;
+    };
+    const path = st.gpa.print("/sessions/{s}", .{st.session_id}) catch return;
+    defer st.gpa.free(path);
+    const body = std.json.Stringify.valueAlloc(st.gpa, .{ .title = new_title }, .{}) catch return;
+    defer st.gpa.free(body);
+    var resp = http.requestJson(st.gpa, st.io, st.endpoint, "PATCH", path, body) catch |err| {
+        chat.reportErr(st.io, err);
+        return;
+    };
+    defer resp.deinit(st.gpa);
+    render.writeStdout(st.io, if (resp.status == 200) "title updated\n" else "failed to update title\n");
 }
 
 fn handleUsageRepl(st: *ChatState) void {

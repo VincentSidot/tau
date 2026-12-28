@@ -727,7 +727,7 @@ pub fn handleSlashTui(
                 model.setToast(.info, arg_opt orelse "ask");
             }
         },
-        .tools, .fork, .distill, .compact, .tree, .rollback, .vram, .void_cmd, .tasks, .new_session => {
+        .tools, .fork, .distill, .compact, .tree, .rollback, .vram, .void_cmd, .tasks, .title, .mode_cmd, .profile_cmd, .new_session => {
             if (model.enable_network) {
                 const out = try chat_stream.execDaemonSlash(model.gpa, ctx.io, model.state, cmd);
                 if (out.reset_entries) {

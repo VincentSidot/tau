@@ -15,6 +15,15 @@ pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: llm.C
     if (req.temperature) |temp| {
         try out.print(gpa, ",\"temperature\":{d:.3}", .{temp});
     }
+    if (req.top_p) |tp| {
+        try out.print(gpa, ",\"top_p\":{d:.3}", .{tp});
+    }
+    if (req.top_k) |tk| {
+        try out.print(gpa, ",\"top_k\":{d}", .{tk});
+    }
+    if (req.min_p) |mp| {
+        try out.print(gpa, ",\"min_p\":{d:.3}", .{mp});
+    }
     try out.print(gpa, ",\"max_tokens\":{d}", .{req.max_tokens});
 
     if (req.reasoning_effort) |re| {

@@ -31,6 +31,12 @@ pub const LoopStartRequest = struct {
     tool_mode: ?[]const u8 = null,
     allowed_tools: ?[]const []const u8 = null,
     max_tokens: ?u32 = null,
+    /// Interactive approval policy (`"wait"`, `"timeout"`, or `"deny"`, `#44`).
+    approvals: ?[]const u8 = null,
+    /// Custom approval wait deadline in milliseconds when `approvals == "timeout"` (`#44`).
+    approval_timeout_ms: ?u32 = null,
+    /// When `true`, client disconnect detaches without cancelling the loop run (`#47`).
+    detach: bool = false,
 };
 
 /// JSON status snapshot returned by `GET /sessions/:id/loop` (`#28`).
@@ -111,19 +117,23 @@ pub const CronJobStatus = enum {
     }
 };
 
-/// One bounded execution history entry recorded per cron tick.
+/// One bounded execution history entry recorded per cron tick (last 20 per job, `#56`).
 pub const CronRunRecord = struct {
     iter: u32 = 0,
     ts: i64 = 0,
+    duration_ms: u64 = 0,
     ok: bool = true,
     woke: bool = false,
     summary: []const u8 = "",
+    @"error": ?[]const u8 = null,
 };
 
 /// Full serialized/wire view of one `cron/*` job (persisted in `<sid>.crons.json` and returned by HTTP).
 pub const CronJobView = struct {
     id: []const u8,
     session_id: []const u8,
+    /// Optional human session title joined by `GET /crons` (omitted when vault is locked).
+    session_title: ?[]const u8 = null,
     status: CronJobStatus = .active,
     trigger_kind: CronTriggerKind = .interval,
     every_sec: u32 = 0,

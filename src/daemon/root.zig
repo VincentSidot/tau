@@ -11,6 +11,10 @@ const autonomy_routes = @import("autonomy_routes.zig");
 pub const client_tools = @import("client_tools.zig");
 /// RAM-only temporary read-only session share grants.
 pub const grants_mod = @import("grants.zig");
+/// Daemon-owned detached runs with replayable event ring (`#47`).
+pub const runs_mod = @import("runs.zig");
+/// Daemon-wide `/events` hub and notification manager (`#56`).
+pub const notify_mod = @import("notify.zig");
 
 const log = std.log.scoped(.daemon);
 const Allocator = std.mem.Allocator;
@@ -58,6 +62,8 @@ pub const Config = struct {
     default_model: []const u8 = "qwen4-35b-a3b",
     /// Optional LLM override used by unit tests (`null` uses `HttpClient`).
     llm_override: ?llm.Client = null,
+    /// Enables stateless auto-title after the first complete turn (`null` = enabled unless `llm_override != null`, `#49`).
+    auto_title: ?bool = null,
 };
 
 /// Errors returned while starting or serving the daemon listener.
@@ -87,6 +93,8 @@ pub const Daemon = struct {
     active_model_len: usize = 0,
     pending_calls: client_tools.PendingClientCalls = .{},
     grants: grants_mod.GrantStore = .{},
+    runs: runs_mod.RunRegistry,
+    notify: notify_mod.NotificationManager,
     stop_flag: std.atomic.Value(bool) = .init(false),
     active_workers: std.atomic.Value(u32) = .init(0),
 
@@ -133,6 +141,8 @@ pub const Daemon = struct {
             .engine = eng,
             .http_llm = llm.HttpClient.init(io, config.neutrino_url),
             .active_cancels = std.StringHashMap(*std.atomic.Value(bool)).init(gpa),
+            .runs = runs_mod.RunRegistry.init(gpa, io),
+            .notify = notify_mod.NotificationManager.init(gpa, io),
         };
     }
 
@@ -145,6 +155,8 @@ pub const Daemon = struct {
         while (self.active_workers.load(.acquire) > 0 and waited_ms < 2000) : (waited_ms += 10) {
             self.io.sleep(.fromMilliseconds(10), .awake) catch break;
         }
+        self.runs.deinit();
+        self.notify.deinit();
         self.pending_calls.deinit(self.gpa);
         self.grants.deinit(self.gpa);
         self.active_cancels.deinit();
@@ -156,6 +168,18 @@ pub const Daemon = struct {
             self.gpa.free(p);
             self.unix_path = null;
         }
+    }
+
+    /// Returns `true` when the encrypted session vault is initialized and currently locked.
+    pub fn isVaultLocked(self: *Daemon) bool {
+        const flags = self.engine.store.vaultFlags();
+        return flags.initialized and !flags.unlocked;
+    }
+
+    /// Returns `true` when automatic post-turn session titling is active (`#49`).
+    pub fn isAutoTitleEnabled(self: *const Daemon) bool {
+        if (self.config.auto_title) |v| return v;
+        return self.config.llm_override == null;
     }
 
     /// Returns the active LLM client (mock override if configured, else `http_llm`).
@@ -193,8 +217,9 @@ pub const Daemon = struct {
     /// True when any session currently has an active turn running.
     pub fn hasAnyActiveTurn(self: *Daemon) bool {
         self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
-        return self.active_cancels.count() > 0;
+        const direct = self.active_cancels.count() > 0;
+        self.mu.unlock(self.io);
+        return direct or self.runs.hasActiveRuns();
     }
 
     /// Updates the daemon's cached active LLM preset name (e.g. `"none"` or `"qwen4-35b-a3b"`).
@@ -244,13 +269,14 @@ pub const Daemon = struct {
     /// upstream `POST /v1/cancel` (`<= 500 ms`) to abort an in-flight prefill.
     pub fn cancelSession(self: *Daemon, sid: []const u8) void {
         self.mu.lockUncancelable(self.io);
-        const was_active = if (self.active_cancels.get(sid)) |flag| blk: {
+        const was_direct = if (self.active_cancels.get(sid)) |flag| blk: {
             flag.store(true, .release);
             break :blk true;
         } else false;
         self.mu.unlock(self.io);
+        const was_run = self.runs.cancelSession(sid);
         self.pending_calls.wakeAll(self.io);
-        if (was_active) _ = self.activeLlmClient().cancelUpstream();
+        if (was_direct or was_run) _ = self.activeLlmClient().cancelUpstream();
     }
 
     /// Signals cancellation for every active turn across all sessions (used on daemon shutdown).
@@ -263,6 +289,10 @@ pub const Daemon = struct {
             any_active = true;
         }
         self.mu.unlock(self.io);
+        if (self.runs.hasActiveRuns()) {
+            self.runs.dropAllOnVaultLock();
+            any_active = true;
+        }
         self.pending_calls.wakeAll(self.io);
         if (any_active) _ = self.activeLlmClient().cancelUpstream();
     }
@@ -445,6 +475,8 @@ pub const Embedded = struct {
 test {
     _ = routes;
     _ = client_tools;
+    _ = runs_mod;
+    _ = notify_mod;
     _ = @import("media_routes.zig");
     _ = @import("vault_routes.zig");
     _ = grants_mod;

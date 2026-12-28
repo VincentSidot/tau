@@ -12,6 +12,8 @@ pub const media = @import("media.zig");
 pub const vault = @import("vault.zig");
 /// Encrypted session file I/O & atomic migration helpers (`#32`).
 pub const vault_io = @import("vault_io.zig");
+/// Session metadata patch, filter, and summary cache helpers (`#49`).
+pub const meta = @import("meta.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -94,6 +96,7 @@ pub const Store = struct {
     cache: cache_mod.LinearCache = .{},
     mem: mem_mod.MemStore = .{},
     vault: vault.Vault = .{},
+    summary_cache: meta.SummaryCache = .{},
     cache_hits: u64 = 0,
     cache_misses: u64 = 0,
 
@@ -109,6 +112,7 @@ pub const Store = struct {
     /// Releases store path memory, cached sessions, and securely zeroizes all vault keys.
     pub fn deinit(self: *Store) void {
         self.mu.lockUncancelable(self.io);
+        self.summary_cache.invalidate();
         self.cache.deinit(self.gpa);
         self.mem.deinit(self.gpa);
         self.vault.deinit(self.gpa);
@@ -260,6 +264,7 @@ pub const Store = struct {
         } else {
             try self.writeRefsLocked(sid, refs);
         }
+        self.summary_cache.invalidate();
         return sid;
     }
 
@@ -355,8 +360,10 @@ pub const Store = struct {
         next_refs.head = node_id;
         next_refs.branches = updated_branches;
         next_refs.next_seq += 1;
+        next_refs.updated_ts = now_s;
         try self.writeRefsLocked(session_id, next_refs);
         self.cache.invalidate(self.gpa, session_id);
+        self.summary_cache.invalidate();
         return node_id;
     }
 
@@ -382,8 +389,10 @@ pub const Store = struct {
         var next_refs = owned_refs.refs;
         next_refs.active_branch = bname;
         next_refs.branches = updated;
+        next_refs.updated_ts = @intCast(@divTrunc(std.Io.Timestamp.now(self.io, .real).toNanoseconds(), std.time.ns_per_s));
         try self.writeRefsLocked(session_id, next_refs);
         self.cache.invalidate(self.gpa, session_id);
+        self.summary_cache.invalidate();
         return bname;
     }
 
@@ -448,8 +457,10 @@ pub const Store = struct {
         next_refs.branches = updated;
         next_refs.neutrino_ns = new_ns;
         next_refs.next_seq += 1;
+        next_refs.updated_ts = now_s;
         try self.writeRefsLocked(session_id, next_refs);
         self.cache.invalidate(self.gpa, session_id);
+        self.summary_cache.invalidate();
         return .{ .node_id = node_id, .old_ns = old_ns, .new_ns = new_ns };
     }
 
@@ -612,8 +623,10 @@ pub const Store = struct {
         next_refs.head = ann_id;
         next_refs.branches = updated_branches;
         next_refs.next_seq += 1;
+        next_refs.updated_ts = now_s;
         try self.writeRefsLocked(session_id, next_refs);
         self.cache.invalidate(self.gpa, session_id);
+        self.summary_cache.invalidate();
 
         return .{
             .node_id = self.gpa.dupe(u8, target.id) catch return error.OutOfMemory,
@@ -631,7 +644,43 @@ pub const Store = struct {
         defer owned_refs.deinit();
         var next_refs = owned_refs.refs;
         next_refs.model = model;
+        next_refs.updated_ts = @intCast(@divTrunc(std.Io.Timestamp.now(self.io, .real).toNanoseconds(), std.time.ns_per_s));
         try self.writeRefsLocked(session_id, next_refs);
+        self.summary_cache.invalidate();
+    }
+
+    /// Atomically applies a tri-state metadata patch to `session_id`'s refs (plain, encrypted, or `--private`, `#49`).
+    pub fn patchMetadata(self: *Store, session_id: []const u8, patch: meta.MetadataPatch) Error!void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        var owned_refs = try self.loadRefsLocked(session_id);
+        defer owned_refs.deinit();
+        const now_s: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(self.io, .real).toNanoseconds(), std.time.ns_per_s));
+        const next_refs = meta.applyPatch(owned_refs.refs, patch, now_s);
+        try self.writeRefsLocked(session_id, next_refs);
+        self.summary_cache.invalidate();
+    }
+
+    /// Sets an auto-generated title ONLY when `title_source != "manual"` unless `force == true` (`#49`).
+    pub fn setAutoTitleIfNotManual(self: *Store, session_id: []const u8, title: []const u8, force: bool) Error!bool {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        var owned_refs = try self.loadRefsLocked(session_id);
+        defer owned_refs.deinit();
+        if (!force) {
+            if (owned_refs.refs.title_source) |src| {
+                if (std.mem.eql(u8, src, "manual")) return false;
+            }
+            if (owned_refs.refs.title != null) return false;
+        }
+        const now_s: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(self.io, .real).toNanoseconds(), std.time.ns_per_s));
+        var next_refs = owned_refs.refs;
+        next_refs.title = title;
+        next_refs.title_source = "auto";
+        next_refs.updated_ts = now_s;
+        try self.writeRefsLocked(session_id, next_refs);
+        self.summary_cache.invalidate();
+        return true;
     }
 
     /// Moves the active branch's `head` pointer to `target_node_id` without deleting history.
@@ -658,24 +707,43 @@ pub const Store = struct {
         var next_refs = owned_refs.refs;
         next_refs.head = target_node_id;
         next_refs.branches = updated;
+        next_refs.updated_ts = @intCast(@divTrunc(std.Io.Timestamp.now(self.io, .real).toNanoseconds(), std.time.ns_per_s));
         try self.writeRefsLocked(session_id, next_refs);
         self.cache.invalidate(self.gpa, session_id);
+        self.summary_cache.invalidate();
     }
 
-    /// Lists summaries for all stored sessions sorted by `created_ts` descending.
-    /// Returns `error.VaultLocked` when the vault is initialized and locked.
+    /// Lists summaries for all stored sessions sorted by `updated_ts` descending (`#49`).
     pub fn listSessions(self: *Store) Error!OwnedSummaries {
+        return self.listSessionsFiltered(.{});
+    }
+
+    /// Lists summaries matching `filter`, backed by an in-RAM summary cache (`#49`).
+    pub fn listSessionsFiltered(self: *Store, filter: meta.ListFilter) Error!OwnedSummaries {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         if (self.vault.initialized and !self.vault.unlocked) return error.VaultLocked;
+        if (self.summary_cache.arena == null) try self.rebuildSummaryCacheLocked();
 
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         errdefer arena.deinit();
         const a = arena.allocator();
+        var out: std.ArrayList(protocol.SessionSummary) = .empty;
+        errdefer out.deinit(a);
+        for (self.summary_cache.items) |s| {
+            if (!meta.matchesFilter(s, filter)) continue;
+            try out.append(a, try meta.cloneSummary(a, s));
+            if (filter.limit) |lim| if (out.items.len >= lim) break;
+        }
+        return .{ .arena = arena, .items = try out.toOwnedSlice(a) };
+    }
 
+    fn rebuildSummaryCacheLocked(self: *Store) Error!void {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
         var dir = std.Io.Dir.cwd().openDir(self.io, self.dir_path, .{ .iterate = true }) catch return error.IoFailed;
         defer dir.close(self.io);
-
         var list: std.ArrayList(protocol.SessionSummary) = .empty;
         errdefer list.deinit(a);
         var it = dir.iterate();
@@ -684,34 +752,23 @@ pub const Store = struct {
             const is_enc = std.mem.endsWith(u8, entry.name, ".refs.json.enc");
             const is_plain = !is_enc and std.mem.endsWith(u8, entry.name, ".refs.json");
             if (!is_enc and !is_plain) continue;
-
-            const suffix_len: usize = if (is_enc) ".refs.json.enc".len else ".refs.json".len;
-            const sid = entry.name[0 .. entry.name.len - suffix_len];
+            const sid = entry.name[0 .. entry.name.len - @as(usize, if (is_enc) ".refs.json.enc".len else ".refs.json".len)];
             var owned_refs = (if (is_enc)
                 vault_io.loadEncryptedRefsFile(&self.vault, self.gpa, self.io, self.dir_path, sid)
             else
                 store_io.loadRefsFile(self.gpa, self.io, self.dir_path, sid)) catch continue;
             defer owned_refs.deinit();
-
-            list.append(a, .{
-                .id = a.dupe(u8, sid) catch return error.OutOfMemory,
-                .cwd = a.dupe(u8, owned_refs.refs.cwd) catch return error.OutOfMemory,
-                .model = a.dupe(u8, owned_refs.refs.model) catch return error.OutOfMemory,
-                .head = a.dupe(u8, owned_refs.refs.head) catch return error.OutOfMemory,
-                .branch = a.dupe(u8, owned_refs.refs.active_branch) catch return error.OutOfMemory,
-                .node_count = owned_refs.refs.next_seq,
-                .created_ts = owned_refs.refs.created_ts,
-                .encrypted = is_enc,
-            }) catch return error.OutOfMemory;
+            list.append(a, try meta.summaryFromRefs(a, sid, owned_refs.refs, is_enc)) catch return error.OutOfMemory;
         }
-
         const slice = list.toOwnedSlice(a) catch return error.OutOfMemory;
         std.mem.sort(protocol.SessionSummary, slice, {}, struct {
-            fn lessThan(_: void, lhs: protocol.SessionSummary, rhs: protocol.SessionSummary) bool {
-                return lhs.created_ts > rhs.created_ts;
+            fn lessThan(_: void, l: protocol.SessionSummary, r: protocol.SessionSummary) bool {
+                const lts = if (l.updated_ts > 0) l.updated_ts else l.created_ts;
+                const rts = if (r.updated_ts > 0) r.updated_ts else r.created_ts;
+                return if (lts != rts) lts > rts else l.created_ts > r.created_ts;
             }
         }.lessThan);
-        return .{ .arena = arena, .items = slice };
+        self.summary_cache.replace(arena, slice);
     }
 
     /// Removes `<session_id>` from RAM (if `--private`) or deletes its disk files (`.enc` or plain) + `.media/`.
@@ -751,6 +808,7 @@ pub const Store = struct {
         media.deleteMediaDirPath(self, session_id, mdir);
         self.vault.evictDek(self.gpa, session_id);
         self.cache.invalidate(self.gpa, session_id);
+        self.summary_cache.invalidate();
     }
 
     // ---- Vault management API (`#32`) --------------------------------------
@@ -782,6 +840,7 @@ pub const Store = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         self.vault.lock(self.gpa);
+        self.summary_cache.invalidate();
         self.cache.deinit(self.gpa);
         self.cache = .{};
     }
@@ -881,6 +940,7 @@ test {
     _ = mem_mod;
     _ = vault;
     _ = vault_io;
+    _ = meta;
     _ = @import("store_test.zig");
     _ = @import("tests_vault.zig");
     _ = @import("qa_test.zig");

@@ -186,6 +186,7 @@ pub const ChatTuiModel = struct {
                         log.debug("telemetry poller sid dupe failed: {t}", .{err});
                     }
                 }
+                if (self.approval_modal.tickCountdown(50)) ctx.markDirty();
                 if (self.scroll.tick(self.tick_count)) ctx.markDirty();
                 if (self.streaming or self.shell_running or self.telemetry.running_tasks > 0 or self.model_ui.isLoading()) {
                     self.spinner.advance();
@@ -370,8 +371,15 @@ pub const ChatTuiModel = struct {
             .approval_required => |aev_val| {
                 var aev = aev_val;
                 defer aev.deinit(self.gpa);
-                self.approval_modal.show(aev.approval_id, aev.cmd, aev.needs, aev.reason, aev.judge_verdict);
+                self.approval_modal.showWithDeadline(aev.approval_id, aev.cmd, aev.needs, aev.reason, aev.judge_verdict, aev.timeout_ms);
                 ctx.markDirty();
+            },
+            .approval_resolved => |aid| {
+                defer self.gpa.free(aid);
+                if (self.approval_modal.open and std.mem.eql(u8, self.approval_modal.approvalId(), aid)) {
+                    self.approval_modal.close();
+                    ctx.markDirty();
+                }
             },
             .models_snapshot => |snap| {
                 self.model_ui.applySnapshot(snap);

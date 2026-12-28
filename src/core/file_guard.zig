@@ -26,6 +26,7 @@ pub fn checkHostFileAccess(
     client: llm.Client,
     sink: ?core.EventSink,
     cancel_flag: *const std.atomic.Value(bool),
+    approval_policy: judge.ApprovalPolicy,
 ) Allocator.Error!?tools.ToolResult {
     const is_edit = std.mem.eql(u8, tool_name, "edit");
     const is_read = std.mem.eql(u8, tool_name, "read");
@@ -132,25 +133,67 @@ pub fn checkHostFileAccess(
         }
     }
 
-    if (insp.afk or sink == null) {
+    if (insp.afk or approval_policy.mode == .deny or sink == null) {
         return .{
             .output = try gpa.print("error: {s} outside workspace denied by :afk (need={s})", .{ tool_name, need_cap }),
             .exit_code = 126,
         };
     }
 
-    const apr_id = try engine.approvals.register();
+    const req_reason: []const u8 = if (is_edit) "edit file outside workspace" else "read file outside workspace";
+    const deadline_ms = approval_policy.deadlineMs();
+    const apr_id = try engine.approvals.registerFull(
+        session_id,
+        cmd_desc,
+        need_cap,
+        req_reason,
+        judge_label,
+        deadline_ms,
+    );
     defer gpa.free(apr_id);
     sink.?.emit(.{
         .type = .approval_required,
         .approval_id = apr_id,
         .cmd = cmd_desc,
         .needs = need_cap,
-        .reason = if (is_edit) "edit file outside workspace" else "read file outside workspace",
+        .reason = req_reason,
         .judge_verdict = judge_label,
+        .timeout_ms = deadline_ms,
     });
-    var reply = try engine.approvals.awaitDecision(gpa, apr_id, 120_000, cancel_flag);
+    var reply = try engine.approvals.awaitDecision(gpa, apr_id, deadline_ms, cancel_flag);
     defer reply.deinit(gpa);
+
+    const decider_label: []const u8 = switch (reply.outcome) {
+        .decided => "user",
+        .timed_out => "timeout",
+        .cancelled => "cancel",
+    };
+    sink.?.emit(.{
+        .type = .approval_resolved,
+        .approval_id = apr_id,
+        .decision = @tagName(reply.decision),
+        .decider = decider_label,
+        .reason = if (reply.user_reason.len > 0) reply.user_reason else null,
+    });
+
+    if (reply.outcome == .timed_out) {
+        perms.appendApprovalLog(gpa, engine.tools_reg.io, log_dir, .{
+            .ts = now_s,
+            .session_id = session_id,
+            .cmd = cmd_desc,
+            .needs = &needs,
+            .decision = "timeout",
+            .decider = "timeout",
+            .reason = "no answer before deadline",
+        });
+        return .{
+            .output = try gpa.print("error: {s} approval timed out (nobody answered within the deadline; the user did not explicitly refuse)", .{tool_name}),
+            .exit_code = 126,
+        };
+    }
+    if (reply.outcome == .cancelled) {
+        return .{ .output = try gpa.print("error: {s} approval cancelled", .{tool_name}), .exit_code = 130 };
+    }
 
     if (reply.decision == .deny) {
         perms.appendApprovalLog(gpa, engine.tools_reg.io, log_dir, .{

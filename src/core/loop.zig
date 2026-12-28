@@ -302,6 +302,8 @@ pub const LoopManager = struct {
                 .allowed_tools = req.allowed_tools,
                 .reasoning_effort = req.reasoning_effort,
                 .max_tokens = req.max_tokens,
+                .approvals = req.approvals,
+                .approval_timeout_ms = req.approval_timeout_ms,
             }, client, sink, cancel_flag) catch |err| {
                 self.finishSessionLoop(session_id, if (err == error.Cancelled) .stopped else .failed);
                 self.syncVoidView(engine, session_id);

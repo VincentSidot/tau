@@ -1,16 +1,18 @@
-//! SSE streaming turn execution and `client_tools` callback handlers
-//! (`POST /sessions/:id/turns`, `POST /sessions/:id/tool_result`).
+//! SSE streaming turn execution, daemon-owned detached runs (`#47`), and
+//! `client_tools` callback handlers (`POST /sessions/:id/turns`, `GET /sessions/:id/run`,
+//! `GET /sessions/:id/run/events`, `POST /sessions/:id/tool_result`).
 
 const std = @import("std");
 const protocol = @import("protocol");
 const core = @import("core");
 const daemon_mod = @import("root.zig");
 const routes = @import("routes.zig");
+const runs_mod = @import("runs.zig");
 
 const log = std.log.scoped(.routes);
 const Allocator = std.mem.Allocator;
 
-/// Thread-safe SSE JSON event writer with peer-disconnect detection and cancellation propagation.
+/// Direct SSE JSON event writer used by legacy `GET /sessions/:id/events` streaming.
 pub const SseEmitter = struct {
     gpa: Allocator,
     io: std.Io,
@@ -43,34 +45,6 @@ pub const SseEmitter = struct {
             self.abort();
             return;
         };
-        // Zig 0.17 `BodyWriter.flush()` only flushes `http_protocol_output`, not
-        // `bw.writer`'s 4 KiB buffer; drain `bw.writer` first for live token streaming.
-        self.bw.writer.flush() catch {
-            self.abort();
-            return;
-        };
-        self.bw.flush() catch {
-            self.abort();
-            return;
-        };
-    }
-
-    /// Emits a comment heartbeat (`: ping\n\n`) and aborts if the SSE client disconnected.
-    pub fn sendPing(ctx: *anyopaque) void {
-        const self: *SseEmitter = @ptrCast(@alignCast(ctx));
-        self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
-        if (self.failed) return;
-        if (self.client_fd) |fd| {
-            if (daemon_mod.client_tools.isPeerDisconnected(fd)) {
-                self.abort();
-                return;
-            }
-        }
-        self.bw.writer.writeAll(": ping\n\n") catch {
-            self.abort();
-            return;
-        };
         self.bw.writer.flush() catch {
             self.abort();
             return;
@@ -83,20 +57,20 @@ pub const SseEmitter = struct {
 
     fn abort(self: *SseEmitter) void {
         self.failed = true;
-        // Propagate client disconnect immediately to cancel LLM streaming & tools.
         self.cancel_flag.store(true, .release);
     }
 };
 
-/// Bridges `core.AgentLoop` `client_tools` calls to `daemon.pending_calls` with SSE heartbeats.
-pub const DaemonClientBridge = struct {
+/// Bridges `core.AgentLoop` `client_tools` calls to `daemon.pending_calls` with
+/// subscriber-aware grace timeout (`#47`).
+pub const RunClientBridge = struct {
     daemon: *daemon_mod.Daemon,
-    session_id: []const u8,
-    emitter: *SseEmitter,
+    run: *runs_mod.SessionRun,
+    no_sub_grace_ms: u32 = runs_mod.default_no_sub_grace_ms,
 
     fn register(ctx: *anyopaque, call_id: []const u8, _: u32) Allocator.Error!void {
-        const self: *DaemonClientBridge = @ptrCast(@alignCast(ctx));
-        try self.daemon.pending_calls.register(self.daemon.gpa, self.daemon.io, self.session_id, call_id);
+        const self: *RunClientBridge = @ptrCast(@alignCast(ctx));
+        try self.daemon.pending_calls.register(self.daemon.gpa, self.daemon.io, self.run.session_id, call_id);
     }
 
     fn awaitCall(
@@ -106,24 +80,22 @@ pub const DaemonClientBridge = struct {
         timeout_ms: u32,
         cancel_flag: *const std.atomic.Value(bool),
     ) Allocator.Error!core.ClientToolOutput {
-        const self: *DaemonClientBridge = @ptrCast(@alignCast(ctx));
-        const hb: daemon_mod.client_tools.Heartbeat = .{
-            .ctx = self.emitter,
-            .pingFn = SseEmitter.sendPing,
-        };
-        return self.daemon.pending_calls.awaitResult(
+        const self: *RunClientBridge = @ptrCast(@alignCast(ctx));
+        return self.daemon.pending_calls.awaitResultWithGrace(
             gpa,
             self.daemon.io,
-            self.session_id,
+            self.run.session_id,
             call_id,
             timeout_ms,
             cancel_flag,
-            hb,
+            null,
+            &self.run.subscribers,
+            self.no_sub_grace_ms,
         );
     }
 
     /// Returns the generic `core.ClientToolBridge` vtable backed by this bridge.
-    pub fn asBridge(self: *DaemonClientBridge) core.ClientToolBridge {
+    pub fn asBridge(self: *RunClientBridge) core.ClientToolBridge {
         return .{
             .ctx = self,
             .registerFn = register,
@@ -131,6 +103,42 @@ pub const DaemonClientBridge = struct {
         };
     }
 };
+
+fn flushBodyWriter(raw: *anyopaque) anyerror!void {
+    const bw: *std.http.BodyWriter = @ptrCast(@alignCast(raw));
+    try bw.flush();
+}
+
+/// Attaches an HTTP SSE response stream to a `SessionRun` starting after `after_seq`.
+pub fn attachRunStream(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    run: *runs_mod.SessionRun,
+    after_seq: u64,
+    cancel_on_disconnect: bool,
+    client_fd: ?std.posix.fd_t,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    var stream_buf: [4096]u8 = undefined;
+    var bw = try req.respondStreaming(&stream_buf, .{
+        .respond_options = .{
+            .status = .ok,
+            .extra_headers = &routes.sse_headers,
+        },
+    });
+    run.streamToWriter(
+        d.gpa,
+        &bw.writer,
+        flushBodyWriter,
+        &bw,
+        client_fd,
+        after_seq,
+        cancel_on_disconnect,
+        &d.pending_calls,
+    );
+    bw.end() catch |err| {
+        log.debug("SSE run stream end ignored: {t}", .{err});
+    };
+}
 
 /// Handles `POST /sessions/:id/tool_result` (delivers a frontend `client_tool` callback result).
 pub fn handleToolResult(
@@ -165,74 +173,103 @@ pub fn handleToolResult(
     }
 }
 
-/// Handles `POST /sessions/:id/turns` (streams live `TurnEvent` SSE frames).
-pub fn handleTurn(
+/// Handles `GET /sessions/:id/run`: returns metadata for the active or most recent run (`#47`).
+pub fn handleGetRun(
     d: *daemon_mod.Daemon,
     req: *std.http.Server.Request,
     sid: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    const run = d.runs.latestForSession(sid) orelse {
+        try routes.respondError(d.gpa, req, .not_found, "no active or recent run for session");
+        return;
+    };
+    defer run.release();
+
+    var arena = std.heap.ArenaAllocator.init(d.gpa);
+    defer arena.deinit();
+    const info = try run.snapshotInfo(arena.allocator());
+    try routes.respondJson(d.gpa, req, .ok, info);
+}
+
+/// Handles `GET /sessions/:id/run/events?after=<seq>`: replays buffered events then streams live (`#47`).
+pub fn handleRunEvents(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+    query: []const u8,
     client_fd: std.posix.fd_t,
-) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
-    const body = (try routes.readBody(d.gpa, req)) orelse {
-        try routes.respondError(d.gpa, req, .payload_too_large, "request body too large");
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    const run = d.runs.latestForSession(sid) orelse {
+        try routes.respondError(d.gpa, req, .not_found, "no active or recent run for session");
         return;
     };
-    defer d.gpa.free(body);
+    defer run.release();
 
-    const parsed = std.json.parseFromSlice(protocol.TurnRequest, d.gpa, body, .{
-        .ignore_unknown_fields = true,
-    }) catch {
-        try routes.respondError(d.gpa, req, .bad_request, "invalid JSON payload");
-        return;
-    };
-    defer parsed.deinit();
+    const after_seq = parseAfterQuery(query);
+    try attachRunStream(d, req, run, after_seq, false, client_fd);
+}
 
-    // Verify the session exists before committing to a 200 SSE response.
-    var check_refs = d.engine.store.loadRefs(sid) catch |err| {
-        try routes.respondStoreError(d.gpa, req, err);
-        return;
-    };
-    check_refs.deinit();
+fn parseAfterQuery(query: []const u8) u64 {
+    if (query.len == 0) return 0;
+    var it = std.mem.splitScalar(u8, query, '&');
+    while (it.next()) |kv| {
+        if (std.mem.startsWith(u8, kv, "after=")) {
+            return std.fmt.parseInt(u64, kv["after=".len..], 10) catch 0;
+        }
+    }
+    return 0;
+}
 
-    var cancel_flag = std.atomic.Value(bool).init(false);
-    d.registerActiveTurn(sid, &cancel_flag) catch |err| switch (err) {
-        error.SessionBusy => {
-            try routes.respondError(d.gpa, req, .conflict, "session is busy");
-            return;
-        },
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    defer d.unregisterActiveTurn(sid);
+const TurnJob = struct {
+    daemon: *daemon_mod.Daemon,
+    run: *runs_mod.SessionRun,
+    parsed: std.json.Parsed(protocol.TurnRequest),
+    raw_body: []u8,
 
-    var stream_buf: [4096]u8 = undefined;
-    var bw = try req.respondStreaming(&stream_buf, .{
-        .respond_options = .{
-            .status = .ok,
-            .extra_headers = &routes.sse_headers,
-        },
-    });
-    var emitter: SseEmitter = .{ .gpa = d.gpa, .io = d.io, .bw = &bw, .cancel_flag = &cancel_flag, .client_fd = client_fd };
-    const sink: core.EventSink = .{ .ctx = &emitter, .emitFn = SseEmitter.emit };
+    fn deinit(self: *TurnJob) void {
+        const gpa = self.daemon.gpa;
+        self.parsed.deinit();
+        gpa.free(self.raw_body);
+        self.run.release();
+        gpa.destroy(self);
+    }
+};
 
-    defer d.pending_calls.clearSession(d.gpa, d.io, sid);
-    var ct_bridge: DaemonClientBridge = .{
+fn turnRunWorker(job: *TurnJob) void {
+    defer job.deinit();
+    const d = job.daemon;
+    const run = job.run;
+
+    defer d.pending_calls.clearSession(d.gpa, d.io, run.session_id);
+    var ct_bridge: RunClientBridge = .{
         .daemon = d,
-        .session_id = sid,
-        .emitter = &emitter,
+        .run = run,
     };
+
+    run.on_approval_ctx = d;
+    run.onApprovalFn = onRunApproval;
 
     const client = d.activeLlmClient();
     const res = d.engine.runTurnWithClientBridge(
         d.gpa,
-        sid,
-        parsed.value,
+        run.session_id,
+        job.parsed.value,
         client,
-        sink,
-        &cancel_flag,
+        run.asEventSink(),
+        &run.cancel_flag,
         ct_bridge.asBridge(),
     );
+    const now_s: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(d.io).nanoseconds, std.time.ns_per_s));
+    const dur_s: u32 = if (now_s > run.started_ts) @intCast(@min(now_s - run.started_ts, std.math.maxInt(u32))) else 0;
     if (res) |*outcome_const| {
         var outcome = outcome_const.*;
         outcome.deinit(d.gpa);
+        d.runs.completeRun(run, .done);
+        d.notify.maybeNotify(.answer_ready, run.session_id, run.run_id, run.prompt, dur_s, run.detach, d.isVaultLocked());
+        // Stateless low-priority auto-title after first complete turn (`#49`).
+        if (d.isAutoTitleEnabled()) {
+            _ = @import("meta_routes.zig").generateAndSaveAutoTitle(d, run.session_id, false);
+        }
     } else |err| {
         const msg = switch (err) {
             error.Cancelled => "turn cancelled",
@@ -245,12 +282,82 @@ pub fn handleTurn(
             error.SessionNotFound => "session not found",
             else => "turn execution failed",
         };
-        SseEmitter.emit(&emitter, .{ .type = .@"error", .message = msg });
+        run.pushEvent(.{ .type = .@"error", .message = msg });
+        const st: protocol.RunStatus = if (err == error.Cancelled) .cancelled else .failed;
+        d.runs.completeRun(run, st);
+        if (st == .failed) {
+            d.notify.maybeNotify(.run_failed, run.session_id, run.run_id, msg, dur_s, run.detach, d.isVaultLocked());
+        }
     }
+}
 
-    if (!emitter.failed) {
-        bw.end() catch |err| {
-            log.warn("failed ending SSE response: {t}", .{err});
-        };
-    }
+fn onRunApproval(raw: *anyopaque, session_id: []const u8, run_id: []const u8, cmd_opt: ?[]const u8) void {
+    const d: *daemon_mod.Daemon = @ptrCast(@alignCast(raw));
+    d.notify.maybeNotify(.approval_needed, session_id, run_id, cmd_opt, 0, true, d.isVaultLocked());
+}
+
+/// Handles `POST /sessions/:id/turns`: starts a daemon-owned run and attaches SSE (`#47`).
+pub fn handleTurn(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+    client_fd: std.posix.fd_t,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    const body = (try routes.readBody(d.gpa, req)) orelse {
+        try routes.respondError(d.gpa, req, .payload_too_large, "request body too large");
+        return;
+    };
+    var body_owned = true;
+    defer if (body_owned) d.gpa.free(body);
+
+    const parsed = std.json.parseFromSlice(protocol.TurnRequest, d.gpa, body, .{
+        .ignore_unknown_fields = true,
+    }) catch {
+        try routes.respondError(d.gpa, req, .bad_request, "invalid JSON payload");
+        return;
+    };
+    var parsed_owned = true;
+    defer if (parsed_owned) parsed.deinit();
+
+    // Verify the session exists before committing to a 200 SSE response.
+    var check_refs = d.engine.store.loadRefs(sid) catch |err| {
+        try routes.respondStoreError(d.gpa, req, err);
+        return;
+    };
+    check_refs.deinit();
+
+    const is_enc_or_priv = protocol.isPrivateSessionId(sid) or d.engine.store.vaultFlags().initialized;
+    const detach = parsed.value.detach;
+
+    const run = d.runs.beginRun(sid, .turn, parsed.value.content, detach, is_enc_or_priv) catch |err| switch (err) {
+        error.SessionBusy => {
+            try routes.respondError(d.gpa, req, .conflict, "session is busy");
+            return;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    defer run.release();
+
+    const job = try d.gpa.create(TurnJob);
+    run.retain(); // worker thread ref
+    job.* = .{
+        .daemon = d,
+        .run = run,
+        .parsed = parsed,
+        .raw_body = body,
+    };
+    body_owned = false;
+    parsed_owned = false;
+
+    const th = std.Thread.spawn(.{}, turnRunWorker, .{job}) catch {
+        d.runs.completeRun(run, .failed);
+        job.deinit();
+        try routes.respondError(d.gpa, req, .internal_server_error, "failed to spawn turn worker");
+        return;
+    };
+    run.mu.lockUncancelable(d.io);
+    run.thread = th;
+    run.mu.unlock(d.io);
+
+    try attachRunStream(d, req, run, 0, !detach, client_fd);
 }

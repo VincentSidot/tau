@@ -63,6 +63,10 @@ pub fn handleComplete(
         .tool_mode = "none",
         .reasoning_effort = cr.reasoning_effort,
         .temperature = cr.temperature,
+        .top_p = cr.top_p,
+        .top_k = cr.top_k,
+        .min_p = cr.min_p,
+        .response_format_json = cr.response_format_json,
         .cache_policy = "ephemeral",
         .max_tokens = cr.max_tokens orelse 1024,
     }, null, &cancel) catch |err| {
@@ -237,6 +241,14 @@ fn handleListArtifacts(
     try appendDirPngList(d.gpa, d.io, &out, root, "iters", true);
     try out.appendSlice(d.gpa, "],\"crops\":[");
     try appendDirPngList(d.gpa, d.io, &out, root, "crops", false);
+    try out.appendSlice(d.gpa, "],\"plan\":");
+    try appendOptionalJsonFile(d.gpa, d.io, &out, root, "plan.json", "null");
+    try out.appendSlice(d.gpa, ",\"left_defects\":");
+    try appendOptionalJsonFile(d.gpa, d.io, &out, root, "left_defects.json", "{\"v\":1,\"ids\":[]}");
+    try out.appendSlice(d.gpa, ",\"versions\":[");
+    try appendDirJsonList(d.gpa, d.io, &out, root, "iters");
+    try out.appendSlice(d.gpa, "],\"audits\":[");
+    try appendDirJsonList(d.gpa, d.io, &out, root, "audits");
     try out.appendSlice(d.gpa, "]}\n");
     try req.respond(out.items, .{ .status = .ok, .extra_headers = &json_headers });
 }
@@ -335,6 +347,9 @@ fn handlePutArtifactFile(
         return;
     }
 
+    // Emit typed director run events onto the session's active run (`#54`).
+    emitArtifactRunEvents(d, sid, rel, body);
+
     const resp = try d.gpa.print("{{\"ok\":true,\"path\":\"{s}\",\"url\":\"/sessions/{s}/artifacts/{s}\"}}\n", .{ rel, sid, rel });
     defer d.gpa.free(resp);
     try req.respond(resp, .{ .status = .ok, .extra_headers = &json_headers });
@@ -409,15 +424,107 @@ fn isSafeToken(s: []const u8) bool {
     return std.mem.find(u8, s, "..") == null;
 }
 
-/// Validates that `rel` is strictly one of `base.png`, `final.png`, or `{refs,iters,crops}/<safe_name>`.
+/// Validates that `rel` is strictly one of `base.png`, `final.png`, `plan.json`,
+/// `left_defects.json`, or `{refs,iters,crops,audits}/<safe_name>`.
 pub fn isSafeRelArtifactPath(rel: []const u8) bool {
-    if (std.mem.eql(u8, rel, "base.png") or std.mem.eql(u8, rel, "final.png")) return true;
+    if (std.mem.eql(u8, rel, "base.png") or
+        std.mem.eql(u8, rel, "final.png") or
+        std.mem.eql(u8, rel, "plan.json") or
+        std.mem.eql(u8, rel, "left_defects.json")) return true;
     const slash = std.mem.findScalar(u8, rel, '/') orelse return false;
     const sub = rel[0..slash];
     const file = rel[slash + 1 ..];
     if (std.mem.findScalar(u8, file, '/') != null) return false;
-    const sub_ok = std.mem.eql(u8, sub, "refs") or std.mem.eql(u8, sub, "iters") or std.mem.eql(u8, sub, "crops");
+    const sub_ok = std.mem.eql(u8, sub, "refs") or
+        std.mem.eql(u8, sub, "iters") or
+        std.mem.eql(u8, sub, "crops") or
+        std.mem.eql(u8, sub, "audits");
     return sub_ok and isSafeToken(file);
+}
+
+fn emitArtifactRunEvents(d: *daemon_mod.Daemon, sid: []const u8, rel: []const u8, body: []const u8) void {
+    const run = d.runs.latestForSession(sid) orelse return;
+    defer run.release();
+    if (run.status != .running) return;
+
+    if (std.mem.eql(u8, rel, "plan.json")) {
+        run.pushEvent(.{ .type = .image_plan, .name = rel, .output = body });
+    } else if (std.mem.startsWith(u8, rel, "iters/") and std.mem.endsWith(u8, rel, ".json")) {
+        run.pushEvent(.{ .type = .image_version, .name = rel, .output = body });
+        if (std.mem.find(u8, body, "\"status\":\"kept\"") != null or std.mem.find(u8, body, "\"status\":\"final\"") != null) {
+            run.pushEvent(.{ .type = .image_kept, .name = rel, .output = body });
+        }
+    } else if (std.mem.startsWith(u8, rel, "audits/") and std.mem.endsWith(u8, rel, ".json")) {
+        run.pushEvent(.{ .type = .image_audit, .name = rel, .output = body });
+    } else if (std.mem.eql(u8, rel, "final.png")) {
+        run.pushEvent(.{ .type = .image_kept, .name = rel, .status = "final" });
+    }
+}
+
+fn appendOptionalJsonFile(
+    gpa: Allocator,
+    io: std.Io,
+    out: *std.ArrayList(u8),
+    root: []const u8,
+    name: []const u8,
+    fallback: []const u8,
+) Allocator.Error!void {
+    const p = try gpa.print("{s}/{s}", .{ root, name });
+    defer gpa.free(p);
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(1 << 20)) catch {
+        try out.appendSlice(gpa, fallback);
+        return;
+    };
+    defer gpa.free(bytes);
+    const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
+    if (trimmed.len > 0 and (trimmed[0] == '{' or trimmed[0] == '[')) {
+        try out.appendSlice(gpa, trimmed);
+    } else {
+        try out.appendSlice(gpa, fallback);
+    }
+}
+
+fn appendDirJsonList(
+    gpa: Allocator,
+    io: std.Io,
+    out: *std.ArrayList(u8),
+    root: []const u8,
+    sub: []const u8,
+) Allocator.Error!void {
+    const dir_path = try gpa.print("{s}/{s}", .{ root, sub });
+    defer gpa.free(dir_path);
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |n| gpa.free(n);
+        names.deinit(gpa);
+    }
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".json")) {
+            try names.append(gpa, try gpa.dupe(u8, entry.name));
+        }
+    }
+    std.mem.sort([]u8, names.items, {}, struct {
+        fn lessThan(_: void, a: []u8, b: []u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+
+    var wrote: usize = 0;
+    for (names.items) |name| {
+        const fpath = try gpa.print("{s}/{s}", .{ dir_path, name });
+        defer gpa.free(fpath);
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, fpath, gpa, .limited(1 << 20)) catch continue;
+        defer gpa.free(bytes);
+        const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
+        if (trimmed.len == 0 or trimmed[0] != '{') continue;
+        if (wrote > 0) try out.append(gpa, ',');
+        try out.appendSlice(gpa, trimmed);
+        wrote += 1;
+    }
 }
 
 fn fileExists(io: std.Io, gpa: Allocator, root: []const u8, name: []const u8) bool {
@@ -471,8 +578,11 @@ fn appendDirPngList(
 test "media_routes validates artifact paths and rejects path traversal" {
     try std.testing.expect(isSafeRelArtifactPath("base.png"));
     try std.testing.expect(isSafeRelArtifactPath("final.png"));
+    try std.testing.expect(isSafeRelArtifactPath("plan.json"));
+    try std.testing.expect(isSafeRelArtifactPath("left_defects.json"));
     try std.testing.expect(isSafeRelArtifactPath("iters/iter_01.png"));
     try std.testing.expect(isSafeRelArtifactPath("iters/iter_01.json"));
+    try std.testing.expect(isSafeRelArtifactPath("audits/iter_01.json"));
     try std.testing.expect(isSafeRelArtifactPath("refs/ref_locked_hero.png"));
     try std.testing.expect(!isSafeRelArtifactPath("../secret.txt"));
     try std.testing.expect(!isSafeRelArtifactPath("iters/../../etc/passwd"));

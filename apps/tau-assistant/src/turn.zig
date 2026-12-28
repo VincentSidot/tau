@@ -329,7 +329,7 @@ const TurnStreamState = struct {
                 }
                 self.app.mu.unlock(self.app.io);
             },
-            .progress, .steer_applied, .approval_required, .tool_end, .task_progress, .task_done => {},
+            .progress, .steer_applied, .approval_required, .approval_resolved, .resync, .image_plan, .image_version, .image_audit, .image_kept, .tool_end, .task_progress, .task_done => {},
         }
     }
 
@@ -590,6 +590,7 @@ fn streamTurnAndTts(
         .reasoning_effort = effort_str,
         .source = source,
         .task_id = task_id,
+        .approvals = "deny",
     };
     const req_body = std.json.Stringify.valueAlloc(app.gpa, req_payload, .{ .emit_null_optional_fields = false }) catch return;
     defer app.gpa.free(req_body);

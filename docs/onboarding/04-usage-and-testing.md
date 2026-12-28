@@ -10,10 +10,14 @@ tau daemon --neutrino http://127.0.0.1:13703     # Unix socket ($XDG_RUNTIME_DIR
 tau daemon --listen 127.0.0.1:7420               # TCP listener
 tau health [--json]
 tau models [use <id> | unload] [--force] [--json]
+tau modes [--json]
+tau profiles <model> [--json]
+tau crons [--json]
 tau tools [--cwd <dir>] [--json]
 tau skills [show <name>] [--cwd <dir>] [--json]
 tau vram [--free <MiB> | --ceiling <MiB> | --auto | --no-auto]
 tau ls [--json]
+tau sessions [--json]
 ```
 
 ### Sessions, Turns & Tree Control
@@ -75,8 +79,8 @@ Both apps talk **exclusively** to a running `tau daemon` (`--socket`, `--host`, 
   - Word-in/frame-out VoXtream3 TTS (`188–229 ms` warm TTFA), `[neutral]`/`[warm]`/`[excited]`/`[calm]`/`[serious]` style tags, exact UTF-8 `heard_bytes` barge-in, Jev-Tiny semantic EOU/barge-in/mood, live VRAM/RAM/throughput telemetry bar.
   - Headless/bench flags: `--bench-text`, `--bench-wav`, `--no-play`, `--once`.
 - **`tau-imagine [options] "<request>"`** & **`tau-imagine studio [--listen 127.0.0.1:7430]`** — multimodal Art-Director CLI & embedded Studio Web UI:
-  - Flags: `[-s "$SID"] [--edit <base.png>] [--ref <img.png>] [--model auto|qwen-image-2.1-turbo|ideogram-4.6] [--steps N] [--json]`.
-  - Registers all 13 Art-Director tools (`generate_image`, `edit_image`, `inspect_region`, `compare_images`, `search_reference`, `audit_image`, `refine_image`, `finish_imagine`, `compose_layers`, `extract_layout_json`, `merge_candidates`, `lock_asset`, `taste_memory`) as `client_tools` on `tau daemon`.
+  - Flags: `[-s "$SID"] [--edit <base.png>] [--ref <img.png>] [--model auto|qwen-image-2.1-turbo|ideogram-4.6] [--steps N] [--drafts N] [--rounds N] [--no-check] [--json]`.
+  - Registers all 15 Art-Director tools (`set_plan`, `leave_defect`, `generate_image`, `edit_image`, `inspect_region`, `compare_images`, `search_reference`, `audit_image`, `refine_image`, `finish_imagine`, `compose_layers`, `extract_layout_json`, `merge_candidates`, `lock_asset`, `taste_memory`) as `client_tools` on `tau daemon`.
 
 ---
 

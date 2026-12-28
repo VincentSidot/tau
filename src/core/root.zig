@@ -30,6 +30,8 @@ pub const eval_bridge_mod = @import("eval_bridge.zig");
 pub const judge_mod = @import("judge.zig");
 /// Unified `PermissionSet` confinement & elevation gate for host `read`/`edit` tools (`#26`).
 pub const file_guard_mod = @import("file_guard.zig");
+/// Named modes and per-model execution profiles (`#52`).
+pub const modes_mod = @import("modes.zig");
 /// Autonomous user-triggered `/loop` runner (`#28`).
 pub const loop_mod = @import("loop.zig");
 /// Pure-Zig 5-field cron expression parser (`#29`).
@@ -319,7 +321,27 @@ pub const Engine = struct {
         });
         errdefer gpa.free(last_head);
 
-        const schemas = try tool_dispatch.buildToolSchemasForTurn(self, gpa, &cfg, &mcp_bridge, owned_refs.refs.client_tools, req.allowed_tools);
+        // Resolve session's active mode & per-model profile (`#52`: turn > session/profile > mode > null).
+        var owned_mode: ?modes_mod.OwnedMode = if (owned_refs.refs.mode) |mid|
+            modes_mod.getMode(gpa, self.store.io, self.tools_reg.global_config_dir, mid) catch null
+        else
+            null;
+        defer if (owned_mode) |*om| om.deinit();
+        var owned_profile: ?modes_mod.OwnedProfile = if (owned_refs.refs.profile) |pid|
+            modes_mod.getProfile(gpa, self.store.io, self.tools_reg.global_config_dir, owned_refs.refs.model, pid) catch null
+        else
+            null;
+        defer if (owned_profile) |*op| op.deinit();
+        const eff = modes_mod.resolveTurnParams(
+            req,
+            if (owned_profile) |op| op.profile else null,
+            if (owned_mode) |om| om.mode else null,
+        );
+        if (eff.vram_mib) |vm| {
+            _ = client.setVramFreeMib(gpa, vm, false);
+        }
+
+        const schemas = try tool_dispatch.buildToolSchemasForTurn(self, gpa, &cfg, &mcp_bridge, owned_refs.refs.client_tools, eff.allowed_tools);
         defer gpa.free(schemas);
 
         const max_steps: ?u32 = if (req.max_steps) |m| (if (m > 0) m else null) else null;
@@ -346,8 +368,8 @@ pub const Engine = struct {
             .onProgressFn = SinkBridge.onProgress,
         } else null;
 
-        var auto_thinking = thinking_mod.resolveForTurn(req.reasoning_effort, turn_content);
-        const is_auto_thinking = if (req.reasoning_effort) |re| std.mem.eql(u8, re, "auto") else false;
+        var auto_thinking = thinking_mod.resolveForTurn(eff.reasoning_effort, turn_content);
+        const is_auto_thinking = if (eff.reasoning_effort) |re| std.mem.eql(u8, re, "auto") else false;
 
         // Discard any stale unconsumed steer from a prior finished turn, and guarantee cleanup on exit
         // so an unapplied steer (e.g. 1-step turn with no tool calls) can never duplicate into the next turn.
@@ -392,13 +414,16 @@ pub const Engine = struct {
                 .model = owned_refs.refs.model,
                 .nodes = resolved.nodes,
                 .tools = schemas,
-                .tool_mode = req.tool_mode,
-                .allowed_tools = req.allowed_tools,
+                .tool_mode = eff.tool_mode,
+                .allowed_tools = eff.allowed_tools,
                 .reasoning_effort = step_effort,
                 .thinking_budget_tokens = auto_thinking.budget_tokens,
                 .include_entropy = auto_thinking.include_entropy and steps == 0,
-                .temperature = req.temperature,
-                .max_tokens = req.max_tokens orelse llm.default_max_tokens,
+                .temperature = eff.temperature,
+                .top_p = eff.top_p,
+                .top_k = eff.top_k,
+                .min_p = eff.min_p,
+                .max_tokens = eff.max_tokens orelse llm.default_max_tokens,
                 .max_context_images = req.max_context_images,
                 .cache_namespace = active_ns,
                 .no_disk_cache = is_priv,
@@ -608,13 +633,14 @@ pub const Engine = struct {
                         .session_id = session_id,
                         .session_cwd = owned_refs.refs.cwd,
                         .turn_num = turn_num,
-                        .tool_mode = req.tool_mode,
-                        .allowed_tools = req.allowed_tools,
+                        .tool_mode = eff.tool_mode,
+                        .allowed_tools = eff.allowed_tools,
                         .user_goal = req.content,
                         .sink = sink,
                         .client = client,
                         .cancel_flag = cancel_flag,
                         .pending_compact = &pending_compact,
+                        .approval_policy = judge_mod.ApprovalPolicy.fromRequest(req.approvals, req.approval_timeout_ms),
                     }, tc.arguments);
                 } else if (mcp_bridge.hasTool(tc.name))
                     try mcp_bridge.call(gpa, tc.name, tc.arguments)
@@ -622,7 +648,7 @@ pub const Engine = struct {
                     if (try self.tools_reg.checkPreToolHooks(gpa, &cfg, session_id, owned_refs.refs.cwd, tc.name, tc.arguments)) |reason| {
                         break :blk tools.ToolResult{ .output = reason, .exit_code = 2 };
                     }
-                    var btr = try judge_mod.executeSandboxedBash(self, gpa, session_id, owned_refs.refs.cwd, req.content, tc.arguments, client, sink, cancel_flag);
+                    var btr = try judge_mod.executeSandboxedBash(self, gpa, session_id, owned_refs.refs.cwd, req.content, tc.arguments, client, sink, cancel_flag, judge_mod.ApprovalPolicy.fromRequest(req.approvals, req.approval_timeout_ms));
                     if (btr.exit_code == 0) {
                         if (self.workspaces.getExisting(session_id)) |vfs| vfs.notifyPostBash();
                     }
@@ -636,7 +662,7 @@ pub const Engine = struct {
                     }
                     break :blk btr;
                 } else if ((std.mem.eql(u8, tc.name, "read") or std.mem.eql(u8, tc.name, "edit")) and cfg.findTool(tc.name) == null) blk: {
-                    if (try file_guard_mod.checkHostFileAccess(self, gpa, session_id, owned_refs.refs.cwd, req.content, tc.name, tc.arguments, client, sink, cancel_flag)) |denied| {
+                    if (try file_guard_mod.checkHostFileAccess(self, gpa, session_id, owned_refs.refs.cwd, req.content, tc.name, tc.arguments, client, sink, cancel_flag, judge_mod.ApprovalPolicy.fromRequest(req.approvals, req.approval_timeout_ms))) |denied| {
                         break :blk denied;
                     }
                     break :blk try self.executeToolGuarded(gpa, &cfg, session_id, owned_refs.refs.cwd, tc.name, tc.arguments, client);
@@ -866,6 +892,7 @@ test {
     _ = explore;
     _ = thinking_mod;
     _ = cron_expr_mod;
+    _ = modes_mod;
     _ = @import("eval_host.zig");
     _ = @import("eval_ctx.zig");
     _ = @import("tests_turn.zig");

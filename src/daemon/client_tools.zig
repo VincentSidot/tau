@@ -142,6 +142,16 @@ pub const PendingClientCalls = struct {
         }
     }
 
+    /// Returns `true` if `(session_id, call_id)` is currently registered and still unanswered (`#47`).
+    pub fn isPending(self: *PendingClientCalls, io: std.Io, session_id: []const u8, call_id: []const u8) bool {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        if (self.findIndexLocked(session_id, call_id)) |idx| {
+            return !self.entries.items[idx].resolved;
+        }
+        return false;
+    }
+
     /// Blocks until `(session_id, call_id)` resolves, times out (`timeout_ms > 0`),
     /// or `cancel_flag` trips (including SSE disconnect via `heartbeat`).
     pub fn awaitResult(
@@ -154,10 +164,31 @@ pub const PendingClientCalls = struct {
         cancel_flag: *const std.atomic.Value(bool),
         heartbeat: ?Heartbeat,
     ) Allocator.Error!core.ClientToolOutput {
+        return self.awaitResultWithGrace(gpa, io, session_id, call_id, timeout_ms, cancel_flag, heartbeat, null, 0);
+    }
+
+    /// Blocks until `(session_id, call_id)` resolves, times out, or `cancel_flag` trips.
+    /// When `timeout_ms == 0` and `active_subs` is provided, if zero subscribers are attached
+    /// continuously for `no_sub_grace_ms` (default 15 s when 0 -> disabled), fails cleanly
+    /// with exit code 124 instead of hanging forever (`#47`).
+    pub fn awaitResultWithGrace(
+        self: *PendingClientCalls,
+        gpa: Allocator,
+        io: std.Io,
+        session_id: []const u8,
+        call_id: []const u8,
+        timeout_ms: u32,
+        cancel_flag: *const std.atomic.Value(bool),
+        heartbeat: ?Heartbeat,
+        active_subs: ?*const std.atomic.Value(u32),
+        no_sub_grace_ms: u32,
+    ) Allocator.Error!core.ClientToolOutput {
         const start_ns = std.Io.Clock.awake.now(io).nanoseconds;
         var last_ping_ns = start_ns;
+        var no_sub_since_ns: ?i96 = null;
         const heartbeat_interval_ns: i96 = 2 * std.time.ns_per_s;
         const timeout_ns: i96 = @as(i96, timeout_ms) * std.time.ns_per_ms;
+        const grace_ns: i96 = @as(i96, no_sub_grace_ms) * std.time.ns_per_ms;
 
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
@@ -201,6 +232,27 @@ pub const PendingClientCalls = struct {
                 };
             }
 
+            // `#47`: `timeout_ms == 0` must not hang forever when no client subscriber is attached.
+            if (timeout_ms == 0 and no_sub_grace_ms > 0) {
+                if (active_subs) |subs| {
+                    if (subs.load(.acquire) == 0) {
+                        const since = no_sub_since_ns orelse blk: {
+                            no_sub_since_ns = now_ns;
+                            break :blk now_ns;
+                        };
+                        if (now_ns - since >= grace_ns) {
+                            self.removeLocked(gpa, session_id, call_id);
+                            return .{
+                                .output = try gpa.print("error: client tool timed out after {d}ms with no attached subscriber", .{no_sub_grace_ms}),
+                                .exit_code = 124,
+                            };
+                        }
+                    } else {
+                        no_sub_since_ns = null;
+                    }
+                }
+            }
+
             if (heartbeat) |hb| {
                 if (now_ns - last_ping_ns >= heartbeat_interval_ns) {
                     last_ping_ns = now_ns;
@@ -211,9 +263,14 @@ pub const PendingClientCalls = struct {
                 }
             }
 
-            var wait_ms: i64 = 250;
+            var wait_ms: i64 = 100;
             if (timeout_ms > 0) {
                 const rem_ns = timeout_ns - (now_ns - start_ns);
+                if (rem_ns <= 0) continue;
+                const rem_ms: i64 = @intCast(@max(@as(i96, 1), @divTrunc(rem_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
+                wait_ms = @min(wait_ms, rem_ms);
+            } else if (no_sub_grace_ms > 0 and no_sub_since_ns != null) {
+                const rem_ns = grace_ns - (now_ns - no_sub_since_ns.?);
                 if (rem_ns <= 0) continue;
                 const rem_ms: i64 = @intCast(@max(@as(i96, 1), @divTrunc(rem_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
                 wait_ms = @min(wait_ms, rem_ms);
@@ -270,6 +327,8 @@ pub const ParsedCreateSession = struct {
     plain: bool = false,
     skills: []const []const u8 = &.{},
     client_tools: []protocol.ClientToolDef = &.{},
+    mode: ?[]const u8 = null,
+    profile: ?[]const u8 = null,
 
     /// Releases all parsed strings and tool definitions.
     pub fn deinit(self: *ParsedCreateSession) void {
@@ -316,6 +375,16 @@ pub fn parseCreateSessionPayload(gpa: Allocator, body: []const u8) error{ Invali
     };
     if (obj.get("plain")) |v| switch (v) {
         .bool => |b| res.plain = b,
+        .null => {},
+        else => return error.InvalidJson,
+    };
+    if (obj.get("mode")) |v| switch (v) {
+        .string => |s| res.mode = s,
+        .null => {},
+        else => return error.InvalidJson,
+    };
+    if (obj.get("profile")) |v| switch (v) {
+        .string => |s| res.profile = s,
         .null => {},
         else => return error.InvalidJson,
     };

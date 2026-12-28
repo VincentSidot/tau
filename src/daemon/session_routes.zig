@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const protocol = @import("protocol");
+const store_mod = @import("store");
 const tools = @import("tools");
 const core = @import("core");
 const daemon_mod = @import("root.zig");
@@ -12,13 +13,36 @@ const turn_routes = @import("turn_routes.zig");
 const log = std.log.scoped(.routes);
 const Allocator = std.mem.Allocator;
 
-/// Handles `GET /sessions`.
+/// Handles `GET /sessions` with optional `project`, `archived`, `pinned`, `limit`, `before` filters (`#49`).
 pub fn handleListSessions(
     d: *daemon_mod.Daemon,
     req: *std.http.Server.Request,
+    query: []const u8,
 ) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    var proj_owned: ?[]u8 = null;
+    defer if (proj_owned) |p| d.gpa.free(p);
+    var filter: store_mod.meta.ListFilter = .{};
+    if (routes.queryParam(query, "project")) |raw_p| {
+        if (raw_p.len > 0) {
+            proj_owned = try protocol.urlDecode(d.gpa, raw_p);
+            filter.project = proj_owned;
+        }
+    }
+    if (routes.queryParam(query, "archived")) |v| {
+        if (std.mem.eql(u8, v, "true") or std.mem.eql(u8, v, "1")) filter.archived = true else if (std.mem.eql(u8, v, "false") or std.mem.eql(u8, v, "0")) filter.archived = false;
+    }
+    if (routes.queryParam(query, "pinned")) |v| {
+        if (std.mem.eql(u8, v, "true") or std.mem.eql(u8, v, "1")) filter.pinned = true else if (std.mem.eql(u8, v, "false") or std.mem.eql(u8, v, "0")) filter.pinned = false;
+    }
+    if (routes.queryParam(query, "limit")) |v| {
+        filter.limit = std.fmt.parseInt(usize, v, 10) catch null;
+    }
+    if (routes.queryParam(query, "before")) |v| {
+        filter.before = std.fmt.parseInt(i64, v, 10) catch null;
+    }
+
     d.mu.lockUncancelable(d.io);
-    var list = d.engine.store.listSessions() catch |err| {
+    var list = d.engine.store.listSessionsFiltered(filter) catch |err| {
         d.mu.unlock(d.io);
         try routes.respondStoreError(d.gpa, req, err);
         return;
@@ -56,9 +80,20 @@ pub fn handleCreateSession(
         return;
     }
 
+    var owned_mode: ?core.modes_mod.OwnedMode = null;
+    defer if (owned_mode) |*om| om.deinit();
+    if (parsed.mode) |mid| {
+        owned_mode = core.modes_mod.getMode(d.gpa, d.io, d.config.global_config_dir, mid) catch |err| {
+            const msg = if (err == error.NotFound) "mode not found" else "invalid mode";
+            try routes.respondError(d.gpa, req, if (err == error.NotFound) .not_found else .bad_request, msg);
+            return;
+        };
+    }
+
     var cached_model_buf: [128]u8 = undefined;
     const cached_model = d.activeModelSlice(&cached_model_buf);
-    const model = parsed.model orelse blk: {
+    const mode_model: ?[]const u8 = if (owned_mode) |om| om.mode.model else null;
+    const model = parsed.model orelse mode_model orelse blk: {
         if (cached_model) |cm| {
             if (cm.len > 0 and !std.mem.eql(u8, cm, "none")) break :blk cm;
         }
@@ -68,14 +103,21 @@ pub fn handleCreateSession(
         protocol.prompts.get(p) orelse p
     else
         null;
-    const base_system = parsed.system orelse resolved_persona orelse protocol.default_system_prompt;
+    const mode_sys: ?[]const u8 = if (owned_mode) |om| (if (om.mode.system_prompt.len > 0) om.mode.system_prompt else null) else null;
+    const base_system = parsed.system orelse resolved_persona orelse mode_sys orelse protocol.default_system_prompt;
+    const eff_skills: []const []const u8 = if (parsed.skills.len > 0)
+        parsed.skills
+    else if (owned_mode) |om|
+        om.mode.skills
+    else
+        &.{};
     const composed_system = try tools.skills.composeSystemWithSkills(
         d.gpa,
         d.io,
         d.config.global_config_dir,
         parsed.cwd,
         base_system,
-        parsed.skills,
+        eff_skills,
     );
     defer if (composed_system) |cs| d.gpa.free(cs);
     const system_prompt = composed_system orelse base_system;
@@ -94,25 +136,34 @@ pub fn handleCreateSession(
         return;
     };
     defer d.gpa.free(sid);
+    d.mu.unlock(d.io);
+
+    const eff_profile: ?[]const u8 = parsed.profile orelse if (owned_mode) |om| om.mode.profile else null;
+    const def_proj: ?[]const u8 = if (owned_mode) |om| om.mode.default_project else null;
+    if (parsed.mode != null or eff_profile != null or def_proj != null) {
+        d.engine.store.patchMetadata(sid, .{
+            .mode = if (parsed.mode) |m| .{ .set = m } else .keep,
+            .profile = if (eff_profile) |pr| .{ .set = pr } else .keep,
+            .project = if (def_proj) |dp| .{ .set = dp } else .keep,
+        }) catch |err| {
+            log.debug("initial session mode/profile patch skipped: {t}", .{err});
+        };
+    }
+
     var refs = d.engine.store.loadRefs(sid) catch |err| {
-        d.mu.unlock(d.io);
         try routes.respondStoreError(d.gpa, req, err);
         return;
     };
-    d.mu.unlock(d.io);
     defer refs.deinit();
 
-    const summary: protocol.SessionSummary = .{
-        .id = sid,
-        .cwd = refs.refs.cwd,
-        .model = refs.refs.model,
-        .head = refs.refs.head,
-        .branch = refs.refs.active_branch,
-        .node_count = refs.refs.next_seq,
-        .created_ts = refs.refs.created_ts,
-        .private = protocol.isPrivateSessionId(sid),
-        .encrypted = d.engine.store.isSessionEncrypted(sid),
-    };
+    var sum_arena = std.heap.ArenaAllocator.init(d.gpa);
+    defer sum_arena.deinit();
+    const summary = try store_mod.meta.summaryFromRefs(
+        sum_arena.allocator(),
+        sid,
+        refs.refs,
+        d.engine.store.isSessionEncrypted(sid),
+    );
     try routes.respondJson(d.gpa, req, .created, summary);
 }
 
@@ -236,18 +287,15 @@ pub fn handleGetSession(
     defer refs.deinit();
     defer nodes.deinit();
 
+    var sum_arena = std.heap.ArenaAllocator.init(d.gpa);
+    defer sum_arena.deinit();
     const payload: protocol.SessionDetailResponse = .{
-        .summary = .{
-            .id = sid,
-            .cwd = refs.refs.cwd,
-            .model = refs.refs.model,
-            .head = refs.refs.head,
-            .branch = refs.refs.active_branch,
-            .node_count = refs.refs.next_seq,
-            .created_ts = refs.refs.created_ts,
-            .private = protocol.isPrivateSessionId(sid),
-            .encrypted = d.engine.store.isSessionEncrypted(sid),
-        },
+        .summary = try store_mod.meta.summaryFromRefs(
+            sum_arena.allocator(),
+            sid,
+            refs.refs,
+            d.engine.store.isSessionEncrypted(sid),
+        ),
         .branches = refs.refs.branches,
         .nodes = nodes.nodes,
     };
@@ -733,13 +781,12 @@ pub fn handleVoidPromote(
     });
 }
 
-/// Handles `POST /sessions/:id/approve`: resolves a pending `approval_required` elevation prompt (`#26`).
+/// Handles `POST /sessions/:id/approve`: resolves a pending `approval_required` elevation prompt (`#26`, `#44`).
 pub fn handleApprove(
     d: *daemon_mod.Daemon,
     req: *std.http.Server.Request,
     sid: []const u8,
 ) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
-    _ = sid;
     const body = (try routes.readBody(d.gpa, req)) orelse {
         try routes.respondError(d.gpa, req, .payload_too_large, "request body too large");
         return;
@@ -756,12 +803,48 @@ pub fn handleApprove(
         try routes.respondError(d.gpa, req, .bad_request, "invalid decision (expected allow_once|allow_session|allow_project|deny)");
         return;
     };
-    const found = try d.engine.approvals.resolve(parsed.value.approval_id, dec, parsed.value.reason);
+    const found = try d.engine.approvals.resolveForSession(sid, parsed.value.approval_id, dec, parsed.value.reason);
     if (!found) {
-        try routes.respondError(d.gpa, req, .not_found, "approval request not found or already resolved");
+        try routes.respondError(d.gpa, req, .not_found, "approval request not found, wrong session, or already resolved");
         return;
     }
     try routes.respondJson(d.gpa, req, .ok, protocol.OkResponse{});
+}
+
+/// Handles `GET /sessions/:id/approvals`: lists pending elevation approvals for `sid` (`#44`).
+pub fn handleListApprovals(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    var owned_refs = d.engine.store.loadRefs(sid) catch |err| {
+        try routes.respondStoreError(d.gpa, req, err);
+        return;
+    };
+    owned_refs.deinit();
+
+    const snaps = try d.engine.approvals.listForSession(d.gpa, sid);
+    defer {
+        for (snaps) |*s| s.deinit(d.gpa);
+        d.gpa.free(snaps);
+    }
+
+    const items = try d.gpa.alloc(protocol.PendingApprovalItem, snaps.len);
+    defer d.gpa.free(items);
+    for (snaps, 0..) |s, i| {
+        items[i] = .{
+            .approval_id = s.approval_id,
+            .session_id = s.session_id,
+            .cmd = s.cmd,
+            .needs = s.needs,
+            .reason = s.reason,
+            .judge_verdict = s.judge_verdict,
+            .age_ms = s.age_ms,
+            .timeout_ms = s.timeout_ms,
+            .remaining_ms = s.remaining_ms,
+        };
+    }
+    try routes.respondJson(d.gpa, req, .ok, protocol.ApprovalsListResponse{ .approvals = items });
 }
 
 /// Handles `GET /sessions/:id/permissions` and `POST /sessions/:id/permissions` (`#26`):

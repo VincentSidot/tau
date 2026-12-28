@@ -180,7 +180,8 @@ pub fn createVoiceSession(
 ) error{ OutOfMemory, RequestFailed }![]u8 {
     const req: protocol.CreateSessionRequest = .{
         .cwd = cwd,
-        .persona = persona,
+        .mode = "voice",
+        .persona = if (persona.len > 0) persona else null,
     };
     const body = try std.json.Stringify.valueAlloc(gpa, req, .{ .emit_null_optional_fields = false });
     defer gpa.free(body);

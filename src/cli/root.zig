@@ -79,6 +79,13 @@ pub fn run(
         .chat => |opt| runChat(gpa, io, environ_map, opt),
         .vault => |opt| runVault(gpa, io, environ_map, opt.conn, opt.opts),
         .watch => |opt| runWatch(gpa, io, environ_map, opt.conn, opt.session_id, opt.interval_ms),
+        .modes => |conn| execJsonCmd(gpa, io, environ_map, conn, "GET", "/modes", null, true),
+        .profiles => |opt| blk: {
+            const p = gpa.print("/profiles/{s}", .{opt.model}) catch break :blk 1;
+            defer gpa.free(p);
+            break :blk execJsonCmd(gpa, io, environ_map, opt.conn, "GET", p, null, true);
+        },
+        .crons => |conn| execJsonCmd(gpa, io, environ_map, conn, "GET", "/crons", null, true),
     };
 }
 
@@ -430,10 +437,12 @@ fn runListSessions(gpa: Allocator, io: std.Io, environ_map: *const std.process.E
     }
     const parsed = std.json.parseFromSlice(protocol.SessionsListResponse, gpa, resp.body, .{ .ignore_unknown_fields = true }) catch return 0;
     defer parsed.deinit();
-    var buf: [320]u8 = undefined;
+    var buf: [512]u8 = undefined;
     for (parsed.value.sessions) |s| {
-        const line = std.mem.print(&buf, "{s}\tbranch={s}\thead={s}\tnodes={d}\tcwd={s}\n", .{
-            s.id, s.branch, s.head, s.node_count, s.cwd,
+        const pin: []const u8 = if (s.pinned) "* " else "  ";
+        const title_str: []const u8 = s.title orelse "-";
+        const line = std.mem.print(&buf, "{s}{s}\t{s}\tbranch={s}\tnodes={d}\tcwd={s}\n", .{
+            pin, s.id, title_str, s.branch, s.node_count, s.cwd,
         }) catch continue;
         render.writeStdout(io, line);
     }
@@ -729,6 +738,7 @@ fn runSend(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.M
         .allowed_tools = if (opt.allowed_tools_csv != null) allowed_list.items else null,
         .reasoning_effort = opt.reasoning_effort,
         .max_steps = opt.max_steps,
+        .approvals = "deny",
     }, .{ .emit_null_optional_fields = false }) catch return 1;
     defer gpa.free(body);
 
@@ -771,6 +781,9 @@ fn commandLogLevel(cmd: args_mod.Command) ?[]const u8 {
         .chat => |o| o.conn.log_level,
         .vault => |o| o.conn.log_level,
         .watch => |o| o.conn.log_level,
+        .modes => |c| c.log_level,
+        .profiles => |o| o.conn.log_level,
+        .crons => |c| c.log_level,
     };
 }
 
@@ -849,11 +862,14 @@ const usage_text =
     \\  tau daemon   [--socket <path> | --listen <host:port>] [--neutrino <url>] [--data-dir <dir>]
     \\  tau health   [--socket <path> | --host <host:port>] [--json]
     \\  tau models   [use <id> | unload] [--force] [--json]
+    \\  tau modes    [--json]
+    \\  tau profiles <model> [--json]
+    \\  tau crons    [--json]
     \\  tau tools    [--cwd <dir>] [--json]
     \\  tau skills   [show <name>] [--cwd <dir>] [--json]
     \\  tau vram     [--free <MiB> | --ceiling <MiB> | --auto | --no-auto] [--json]
     \\  tau new      [--cwd <dir>] [--system <text>] [--persona <text>] [--model <id>] [--private|-p] [--plain] [--quiet] [--json]
-    \\  tau ls       [--json]
+    \\  tau ls | sessions [--json]
     \\  tau send     -s <id> [-b <branch>] [--image <file>] [--tool-mode <m>] [--allowed-tools <a,b>] [--reasoning <lvl>] [--json] [<msg>]
     \\  tau chat     [-s <id>] [--cwd <dir>] [-b <branch>] [--persona <name>] [--desktop[=live|pip]] [--desktop-socket <p>] [--private|-p] [--plain] [--reasoning <lvl>] [--tool-mode <m>] [--allowed-tools <a,b>] [--thoughts]
     \\  tau watch    [-s <id>] [--interval <ms>] [--socket <path> | --host <host:port>]

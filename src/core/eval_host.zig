@@ -107,7 +107,7 @@ pub fn handleSh(
     var tr = if (ctx.cfg.findTool("bash") != null)
         try tool_dispatch.executeToolGuarded(ctx.engine, ctx.gpa, ctx.cfg, ctx.session_id, ctx.session_cwd, "bash", json_buf.items, ctx.client)
     else
-        try judge_mod.executeSandboxedBash(ctx.engine, ctx.gpa, ctx.session_id, ctx.session_cwd, ctx.user_goal, json_buf.items, ctx.client, ctx.sink, ctx.cancel_flag);
+        try judge_mod.executeSandboxedBash(ctx.engine, ctx.gpa, ctx.session_id, ctx.session_cwd, ctx.user_goal, json_buf.items, ctx.client, ctx.sink, ctx.cancel_flag, ctx.approval_policy);
     defer tr.deinit(ctx.gpa);
 
     if (tr.exit_code == 0) {
@@ -230,7 +230,7 @@ fn handleFsRead(
         const pdup = prov_alloc.dupe(u8, path) catch "";
         prov_out.* = .{ .void_path = .{ .path = pdup, .rev = 0 } };
     } else {
-        if (try file_guard_mod.checkHostFileAccess(ctx.engine, ctx.gpa, ctx.session_id, ctx.session_cwd, ctx.user_goal, "read", json_buf.items, ctx.client, ctx.sink, ctx.cancel_flag)) |*denied_res| {
+        if (try file_guard_mod.checkHostFileAccess(ctx.engine, ctx.gpa, ctx.session_id, ctx.session_cwd, ctx.user_goal, "read", json_buf.items, ctx.client, ctx.sink, ctx.cancel_flag, ctx.approval_policy)) |*denied_res| {
             var d = denied_res.*;
             defer d.deinit(ctx.gpa);
             return makeErr(aa, try aa.dupe(u8, d.output));
@@ -342,7 +342,7 @@ fn handleFsWrite(ctx: EvalContext, aa: Allocator, args: []const Value, dry_run: 
         return .{ .map = m };
     }
 
-    if (try file_guard_mod.checkHostFileAccess(ctx.engine, ctx.gpa, ctx.session_id, ctx.session_cwd, ctx.user_goal, "edit", json_buf.items, ctx.client, ctx.sink, ctx.cancel_flag)) |*denied_res| {
+    if (try file_guard_mod.checkHostFileAccess(ctx.engine, ctx.gpa, ctx.session_id, ctx.session_cwd, ctx.user_goal, "edit", json_buf.items, ctx.client, ctx.sink, ctx.cancel_flag, ctx.approval_policy)) |*denied_res| {
         var d = denied_res.*;
         defer d.deinit(ctx.gpa);
         return makeErr(aa, try aa.dupe(u8, d.output));
@@ -389,7 +389,7 @@ fn handleFsEdit(ctx: EvalContext, aa: Allocator, args: []const Value, dry_run: b
     try lisp.value.toJson(aa, .{ .map = req_map }, &json_buf);
 
     if (ctx.cfg.findTool("edit") == null) {
-        if (try file_guard_mod.checkHostFileAccess(ctx.engine, ctx.gpa, ctx.session_id, ctx.session_cwd, ctx.user_goal, "edit", json_buf.items, ctx.client, ctx.sink, ctx.cancel_flag)) |*denied_res| {
+        if (try file_guard_mod.checkHostFileAccess(ctx.engine, ctx.gpa, ctx.session_id, ctx.session_cwd, ctx.user_goal, "edit", json_buf.items, ctx.client, ctx.sink, ctx.cancel_flag, ctx.approval_policy)) |*denied_res| {
             var d = denied_res.*;
             defer d.deinit(ctx.gpa);
             return makeErr(aa, try aa.dupe(u8, d.output));
@@ -482,7 +482,7 @@ fn checkReadPathGuard(ctx: EvalContext, aa: Allocator, abs_path: []const u8) Eva
     var json_buf: std.ArrayList(u8) = .empty;
     errdefer json_buf.deinit(aa);
     try lisp.value.toJson(aa, .{ .map = req_map }, &json_buf);
-    if (try file_guard_mod.checkHostFileAccess(ctx.engine, ctx.gpa, ctx.session_id, ctx.session_cwd, ctx.user_goal, "read", json_buf.items, ctx.client, ctx.sink, ctx.cancel_flag)) |*denied_res| {
+    if (try file_guard_mod.checkHostFileAccess(ctx.engine, ctx.gpa, ctx.session_id, ctx.session_cwd, ctx.user_goal, "read", json_buf.items, ctx.client, ctx.sink, ctx.cancel_flag, ctx.approval_policy)) |*denied_res| {
         var d = denied_res.*;
         defer d.deinit(ctx.gpa);
         return try makeErr(aa, try aa.dupe(u8, d.output));
