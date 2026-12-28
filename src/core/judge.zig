@@ -126,11 +126,23 @@ pub fn callJudge(
 const SessionPermEntry = struct {
     session_id: []u8,
     set: perms.PermissionSet,
+    config_guard: perms.GuardMode = .ask,
+    session_guard_override: ?perms.GuardMode = null,
+    profile_guard: ?perms.GuardMode = null,
+    guard_source: perms.GuardSource = .config,
+    guard_ignored: ?perms.GuardMode = null,
     escalations: std.ArrayList([]u8) = .empty,
     /// Tracks whether the model was last informed that `guard == .disabled`, so
     /// toggling `disabled` on <-> off emits a single append-only notice on the next turn
     /// (zero KV prefix invalidation; no noise if cycled back before sending a turn).
     last_notified_disabled: bool = false,
+
+    fn applyEffectiveGuard(self: *SessionPermEntry) void {
+        const eff = perms.resolveEffectiveGuard(self.session_guard_override, self.profile_guard, self.config_guard);
+        self.set.guard = eff.guard;
+        self.guard_source = eff.source;
+        self.guard_ignored = eff.ignored_profile_guard;
+    }
 
     fn deinit(self: *SessionPermEntry, gpa: Allocator) void {
         gpa.free(self.session_id);
@@ -179,16 +191,39 @@ pub const SessionPermPool = struct {
         return e.set.formatVoidPermissionsAlloc(gpa);
     }
 
-    /// Returns current `(profile, guard, afk)` status flags for `session_id`.
+    /// Returns current `(profile, guard, guard_source, guard_ignored, afk)` status flags for `session_id`.
     pub fn statusFlags(self: *SessionPermPool, session_id: []const u8, cwd: []const u8) Allocator.Error!struct {
         profile: tools.sandbox.SandboxProfile,
         guard: perms.GuardMode,
+        guard_source: perms.GuardSource,
+        guard_ignored: ?perms.GuardMode,
         afk: bool,
     } {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         const e = try self.ensureLocked(session_id, cwd);
-        return .{ .profile = e.set.profile, .guard = e.set.guard, .afk = e.set.afk };
+        return .{
+            .profile = e.set.profile,
+            .guard = e.set.guard,
+            .guard_source = e.guard_source,
+            .guard_ignored = e.guard_ignored,
+            .afk = e.set.afk,
+        };
+    }
+
+    /// Applies the active profile's optional `guard` (`ask|auto|strict`, or `null` if none/removed)
+    /// without ever erasing an explicit user session override (`#57.2`).
+    pub fn setProfileGuard(
+        self: *SessionPermPool,
+        session_id: []const u8,
+        cwd: []const u8,
+        profile_guard_raw: ?[]const u8,
+    ) Allocator.Error!void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const e = try self.ensureLocked(session_id, cwd);
+        e.profile_guard = if (profile_guard_raw) |raw| perms.GuardMode.parseProfileGuard(raw) else null;
+        e.applyEffectiveGuard();
     }
 
     /// Updates `afk`, `guard`, grants, or revokes a session capability for `session_id` (`#26`, `#40`).
@@ -206,7 +241,10 @@ pub const SessionPermPool = struct {
         defer self.mu.unlock(self.io);
         const e = try self.ensureLocked(session_id, cwd);
         if (afk_opt) |af| e.set.afk = af;
-        if (guard_opt) |g| e.set.guard = g;
+        if (guard_opt) |g| {
+            e.session_guard_override = g;
+            e.applyEffectiveGuard();
+        }
         if (revoke_opt) |rev| _ = e.set.revokeSession(self.gpa, rev);
         if (grant_opt) |gr| {
             const trimmed = std.mem.trim(u8, gr, " \t\r\n");
@@ -369,6 +407,8 @@ pub const SessionPermPool = struct {
         try self.entries.append(self.gpa, .{
             .session_id = sid_dup,
             .set = set,
+            .config_guard = set.guard,
+            .guard_source = .config,
             .last_notified_disabled = set.guard == .disabled,
         });
         return &self.entries.items[self.entries.items.len - 1];

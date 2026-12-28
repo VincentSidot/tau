@@ -215,19 +215,22 @@ fn handleTurnProxy(
     // from the daemon's Artifact Store before starting the turn (`#54`).
     try dstore.rebuildTrackerFromArtifacts(gpa, http_be.backend(), sid, &tool_ctx.tracker);
 
-    // Apply optional user-supplied `limits` ({drafts, check, rounds}) from the turn request.
+    // Apply optional user-supplied `limits` ({drafts, check, rounds}) from the turn request:
+    // replaces `plan.json` BEFORE the first tool runs, and injects the active ceiling into
+    // the user turn content (never mutating position-0 prompt, `#57.4`).
     const TurnMeta = struct {
+        content: []const u8 = "",
         limits: ?dstore.PlanLimits = null,
     };
     if (std.json.parseFromSlice(TurnMeta, gpa, body, .{ .ignore_unknown_fields = true }) catch null) |pm| {
         defer pm.deinit();
         if (pm.value.limits) |lim| {
-            tool_ctx.tracker.limits = lim.normalized();
+            try dstore.applyTurnLimits(gpa, http_be.backend(), sid, &tool_ctx.tracker, lim, pm.value.content);
         }
     }
 
-    // Ensure `detach: true` so the run survives browser disconnects (`#47`, `#54`).
-    const fwd_body = try ensureDetachTrue(gpa, body);
+    // Ensure `detach: true` and append active user-limits directive to turn content (`#47`, `#54`, `#57.4`).
+    const fwd_body = try prepareTurnBody(gpa, body, tool_ctx.tracker.user_limits);
     defer gpa.free(fwd_body);
 
     var stream_buf: [4096]u8 = undefined;
@@ -332,6 +335,32 @@ fn writeBodyWriterSse(ctx_ptr: *anyopaque, json_line: []const u8) bool {
 fn submitHttpToolResult(ctx_ptr: *anyopaque, gpa: Allocator, sid: []const u8, req: protocol.ToolResultRequest) bool {
     const http_be: *dc.HttpBackend = @ptrCast(@alignCast(ctx_ptr));
     return http_be.submitToolResult(gpa, sid, req);
+}
+
+/// Rewrites a turn JSON body to ensure `detach: true` (unless explicitly set) and appends
+/// the user's active `limits` directive to `content` without mutating position-0 prompt (`#57.4`).
+pub fn prepareTurnBody(gpa: Allocator, raw_body: []const u8, active_limits: dstore.PlanLimits) Allocator.Error![]u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var parsed = std.json.parseFromSlice(std.json.Value, a, raw_body, .{}) catch {
+        return ensureDetachTrue(gpa, raw_body);
+    };
+    if (parsed.value != .object) return ensureDetachTrue(gpa, raw_body);
+
+    const obj = &parsed.value.object;
+    if (obj.get("detach") == null) {
+        try obj.put(a, "detach", .{ .bool = true });
+    }
+    if (obj.get("content")) |cv| {
+        if (cv == .string) {
+            const dir = try dstore.formatLimitsDirective(a, active_limits);
+            const merged = try a.print("{s}{s}", .{ cv.string, dir });
+            try obj.put(a, "content", .{ .string = merged });
+        }
+    }
+    return std.json.Stringify.valueAlloc(gpa, parsed.value, .{});
 }
 
 fn ensureDetachTrue(gpa: Allocator, raw_body: []const u8) Allocator.Error![]u8 {

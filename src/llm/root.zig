@@ -140,6 +140,7 @@ pub const Client = struct {
     postVramWorkflowsFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, json_body: []const u8) Error![]u8 = null,
     postJudgeFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, json_body: []const u8) Error![]u8 = null,
     listModelsFn: ?*const fn (ctx: *anyopaque, gpa: Allocator) Error!models.OwnedModelList = null,
+    fetchModelsRawFn: ?*const fn (ctx: *anyopaque, gpa: Allocator) Error![]u8 = null,
     loadModelFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, model_id: []const u8) Error!void = null,
     unloadModelFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, model_opt: ?[]const u8, force: bool) Error!void = null,
     ensureMediaFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, sha256_hex: []const u8, raw_bytes: []const u8) bool = null,
@@ -230,6 +231,12 @@ pub const Client = struct {
         return .{ .arena = std.heap.ArenaAllocator.init(gpa) };
     }
 
+    /// Fetches the raw JSON payload of `GET /v1/models` with a 2 s timeout (`#57.1`).
+    pub fn fetchModelsRaw(self: Client, gpa: Allocator) Error![]u8 {
+        if (self.fetchModelsRawFn) |f| return f(self.ctx, gpa);
+        return error.ConnectionFailed;
+    }
+
     /// Hot-swaps the active LLM preset (`POST /v1/models/load`, `#27`).
     pub fn loadModel(self: Client, gpa: Allocator, model_id: []const u8) Error!void {
         if (self.loadModelFn) |f| return f(self.ctx, gpa, model_id);
@@ -291,6 +298,7 @@ pub const HttpClient = struct {
             .postVramWorkflowsFn = postVramWorkflowsErased,
             .postJudgeFn = postJudgeErased,
             .listModelsFn = listModelsErased,
+            .fetchModelsRawFn = fetchModelsRawErased,
             .loadModelFn = loadModelErased,
             .unloadModelFn = unloadModelErased,
             .ensureMediaFn = ensureMediaErased,
@@ -347,6 +355,11 @@ pub const HttpClient = struct {
     fn listModelsErased(ctx: *anyopaque, gpa: Allocator) Error!models.OwnedModelList {
         const self: *HttpClient = @ptrCast(@alignCast(ctx));
         return models.listModels(self.io, self.base_url, gpa);
+    }
+
+    fn fetchModelsRawErased(ctx: *anyopaque, gpa: Allocator) Error![]u8 {
+        const self: *HttpClient = @ptrCast(@alignCast(ctx));
+        return models.fetchModelsRaw(self.io, self.base_url, gpa, 2000);
     }
 
     fn loadModelErased(ctx: *anyopaque, gpa: Allocator, model_id: []const u8) Error!void {

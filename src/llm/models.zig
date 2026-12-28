@@ -4,6 +4,7 @@
 const std = @import("std");
 const protocol = @import("protocol");
 const llm = @import("root.zig");
+const live_metrics = @import("live_metrics.zig");
 const wire = protocol.wire;
 
 const Allocator = std.mem.Allocator;
@@ -90,16 +91,133 @@ pub fn parseModelsJson(gpa: Allocator, raw: []const u8) llm.Error!OwnedModelList
 
 /// Calls `GET /v1/models` against `base_url` without triggering autoload.
 pub fn listModels(io: std.Io, base_url: []const u8, gpa: Allocator) llm.Error!OwnedModelList {
-    const raw = try requestStatusAware(io, base_url, gpa, "GET", "/v1/models", null, 512 * 1024);
+    const raw = try requestStatusAware(io, base_url, gpa, "GET", "/v1/models", null, 512 * 1024, null);
     defer gpa.free(raw);
     return parseModelsJson(gpa, raw);
+}
+
+/// Calls `GET /v1/models` with an explicit socket timeout (`timeout_ms`, e.g. 2000 ms)
+/// and returns the raw JSON response body (never loads a model, `#57.1`).
+pub fn fetchModelsRaw(io: std.Io, base_url: []const u8, gpa: Allocator, timeout_ms: u32) llm.Error![]u8 {
+    return requestStatusAware(io, base_url, gpa, "GET", "/v1/models", null, 512 * 1024, timeout_ms);
+}
+
+/// Extracts `data[] | select(.id == model_id) | .defaults` from a Neutrino `GET /v1/models`
+/// payload and returns the exact `"advised"` JSON object required by `#52` / `#57.1`.
+/// Preserves `defaults` unchanged (including unknown keys and exact `0` numbers).
+/// Returns `{"available":false}` when the model is absent or has no `defaults` object.
+pub fn extractModelAdvisedJson(gpa: Allocator, raw_models_json: []const u8, model_id: []const u8) Allocator.Error![]u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Parse with `parse_numbers = false` so every numeric literal (`0`, `1`, `0.95`, `20`, `13312`)
+    // stays `.number_string` and round-trips byte-for-byte without float formatting drift.
+    const parsed = std.json.parseFromSlice(std.json.Value, a, raw_models_json, .{
+        .parse_numbers = false,
+    }) catch return gpa.dupe(u8, "{\"available\":false}");
+    if (parsed.value != .object) return gpa.dupe(u8, "{\"available\":false}");
+    const data_val = parsed.value.object.get("data") orelse return gpa.dupe(u8, "{\"available\":false}");
+    if (data_val != .array) return gpa.dupe(u8, "{\"available\":false}");
+
+    var defaults_val: ?std.json.Value = null;
+    for (data_val.array.items) |item| {
+        if (item != .object) continue;
+        const id_v = item.object.get("id") orelse continue;
+        if (id_v != .string or !std.mem.eql(u8, id_v.string, model_id)) continue;
+        if (item.object.get("defaults")) |dv| {
+            if (dv == .object) defaults_val = dv;
+        }
+        break;
+    }
+    const def_val = defaults_val orelse return gpa.dupe(u8, "{\"available\":false}");
+    const def_obj = def_val.object;
+
+    const effort_opt: ?[]const u8 = if (def_obj.get("reasoning_effort")) |ev|
+        (if (ev == .string) ev.string else null)
+    else
+        null;
+    const is_off = if (effort_opt) |e| std.ascii.eqlIgnoreCase(e, "off") else false;
+
+    var samp_obj: ?std.json.ObjectMap = null;
+    if (def_obj.get("sampling")) |sv| {
+        if (sv == .object) {
+            const pref_key = if (is_off) "non_thinking" else "thinking";
+            const fall_key = if (is_off) "thinking" else "non_thinking";
+            if (sv.object.get(pref_key)) |pv| {
+                if (pv == .object) samp_obj = pv.object;
+            }
+            if (samp_obj == null) {
+                if (sv.object.get(fall_key)) |fv| {
+                    if (fv == .object) samp_obj = fv.object;
+                }
+            }
+        }
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, "{\"available\":true,\"reasoning_effort\":");
+    if (effort_opt) |eff| {
+        try protocol.appendJsonString(gpa, &out, eff);
+    } else {
+        try out.appendSlice(gpa, "null");
+    }
+    try appendSamplingField(gpa, &out, samp_obj, "temperature");
+    try appendSamplingField(gpa, &out, samp_obj, "top_p");
+    try appendSamplingField(gpa, &out, samp_obj, "top_k");
+    try appendSamplingField(gpa, &out, samp_obj, "min_p");
+
+    try out.appendSlice(gpa, ",\"max_tokens\":");
+    const mt_val: ?std.json.Value = blk: {
+        if (samp_obj) |so| {
+            if (so.get("max_tokens")) |v| break :blk v;
+        }
+        break :blk def_obj.get("max_tokens");
+    };
+    try appendRawNumberOrNull(gpa, &out, mt_val);
+
+    try out.appendSlice(gpa, ",\"defaults\":");
+    const raw_def = try std.json.Stringify.valueAlloc(gpa, def_val, .{});
+    defer gpa.free(raw_def);
+    try out.appendSlice(gpa, raw_def);
+    try out.append(gpa, '}');
+    return out.toOwnedSlice(gpa);
+}
+
+fn appendSamplingField(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    samp_obj: ?std.json.ObjectMap,
+    key: []const u8,
+) Allocator.Error!void {
+    try out.print(gpa, ",\"{s}\":", .{key});
+    const v = if (samp_obj) |so| so.get(key) else null;
+    try appendRawNumberOrNull(gpa, out, v);
+}
+
+fn appendRawNumberOrNull(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    val_opt: ?std.json.Value,
+) Allocator.Error!void {
+    const v = val_opt orelse {
+        try out.appendSlice(gpa, "null");
+        return;
+    };
+    switch (v) {
+        .number_string => |ns| try out.appendSlice(gpa, ns),
+        .integer => |n| try out.print(gpa, "{d}", .{n}),
+        .float => |f| try out.print(gpa, "{d}", .{f}),
+        else => try out.appendSlice(gpa, "null"),
+    }
 }
 
 /// Calls `POST /v1/models/load` (`{"model": "<id>"}`) to hot-swap the active LLM.
 pub fn loadModel(io: std.Io, base_url: []const u8, gpa: Allocator, model_id: []const u8) llm.Error!void {
     const body = std.json.Stringify.valueAlloc(gpa, .{ .model = model_id }, .{}) catch return error.OutOfMemory;
     defer gpa.free(body);
-    const resp = try requestStatusAware(io, base_url, gpa, "POST", "/v1/models/load", body, 64 * 1024);
+    const resp = try requestStatusAware(io, base_url, gpa, "POST", "/v1/models/load", body, 64 * 1024, null);
     gpa.free(resp);
 }
 
@@ -115,7 +233,7 @@ pub fn unloadModel(io: std.Io, base_url: []const u8, gpa: Allocator, model_opt: 
         .{ .emit_null_optional_fields = false },
     ) catch return error.OutOfMemory;
     defer gpa.free(body);
-    const resp = try requestStatusAware(io, base_url, gpa, "POST", "/v1/models/unload", body, 64 * 1024);
+    const resp = try requestStatusAware(io, base_url, gpa, "POST", "/v1/models/unload", body, 64 * 1024, null);
     gpa.free(resp);
 }
 
@@ -127,11 +245,13 @@ fn requestStatusAware(
     path: []const u8,
     body_opt: ?[]const u8,
     max_resp: usize,
+    timeout_ms: ?u32,
 ) llm.Error![]u8 {
     const hp = protocol.parseHostPort(base_url) catch return error.InvalidUrl;
     const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch return error.InvalidUrl;
     const stream = addr.connect(io, .{ .mode = .stream }) catch return error.ConnectionFailed;
     defer stream.close(io);
+    if (timeout_ms) |tms| live_metrics.setSocketTimeout(stream.socket.handle, tms);
 
     var wbuf: [2048]u8 = undefined;
     var sw = stream.writer(io, &wbuf);

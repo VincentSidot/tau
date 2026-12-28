@@ -33,6 +33,8 @@ pub const DirectorTracker = struct {
     last_issue_hash: u64 = 0,
     audit_rounds: u32 = 0,
     limits: dstore.PlanLimits = .{},
+    /// Hard ceiling chosen by the user (`#57.4`); model may choose less, never more.
+    user_limits: dstore.PlanLimits = .{},
 
     /// Releases tracked iteration records.
     pub fn deinit(self: *DirectorTracker, gpa: Allocator) void {
@@ -46,6 +48,7 @@ pub const DirectorTracker = struct {
         self.last_issue_hash = 0;
         self.audit_rounds = 0;
         self.limits = .{};
+        self.user_limits = .{};
     }
 
     /// Computes a stable 64-bit hash of `(prompt, seed, width, height)` for duplicate detection.
@@ -564,6 +567,7 @@ pub const MockBackend = struct {
     gpa: Allocator,
     png_b64: []const u8 = "",
     complete_reply: []const u8 = "{\"accepted\":true,\"verdicts\":[{\"id\":\"c1\",\"pass\":true,\"note\":\"ok\",\"bbox\":null}],\"summary\":\"good\",\"recommended_op\":\"accept\"}",
+    complete_calls: u32 = 0,
     image_calls: u32 = 0,
     files: std.StringHashMapUnmanaged([]u8) = .empty,
 
@@ -605,6 +609,7 @@ pub const MockBackend = struct {
 
     fn completeImpl(ctx: *anyopaque, gpa: Allocator, _: protocol.CompleteRequest) dc.BackendError![]u8 {
         const self: *MockBackend = @ptrCast(@alignCast(ctx));
+        self.complete_calls += 1;
         return try gpa.dupe(u8, self.complete_reply);
     }
 

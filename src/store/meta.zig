@@ -118,8 +118,9 @@ fn parseBoolField(val: std.json.Value) PatchError!FieldPatch(bool) {
     };
 }
 
-/// Applies `patch` onto a copy of `refs`, updating `updated_ts`.
-pub fn applyPatch(refs: protocol.SessionRefs, patch: MetadataPatch, now_s: i64) protocol.SessionRefs {
+/// Applies `patch` onto a copy of `refs` WITHOUT modifying `updated_ts` (`#49`, `#57.5`).
+/// `updated_ts` always reflects the timestamp of the last conversation node.
+pub fn applyPatch(refs: protocol.SessionRefs, patch: MetadataPatch) protocol.SessionRefs {
     var next = refs;
     switch (patch.title) {
         .keep => {},
@@ -161,9 +162,52 @@ pub fn applyPatch(refs: protocol.SessionRefs, patch: MetadataPatch, now_s: i64) 
         .clear => next.profile = null,
         .set => |v| next.profile = v,
     }
-    next.updated_ts = now_s;
     return next;
 }
+
+/// Returns the timestamp of the last node in `nodes`, falling back to `fallback_ts` (`created_ts`).
+pub fn lastNodeTs(nodes: []const protocol.SessionNode, fallback_ts: i64) i64 {
+    if (nodes.len == 0) return fallback_ts;
+    var i = nodes.len;
+    while (i > 0) {
+        i -= 1;
+        if (nodes[i].ts > 0) return nodes[i].ts;
+    }
+    return fallback_ts;
+}
+
+/// Bounded in-RAM set of session IDs whose `updated_ts` has already been verified/healed
+/// against their last node once since store init (`#57.5`).
+pub const HealedSet = struct {
+    map: std.StringHashMapUnmanaged(void) = .empty,
+
+    /// Releases all owned session ID keys.
+    pub fn deinit(self: *HealedSet, gpa: Allocator) void {
+        var it = self.map.keyIterator();
+        while (it.next()) |k| gpa.free(k.*);
+        self.map.deinit(gpa);
+    }
+
+    /// Clears all entries (called on vault lock).
+    pub fn clear(self: *HealedSet, gpa: Allocator) void {
+        var it = self.map.keyIterator();
+        while (it.next()) |k| gpa.free(k.*);
+        self.map.clearRetainingCapacity();
+    }
+
+    /// True if `sid` was already checked/healed.
+    pub fn contains(self: *const HealedSet, sid: []const u8) bool {
+        return self.map.contains(sid);
+    }
+
+    /// Marks `sid` as verified/healed (best-effort, bounded to 4096 entries).
+    pub fn mark(self: *HealedSet, gpa: Allocator, sid: []const u8) void {
+        if (self.map.contains(sid)) return;
+        if (self.map.count() >= 4096) return;
+        const dup = gpa.dupe(u8, sid) catch return;
+        self.map.put(gpa, dup, {}) catch gpa.free(dup);
+    }
+};
 
 /// Projects `SessionRefs` into an arena-owned `SessionSummary` (filling defaults for legacy refs).
 pub fn summaryFromRefs(
@@ -296,19 +340,21 @@ test "meta #49: tri-state PATCH parsing, UTF-8/length validation, applyPatch, fi
         .model = "qwen4",
         .neutrino_ns = "ns",
         .created_ts = 100,
+        .updated_ts = 100,
     };
-    const r1 = applyPatch(base, p1, 200);
+    const r1 = applyPatch(base, p1);
     try std.testing.expectEqualStrings("Fix auth", r1.title.?);
     try std.testing.expectEqualStrings("manual", r1.title_source.?);
-    try std.testing.expectEqual(@as(i64, 200), r1.updated_ts.?);
+    try std.testing.expectEqual(@as(i64, 100), r1.updated_ts.?);
 
-    // Clear title with null, leave project unchanged (absent).
+    // Clear title with null, leave project unchanged (absent), updated_ts untouched.
     const p2 = try parsePatchJson(a, "{\"title\":null,\"archived\":true}");
-    const r2 = applyPatch(r1, p2, 300);
+    const r2 = applyPatch(r1, p2);
     try std.testing.expect(r2.title == null);
     try std.testing.expect(r2.title_source == null);
     try std.testing.expectEqualStrings("tau", r2.project.?);
     try std.testing.expect(r2.archived.?);
+    try std.testing.expectEqual(@as(i64, 100), r2.updated_ts.?);
 
     // Invalid UTF-8 rejected.
     try std.testing.expectError(error.InvalidUtf8, parsePatchJson(a, "{\"title\":\"\xff\xfe\"}"));
@@ -400,4 +446,90 @@ test "store #49: metadata preserved across all refs writers (plain, encrypted, p
     st.vaultLock();
     try std.testing.expectError(error.VaultLocked, st.listSessions());
     try std.testing.expectError(error.VaultLocked, st.patchMetadata(enc_sid, .{ .pinned = .{ .set = true } }));
+}
+
+test "store #57.5: PATCH and auto-title leave updated_ts unchanged; new turn moves it; stale patched sessions heal once on read (plain, encrypted, private)" {
+    const store_mod = @import("root.zig");
+    const store_io = @import("io.zig");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_path);
+
+    var st = try store_mod.Store.init(gpa, io, root_path);
+    defer st.deinit();
+
+    // Helper: create session, test every PATCH field + auto-title leave updated_ts unchanged, then turn moves it.
+    const plain_sid = try st.createSessionWithMode(root_path, "qwen4", "sys", &.{}, .plain);
+    defer gpa.free(plain_sid);
+    const priv_sid = try st.createSessionWithMode(root_path, "qwen4", "sys", &.{}, .private);
+    defer gpa.free(priv_sid);
+    try st.vaultInit("pass-57-5", "k1", .{ .t = 1, .m = 256, .p = 1 });
+    const enc_sid = try st.createSessionWithMode(root_path, "qwen4", "sys", &.{}, .encrypted);
+    defer gpa.free(enc_sid);
+
+    const sids = [_][]const u8{ plain_sid, priv_sid, enc_sid };
+    for (sids) |sid| {
+        var r0 = try st.loadRefs(sid);
+        const orig_ts = r0.refs.updated_ts orelse r0.refs.created_ts;
+        try std.testing.expectEqual(r0.refs.created_ts, orig_ts);
+        r0.deinit();
+
+        // Simulate older created_ts/node ts by waiting or setting an earlier node timestamp directly:
+        // append a node with explicit ts = orig_ts - 1000, wait? Better: check every PATCH preserves orig_ts exactly,
+        // and appending a node with explicit ts = orig_ts + 500 moves updated_ts to orig_ts + 500!
+        // First patch every single metadata field + auto-title:
+        try st.patchMetadata(sid, .{ .title = .{ .set = "Renamed" }, .title_source = .{ .set = "manual" } });
+        try st.patchMetadata(sid, .{ .project = .{ .set = "proj-x" } });
+        try st.patchMetadata(sid, .{ .pinned = .{ .set = true } });
+        try st.patchMetadata(sid, .{ .archived = .{ .set = true } });
+        try st.patchMetadata(sid, .{ .kind = .{ .set = "imagine" } });
+        try st.patchMetadata(sid, .{ .mode = .{ .set = "chat" } });
+        try st.patchMetadata(sid, .{ .profile = .{ .set = "fast" } });
+        _ = try st.setAutoTitleIfNotManual(sid, "Forced Auto", true);
+
+        var r_after_patch = try st.loadRefs(sid);
+        defer r_after_patch.deinit();
+        try std.testing.expectEqual(orig_ts, r_after_patch.refs.updated_ts.?);
+
+        // A new turn node moves updated_ts to the new node's timestamp.
+        const future_ts = orig_ts + 1234;
+        const nid = try st.appendNode(sid, .{ .id = "", .ts = future_ts, .kind = .user, .content = "new turn" });
+        defer gpa.free(nid);
+        var r_after_turn = try st.loadRefs(sid);
+        defer r_after_turn.deinit();
+        try std.testing.expectEqual(future_ts, r_after_turn.refs.updated_ts.?);
+
+        // Patching AFTER the turn still leaves updated_ts at future_ts.
+        try st.patchMetadata(sid, .{ .pinned = .{ .set = false } });
+        var r_after_pin = try st.loadRefs(sid);
+        defer r_after_pin.deinit();
+        try std.testing.expectEqual(future_ts, r_after_pin.refs.updated_ts.?);
+    }
+
+    // Self-heal test: simulate a pre-#57 plain session whose updated_ts was polluted by an old PATCH!
+    {
+        var r_cur = try st.loadRefs(plain_sid);
+        defer r_cur.deinit();
+        const true_ts = r_cur.refs.updated_ts.?;
+        var polluted = r_cur.refs;
+        polluted.updated_ts = true_ts + 999999;
+        try store_io.writeRefsAtomic(gpa, io, root_path, plain_sid, polluted);
+
+        // Fresh Store opens the directory and reads the session -> heals updated_ts back to last node ts!
+        var st2 = try store_mod.Store.init(gpa, io, root_path);
+        defer st2.deinit();
+        try st2.vaultUnlock("pass-57-5", null, null);
+        var healed = try st2.loadRefs(plain_sid);
+        defer healed.deinit();
+        try std.testing.expectEqual(true_ts, healed.refs.updated_ts.?);
+
+        // Verify the healed value was persisted to disk!
+        var raw_disk = try store_io.loadRefsFile(gpa, io, root_path, plain_sid);
+        defer raw_disk.deinit();
+        try std.testing.expectEqual(true_ts, raw_disk.refs.updated_ts.?);
+    }
 }

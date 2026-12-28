@@ -270,6 +270,24 @@ pub const Engine = struct {
         defer mcp_bridge.deinit(gpa);
         const vfs_init = try self.workspaces.getOrCreate(session_id);
         try vfs_init.setScriptDirs(owned_refs.refs.cwd, self.tools_reg.global_config_dir);
+
+        // Resolve session's active mode & per-model profile BEFORE syncing permissions (`#52`, `#57.2`).
+        var owned_mode: ?modes_mod.OwnedMode = if (owned_refs.refs.mode) |mid|
+            modes_mod.getMode(gpa, self.store.io, self.tools_reg.global_config_dir, mid) catch null
+        else
+            null;
+        defer if (owned_mode) |*om| om.deinit();
+        var owned_profile: ?modes_mod.OwnedProfile = if (owned_refs.refs.profile) |pid|
+            modes_mod.getProfile(gpa, self.store.io, self.tools_reg.global_config_dir, owned_refs.refs.model, pid) catch null
+        else
+            null;
+        defer if (owned_profile) |*op| op.deinit();
+        const eff = modes_mod.resolveTurnParams(
+            req,
+            if (owned_profile) |op| op.profile else null,
+            if (owned_mode) |om| om.mode else null,
+        );
+        try self.perms.setProfileGuard(session_id, owned_refs.refs.cwd, eff.guard);
         try judge_mod.syncVoidPermissions(self, gpa, session_id, owned_refs.refs.cwd);
         try judge_mod.syncVoidStatus(self, gpa, session_id, owned_refs.refs, target_branch);
         const turn_num = self.workspaces.bumpTurn(session_id);
@@ -321,22 +339,6 @@ pub const Engine = struct {
         });
         errdefer gpa.free(last_head);
 
-        // Resolve session's active mode & per-model profile (`#52`: turn > session/profile > mode > null).
-        var owned_mode: ?modes_mod.OwnedMode = if (owned_refs.refs.mode) |mid|
-            modes_mod.getMode(gpa, self.store.io, self.tools_reg.global_config_dir, mid) catch null
-        else
-            null;
-        defer if (owned_mode) |*om| om.deinit();
-        var owned_profile: ?modes_mod.OwnedProfile = if (owned_refs.refs.profile) |pid|
-            modes_mod.getProfile(gpa, self.store.io, self.tools_reg.global_config_dir, owned_refs.refs.model, pid) catch null
-        else
-            null;
-        defer if (owned_profile) |*op| op.deinit();
-        const eff = modes_mod.resolveTurnParams(
-            req,
-            if (owned_profile) |op| op.profile else null,
-            if (owned_mode) |om| om.mode else null,
-        );
         if (eff.vram_mib) |vm| {
             _ = client.setVramFreeMib(gpa, vm, false);
         }

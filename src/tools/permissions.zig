@@ -49,7 +49,70 @@ pub const GuardMode = enum {
             .disabled => .ask,
         };
     }
+
+    /// Numeric strictness rank: `strict (3) > ask (2) > auto (1) > disabled (0)` (`#57.2`).
+    pub fn strictness(self: GuardMode) u8 {
+        return switch (self) {
+            .strict => 3,
+            .ask => 2,
+            .auto => 1,
+            .disabled => 0,
+        };
+    }
+
+    /// Parses a profile guard value (`"ask"`, `"auto"`, or `"strict"` only; rejects `"disabled"`, `#57.2`).
+    pub fn parseProfileGuard(raw: []const u8) ?GuardMode {
+        if (std.ascii.eqlIgnoreCase(raw, "ask")) return .ask;
+        if (std.ascii.eqlIgnoreCase(raw, "auto")) return .auto;
+        if (std.ascii.eqlIgnoreCase(raw, "strict")) return .strict;
+        return null;
+    }
 };
+
+/// Provenance of the effective guard applied to a session (`#57.2`).
+pub const GuardSource = enum {
+    session,
+    profile,
+    config,
+
+    /// Wire lowercase label (`"session" | "profile" | "config"`).
+    pub fn label(self: GuardSource) []const u8 {
+        return switch (self) {
+            .session => "session",
+            .profile => "profile",
+            .config => "config",
+        };
+    }
+};
+
+/// Resolved effective guard and provenance for a session (`#57.2`).
+pub const EffectiveGuard = struct {
+    guard: GuardMode,
+    source: GuardSource,
+    /// Non-null when a profile guard was looser than `permissions.zon` and therefore ignored.
+    ignored_profile_guard: ?GuardMode = null,
+};
+
+/// Computes the effective guard with strict precedence (`#57.2`):
+/// 1. Explicit user session choice (`POST /sessions/:id/permissions`), if set;
+/// 2. Profile guard, ONLY if as strict or stricter than `config_guard` (`strict > ask > auto > disabled`);
+/// 3. `config_guard` from `permissions.zon` (recording `ignored_profile_guard` if profile was looser).
+pub fn resolveEffectiveGuard(
+    session_guard: ?GuardMode,
+    profile_guard: ?GuardMode,
+    config_guard: GuardMode,
+) EffectiveGuard {
+    if (session_guard) |sg| {
+        return .{ .guard = sg, .source = .session, .ignored_profile_guard = null };
+    }
+    if (profile_guard) |pg| {
+        if (pg.strictness() >= config_guard.strictness()) {
+            return .{ .guard = pg, .source = .profile, .ignored_profile_guard = null };
+        }
+        return .{ .guard = config_guard, .source = .config, .ignored_profile_guard = pg };
+    }
+    return .{ .guard = config_guard, .source = .config, .ignored_profile_guard = null };
+}
 
 /// ZON file schema for `~/.config/tau/permissions.zon` and `<cwd>/.tau/permissions.zon`.
 pub const PermissionsFile = struct {

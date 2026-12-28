@@ -341,10 +341,19 @@ fn runCliTurn(
     dstore.rebuildTrackerFromArtifacts(gpa, http_be.backend(), sid, &tool_ctx.tracker) catch |err| {
         std.log.scoped(.imagine).debug("tracker rebuild failed: {t}", .{err});
     };
-    if (opt.drafts) |dr| tool_ctx.tracker.limits.drafts = dr;
-    if (opt.check) |ck| tool_ctx.tracker.limits.check = ck;
-    if (opt.rounds) |rd| tool_ctx.tracker.limits.rounds = rd;
-    tool_ctx.tracker.limits = tool_ctx.tracker.limits.normalized();
+    if (opt.drafts != null or opt.check != null or opt.rounds != null) {
+        var next_lim = tool_ctx.tracker.user_limits;
+        if (opt.drafts) |dr| next_lim.drafts = dr;
+        if (opt.check) |ck| next_lim.check = ck;
+        if (opt.rounds) |rd| next_lim.rounds = rd;
+        dstore.applyTurnLimits(gpa, http_be.backend(), sid, &tool_ctx.tracker, next_lim, opt.request) catch |err| {
+            std.log.scoped(.imagine).debug("applyTurnLimits failed: {t}", .{err});
+        };
+    }
+    if (dstore.formatLimitsDirective(gpa, tool_ctx.tracker.user_limits) catch null) |dir| {
+        defer gpa.free(dir);
+        prompt_buf.appendSlice(gpa, dir) catch return 1;
+    }
 
     const imgs_const: []const []const u8 = @ptrCast(attached_uris.items);
     const turn_body = std.json.Stringify.valueAlloc(gpa, .{

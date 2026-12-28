@@ -25,6 +25,18 @@ pub const PlanLimits = struct {
             .rounds = @min(self.rounds, 8),
         };
     }
+
+    /// Clamps a model-requested `PlanLimits` so user limits are a strict ceiling (`#57.4`):
+    /// `drafts = min(user, model)`, `rounds = min(user, model)`, `check = user and model`.
+    pub fn clampToCeiling(model_req: PlanLimits, ceiling: PlanLimits) PlanLimits {
+        const m = model_req.normalized();
+        const u = ceiling.normalized();
+        return .{
+            .drafts = @min(u.drafts, m.drafts),
+            .check = u.check and m.check,
+            .rounds = @min(u.rounds, m.rounds),
+        };
+    }
 };
 
 /// Single atomic checklist requirement with a stable short ID (`"c1"`, `"c2"`, ...).
@@ -80,6 +92,25 @@ pub const AuditRecord = struct {
     failed_ids: []const []const u8 = &.{},
     summary: []const u8 = "",
     recommended_op: []const u8 = "edit",
+    /// Present ONLY for pairwise comparisons (`#57.3`): iteration number compared against.
+    compared_with: ?u32 = null,
+    /// Present ONLY for pairwise comparisons (`#57.3`): winning iteration number.
+    winner: ?u32 = null,
+};
+
+/// Top-level JSON answer returned by `audit_image` when `compare_with` is set (`#57.3`).
+pub const PairwiseToolResponse = struct {
+    v: u32 = 1,
+    n: u32,
+    accepted: bool,
+    verdicts: []const AuditVerdict = &.{},
+    failed_ids: []const []const u8 = &.{},
+    summary: []const u8 = "",
+    recommended_op: []const u8 = "edit",
+    compared_with: u32,
+    winner: u32,
+    reason: []const u8,
+    other: AuditRecord,
 };
 
 /// Durable list of defect checklist IDs the user explicitly marked `leave` (`left_defects.json`).
@@ -88,10 +119,30 @@ pub const LeftDefectsRecord = struct {
     ids: []const []const u8 = &.{},
 };
 
-/// Strict OpenAI `response_format` JSON schema enforcing structured audit output (`#54`).
+/// Strict OpenAI `response_format` JSON schema enforcing single-image audit output (`#54`).
 pub const auditor_response_format_json: []const u8 =
     \\{"type":"json_schema","json_schema":{"name":"image_audit","strict":true,"schema":{"type":"object","additionalProperties":false,"required":["accepted","verdicts","summary","recommended_op"],"properties":{"accepted":{"type":"boolean"},"verdicts":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","pass","note","bbox"],"properties":{"id":{"type":"string"},"pass":{"type":"boolean"},"note":{"type":"string"},"bbox":{"anyOf":[{"type":"null"},{"type":"array","minItems":4,"maxItems":4,"items":{"type":"integer","minimum":0,"maximum":1000}}]}}}},"summary":{"type":"string"},"recommended_op":{"type":"string","enum":["accept","regenerate","edit","region","fork_ancestor"]}}}}}
 ;
+
+/// Strict OpenAI `response_format` JSON schema used ONLY for pairwise `compare_with` audits (`#57.3`).
+pub const pairwise_audit_schema_json: []const u8 =
+    \\{"type":"json_schema","json_schema":{"name":"image_pairwise_audit","strict":true,"schema":{"type":"object","additionalProperties":false,"required":["winner","reason","a","b"],"properties":{"winner":{"type":"string","enum":["A","B"]},"reason":{"type":"string"},"a":{"type":"object","additionalProperties":false,"required":["accepted","verdicts","summary","recommended_op"],"properties":{"accepted":{"type":"boolean"},"verdicts":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","pass","note","bbox"],"properties":{"id":{"type":"string"},"pass":{"type":"boolean"},"note":{"type":"string"},"bbox":{"anyOf":[{"type":"null"},{"type":"array","minItems":4,"maxItems":4,"items":{"type":"integer","minimum":0,"maximum":1000}}]}}}},"summary":{"type":"string"},"recommended_op":{"type":"string","enum":["accept","regenerate","edit","region","fork_ancestor"]}}},"b":{"type":"object","additionalProperties":false,"required":["accepted","verdicts","summary","recommended_op"],"properties":{"accepted":{"type":"boolean"},"verdicts":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","pass","note","bbox"],"properties":{"id":{"type":"string"},"pass":{"type":"boolean"},"note":{"type":"string"},"bbox":{"anyOf":[{"type":"null"},{"type":"array","minItems":4,"maxItems":4,"items":{"type":"integer","minimum":0,"maximum":1000}}]}}}},"summary":{"type":"string"},"recommended_op":{"type":"string","enum":["accept","regenerate","edit","region","fork_ancestor"]}}}}}}}
+;
+
+/// Arena-owned parsed pairwise audit result (`#57.3`).
+pub const OwnedPairwiseAudit = struct {
+    arena: std.heap.ArenaAllocator,
+    winner_n: u32,
+    loser_n: u32,
+    reason: []const u8,
+    a: AuditRecord,
+    b: AuditRecord,
+
+    /// Releases all owned strings and slices.
+    pub fn deinit(self: *OwnedPairwiseAudit) void {
+        self.arena.deinit();
+    }
+};
 
 /// Arena-owned parsed `AuditRecord`.
 pub const OwnedAudit = struct {
@@ -193,7 +244,87 @@ pub fn parseAuditResponse(
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
     }) catch return error.MalformedAudit;
-    const raw = parsed.value;
+    const rec = try buildCanonicalAudit(a, iter_n, parsed.value, left_ids);
+    return .{ .arena = arena, .record = rec };
+}
+
+/// Parses a pairwise comparison auditor reply (`{"winner":"A"|"B","reason":...,"a":...,"b":...}`)
+/// into canonical `AuditRecord`s for both `iter_a` and `iter_b` (`#57.3`).
+pub fn parsePairwiseAuditResponse(
+    gpa: Allocator,
+    iter_a: u32,
+    iter_b: u32,
+    raw_reply: []const u8,
+    left_ids: []const []const u8,
+) (Allocator.Error || error{MalformedAudit})!OwnedPairwiseAudit {
+    const trimmed = stripCodeFences(raw_reply);
+    if (trimmed.len == 0 or trimmed[0] != '{') return error.MalformedAudit;
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    const RawPairwise = struct {
+        winner: ?[]const u8 = null,
+        reason: []const u8 = "",
+        a: ?RawAuditShape = null,
+        b: ?RawAuditShape = null,
+    };
+    const parsed = std.json.parseFromSlice(RawPairwise, a, trimmed, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch return error.MalformedAudit;
+    const w_str = parsed.value.winner orelse return error.MalformedAudit;
+    const raw_a = parsed.value.a orelse return error.MalformedAudit;
+    const raw_b = parsed.value.b orelse return error.MalformedAudit;
+
+    const a_wins = if (std.ascii.eqlIgnoreCase(w_str, "A"))
+        true
+    else if (std.ascii.eqlIgnoreCase(w_str, "B"))
+        false
+    else
+        return error.MalformedAudit;
+
+    const winner_n: u32 = if (a_wins) iter_a else iter_b;
+    const loser_n: u32 = if (a_wins) iter_b else iter_a;
+
+    var rec_a = try buildCanonicalAudit(a, iter_a, raw_a, left_ids);
+    var rec_b = try buildCanonicalAudit(a, iter_b, raw_b, left_ids);
+    rec_a.compared_with = iter_b;
+    rec_a.winner = winner_n;
+    rec_b.compared_with = iter_a;
+    rec_b.winner = winner_n;
+
+    return .{
+        .arena = arena,
+        .winner_n = winner_n,
+        .loser_n = loser_n,
+        .reason = parsed.value.reason,
+        .a = rec_a,
+        .b = rec_b,
+    };
+}
+
+const RawVerdictShape = struct {
+    id: []const u8,
+    pass: bool,
+    note: []const u8 = "",
+    bbox: ?[4]u32 = null,
+};
+
+const RawAuditShape = struct {
+    accepted: ?bool = null,
+    verdicts: ?[]const RawVerdictShape = null,
+    summary: []const u8 = "",
+    recommended_op: []const u8 = "edit",
+};
+
+fn buildCanonicalAudit(
+    a: Allocator,
+    iter_n: u32,
+    raw: anytype,
+    left_ids: []const []const u8,
+) (Allocator.Error || error{MalformedAudit})!AuditRecord {
     const accepted_raw = raw.accepted orelse return error.MalformedAudit;
     const raw_verdicts = raw.verdicts orelse return error.MalformedAudit;
 
@@ -224,7 +355,6 @@ pub fn parseAuditResponse(
             return std.mem.order(u8, x, y) == .lt;
         }
     }.lessThan);
-    // Deduplicate sorted failed IDs in place.
     var unique_len: usize = 0;
     for (failed.items) |id| {
         if (unique_len == 0 or !std.mem.eql(u8, failed.items[unique_len - 1], id)) {
@@ -234,25 +364,70 @@ pub fn parseAuditResponse(
     }
     failed.shrinkRetainingCapacity(unique_len);
 
-    // If all non-left verdicts passed (and there was at least one active verdict),
-    // treat as accepted even if a left defect would have failed earlier.
     const effective_accepted = if (verdicts.items.len > 0)
         (failed.items.len == 0)
     else
         accepted_raw;
 
     return .{
-        .arena = arena,
-        .record = .{
-            .v = 1,
-            .n = iter_n,
-            .accepted = effective_accepted,
-            .verdicts = try verdicts.toOwnedSlice(a),
-            .failed_ids = try failed.toOwnedSlice(a),
-            .summary = raw.summary,
-            .recommended_op = raw.recommended_op,
-        },
+        .v = 1,
+        .n = iter_n,
+        .accepted = effective_accepted,
+        .verdicts = try verdicts.toOwnedSlice(a),
+        .failed_ids = try failed.toOwnedSlice(a),
+        .summary = raw.summary,
+        .recommended_op = raw.recommended_op,
     };
+}
+
+/// Replaces `limits` in `plan.json` (creating a minimal plan stub if none exists yet)
+/// BEFORE the first tool runs when a turn specifies user `limits` (`#57.4`).
+pub fn applyTurnLimits(
+    gpa: Allocator,
+    backend: dc.Backend,
+    sid: []const u8,
+    tracker: *v1.DirectorTracker,
+    user_limits: PlanLimits,
+    fallback_request: []const u8,
+) Allocator.Error!void {
+    const lim = user_limits.normalized();
+    tracker.user_limits = lim;
+    tracker.limits = lim;
+
+    if (try loadPlan(gpa, backend, sid)) |plan_val| {
+        var plan = plan_val;
+        defer plan.deinit();
+        var updated = plan.record;
+        updated.limits = lim;
+        savePlan(gpa, backend, sid, updated) catch |err| {
+            std.log.scoped(.imagine).debug("applyTurnLimits savePlan failed: {t}", .{err});
+        };
+    } else {
+        savePlan(gpa, backend, sid, .{
+            .v = 1,
+            .request = fallback_request,
+            .checklist = &.{},
+            .limits = lim,
+        }) catch |err| {
+            std.log.scoped(.imagine).debug("applyTurnLimits initial plan save failed: {t}", .{err});
+        };
+    }
+}
+
+/// Formats a concise per-turn directive telling the model the user's hard limits
+/// at the start of the turn without mutating the position-0 system prompt (`#57.4`).
+pub fn formatLimitsDirective(gpa: Allocator, lim: PlanLimits) Allocator.Error![]u8 {
+    const n = lim.normalized();
+    return gpa.print(
+        "\n[USER LIMITS (hard ceiling — you may use less, never more): drafts<={d}, check={}, rounds<={d}{s}{s}]",
+        .{
+            n.drafts,
+            n.check,
+            n.rounds,
+            if (!n.check) "; check=false: do NOT call audit_image" else "",
+            if (n.rounds == 0) "; rounds=0: never retouch autonomously after an audit" else "",
+        },
+    );
 }
 
 /// Saves `plan.json` into the session Artifact Store.
@@ -370,7 +545,9 @@ pub fn rebuildTrackerFromArtifacts(
     if (try loadPlan(gpa, backend, sid)) |plan_val| {
         var plan = plan_val;
         defer plan.deinit();
-        tracker.limits = plan.record.limits.normalized();
+        const lim = plan.record.limits.normalized();
+        tracker.limits = lim;
+        tracker.user_limits = lim;
     }
 
     const list_json = backend.listArtifacts(gpa, sid) catch |err| switch (err) {
@@ -435,6 +612,8 @@ pub fn rebuildTrackerFromArtifacts(
     }
 
     // 2. Replay audits in ascending `n` order to restore exact stop-rule streak & audit count.
+    // For pairwise comparisons (`compared_with != null`), replay ONLY the winner's record so
+    // one comparison counts as 1 round and uses the winner's failed IDs (`#57.3`).
     var loaded_any_audit = false;
     if (root.get("audits")) |av| {
         if (av == .array) {
@@ -444,9 +623,14 @@ pub fn rebuildTrackerFromArtifacts(
                 const rec = std.json.parseFromSlice(AuditRecord, a, entry_json, .{
                     .ignore_unknown_fields = true,
                 }) catch continue;
+                loaded_any_audit = true;
+                if (rec.value.compared_with != null) {
+                    if (rec.value.winner) |w| {
+                        if (rec.value.n != w) continue;
+                    }
+                }
                 const h = try failedIdSetHash(gpa, rec.value.failed_ids);
                 _ = tracker.recordAuditHash(rec.value.n, rec.value.accepted, h);
-                loaded_any_audit = true;
             }
         }
     }
@@ -459,6 +643,11 @@ pub fn rebuildTrackerFromArtifacts(
             const rec = std.json.parseFromSlice(AuditRecord, a, raw, .{
                 .ignore_unknown_fields = true,
             }) catch continue;
+            if (rec.value.compared_with != null) {
+                if (rec.value.winner) |w| {
+                    if (rec.value.n != w) continue;
+                }
+            }
             const h = try failedIdSetHash(gpa, rec.value.failed_ids);
             _ = tracker.recordAuditHash(rec.value.n, rec.value.accepted, h);
         }

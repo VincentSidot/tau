@@ -97,6 +97,7 @@ pub const Store = struct {
     mem: mem_mod.MemStore = .{},
     vault: vault.Vault = .{},
     summary_cache: meta.SummaryCache = .{},
+    healed_ts: meta.HealedSet = .{},
     cache_hits: u64 = 0,
     cache_misses: u64 = 0,
 
@@ -113,6 +114,7 @@ pub const Store = struct {
     pub fn deinit(self: *Store) void {
         self.mu.lockUncancelable(self.io);
         self.summary_cache.invalidate();
+        self.healed_ts.deinit(self.gpa);
         self.cache.deinit(self.gpa);
         self.mem.deinit(self.gpa);
         self.vault.deinit(self.gpa);
@@ -257,6 +259,7 @@ pub const Store = struct {
             .model = model,
             .neutrino_ns = ns,
             .created_ts = now_s,
+            .updated_ts = now_s,
             .client_tools = client_tools,
         };
         if (dek_opt) |dek| {
@@ -264,19 +267,36 @@ pub const Store = struct {
         } else {
             try self.writeRefsLocked(sid, refs);
         }
+        self.healed_ts.mark(self.gpa, sid);
         self.summary_cache.invalidate();
         return sid;
     }
 
     fn loadRefsLocked(self: *Store, session_id: []const u8) Error!OwnedRefs {
-        if (protocol.isPrivateSessionId(session_id)) {
-            return self.mem.loadRefs(self.gpa, session_id);
+        var owned = if (protocol.isPrivateSessionId(session_id))
+            try self.mem.loadRefs(self.gpa, session_id)
+        else blk: {
+            try store_io.validateSessionId(session_id);
+            if (try vault_io.isEncryptedSession(self.gpa, self.io, self.dir_path, session_id)) {
+                break :blk try vault_io.loadEncryptedRefsFile(&self.vault, self.gpa, self.io, self.dir_path, session_id);
+            }
+            break :blk try store_io.loadRefsFile(self.gpa, self.io, self.dir_path, session_id);
+        };
+        errdefer owned.deinit();
+        self.healUpdatedTsOnceLocked(session_id, &owned.refs);
+        return owned;
+    }
+
+    fn healUpdatedTsOnceLocked(self: *Store, session_id: []const u8, refs: *protocol.SessionRefs) void {
+        if (self.healed_ts.contains(session_id)) return;
+        self.healed_ts.mark(self.gpa, session_id);
+        var all = self.loadAllNodesLocked(session_id) catch return;
+        defer all.deinit();
+        const true_ts = meta.lastNodeTs(all.nodes, refs.created_ts);
+        if (refs.updated_ts == null or refs.updated_ts.? != true_ts) {
+            refs.updated_ts = true_ts;
+            self.writeRefsLocked(session_id, refs.*) catch return;
         }
-        try store_io.validateSessionId(session_id);
-        if (try vault_io.isEncryptedSession(self.gpa, self.io, self.dir_path, session_id)) {
-            return vault_io.loadEncryptedRefsFile(&self.vault, self.gpa, self.io, self.dir_path, session_id);
-        }
-        return store_io.loadRefsFile(self.gpa, self.io, self.dir_path, session_id);
     }
 
     fn loadAllNodesLocked(self: *Store, session_id: []const u8) Error!OwnedNodes {
@@ -360,8 +380,9 @@ pub const Store = struct {
         next_refs.head = node_id;
         next_refs.branches = updated_branches;
         next_refs.next_seq += 1;
-        next_refs.updated_ts = now_s;
+        next_refs.updated_ts = node.ts;
         try self.writeRefsLocked(session_id, next_refs);
+        self.healed_ts.mark(self.gpa, session_id);
         self.cache.invalidate(self.gpa, session_id);
         self.summary_cache.invalidate();
         return node_id;
@@ -389,7 +410,6 @@ pub const Store = struct {
         var next_refs = owned_refs.refs;
         next_refs.active_branch = bname;
         next_refs.branches = updated;
-        next_refs.updated_ts = @intCast(@divTrunc(std.Io.Timestamp.now(self.io, .real).toNanoseconds(), std.time.ns_per_s));
         try self.writeRefsLocked(session_id, next_refs);
         self.cache.invalidate(self.gpa, session_id);
         self.summary_cache.invalidate();
@@ -459,6 +479,7 @@ pub const Store = struct {
         next_refs.next_seq += 1;
         next_refs.updated_ts = now_s;
         try self.writeRefsLocked(session_id, next_refs);
+        self.healed_ts.mark(self.gpa, session_id);
         self.cache.invalidate(self.gpa, session_id);
         self.summary_cache.invalidate();
         return .{ .node_id = node_id, .old_ns = old_ns, .new_ns = new_ns };
@@ -625,6 +646,7 @@ pub const Store = struct {
         next_refs.next_seq += 1;
         next_refs.updated_ts = now_s;
         try self.writeRefsLocked(session_id, next_refs);
+        self.healed_ts.mark(self.gpa, session_id);
         self.cache.invalidate(self.gpa, session_id);
         self.summary_cache.invalidate();
 
@@ -644,24 +666,23 @@ pub const Store = struct {
         defer owned_refs.deinit();
         var next_refs = owned_refs.refs;
         next_refs.model = model;
-        next_refs.updated_ts = @intCast(@divTrunc(std.Io.Timestamp.now(self.io, .real).toNanoseconds(), std.time.ns_per_s));
         try self.writeRefsLocked(session_id, next_refs);
         self.summary_cache.invalidate();
     }
 
-    /// Atomically applies a tri-state metadata patch to `session_id`'s refs (plain, encrypted, or `--private`, `#49`).
+    /// Atomically applies a tri-state metadata patch to `session_id`'s refs without moving `updated_ts` (`#49`, `#57.5`).
     pub fn patchMetadata(self: *Store, session_id: []const u8, patch: meta.MetadataPatch) Error!void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         var owned_refs = try self.loadRefsLocked(session_id);
         defer owned_refs.deinit();
-        const now_s: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(self.io, .real).toNanoseconds(), std.time.ns_per_s));
-        const next_refs = meta.applyPatch(owned_refs.refs, patch, now_s);
+        const next_refs = meta.applyPatch(owned_refs.refs, patch);
         try self.writeRefsLocked(session_id, next_refs);
         self.summary_cache.invalidate();
     }
 
-    /// Sets an auto-generated title ONLY when `title_source != "manual"` unless `force == true` (`#49`).
+    /// Sets an auto-generated title ONLY when `title_source != "manual"` unless `force == true`,
+    /// without moving `updated_ts` (`#49`, `#57.5`).
     pub fn setAutoTitleIfNotManual(self: *Store, session_id: []const u8, title: []const u8, force: bool) Error!bool {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
@@ -673,11 +694,9 @@ pub const Store = struct {
             }
             if (owned_refs.refs.title != null) return false;
         }
-        const now_s: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(self.io, .real).toNanoseconds(), std.time.ns_per_s));
         var next_refs = owned_refs.refs;
         next_refs.title = title;
         next_refs.title_source = "auto";
-        next_refs.updated_ts = now_s;
         try self.writeRefsLocked(session_id, next_refs);
         self.summary_cache.invalidate();
         return true;
@@ -707,7 +726,6 @@ pub const Store = struct {
         var next_refs = owned_refs.refs;
         next_refs.head = target_node_id;
         next_refs.branches = updated;
-        next_refs.updated_ts = @intCast(@divTrunc(std.Io.Timestamp.now(self.io, .real).toNanoseconds(), std.time.ns_per_s));
         try self.writeRefsLocked(session_id, next_refs);
         self.cache.invalidate(self.gpa, session_id);
         self.summary_cache.invalidate();
@@ -758,6 +776,7 @@ pub const Store = struct {
             else
                 store_io.loadRefsFile(self.gpa, self.io, self.dir_path, sid)) catch continue;
             defer owned_refs.deinit();
+            self.healUpdatedTsOnceLocked(sid, &owned_refs.refs);
             list.append(a, try meta.summaryFromRefs(a, sid, owned_refs.refs, is_enc)) catch return error.OutOfMemory;
         }
         const slice = list.toOwnedSlice(a) catch return error.OutOfMemory;
@@ -841,6 +860,7 @@ pub const Store = struct {
         defer self.mu.unlock(self.io);
         self.vault.lock(self.gpa);
         self.summary_cache.invalidate();
+        self.healed_ts.clear(self.gpa);
         self.cache.deinit(self.gpa);
         self.cache = .{};
     }

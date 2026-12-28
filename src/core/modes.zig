@@ -15,6 +15,7 @@ const modes_wire = protocol.modes;
 pub const ModeError = error{
     OutOfMemory,
     InvalidId,
+    InvalidGuard,
     BuiltinReadOnly,
     NotFound,
     InvalidFile,
@@ -239,6 +240,7 @@ pub const EffectiveTurnParams = struct {
     tool_mode: ?[]const u8 = null,
     allowed_tools: ?[]const []const u8 = null,
     vram_mib: ?u64 = null,
+    guard: ?[]const u8 = null,
 };
 
 /// Resolves per-field parameters (`turn > profile > mode > null`) without copying unset defaults.
@@ -259,6 +261,7 @@ pub fn resolveTurnParams(
         .tool_mode = req.tool_mode orelse m.tool_mode,
         .allowed_tools = req.allowed_tools orelse m.allowed_tools,
         .vram_mib = p.vram_mib,
+        .guard = p.guard,
     };
 }
 
@@ -462,6 +465,11 @@ pub fn putProfile(
 ) ModeError!void {
     try validateId(model);
     try validateId(id);
+    if (req.guard) |g| {
+        if (@import("tools").permissions.GuardMode.parseProfileGuard(g) == null) {
+            return error.InvalidGuard;
+        }
+    }
     const gd = global_config_dir orelse return error.IoFailed;
 
     const dir_path = try gpa.print("{s}/profiles/{s}", .{ gd, model });

@@ -477,6 +477,7 @@ test {
     _ = client_tools;
     _ = runs_mod;
     _ = notify_mod;
+    _ = @import("mode_routes.zig");
     _ = @import("media_routes.zig");
     _ = @import("vault_routes.zig");
     _ = grants_mod;

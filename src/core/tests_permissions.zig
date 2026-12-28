@@ -391,3 +391,111 @@ test "approvals #44: deny/timeout/wait modes, cancel during wait, wrong session,
     try std.testing.expectEqualStrings("cancel", wait_cap.resolved_decider_buf[0..wait_cap.resolved_decider_len]);
     try std.testing.expectEqual(@as(i32, 130), r_wait.exit_code);
 }
+
+test "permissions #57.2: full (session, profile, config) precedence table and strict profile refuses bash elevation without asking" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const perms = @import("tools").permissions;
+
+    // 1. Full precedence table: strict (3) > ask (2) > auto (1) > disabled (0).
+    // Session choice always wins over both profile and config.
+    const t_sess = perms.resolveEffectiveGuard(.disabled, .strict, .strict);
+    try std.testing.expectEqual(perms.GuardMode.disabled, t_sess.guard);
+    try std.testing.expectEqual(perms.GuardSource.session, t_sess.source);
+    try std.testing.expectEqual(@as(?perms.GuardMode, null), t_sess.ignored_profile_guard);
+
+    // Profile stricter than config -> profile wins.
+    const t_stricter = perms.resolveEffectiveGuard(null, .strict, .ask);
+    try std.testing.expectEqual(perms.GuardMode.strict, t_stricter.guard);
+    try std.testing.expectEqual(perms.GuardSource.profile, t_stricter.source);
+    try std.testing.expectEqual(@as(?perms.GuardMode, null), t_stricter.ignored_profile_guard);
+
+    // Profile equal to config -> profile wins.
+    const t_equal = perms.resolveEffectiveGuard(null, .ask, .ask);
+    try std.testing.expectEqual(perms.GuardMode.ask, t_equal.guard);
+    try std.testing.expectEqual(perms.GuardSource.profile, t_equal.source);
+    try std.testing.expectEqual(@as(?perms.GuardMode, null), t_equal.ignored_profile_guard);
+
+    // Profile looser than config -> config wins and ignored_profile_guard is reported!
+    const t_looser = perms.resolveEffectiveGuard(null, .auto, .ask);
+    try std.testing.expectEqual(perms.GuardMode.ask, t_looser.guard);
+    try std.testing.expectEqual(perms.GuardSource.config, t_looser.source);
+    try std.testing.expectEqual(@as(?perms.GuardMode, .auto), t_looser.ignored_profile_guard);
+
+    const t_looser2 = perms.resolveEffectiveGuard(null, .ask, .strict);
+    try std.testing.expectEqual(perms.GuardMode.strict, t_looser2.guard);
+    try std.testing.expectEqual(perms.GuardSource.config, t_looser2.source);
+    try std.testing.expectEqual(@as(?perms.GuardMode, .ask), t_looser2.ignored_profile_guard);
+
+    // No profile -> config wins.
+    const t_none = perms.resolveEffectiveGuard(null, null, .auto);
+    try std.testing.expectEqual(perms.GuardMode.auto, t_none.guard);
+    try std.testing.expectEqual(perms.GuardSource.config, t_none.source);
+    try std.testing.expectEqual(@as(?perms.GuardMode, null), t_none.ignored_profile_guard);
+
+    // Profile guard parser accepts ask|auto|strict only (rejects disabled/bogus).
+    try std.testing.expectEqual(@as(?perms.GuardMode, .ask), perms.GuardMode.parseProfileGuard("ask"));
+    try std.testing.expectEqual(@as(?perms.GuardMode, .auto), perms.GuardMode.parseProfileGuard("auto"));
+    try std.testing.expectEqual(@as(?perms.GuardMode, .strict), perms.GuardMode.parseProfileGuard("strict"));
+    try std.testing.expectEqual(@as(?perms.GuardMode, null), perms.GuardMode.parseProfileGuard("disabled"));
+    try std.testing.expectEqual(@as(?perms.GuardMode, null), perms.GuardMode.parseProfileGuard("bogus"));
+
+    // 2. Live execution: under a `strict` profile (with default `ask` config), a bash elevation
+    // is immediately refused by :policy WITHOUT emitting `approval_required`!
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_path);
+    const cfg_dir = try gpa.print("{s}/cfg", .{root_path});
+    defer gpa.free(cfg_dir);
+
+    var eng = try core.Engine.init(gpa, io, root_path, cfg_dir);
+    defer eng.deinit();
+
+    // Put strict profile & verify `disabled` is rejected by `putProfile`.
+    try std.testing.expectError(error.InvalidGuard, core.modes_mod.putProfile(gpa, io, cfg_dir, "qwen4", "bad", .{ .guard = "disabled" }));
+    try core.modes_mod.putProfile(gpa, io, cfg_dir, "qwen4", "lockdown", .{ .guard = "strict" });
+
+    const sid = try eng.store.createSession(root_path, "qwen4", "sys");
+    defer gpa.free(sid);
+    try eng.store.patchMetadata(sid, .{ .profile = .{ .set = "lockdown" } });
+
+    const calls = [_]protocol.ToolCall{.{
+        .id = "c_net",
+        .name = "bash",
+        .arguments = "{\"cmd\":\"echo hi\",\"elevation\":{\"need\":[\"net:example.org\"],\"reason\":\"fetch\"}}",
+    }};
+    const replies = [_]llm.MockReply{
+        .{ .tool_calls = &calls },
+        .{ .content = "refused as expected" },
+    };
+    var mock: llm.MockClient = .{ .replies = &replies };
+    var cancel = std.atomic.Value(bool).init(false);
+
+    const Sink = struct {
+        saw_approval: bool = false,
+        saw_policy_deny: bool = false,
+        fn emit(ctx: *anyopaque, ev: protocol.TurnEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (ev.type == .approval_required) self.saw_approval = true;
+            if (ev.type == .tool_end) {
+                if (ev.output) |o| {
+                    if (std.mem.find(u8, o, "guard mode is 'strict'") != null) self.saw_policy_deny = true;
+                }
+            }
+        }
+    };
+    var sink: Sink = .{};
+    var outcome = try eng.runTurn(gpa, sid, .{ .content = "fetch" }, mock.client(), .{ .ctx = &sink, .emitFn = Sink.emit }, &cancel);
+    defer outcome.deinit(gpa);
+
+    try std.testing.expect(!sink.saw_approval);
+    try std.testing.expect(sink.saw_policy_deny);
+
+    // Removing the profile restores `permissions.zon` (`ask`) on the next check.
+    try eng.store.patchMetadata(sid, .{ .profile = .clear });
+    try eng.perms.setProfileGuard(sid, root_path, null);
+    const flags = try eng.perms.statusFlags(sid, root_path);
+    try std.testing.expectEqual(perms.GuardMode.ask, flags.guard);
+    try std.testing.expectEqual(perms.GuardSource.config, flags.guard_source);
+}

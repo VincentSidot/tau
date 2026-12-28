@@ -890,15 +890,38 @@ pub fn handlePermissions(
         );
     }
 
+    // Apply the session's active profile guard (if any) before reading effective status (`#57.2`).
+    var owned_profile: ?core.modes_mod.OwnedProfile = if (owned_refs.refs.profile) |pid|
+        core.modes_mod.getProfile(d.gpa, d.io, d.config.global_config_dir, owned_refs.refs.model, pid) catch null
+    else
+        null;
+    defer if (owned_profile) |*op| op.deinit();
+    try d.engine.perms.setProfileGuard(
+        sid,
+        owned_refs.refs.cwd,
+        if (owned_profile) |op| op.profile.guard else null,
+    );
+
     try core.judge_mod.syncVoidPermissions(&d.engine, d.gpa, sid, owned_refs.refs.cwd);
     const flags = try d.engine.perms.statusFlags(sid, owned_refs.refs.cwd);
     const text = try d.engine.perms.formatPermissionsAlloc(d.gpa, sid, owned_refs.refs.cwd);
     defer d.gpa.free(text);
 
-    try routes.respondJson(d.gpa, req, .ok, .{
+    const PermsResp = struct {
+        session_id: []const u8,
+        profile: []const u8,
+        guard: []const u8,
+        guard_source: []const u8,
+        guard_ignored: ?[]const u8 = null,
+        afk: bool,
+        text: []const u8,
+    };
+    try routes.respondJson(d.gpa, req, .ok, PermsResp{
         .session_id = sid,
         .profile = flags.profile.name(),
         .guard = flags.guard.label(),
+        .guard_source = flags.guard_source.label(),
+        .guard_ignored = if (flags.guard_ignored) |ig| ig.label() else null,
         .afk = flags.afk,
         .text = text,
     });
