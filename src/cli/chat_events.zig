@@ -136,6 +136,7 @@ pub fn handleAsyncEvent(
         .tasks_snapshot => |tsnap| {
             const out = tsnap.running();
             if (self.streaming and out > 0 and self.agents.running() == 0) chat_films.agentsOut(self, out);
+            if (self.streaming and out < self.agents.running()) self.hear(.land);
             self.agents.setTasks(tsnap);
             ctx.markDirty();
         },

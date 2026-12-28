@@ -85,6 +85,7 @@ In `tau chat`:
 - Closing the window or losing the SSH link lets the turn finish on the daemon; `Ctrl+C` or `Esc` stops it.
 - Pictures (`ctrl+x i`, `/imagine`) are drawn by `tau-imagine studio`, found at `TAU_IMAGINE_URL` (default `http://127.0.0.1:7430`). Without it the start screen says so.
 - `TAU_MOTION=off|small|all` (default `all`): `small` keeps the line alive without the films, `off` moves nothing. Over SSH, with `NO_COLOR` or without the focus, films never play.
+- `TAU_SOUND=off` keeps it silent. Sounds are baked in the binary (`tools/bake_sounds.mjs`) and played by `pw-cat`, `pacat` or `play`; without them, over SSH or without the focus there is no sound.
 - Pictures need the Kitty graphics protocol; elsewhere (tmux, plain terminals) they are drawn with quarter blocks.
 
 ---

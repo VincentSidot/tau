@@ -74,6 +74,11 @@ pub fn length(name: Name) u16 {
     return n;
 }
 
+/// The frame of its first cut.
+pub fn firstCut(name: Name) u16 {
+    return shotsOf(name)[0].frames;
+}
+
 /// The picture jumps at this frame: a cut, where the rows tear.
 pub fn isCut(name: Name, frame: u16) bool {
     var at: u16 = 0;

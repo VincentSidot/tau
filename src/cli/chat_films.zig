@@ -6,6 +6,7 @@ const std = @import("std");
 const protocol = @import("protocol");
 const tui = @import("tui");
 const chat_tui = @import("chat_tui.zig");
+const Sound = @import("sound.zig").Sound;
 
 const Allocator = std.mem.Allocator;
 const Model = chat_tui.ChatTuiModel;
@@ -69,8 +70,7 @@ pub const Player = struct {
         self.films.render(gpa, surf, theme, p.name, p.frame, self.story, p.whole);
     }
 
-    /// The next frame. Returns `false` when nothing plays.
-    pub fn tick(self: *Player) bool {
+    fn next(self: *Player) bool {
         const p = if (self.playing) |*p| p else return false;
         p.frame += 1;
         if (p.frame >= films.length(p.name)) self.playing = null;
@@ -78,11 +78,47 @@ pub const Player = struct {
     }
 };
 
+/// The next frame, and its sound when it is the one that starts it. Returns `false` when nothing plays.
+pub fn tick(m: *Model) bool {
+    if (!m.films.next()) return false;
+    sound(m);
+    return true;
+}
+
+/// Starts the sound of the film on the frame it belongs to: the music with the first one, the
+/// short sounds on the first cut. Among the words it is half as loud.
+fn sound(m: *Model) void {
+    const p = m.films.playing orelse return;
+    const s = soundOf(p.name);
+    if (p.frame != if (isShort(s)) films.firstCut(p.name) else 0) return;
+    if (m.focus) m.speaker.play(s, if (p.whole) 1 else 0.5);
+}
+
+fn isShort(s: Sound) bool {
+    return s == .ask or s == .halt;
+}
+
+fn soundOf(name: Name) Sound {
+    return switch (name) {
+        inline else => |n| @field(Sound, @tagName(n)),
+    };
+}
+
+/// The film leaves before its end, and so does its sound.
+pub fn stop(m: *Model) void {
+    if (m.films.playing == null) return;
+    m.films.playing = null;
+    m.speaker.hush(true);
+}
+
 /// Starts a film, if this is a moment for it.
 pub fn play(m: *Model, name: Name) void {
     const f = &m.films;
     const env = m.state.term_env;
-    if (m.motion != .all or env.remote or env.no_color or !m.focus) return;
+    if (m.motion != .all or env.remote or env.no_color or !m.focus) {
+        if (isShort(soundOf(name))) m.hear(soundOf(name));
+        return;
+    }
     if (f.playing) |p| {
         // What needs the person goes first.
         const urgent = p.name == .ask or p.name == .halt;
@@ -92,8 +128,9 @@ pub fn play(m: *Model, name: Name) void {
     const calm = !writing and (name == .opening or m.now_ms - m.last_key_ms >= calm_ms);
     const whole = calm and !f.seen.contains(name);
     f.seen.insert(name);
-    if (!whole and name == .picture) return;
+    if (!whole and name == .picture) return m.hear(.land);
     f.playing = .{ .name = name, .whole = whole };
+    sound(m);
 }
 
 /// A key while a film has the window ends it. Returns `true` when the key was only for that:
@@ -101,7 +138,7 @@ pub fn play(m: *Model, name: Name) void {
 pub fn endByKey(m: *Model) bool {
     if (!m.films.isWhole()) return false;
     const name = m.films.playing.?.name;
-    m.films.playing = null;
+    stop(m);
     return name == .ask;
 }
 

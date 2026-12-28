@@ -21,6 +21,7 @@ const chat_spaces = @import("chat_spaces.zig");
 const chat_start = @import("chat_start.zig");
 const chat_tui_keys = @import("chat_tui_keys.zig");
 const chat_tui_view = @import("chat_tui_view.zig");
+const sound = @import("sound.zig");
 const chat_reel = @import("chat_reel.zig");
 const chat_imagine = @import("chat_imagine.zig");
 const chat_motion = @import("chat_motion.zig");
@@ -132,6 +133,7 @@ pub const ChatTuiModel = struct {
     /// Turns left on their way whose last events are still in the queue.
     left_turns: u32 = 0,
     films: chat_films.Player = .{},
+    speaker: sound.Speaker = .{},
     /// The line goes to another row, in four hard steps.
     slide: ?Slide = null,
     /// Where the line was on the start screen, while it is shown.
@@ -231,6 +233,7 @@ pub const ChatTuiModel = struct {
         self.agents.deinit();
         self.sessions.deinit();
         self.films.deinit(self.gpa);
+        self.speaker.deinit();
     }
 
     /// Goes away from this session, which keeps working if it was: nobody watches it any more.
@@ -274,8 +277,22 @@ pub const ChatTuiModel = struct {
         self.link_lost = false;
         self.picked = .nothing;
         self.menu.open = false;
-        self.films.playing = null;
+        chat_films.stop(self);
         self.doc_version +%= 1;
+    }
+
+    /// Plays a sound, if someone is there.
+    pub fn hear(self: *ChatTuiModel, what: sound.Sound) void {
+        if (self.focus) self.speaker.play(what, 1);
+    }
+
+    /// The sound of a list after a key: it moved from `was`, took something, or refused.
+    pub fn hearList(self: *ChatTuiModel, list: *const tui.widgets.dropdown.Dropdown, was: usize, out: tui.widgets.dropdown.Outcome) void {
+        switch (out) {
+            .take, .number => self.hear(.press),
+            .none => if (list.refused) self.hear(.refuse) else if (list.selected != was) self.hear(.tick),
+            .closed => {},
+        }
     }
 
     /// Says something for a moment, in the corner.
@@ -447,6 +464,7 @@ pub const ChatTuiModel = struct {
             },
             .focus_lost => {
                 self.focus = false;
+                self.speaker.hush(false);
                 ctx.markDirty();
             },
         }
@@ -487,7 +505,7 @@ pub const ChatTuiModel = struct {
             }
         }
 
-        if (self.films.tick()) {
+        if (chat_films.tick(self)) {
             if (self.films.playing == null and self.start_row == null and chat_start.isShown(self)) self.slide = .{};
             ctx.markDirty();
         }
@@ -616,6 +634,7 @@ pub fn runInteractive(st: *chat.ChatState) u8 {
     }
     chat_agents.reloadSessionHistory(&model);
     chat_perms.refreshBadge(st.gpa, st.io, st, &model.sandbox_badge);
+    model.speaker.open(st.io, st.term_env.sound, st.term_env.remote);
     if (chat_start.isShown(&model)) chat_films.play(&model, .opening);
 
     tui.app.App(ChatTuiModel).run(st.gpa, st.io, &model, .{
@@ -634,6 +653,8 @@ test {
     _ = @import("chat_tui_test.zig");
     _ = @import("chat_shell.zig");
     _ = @import("chat_films.zig");
+    _ = @import("sound.zig");
+    _ = @import("sound_codec.zig");
     _ = @import("chat_imagine.zig");
     _ = @import("chat_sentence.zig");
     _ = @import("chat_sessions.zig");

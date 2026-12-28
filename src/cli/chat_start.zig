@@ -47,7 +47,10 @@ pub fn handleKey(m: *Model, k: tui.input.KeyEvent, ctx: *Ctx) Allocator.Error!bo
         const t = topic(m);
         var room: chat_sentence.Room = .{};
         ctx.markDirty();
-        try chat_sentence.take(m, t, m.menu.handleKey(chat_sentence.choices(m, t, &room), k), ctx);
+        const was = m.menu.selected;
+        const out = m.menu.handleKey(chat_sentence.choices(m, t, &room), k);
+        m.hearList(&m.menu, was, out);
+        try chat_sentence.take(m, t, out, ctx);
         if (k.code != .tab) return true;
         m.menu.open = false;
     }
@@ -118,7 +121,9 @@ pub fn press(m: *Model, col: u16, row: u16, ctx: *Ctx) Allocator.Error!bool {
     if (m.menu.open) {
         const t = topic(m);
         var room: chat_sentence.Room = .{};
-        try chat_sentence.take(m, t, m.menu.press(chat_sentence.choices(m, t, &room), col, row), ctx);
+        const out = m.menu.press(chat_sentence.choices(m, t, &room), col, row);
+        m.hearList(&m.menu, m.menu.selected, out);
+        try chat_sentence.take(m, t, out, ctx);
         return true;
     }
     for (m.word_places[0..chat_sentence.topics(m).len], 0..) |r, i| {

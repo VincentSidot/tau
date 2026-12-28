@@ -252,6 +252,7 @@ pub fn launchTurn(
     ctx: *tui.app.Context(CustomEvent),
 ) Allocator.Error!void {
     const first = self.entries.items.len == 0;
+    self.hear(.send);
     var user_entry: ChatEntry = .{ .role = .user };
     errdefer user_entry.deinit(self.gpa);
     try user_entry.text.appendSlice(self.gpa, content);

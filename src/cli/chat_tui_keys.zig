@@ -188,6 +188,7 @@ pub fn handleKey(
                         if (rsn) |p| self.gpa.free(p);
                     }
                 }
+                self.hear(if (std.mem.eql(u8, sub.decision, "deny")) .refuse else .press);
                 self.setToast(if (std.mem.eql(u8, sub.decision, "deny")) .warning else .success, chat_perms.decisionLabel(sub.decision));
                 ctx.markDirty();
                 return;

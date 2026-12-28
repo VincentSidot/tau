@@ -59,6 +59,7 @@ pub fn close(m: *Model) void {
 /// Goes to `space`, from wherever one is.
 pub fn open(m: *Model, space: Space, ctx: *Ctx) Allocator.Error!void {
     close(m);
+    m.hear(.space);
     switch (space) {
         .chat => try chat_start.go(m, false, ctx.io),
         .imagine => {
