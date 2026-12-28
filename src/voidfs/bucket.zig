@@ -127,11 +127,14 @@ pub const SignedMsg = struct {
     seq: u64,
     from: []u8,
     text: []u8,
+    /// Optional model-only context note attached to a live steer (`#70`).
+    note: ?[]u8 = null,
 
-    /// Releases owned sender ID and message text.
+    /// Releases owned sender ID, message text, and optional note.
     pub fn deinit(self: *SignedMsg, gpa: Allocator) void {
         gpa.free(self.from);
         gpa.free(self.text);
+        if (self.note) |n| gpa.free(n);
     }
 };
 

@@ -385,10 +385,13 @@ fn handleShareRead(
                 if (seq > cap) continue;
             }
         }
-        try filtered.append(d.gpa, n);
+        var clean = n;
+        // Never expose internal model-only notes on shared links (`#70.4`).
+        clean.note = null;
+        try filtered.append(d.gpa, clean);
     }
 
-    const nodes_view = if (resolved.max_seq != null) filtered.items else all.nodes;
+    const nodes_view = filtered.items;
     const head_id = if (resolved.max_seq != null and nodes_view.len > 0)
         nodes_view[nodes_view.len - 1].id
     else

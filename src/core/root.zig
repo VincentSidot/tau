@@ -341,10 +341,15 @@ pub const Engine = struct {
             break :blk formatted;
         } else req.content;
 
+        var owned_inherited_note: ?[]u8 = null;
+        defer if (owned_inherited_note) |in| gpa.free(in);
+        const turn_note: ?[]const u8 = try tool_dispatch.resolveTurnNote(self, gpa, session_id, req, &owned_inherited_note);
+
         var last_head = try self.store.appendNodeOnBranch(session_id, target_branch, null, .{
             .id = "",
             .kind = .user,
             .content = turn_content,
+            .note = turn_note,
             .images = req.images,
         });
         errdefer gpa.free(last_head);
@@ -395,18 +400,19 @@ pub const Engine = struct {
             // in append-only order (zero KV cache invalidation).
             if (steps > 0) {
                 if (self.workspaces.getExisting(session_id)) |vfs| {
-                    const steered = try vfs.drainAgentInbox(gpa, "main");
-                    defer gpa.free(steered);
-                    if (steered.len > 0) {
+                    var steered = try vfs.drainAgentInboxWithNote(gpa, "main");
+                    defer steered.deinit(gpa);
+                    if (steered.text.len > 0) {
                         const steer_node_id = try self.store.appendNodeOnBranch(session_id, target_branch, null, .{
                             .id = "",
                             .kind = .user,
-                            .content = steered,
+                            .content = steered.text,
+                            .note = steered.note,
                         });
                         gpa.free(last_head);
                         last_head = steer_node_id;
                         if (sink) |s| {
-                            s.emit(.{ .type = .steer_applied, .text = steered });
+                            s.emit(.{ .type = .steer_applied, .text = steered.text });
                         }
                     }
                 }

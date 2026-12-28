@@ -295,6 +295,40 @@ fn notifyStalenessAfterHostTool(
     }
 }
 
+/// Resolves the model-only `note` for a user turn: uses explicit `req.note` when provided,
+/// otherwise inherits the prior node's `note` when retrying/editing via `req.from_node_id` (`#70`).
+pub fn resolveTurnNote(
+    engine: *core.Engine,
+    gpa: Allocator,
+    session_id: []const u8,
+    req: protocol.TurnRequest,
+    owned_out: *?[]u8,
+) Allocator.Error!?[]const u8 {
+    if (req.note) |raw_note| {
+        const tr = std.mem.trim(u8, raw_note, " \t\r\n");
+        return if (tr.len > 0) tr else null;
+    }
+    const src_nid = req.from_node_id orelse return null;
+    var all_nodes = engine.store.loadAllNodes(session_id) catch |err| {
+        std.log.scoped(.core).debug("failed loading nodes for from_node_id note inheritance: {t}", .{err});
+        return null;
+    };
+    defer all_nodes.deinit();
+    for (all_nodes.nodes) |n| {
+        if (std.mem.eql(u8, n.id, src_nid)) {
+            if (n.note) |old_note| {
+                const tr = std.mem.trim(u8, old_note, " \t\r\n");
+                if (tr.len > 0) {
+                    owned_out.* = try gpa.dupe(u8, tr);
+                    return owned_out.*;
+                }
+            }
+            return null;
+        }
+    }
+    return null;
+}
+
 /// Resolves `media:<file>` sidecar references on `nodes` into lightweight
 /// `neutrino://media/<sha256>` handles (when Neutrino `#159` advertises `vision.media_refs`),
 /// `file://` URIs, or inline `data:` URIs.

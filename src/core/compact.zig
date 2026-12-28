@@ -109,7 +109,7 @@ pub fn runCompact(
     }
 
     const prompt = req.instructions orelse
-        "Summarize our session so far concisely for seamless continuation: preserve goals, key decisions, modified files, and open next steps. Do not call tools.";
+        "Summarize our session so far concisely for seamless continuation: preserve goals, key decisions, modified files, and open next steps. Any [NOTE FOR MODEL (not written by the user)] blocks are app/system context: you may use their facts, but never quote or attribute them as the user's words. Do not call tools.";
     try nodes.append(gpa, .{
         .id = "compact-req",
         .kind = .user,
@@ -232,10 +232,14 @@ pub fn commitModelCompact(
     const KeptMsg = struct {
         kind: protocol.NodeKind,
         content: []u8,
+        note: ?[]u8 = null,
     };
     var kept_turns: std.ArrayList(KeptMsg) = .empty;
     defer {
-        for (kept_turns.items) |km| gpa.free(km.content);
+        for (kept_turns.items) |km| {
+            gpa.free(km.content);
+            if (km.note) |n| gpa.free(n);
+        }
         kept_turns.deinit(gpa);
     }
     if (pending.keep_last > 0) {
@@ -252,7 +256,13 @@ pub fn commitModelCompact(
                 }
             } else if (n.kind == .user) {
                 if (n.content) |c| {
-                    try kept_turns.append(gpa, .{ .kind = .user, .content = try gpa.dupe(u8, c) });
+                    const note_dup: ?[]u8 = if (n.note) |nt| try gpa.dupe(u8, nt) else null;
+                    errdefer if (note_dup) |nd| gpa.free(nd);
+                    try kept_turns.append(gpa, .{
+                        .kind = .user,
+                        .content = try gpa.dupe(u8, c),
+                        .note = note_dup,
+                    });
                     collected_user += 1;
                 }
             }
@@ -293,12 +303,13 @@ pub fn commitModelCompact(
     // on the fresh KV namespace, before any preserved `:keep-last` turns (`#58`).
     try reinjectMcpInstructions(engine, gpa, session_id, &cfg, owned_refs.refs.cwd, &head_id);
 
-    // 5. Re-append `:keep-last` clean turns under the new head.
+    // 5. Re-append `:keep-last` clean turns under the new head (preserving `content` and `note` apart, `#70`).
     for (kept_turns.items) |km| {
         const next_id = try engine.store.appendNode(session_id, .{
             .id = "",
             .kind = km.kind,
             .content = km.content,
+            .note = km.note,
         });
         gpa.free(head_id);
         head_id = next_id;

@@ -330,23 +330,86 @@ pub const VoidFS = struct {
         return .{ .value = cloned, .meta = meta };
     }
 
-    /// Drains and clears all unread inbox messages for `agent_id`, returning them newline-joined.
-    /// Returns an empty slice when the inbox is empty.
-    pub fn drainAgentInbox(self: *VoidFS, gpa: Allocator, agent_id: []const u8) Allocator.Error![]u8 {
+    /// Owned result of draining an agent's inbox with optional separated model note (`#70`).
+    pub const DrainedInbox = struct {
+        text: []u8,
+        note: ?[]u8 = null,
+
+        /// Releases owned text and optional note.
+        pub fn deinit(self: *DrainedInbox, gpa: Allocator) void {
+            gpa.free(self.text);
+            if (self.note) |n| gpa.free(n);
+        }
+    };
+
+    /// Queues a signed message (plus optional model-only `note`) directly into `agent_id`'s inbox (`#70`).
+    pub fn pushAgentInboxWithNote(
+        self: *VoidFS,
+        agent_id: []const u8,
+        from: []const u8,
+        text: []const u8,
+        note_opt: ?[]const u8,
+    ) Allocator.Error!void {
+        try self.ensureAgent(agent_id);
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        const idx = self.findAgentLocked(agent_id) orelse return try gpa.dupe(u8, "");
+        const idx = self.findAgentLocked(agent_id) orelse return;
         var ag = &self.agents.items[idx];
-        if (ag.inbox.items.len == 0) return try gpa.dupe(u8, "");
+        const from_dup = try self.gpa.dupe(u8, from);
+        errdefer self.gpa.free(from_dup);
+        const text_dup = try self.gpa.dupe(u8, text);
+        errdefer self.gpa.free(text_dup);
+        const trimmed_note = if (note_opt) |n| std.mem.trim(u8, n, " \t\r\n") else "";
+        const note_dup: ?[]u8 = if (trimmed_note.len > 0) try self.gpa.dupe(u8, trimmed_note) else null;
+        errdefer if (note_dup) |n| self.gpa.free(n);
+        if (ag.inbox.items.len >= default_max_messages) {
+            var old = ag.inbox.orderedRemove(0);
+            old.deinit(self.gpa);
+        }
+        const seq = ag.next_inbox_seq;
+        ag.next_inbox_seq += 1;
+        try ag.inbox.append(self.gpa, .{ .seq = seq, .from = from_dup, .text = text_dup, .note = note_dup });
+    }
+
+    /// Drains and clears all unread inbox messages for `agent_id`, keeping user text and optional
+    /// model notes cleanly apart (`#70`).
+    pub fn drainAgentInboxWithNote(self: *VoidFS, gpa: Allocator, agent_id: []const u8) Allocator.Error!DrainedInbox {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const idx = self.findAgentLocked(agent_id) orelse return .{ .text = try gpa.dupe(u8, ""), .note = null };
+        var ag = &self.agents.items[idx];
+        if (ag.inbox.items.len == 0) return .{ .text = try gpa.dupe(u8, ""), .note = null };
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(gpa);
+        var notes: std.ArrayList(u8) = .empty;
+        errdefer notes.deinit(gpa);
         for (ag.inbox.items, 0..) |*m, i| {
             if (i > 0) try out.append(gpa, '\n');
             try out.appendSlice(gpa, m.text);
+            if (m.note) |n| {
+                if (n.len > 0) {
+                    if (notes.items.len > 0) try notes.append(gpa, '\n');
+                    try notes.appendSlice(gpa, n);
+                }
+            }
             m.deinit(self.gpa);
         }
         ag.inbox.clearRetainingCapacity();
-        return out.toOwnedSlice(gpa);
+        const text_owned = try out.toOwnedSlice(gpa);
+        errdefer gpa.free(text_owned);
+        const note_owned: ?[]u8 = if (notes.items.len > 0) try notes.toOwnedSlice(gpa) else blk: {
+            notes.deinit(gpa);
+            break :blk null;
+        };
+        return .{ .text = text_owned, .note = note_owned };
+    }
+
+    /// Drains and clears all unread inbox messages for `agent_id`, returning them newline-joined.
+    /// Returns an empty slice when the inbox is empty.
+    pub fn drainAgentInbox(self: *VoidFS, gpa: Allocator, agent_id: []const u8) Allocator.Error![]u8 {
+        const res = try self.drainAgentInboxWithNote(gpa, agent_id);
+        if (res.note) |n| gpa.free(n);
+        return res.text;
     }
 
     /// Removes `name` from `agent_id`'s `ValueStore`.

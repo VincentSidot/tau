@@ -412,7 +412,7 @@ pub fn handleSteer(
     };
     defer d.gpa.free(body);
 
-    const parsed = std.json.parseFromSlice(protocol.MessageTaskRequest, d.gpa, body, .{
+    const parsed = std.json.parseFromSlice(protocol.SteerRequest, d.gpa, body, .{
         .ignore_unknown_fields = true,
     }) catch {
         try routes.respondError(d.gpa, req, .bad_request, "invalid JSON payload");
@@ -420,7 +420,8 @@ pub fn handleSteer(
     };
     defer parsed.deinit();
 
-    const trimmed = std.mem.trim(u8, parsed.value.message, " \t\r\n");
+    const raw_msg = parsed.value.content orelse parsed.value.message orelse "";
+    const trimmed = std.mem.trim(u8, raw_msg, " \t\r\n");
     if (trimmed.len == 0) {
         try routes.respondError(d.gpa, req, .bad_request, "message must not be empty");
         return;
@@ -433,12 +434,11 @@ pub fn handleSteer(
     }
 
     const vfs = try d.engine.workspaces.getOrCreate(sid);
-    var w = vfs.editAlloc("user", "/void/agents/main/inbox", "", trimmed) catch |err| {
+    vfs.pushAgentInboxWithNote("main", "user", trimmed, parsed.value.note) catch |err| {
         log.warn("steer inbox write failed for {s}: {t}", .{ sid, err });
         try routes.respondError(d.gpa, req, .internal_server_error, "failed to queue steer message");
         return;
     };
-    defer w.deinit(d.gpa);
     try routes.respondJson(d.gpa, req, .ok, protocol.OkResponse{});
 }
 

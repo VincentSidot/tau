@@ -129,7 +129,10 @@ pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: llm.C
             },
             .user => {
                 try out.appendSlice(gpa, "{\"role\":\"user\",\"content\":");
-                try appendMultimodalContent(gpa, out, node.content, node.images, skip_images, &seen_images);
+                const merged_note = try formatUserWithNoteAlloc(gpa, node.content, node.note);
+                defer if (merged_note) |mn| gpa.free(mn);
+                const eff_content: ?[]const u8 = if (merged_note) |mn| mn else node.content;
+                try appendMultimodalContent(gpa, out, eff_content, node.images, skip_images, &seen_images);
                 try out.append(gpa, '}');
             },
             .compact => {
@@ -192,6 +195,20 @@ pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: llm.C
         }
     }
     try out.appendSlice(gpa, "]}");
+}
+
+fn formatUserWithNoteAlloc(
+    gpa: Allocator,
+    content_opt: ?[]const u8,
+    note_opt: ?[]const u8,
+) Allocator.Error!?[]u8 {
+    const note = std.mem.trim(u8, note_opt orelse "", " \t\r\n");
+    if (note.len == 0) return null;
+    const content = content_opt orelse "";
+    if (content.len == 0) {
+        return try gpa.print("[NOTE FOR MODEL (not written by the user):\n{s}\n]", .{note});
+    }
+    return try gpa.print("{s}\n\n[NOTE FOR MODEL (not written by the user):\n{s}\n]", .{ content, note });
 }
 
 fn appendMultimodalContent(

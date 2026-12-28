@@ -111,6 +111,8 @@ pub const SessionNode = struct {
     ts: i64 = 0,
     kind: NodeKind,
     content: ?[]const u8 = null,
+    /// Optional model-only context note kept separate from user `content` (`#70`).
+    note: ?[]const u8 = null,
     reasoning: ?[]const u8 = null,
     images: []const []const u8 = &.{},
     tool_calls: []const ToolCall = &.{},
@@ -318,6 +320,11 @@ pub const ApprovalMode = enum {
 /// Request body for `POST /sessions/:id/turns`.
 pub const TurnRequest = struct {
     content: []const u8,
+    /// Optional note for the model kept separate from user `content` (`#70`).
+    note: ?[]const u8 = null,
+    /// Optional source user node ID when retrying/editing a prior message so its `note`
+    /// is inherited unless a new `note` is explicitly provided (`#70.6`).
+    from_node_id: ?[]const u8 = null,
     images: []const []const u8 = &.{},
     branch: ?[]const u8 = null,
     tool_mode: ?[]const u8 = null,
@@ -456,6 +463,13 @@ pub const TaskPhase = enum {
 /// Request body for `POST /tasks/:id/message` (live steering of a running sub-agent).
 pub const MessageTaskRequest = struct {
     message: []const u8,
+};
+
+/// Request body for `POST /sessions/:id/steer` (accepts `content` or legacy `message` plus optional `note`, `#70`).
+pub const SteerRequest = struct {
+    content: ?[]const u8 = null,
+    message: ?[]const u8 = null,
+    note: ?[]const u8 = null,
 };
 
 /// Snapshot describing a delegated background sub-agent task (including live progress).
@@ -922,63 +936,8 @@ pub fn appendJsonString(gpa: Allocator, out: *std.ArrayList(u8), s: []const u8) 
     try out.append(gpa, '"');
 }
 
-test "parseHostPort handles host:port and http URLs" {
-    const a = try parseHostPort("127.0.0.1:7420");
-    try std.testing.expectEqualStrings("127.0.0.1", a.host);
-    try std.testing.expectEqual(@as(u16, 7420), a.port);
-
-    const b = try parseHostPort("http://localhost:8081/v1");
-    try std.testing.expectEqualStrings("localhost", b.host);
-    try std.testing.expectEqual(@as(u16, 8081), b.port);
-
-    try std.testing.expectError(error.InvalidAddress, parseHostPort("localhost"));
-    try std.testing.expectError(error.InvalidPort, parseHostPort("localhost:0"));
-}
-
-test "SessionNode and TurnEvent round-trip through JSON" {
-    const gpa = std.testing.allocator;
-    const calls = [_]ToolCall{.{ .id = "call_1", .name = "read", .arguments = "{\"path\":\"build.zig\"}" }};
-    const imgs = [_][]const u8{"data:image/png;base64,AAAA"};
-    const node: SessionNode = .{
-        .id = "n3",
-        .parent = "n2",
-        .ts = 1765620007,
-        .kind = .user,
-        .content = "look",
-        .images = &imgs,
-        .tool_calls = &calls,
-    };
-    const encoded = try std.json.Stringify.valueAlloc(gpa, node, .{ .emit_null_optional_fields = false });
-    defer gpa.free(encoded);
-
-    const parsed = try std.json.parseFromSlice(SessionNode, gpa, encoded, .{ .ignore_unknown_fields = true });
-    defer parsed.deinit();
-    try std.testing.expectEqualStrings("n3", parsed.value.id);
-    try std.testing.expectEqual(@as(usize, 1), parsed.value.images.len);
-    try std.testing.expectEqualStrings("data:image/png;base64,AAAA", parsed.value.images[0]);
-}
-
-test "urlEncode and urlDecode round-trip paths with spaces and symbols" {
-    const gpa = std.testing.allocator;
-    const orig = "/tmp/my project & test/a+b=1";
-    const enc = try urlEncode(gpa, orig);
-    defer gpa.free(enc);
-    try std.testing.expect(std.mem.findScalar(u8, enc, ' ') == null);
-    try std.testing.expect(std.mem.findScalar(u8, enc, '&') == null);
-    const dec = try urlDecode(gpa, enc);
-    defer gpa.free(dec);
-    try std.testing.expectEqualStrings(orig, dec);
-}
-
-test "appendJsonString escapes RFC 8259 special and control characters" {
-    const gpa = std.testing.allocator;
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(gpa);
-    try appendJsonString(gpa, &out, "a\"b\\c\nd\re\tf\x08g\x0ch\x01i");
-    try std.testing.expectEqualStrings("\"a\\\"b\\\\c\\nd\\re\\tf\\bg\\fh\\u0001i\"", out.items);
-}
-
 test {
+    _ = @import("root_test.zig");
     _ = logging;
     _ = wire;
     _ = fmt;
