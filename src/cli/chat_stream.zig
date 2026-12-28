@@ -13,6 +13,7 @@ const chat_agents = @import("chat_agents.zig");
 const chat_models = @import("chat_models.zig");
 const chat_autonomy = @import("chat_autonomy.zig");
 const chat_perms = @import("chat_perms.zig");
+const chat_pictures = @import("chat_pictures.zig");
 const chat_shell = @import("chat_shell.zig");
 const chat_desktop = @import("chat_desktop.zig");
 
@@ -213,10 +214,8 @@ pub const ChatAsyncEvent = union(enum) {
     models_snapshot: chat_models.OwnedModelsSnapshot,
     model_action_done: chat_models.ModelActionEvent,
     shell_done: chat_shell.ShellResultEvent,
-    image_preview: struct {
-        label: []u8,
-        png_bytes: []u8,
-    },
+    drawing: chat_pictures.Progress,
+    picture: chat_pictures.Arrival,
 };
 
 /// Result of an action, as the daemon reports it.
@@ -260,6 +259,8 @@ pub fn sseTurnWorker(
         desktop_opt: ?DesktopBridge,
         queue: *std.Io.Queue(tui.app.AppEvent(ChatAsyncEvent)),
         start_ns: i96,
+        /// `/sessions/<id>`, where the pictures are.
+        session_path: []const u8,
 
         fn onLine(raw_ctx: *anyopaque, json_line: []const u8) void {
             const self: *@This() = @ptrCast(@alignCast(raw_ctx));
@@ -338,6 +339,13 @@ pub fn sseTurnWorker(
                     const out = self.gpa.dupe(u8, ev.output orelse "") catch return self.gpa.free(cid);
                     var end: ToolEndEvent = .{ .call_id = cid, .output = out, .exit_code = ev.exit_code orelse 0 };
                     self.queue.putOneUncancelable(self.io, .{ .custom = .{ .tool_end = end } }) catch end.deinit(self.gpa);
+                    const step: protocol.StepKind = if (ev.step) |v| switch (v) {
+                        .kind => |k| k,
+                        .num => .other,
+                    } else .other;
+                    if (chat_entry.ToolCall.classify(ev.name orelse "", step, "") == .draw) {
+                        chat_pictures.sendDrawn(self.gpa, self.io, self.endpoint, self.session_path, ev.call_id orelse "", self.queue);
+                    }
                 },
                 .turn_done => {
                     const now_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
@@ -382,56 +390,10 @@ pub fn sseTurnWorker(
                     const msg = self.gpa.dupe(u8, ev.message orelse "unknown error") catch return;
                     self.queue.putOneUncancelable(self.io, .{ .custom = .{ .turn_error = msg } }) catch self.gpa.free(msg);
                 },
-                .image_stage => {
-                    const stg = ev.stage orelse "working";
-                    const human_stg: []const u8 = if (std.mem.eql(u8, stg, "waiting"))
-                        "waiting for VRAM"
-                    else
-                        stg;
-                    const msg = self.gpa.print("[image {d}/{d} {s}]", .{
-                        (ev.image orelse 0) + 1,
-                        ev.images orelse 1,
-                        human_stg,
-                    }) catch return;
-                    self.queue.putOneUncancelable(self.io, .{ .custom = .{ .system_note = msg } }) catch self.gpa.free(msg);
-                },
-                .image_step => {
-                    const step_n: u32 = if (ev.step) |sv| switch (sv) {
-                        .num => |n| n,
-                        .kind => 0,
-                    } else 0;
-                    const msg = self.gpa.print("[image {d}/{d} step {d}/{d}]", .{
-                        (ev.image orelse 0) + 1,
-                        ev.images orelse 1,
-                        step_n,
-                        ev.steps orelse 0,
-                    }) catch return;
-                    self.queue.putOneUncancelable(self.io, .{ .custom = .{ .system_note = msg } }) catch self.gpa.free(msg);
-                    if (ev.preview) |pv| {
-                        const raw_b64 = if (std.mem.find(u8, pv.b64, ";base64,")) |idx|
-                            pv.b64[idx + ";base64,".len ..]
-                        else
-                            pv.b64;
-                        if (std.base64.standard.Decoder.calcSizeForSlice(raw_b64) catch null) |dlen| {
-                            if (dlen > 0 and dlen <= (4 << 20)) {
-                                if (self.gpa.alloc(u8, dlen) catch null) |raw_png| {
-                                    if (std.base64.standard.Decoder.decode(raw_png, raw_b64)) |_| {
-                                        const lbl = self.gpa.print("preview step {d}/{d}", .{ step_n, ev.steps orelse 0 }) catch {
-                                            self.gpa.free(raw_png);
-                                            return;
-                                        };
-                                        self.queue.putOneUncancelable(self.io, .{ .custom = .{ .image_preview = .{
-                                            .label = lbl,
-                                            .png_bytes = raw_png,
-                                        } } }) catch {
-                                            self.gpa.free(lbl);
-                                            self.gpa.free(raw_png);
-                                        };
-                                    } else |_| self.gpa.free(raw_png);
-                                }
-                            }
-                        }
-                    }
+                .image_stage, .image_step => {
+                    const how: chat_pictures.Progress = .fromEvent(ev);
+                    self.queue.putOneUncancelable(self.io, .{ .custom = .{ .drawing = how } }) catch return;
+                    if (ev.type == .image_step) chat_pictures.sendPreview(self.gpa, self.io, self.queue, ev);
                 },
                 .image_done => {
                     const msg = self.gpa.print("[image {d}/{d} ready: {s}]", .{
@@ -467,6 +429,7 @@ pub fn sseTurnWorker(
         .desktop_opt = desktop_opt,
         .queue = queue,
         .start_ns = std.Io.Clock.awake.now(io).nanoseconds,
+        .session_path = path[0 .. std.mem.findLast(u8, path, "/") orelse path.len],
     };
 
     http.postSseCancelable(gpa, io, endpoint, path, body, cancel_flag, .{

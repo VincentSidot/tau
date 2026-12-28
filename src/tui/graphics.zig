@@ -395,40 +395,60 @@ pub fn ImageCache(comptime max_entries: usize) type {
     };
 }
 
-/// Samples top/bottom pixel colors for Unicode half-block (`▀`) fallback rendering
-/// from a tightly packed RGB (`channels == 3`) or RGBA (`channels == 4`) pixel buffer.
-pub fn sampleHalfBlock(
-    pixels: []const u8,
-    px_w: u32,
-    px_h: u32,
-    channels: u8,
-    col: u16,
-    row: u16,
-    cols: u16,
-    rows: u16,
-) struct { top: style.Color, bot: style.Color } {
-    if (px_w == 0 or px_h == 0 or cols == 0 or rows == 0 or (channels != 3 and channels != 4)) {
-        return .{ .top = .default, .bot = .default };
-    }
-    const sx: u32 = @min(px_w - 1, @as(u32, @intCast((@as(u64, col) * px_w) / cols)));
-    const total_subrows: u64 = @as(u64, rows) * 2;
-    const sy_top: u32 = @min(px_h - 1, @as(u32, @intCast((@as(u64, row) * 2 * px_h) / total_subrows)));
-    const sy_bot: u32 = @min(px_h - 1, @as(u32, @intCast(((@as(u64, row) * 2 + 1) * px_h) / total_subrows)));
+/// Quarters of a cell: the bits of the index are top left, top right, bottom left, bottom right.
+const quarters = [16]u21{ ' ', '▘', '▝', '▀', '▖', '▌', '▞', '▛', '▗', '▚', '▐', '▜', '▄', '▙', '▟', '█' };
 
-    return .{
-        .top = readPixel(pixels, px_w, channels, sx, sy_top),
-        .bot = readPixel(pixels, px_w, channels, sx, sy_bot),
+/// The character and the two colors closest to four pixels.
+pub fn quarterCell(px: [4][3]u8) struct { glyph: u21, fg: style.Color, bg: style.Color } {
+    // The two that differ the most, then the side each of the others is on.
+    var a: usize = 0;
+    var b: usize = 0;
+    var far: u32 = 0;
+    for (0..4) |i| for (i + 1..4) |j| {
+        const d = distance(px[i], px[j]);
+        if (d > far) {
+            far = d;
+            a = i;
+            b = j;
+        }
     };
+    var mask: u4 = 0;
+    var sum: [2][3]u32 = @splat(@splat(0));
+    var n: [2]u32 = @splat(0);
+    for (px, 0..) |p, i| {
+        const on = far > 0 and distance(p, px[a]) <= distance(p, px[b]);
+        if (on) mask |= @as(u4, 1) << @intCast(i);
+        n[@intFromBool(on)] += 1;
+        for (&sum[@intFromBool(on)], p) |*s, v| s.* += v;
+    }
+    var mean: [2]style.Color = @splat(.default);
+    for (&mean, sum, n) |*m, s, k| {
+        if (k > 0) m.* = .rgb(@intCast(s[0] / k), @intCast(s[1] / k), @intCast(s[2] / k));
+    }
+    return .{ .glyph = quarters[mask], .fg = mean[1], .bg = mean[0] };
 }
 
-fn readPixel(pixels: []const u8, px_w: u32, channels: u8, x: u32, y: u32) style.Color {
-    const idx = (@as(usize, y) * @as(usize, px_w) + @as(usize, x)) * @as(usize, channels);
-    if (idx + channels > pixels.len) return .default;
-    if (channels == 4 and pixels[idx + 3] < 128) return .default;
-    return style.Color.rgb(pixels[idx], pixels[idx + 1], pixels[idx + 2]);
+fn distance(a: [3]u8, b: [3]u8) u32 {
+    var d: u32 = 0;
+    for (a, b) |x, y| {
+        const v: u32 = @abs(@as(i32, x) - y);
+        d += v * v;
+    }
+    return d;
 }
 
 // ---- Unit tests ------------------------------------------------------------
+
+test "quarterCell keeps the shape and the two colors of four pixels" {
+    const red = [3]u8{ 200, 0, 0 };
+    const blue = [3]u8{ 0, 0, 200 };
+    const left = quarterCell(.{ red, blue, red, blue });
+    try std.testing.expectEqual('▌', left.glyph);
+    try std.testing.expect(left.fg.eql(.rgb(200, 0, 0)) and left.bg.eql(.rgb(0, 0, 200)));
+    const flat = quarterCell(.{ blue, blue, blue, blue });
+    try std.testing.expectEqual(' ', flat.glyph);
+    try std.testing.expect(flat.bg.eql(.rgb(0, 0, 200)));
+}
 
 test "parsePngInfo reads IHDR dimensions and rejects malformed headers" {
     var hdr = [_]u8{

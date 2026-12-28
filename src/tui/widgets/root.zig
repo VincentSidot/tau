@@ -28,8 +28,6 @@ pub const select = @import("select.zig");
 pub const horizon = @import("horizon.zig");
 /// The one list of the interface.
 pub const drawer = @import("drawer.zig");
-/// Aspect-ratio-aware `ImageView` widget (Kitty Graphics + half-block `▀` / card fallback).
-pub const image = @import("image.zig");
 /// Telemetry & chrome widgets (`StatusBar`, adaptive `StackedBar`, `VuMeter`, `Spinner`).
 pub const bars = @import("bars.zig");
 /// Centered `/usage` session metrics & dynamic VRAM/RAM telemetry modal popup.
@@ -51,8 +49,6 @@ pub const Editor = editor.Editor;
 pub const ScrollView = scroll_view.ScrollView;
 /// Re-exported `SelectList` widget.
 pub const SelectList = select.SelectList;
-/// Re-exported `ImageView` widget.
-pub const ImageView = image.ImageView;
 /// Re-exported `StatusBar` widget.
 pub const StatusBar = bars.StatusBar;
 /// Re-exported `StackedBar` widget.
@@ -174,7 +170,6 @@ test {
         verifyWidget(Editor);
         verifyWidget(ScrollView);
         verifyWidget(SelectList);
-        verifyWidget(ImageView);
         verifyWidget(StatusBar);
         verifyWidget(StackedBar);
         verifyWidget(VuMeter);
@@ -196,7 +191,6 @@ test {
     _ = select;
     _ = drawer;
     _ = model_modal;
-    _ = image;
     _ = bars;
     _ = usage_modal;
     _ = agent_inspector;

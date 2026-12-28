@@ -6,20 +6,34 @@ const protocol = @import("protocol");
 
 const Allocator = std.mem.Allocator;
 
-/// One uploaded Kitty image embedded inside a conversation feed entry.
+/// One picture inside a conversation entry.
 pub const EntryImage = struct {
-    image_id: u32,
-    px_w: u32,
-    px_h: u32,
-    label: []u8,
+    image_id: u32 = 0,
+    px_w: u32 = 0,
+    px_h: u32 = 0,
+    label: []u8 = &.{},
+    state: State = .ready,
+    /// The drawing `index` of the action `call_id`: a new version takes the same place.
+    call_id: []u8 = &.{},
+    index: u32 = 0,
+    /// Where the session keeps it (`media:…`).
+    src: []u8 = &.{},
+    /// Small copy, for a terminal that shows no image.
+    mosaic: ?protocol.png.RgbImage = null,
     /// Retained PNG bytes so the image can be re-uploaded cleanly if scrolled off-screen & back on Ghostty.
     png_bytes: []u8 = &.{},
     needs_reupload: bool = false,
 
-    /// Frees the owned label and PNG buffers.
+    /// Whether it can be shown.
+    pub const State = enum { ready, coming, lost };
+
+    /// Frees the owned texts and pixels.
     pub fn deinit(self: *EntryImage, gpa: Allocator) void {
         gpa.free(self.label);
-        if (self.png_bytes.len > 0) gpa.free(self.png_bytes);
+        gpa.free(self.call_id);
+        gpa.free(self.src);
+        gpa.free(self.png_bytes);
+        if (self.mosaic) |*m| m.deinit(gpa);
     }
 };
 
@@ -104,14 +118,16 @@ pub const ToolCall = struct {
         errdefer gpa.free(own_name);
         const own_target = try gpa.dupe(u8, firstLine(if (cmd != null) withoutCd(target) else target));
         errdefer gpa.free(own_target);
+        const act = classify(name, step, args_json);
         return .{
             .call_id = own_id,
             .name = own_name,
             .target = own_target,
             .code = try gpa.dupe(u8, protocol.truncateUtf8(code, max_code)),
             .lang = lang,
-            .step = step,
-            .act = classify(name, step, args_json),
+            // An action that was cut short has no kind in the session.
+            .step = if (step == .other and act == .draw) .image else step,
+            .act = act,
         };
     }
 
@@ -129,7 +145,8 @@ pub const ToolCall = struct {
         self.act = classify(self.name, step, self.code);
     }
 
-    fn classify(name: []const u8, step: protocol.StepKind, args_json: []const u8) Act {
+    /// What an action does, from its name, its kind and its arguments.
+    pub fn classify(name: []const u8, step: protocol.StepKind, args_json: []const u8) Act {
         const starts = std.mem.startsWith;
         const has = std.mem.find;
         if (starts(u8, name, "mcp_kerr_")) {
@@ -305,6 +322,24 @@ pub const ChatEntry = struct {
             if (call_id.len > 0 and std.mem.eql(u8, call.call_id, call_id)) return blk;
         }
         return null;
+    }
+
+    /// Keeps the place of a picture that will be fetched from `src`.
+    pub fn awaitImage(self: *ChatEntry, gpa: Allocator, src: []const u8) Allocator.Error!void {
+        const own = try gpa.dupe(u8, src);
+        errdefer gpa.free(own);
+        try self.images.append(gpa, .{ .state = .coming, .src = own });
+    }
+
+    /// The place of the drawing `index` of `call_id`, made when it is new.
+    pub fn drawingPlace(self: *ChatEntry, gpa: Allocator, call_id: []const u8, index: u32) Allocator.Error!*EntryImage {
+        for (self.images.items) |*img| {
+            if (img.index == index and std.mem.eql(u8, img.call_id, call_id)) return img;
+        }
+        const own = try gpa.dupe(u8, call_id);
+        errdefer gpa.free(own);
+        try self.images.append(gpa, .{ .call_id = own, .index = index });
+        return &self.images.items[self.images.items.len - 1];
     }
 
     /// Opens a question to the person.

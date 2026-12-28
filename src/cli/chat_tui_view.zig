@@ -230,6 +230,10 @@ const Page = struct {
                 lp.live_tps,
             }) catch "";
         }
+        if (m.drawing) |d| {
+            word = "DRAW";
+            detail = d.words(&buf);
+        }
         chat_reel.renderStrip(at, p.theme, turn.steps.items, writing_ms, word, detail, spent);
     }
 

@@ -330,25 +330,56 @@ const Painter = struct {
         });
     }
 
+    /// One large picture, or several side by side.
     fn images(p: *Painter, e: *const ChatEntry) Allocator.Error!void {
-        for (e.images.items) |img| {
-            if (img.px_w == 0 or img.px_h == 0) continue;
-            const fitted = tui.graphics.computeAspectCells(img.px_w, img.px_h, @min(p.look.edge -| text_x, 48), 14, p.look.cell_metrics, .contain);
-            if (fitted.cols == 0 or fitted.rows == 0) continue;
-            try p.scroll.pushImage(p.gpa, .{
-                .start_row = 0,
-                .indent_cols = text_x,
+        const all = e.images.items;
+        const room = p.look.edge -| text_x;
+        var ready: u16 = 0;
+        var coming: u16 = 0;
+        for (all) |img| switch (img.state) {
+            .ready => ready += 1,
+            .coming => coming += 1,
+            .lost => try p.line("A picture that cannot be shown here", p.look.theme.muted),
+        };
+        if (coming > 0) try p.line(if (coming == 1) "A picture is on its way" else "Pictures are on their way", p.look.theme.muted);
+        if (ready == 0) return;
+        const per: u16 = std.math.clamp((room + 2) / 16, 1, @min(ready, 4));
+        const box: struct { w: u16, h: u16 } = if (ready == 1) .{ .w = @min(room, 48), .h = 14 } else .{ .w = @min((room + 2) / per - 2, 28), .h = 9 };
+
+        var at = p.scroll.lineCount();
+        var x: u16 = text_x;
+        var tall: u16 = 0;
+        var col: u16 = 0;
+        for (all) |img| {
+            if (img.state != .ready or img.px_w == 0 or img.px_h == 0) continue;
+            const size = tui.graphics.computeAspectCells(img.px_w, img.px_h, box.w, box.h, p.look.cell_metrics, .contain);
+            if (size.cols == 0 or size.rows == 0) continue;
+            if (col == per) {
+                for (0..tall + 1) |_| try p.scroll.pushBlank(p.gpa);
+                at = p.scroll.lineCount();
+                x = text_x;
+                tall = 0;
+                col = 0;
+            }
+            try p.scroll.attachImageAt(p.gpa, .{
+                .start_row = at,
+                .indent_cols = x,
                 .image_id = img.image_id,
                 .placement_id = p.seq,
-                .full_cols = fitted.cols,
-                .full_rows = fitted.rows,
+                .full_cols = size.cols,
+                .full_rows = size.rows,
                 .px_w = img.px_w,
                 .px_h = img.px_h,
                 .label = img.label,
                 .kitty_graphics = p.look.kitty,
+                .mosaic = img.mosaic,
             });
             p.seq += 1;
+            x += size.cols + 2;
+            tall = @max(tall, size.rows);
+            col += 1;
         }
+        for (0..tall) |_| try p.scroll.pushBlank(p.gpa);
     }
 };
 

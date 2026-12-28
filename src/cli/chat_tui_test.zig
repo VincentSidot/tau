@@ -655,6 +655,45 @@ test "while tau works a strip tells what it reads, does and writes" {
     try std.testing.expectEqual(tui.widgets.horizon.State.done, model.lineState());
 }
 
+test "a drawing takes the place of its preview, and a lost picture says so" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const chat_pictures = @import("chat_pictures.zig");
+    var state = try makeMockState(gpa, io, "s-mock-draw");
+    defer state.deinit();
+    var model = chat_tui.ChatTuiModel.init(gpa, &state);
+    defer model.deinit(io);
+    model.enable_network = false;
+    var harness = try tui.app.TestHarness(chat_tui.ChatTuiModel).init(gpa, io, &model, 80, 30, true);
+    defer harness.deinit();
+    harness.start();
+    _ = try harness.feedBytes("Draw it\r");
+    model.streaming = true;
+
+    var px: [16 * 8 * 3]u8 = @splat(120);
+    const file = try @import("protocol").png.encodeRgb(gpa, .{ .width = 16, .height = 8, .pixels = &px });
+    defer gpa.free(file);
+    _ = try harness.send(.{ .custom = .{ .tool_start = try .init(gpa, "c1", "generate_image", "{}", .image) } });
+    _ = try harness.send(.{ .custom = .{ .drawing = .{ .step = 3, .steps = 8 } } });
+    try expectOnPage(gpa, &harness, &.{ "DRAW", "step 3 of 8" });
+    for (0..2) |i| {
+        const frame = try harness.send(.{ .custom = .{ .picture = .{
+            .call_id = try gpa.dupe(u8, "c1"),
+            .src = try gpa.dupe(u8, ""),
+            .picture = try chat_pictures.Picture.fromFile(gpa, file),
+        } } });
+        try std.testing.expect(std.mem.find(u8, frame, if (i == 0) "a=p,i=20001" else "a=p,i=20002") != null);
+        try std.testing.expectEqual(1, model.entries.items[1].images.items.len);
+    }
+
+    try model.entries.items[0].awaitImage(gpa, "media:a.webp");
+    model.doc_version += 1;
+    _ = try harness.render();
+    try expectOnPage(gpa, &harness, &.{"A picture is on its way"});
+    _ = try harness.send(.{ .custom = .{ .picture = .{ .call_id = try gpa.dupe(u8, ""), .src = try gpa.dupe(u8, "media:a.webp"), .picture = null } } });
+    try expectOnPage(gpa, &harness, &.{"A picture that cannot be shown here"});
+}
+
 test "a permission is asked over the whole width, and the answer stays in the turn" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

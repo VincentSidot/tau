@@ -610,16 +610,11 @@ pub fn handleSlashTui(
                 if (std.Io.Dir.cwd().readFileAlloc(ctx.io, img.path, model.gpa, .limited(8 << 20))) |bytes| {
                     defer model.gpa.free(bytes);
                     if (tui.graphics.parsePngInfo(bytes)) |info| {
-                        const id = try model.stageImagePreview(ctx, img.path, bytes);
+                        const id = try model.stageImagePreview(ctx, bytes);
                         var entry: chat_stream.ChatEntry = .{ .role = .system };
                         errdefer entry.deinit(model.gpa);
                         try entry.text.print(model.gpa, "{s}, {d}x{d}, goes with your next words", .{ img.path, info.width, info.height });
-                        try entry.images.append(model.gpa, .{
-                            .image_id = id,
-                            .px_w = info.width,
-                            .px_h = info.height,
-                            .label = try model.gpa.dupe(u8, img.path),
-                        });
+                        try model.addSent(&entry, id, img.path, bytes, ctx);
                         try model.entries.append(model.gpa, entry);
                         model.doc_version +%= 1;
                     } else |err| {

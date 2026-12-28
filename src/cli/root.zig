@@ -978,6 +978,7 @@ test {
     _ = @import("chat_entry.zig");
     _ = @import("chat_steps.zig");
     _ = @import("chat_reel.zig");
+    _ = @import("chat_pictures.zig");
     _ = @import("chat_motion.zig");
     _ = @import("qa_test.zig");
 }

@@ -1,0 +1,230 @@
+//! The pictures of a conversation: a drawing while it appears, then as it was kept, and those
+//! of an old session. Fetched and shrunk by workers, never by the interface.
+
+const std = @import("std");
+const protocol = @import("protocol");
+const http = @import("http");
+const tui = @import("tui");
+const chat_entry = @import("chat_entry.zig");
+const chat_stream = @import("chat_stream.zig");
+
+const Allocator = std.mem.Allocator;
+const log = std.log.scoped(.chat);
+const Queue = std.Io.Queue(tui.app.AppEvent(chat_stream.ChatAsyncEvent));
+
+/// Longest side sent to the terminal: more is lost in the cells, and slow far away.
+const max_side = 768;
+/// Longest side of what is drawn with characters when the terminal shows no picture.
+const mosaic_side = 96;
+const max_file = 64 << 20;
+/// Pictures of an old session that are fetched when it opens, the latest first.
+const max_old = 24;
+
+/// A picture ready to be shown.
+pub const Picture = struct {
+    png: []u8,
+    w: u32,
+    h: u32,
+    mosaic: ?protocol.png.RgbImage = null,
+
+    /// Errors of a file that cannot be shown.
+    pub const Error = protocol.png.Error;
+
+    /// Copies a file, smaller when it is large.
+    pub fn fromFile(gpa: Allocator, bytes: []const u8) Error!Picture {
+        const info = protocol.png_meta.parsePngInfo(bytes) catch return error.InvalidPng;
+        var full = protocol.png.decodeRgb(gpa, bytes) catch |err| switch (err) {
+            // The terminal may read what we do not (a palette, 16 bits).
+            error.UnsupportedFormat => return .{ .png = try gpa.dupe(u8, bytes), .w = info.width, .h = info.height },
+            else => return err,
+        };
+        defer full.deinit(gpa);
+        var mosaic = try protocol.png.shrink(gpa, full, mosaic_side);
+        errdefer mosaic.deinit(gpa);
+        if (@max(full.width, full.height) <= max_side) {
+            return .{ .png = try gpa.dupe(u8, bytes), .w = full.width, .h = full.height, .mosaic = mosaic };
+        }
+        var small = try protocol.png.shrink(gpa, full, max_side);
+        defer small.deinit(gpa);
+        return .{ .png = try protocol.png.encodeRgb(gpa, small), .w = small.width, .h = small.height, .mosaic = mosaic };
+    }
+
+    /// Releases the file and its small copy.
+    pub fn deinit(self: *Picture, gpa: Allocator) void {
+        gpa.free(self.png);
+        if (self.mosaic) |*m| m.deinit(gpa);
+    }
+};
+
+/// A picture that arrived. It goes to its place: the drawing `index` of the action `call_id`,
+/// or what waits for `src`.
+pub const Arrival = struct {
+    call_id: []u8,
+    index: u32 = 0,
+    src: []u8,
+    /// `null` when it cannot be shown.
+    picture: ?Picture,
+
+    /// Releases all of it.
+    pub fn deinit(self: *Arrival, gpa: Allocator) void {
+        gpa.free(self.call_id);
+        gpa.free(self.src);
+        if (self.picture) |*p| p.deinit(gpa);
+    }
+};
+
+/// How far the drawing under way is.
+pub const Progress = struct {
+    stage: Stage = .denoise,
+    step: u32 = 0,
+    steps: u32 = 0,
+    image: u32 = 0,
+    images: u32 = 1,
+
+    /// What the card does for it.
+    pub const Stage = enum { queued, waiting, encode, denoise, decode };
+
+    /// Reads an `image_stage` or an `image_step` event.
+    pub fn fromEvent(ev: protocol.TurnEvent) Progress {
+        return .{
+            .stage = std.meta.stringToEnum(Stage, ev.stage orelse "") orelse .denoise,
+            .step = if (ev.step) |v| switch (v) {
+                .num => |n| n,
+                .kind => 0,
+            } else 0,
+            .steps = ev.steps orelse 0,
+            .image = ev.image orelse 0,
+            .images = ev.images orelse 1,
+        };
+    }
+
+    /// In a few words, for the strip.
+    pub fn words(self: Progress, buf: []u8) []const u8 {
+        const what: []const u8 = switch (self.stage) {
+            .queued => "waits for its turn",
+            .waiting => "waits for room on the card",
+            .encode => "reads the words",
+            .decode => "develops it",
+            .denoise => "",
+        };
+        var of: [32]u8 = undefined;
+        const which = if (self.images > 1) std.mem.print(&of, "picture {d} of {d}, ", .{ self.image + 1, self.images }) catch "" else "";
+        if (what.len > 0 or self.steps == 0) return std.mem.print(buf, "{s}{s}", .{ which, what }) catch "";
+        return std.mem.print(buf, "{s}step {d} of {d}", .{ which, self.step, self.steps }) catch "";
+    }
+};
+
+/// Sends the preview of a drawing that is being made.
+pub fn sendPreview(gpa: Allocator, io: std.Io, queue: *Queue, ev: protocol.TurnEvent) void {
+    const raw = (ev.preview orelse return).b64;
+    const b64 = raw[if (std.mem.find(u8, raw, ";base64,")) |i| i + ";base64,".len else 0..];
+    const decoder = std.base64.standard.Decoder;
+    const len = decoder.calcSizeForSlice(b64) catch return;
+    if (len == 0 or len > 4 << 20) return;
+    const bytes = gpa.alloc(u8, len) catch return;
+    defer gpa.free(bytes);
+    decoder.decode(bytes, b64) catch return;
+    var picture = Picture.fromFile(gpa, bytes) catch |err| return log.debug("preview skipped: {t}", .{err});
+    send(gpa, io, queue, ev.call_id orelse "", ev.image orelse 0, "", picture) catch picture.deinit(gpa);
+}
+
+/// Fetches what the action `call_id` drew, as the session keeps it.
+pub fn sendDrawn(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, session_path: []const u8, call_id: []const u8, queue: *Queue) void {
+    if (call_id.len == 0) return;
+    var resp = http.requestJsonLimited(gpa, io, endpoint, "GET", session_path, null, max_file) catch return;
+    defer resp.deinit(gpa);
+    if (resp.status != 200) return;
+    const Nodes = struct {
+        nodes: []const struct { call_id: ?[]const u8 = null, images: []const []const u8 = &.{} } = &.{},
+    };
+    const parsed = std.json.parseFromSlice(Nodes, gpa, resp.body, .{ .ignore_unknown_fields = true }) catch return;
+    defer parsed.deinit();
+    const nodes = parsed.value.nodes;
+    var i = nodes.len;
+    while (i > 0) {
+        i -= 1;
+        if (!std.mem.eql(u8, nodes[i].call_id orelse "", call_id) or nodes[i].images.len == 0) continue;
+        for (nodes[i].images, 0..) |src, n| {
+            var picture = fetch(gpa, io, endpoint, session_path, src) orelse continue;
+            send(gpa, io, queue, call_id, @intCast(n), src, picture) catch picture.deinit(gpa);
+        }
+        return;
+    }
+}
+
+/// Fetches the pictures of an old session one after the other. Takes ownership of `srcs`.
+pub fn oldPicturesWorker(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, session_path: []u8, srcs: [][]u8, queue: *Queue) void {
+    defer {
+        gpa.free(session_path);
+        for (srcs) |s| gpa.free(s);
+        gpa.free(srcs);
+    }
+    for (srcs) |src| {
+        io.checkCancel() catch return;
+        var picture = fetch(gpa, io, endpoint, session_path, src);
+        send(gpa, io, queue, "", 0, src, picture) catch if (picture) |*p| p.deinit(gpa);
+    }
+}
+
+/// The pictures that still wait, the latest first (caller frees).
+pub fn wanted(gpa: Allocator, entries: []const chat_entry.ChatEntry) Allocator.Error![][]u8 {
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (out.items) |s| gpa.free(s);
+        out.deinit(gpa);
+    }
+    var i = entries.len;
+    while (i > 0) {
+        i -= 1;
+        for (entries[i].images.items) |img| {
+            if (img.state != .coming or out.items.len == max_old) continue;
+            const src = try gpa.dupe(u8, img.src);
+            errdefer gpa.free(src);
+            try out.append(gpa, src);
+        }
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+fn fetch(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, session_path: []const u8, src: []const u8) ?Picture {
+    const file = std.mem.cutPrefix(u8, src, "media:") orelse return null;
+    const path = gpa.print("{s}/media/{s}", .{ session_path, file }) catch return null;
+    defer gpa.free(path);
+    var resp = http.requestJsonLimited(gpa, io, endpoint, "GET", path, null, max_file) catch return null;
+    defer resp.deinit(gpa);
+    if (resp.status != 200) return null;
+    return Picture.fromFile(gpa, resp.body) catch |err| {
+        log.debug("a picture cannot be shown: {t}", .{err});
+        return null;
+    };
+}
+
+/// Hands `picture` over to the interface; it still belongs to the caller when this fails.
+fn send(gpa: Allocator, io: std.Io, queue: *Queue, call_id: []const u8, index: u32, src: []const u8, picture: ?Picture) !void {
+    const own_id = try gpa.dupe(u8, call_id);
+    errdefer gpa.free(own_id);
+    const own_src = try gpa.dupe(u8, src);
+    errdefer gpa.free(own_src);
+    try queue.putOneUncancelable(io, .{ .custom = .{ .picture = .{ .call_id = own_id, .index = index, .src = own_src, .picture = picture } } });
+}
+
+test "a large picture is shrunk for the terminal, and keeps a small copy for the others" {
+    const gpa = std.testing.allocator;
+    const px = try gpa.alloc(u8, 1000 * 500 * 3);
+    defer gpa.free(px);
+    @memset(px, 90);
+    const file = try protocol.png.encodeRgb(gpa, .{ .width = 1000, .height = 500, .pixels = px });
+    defer gpa.free(file);
+    var p = try Picture.fromFile(gpa, file);
+    defer p.deinit(gpa);
+    try std.testing.expectEqual(768, p.w);
+    try std.testing.expectEqual(384, p.h);
+    try std.testing.expectEqual(96, p.mosaic.?.width);
+    try std.testing.expectError(error.InvalidPng, Picture.fromFile(gpa, "not a picture"));
+}
+
+test "progress is said in words" {
+    var buf: [96]u8 = undefined;
+    try std.testing.expectEqualStrings("step 4 of 12", (Progress{ .step = 4, .steps = 12 }).words(&buf));
+    try std.testing.expectEqualStrings("picture 2 of 4, waits for room on the card", (Progress{ .stage = .waiting, .image = 1, .images = 4 }).words(&buf));
+}

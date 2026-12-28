@@ -13,6 +13,7 @@ const chat_stream = @import("chat_stream.zig");
 const chat_agents = @import("chat_agents.zig");
 const chat_models = @import("chat_models.zig");
 const chat_perms = @import("chat_perms.zig");
+const chat_pictures = @import("chat_pictures.zig");
 const chat_shell = @import("chat_shell.zig");
 const chat_tui_keys = @import("chat_tui_keys.zig");
 const chat_tui_view = @import("chat_tui_view.zig");
@@ -99,6 +100,13 @@ pub const ChatTuiModel = struct {
     /// When `false` (used in mock-only tests), skips daemon HTTP calls.
     enable_network: bool = true,
     next_placement_id: u32 = 1,
+    /// Ids of the pictures of the conversation, away from all the others.
+    next_picture_id: u32 = 20_000,
+    /// How far the drawing under way is.
+    drawing: ?chat_pictures.Progress = null,
+    /// An old session was opened: its pictures are still to be fetched.
+    pictures_wanted: bool = false,
+    pictures_future: ?std.Io.Future(void) = null,
 
     /// Active cancel flag for the running SSE turn worker.
     turn_cancel: std.atomic.Value(bool) = .init(false),
@@ -135,6 +143,7 @@ pub const ChatTuiModel = struct {
             fut.cancel(io);
             self.telemetry_future = null;
         }
+        if (self.pictures_future) |*fut| fut.cancel(io);
         self.cancelActiveShell(io);
         self.cancelActiveTurn(io, false);
         if (self.pending_steer) |*ps| ps.deinit(self.gpa);
@@ -218,11 +227,10 @@ pub const ChatTuiModel = struct {
         self.doc_version +%= 1;
     }
 
-    /// Stages a PNG/image preview into the Kitty graphics cache and queues its upload on `ctx.screen`.
+    /// Keeps a picture in the cache of the terminal and returns its id (0 when it is no PNG).
     pub fn stageImagePreview(
         self: *ChatTuiModel,
         ctx: *tui.app.Context(CustomEvent),
-        label: []const u8,
         png_bytes: []const u8,
     ) Allocator.Error!u32 {
         const info = tui.graphics.parsePngInfo(png_bytes) catch return 0;
@@ -234,7 +242,6 @@ pub const ChatTuiModel = struct {
         if (slot.needs_upload and ctx.caps.kitty_graphics) {
             try ctx.screen.queueImageUploadDirect(slot.image_id, .png, info.width, info.height, png_bytes);
         }
-        _ = label;
         return slot.image_id;
     }
 
@@ -334,6 +341,7 @@ pub const ChatTuiModel = struct {
                 log.debug("telemetry poller sid dupe failed: {t}", .{err});
             }
         }
+        if (self.enable_network and self.pictures_wanted) self.fetchPictures(ctx) catch |err| log.warn("the pictures could not be fetched: {t}", .{err});
         // Real time, not a count of ticks: a busy moment must not make the countdown late.
         const was = self.last_tick_ms orelse self.now_ms - tick_ms;
         self.last_tick_ms = self.now_ms;
@@ -377,6 +385,7 @@ pub const ChatTuiModel = struct {
     /// Ends the turn on the screen: nothing in it is under way any more.
     fn settleTurn(self: *ChatTuiModel) void {
         self.streaming = false;
+        self.drawing = null;
         for (self.entries.items) |*e| e.settle(self.now_ms);
         self.doc_version +%= 1;
         self.agents.finishMainTurn();
@@ -419,6 +428,7 @@ pub const ChatTuiModel = struct {
                 var end = end_val;
                 defer end.deinit(self.gpa);
                 const entry = try self.ensureActiveAssistant();
+                self.drawing = null;
                 try entry.endTool(self.gpa, end.call_id, end.output, end.exit_code, self.now_ms);
                 self.tail_version +%= 1;
                 ctx.markDirty();
@@ -485,24 +495,14 @@ pub const ChatTuiModel = struct {
                 self.doc_version +%= 1;
                 ctx.markDirty();
             },
-            .image_preview => |pv| {
-                defer self.gpa.free(pv.label);
-                defer self.gpa.free(pv.png_bytes);
-                if (ctx.caps.kitty_graphics) {
-                    const kid = try self.stageImagePreview(ctx, pv.label, pv.png_bytes);
-                    if (kid > 0 and self.entries.items.len > 0) {
-                        const info = tui.graphics.parsePngInfo(pv.png_bytes) catch null;
-                        if (info) |inf| {
-                            const last = &self.entries.items[self.entries.items.len - 1];
-                            try last.images.append(self.gpa, .{
-                                .label = try self.gpa.dupe(u8, pv.label),
-                                .image_id = kid,
-                                .px_w = inf.width,
-                                .px_h = inf.height,
-                            });
-                        }
-                    }
-                }
+            .drawing => |how| {
+                self.drawing = how;
+                ctx.markDirty();
+            },
+            .picture => |arrival| {
+                var got = arrival;
+                defer got.deinit(self.gpa);
+                try self.placePicture(&got, ctx);
                 ctx.markDirty();
             },
             .turn_finished => |was_canceled| {
@@ -587,6 +587,53 @@ pub const ChatTuiModel = struct {
                 ctx.markDirty();
             },
         }
+    }
+
+    /// Puts a picture where it belongs: a drawing takes the place of its last preview.
+    fn placePicture(self: *ChatTuiModel, got: *chat_pictures.Arrival, ctx: *tui.app.Context(CustomEvent)) Allocator.Error!void {
+        const img = if (got.call_id.len > 0)
+            try (try self.ensureActiveAssistant()).drawingPlace(self.gpa, got.call_id, got.index)
+        else for (self.entries.items) |*e| {
+            const found = for (e.images.items) |*img| {
+                if (img.state == .coming and std.mem.eql(u8, img.src, got.src)) break img;
+            } else continue;
+            break found;
+        } else return;
+
+        self.doc_version +%= 1;
+        const p = if (got.picture) |*p| p else {
+            img.state = .lost;
+            return;
+        };
+        // A new id each time: the terminal drops the places of an image that is sent again.
+        const old = img.image_id;
+        self.next_picture_id += 1;
+        if (ctx.caps.kitty_graphics) {
+            try ctx.screen.queueImageUploadDirect(self.next_picture_id, .png, p.w, p.h, p.png);
+            if (old != 0) try ctx.screen.queueImageDelete(old);
+        }
+        std.mem.swap([]u8, &img.png_bytes, &p.png);
+        std.mem.swap(?protocol.png.RgbImage, &img.mosaic, &p.mosaic);
+        img.image_id = self.next_picture_id;
+        img.px_w = p.w;
+        img.px_h = p.h;
+        img.state = .ready;
+    }
+
+    /// Fetches the pictures of the session that was just opened.
+    fn fetchPictures(self: *ChatTuiModel, ctx: *tui.app.Context(CustomEvent)) Allocator.Error!void {
+        self.pictures_wanted = false;
+        if (self.pictures_future) |*f| f.cancel(ctx.io);
+        self.pictures_future = null;
+        const srcs = try chat_pictures.wanted(self.gpa, self.entries.items);
+        errdefer {
+            for (srcs) |s| self.gpa.free(s);
+            self.gpa.free(srcs);
+        }
+        if (srcs.len == 0) return self.gpa.free(srcs);
+        const path = try self.gpa.print("/sessions/{s}", .{self.state.session_id});
+        errdefer self.gpa.free(path);
+        self.pictures_future = ctx.io.concurrent(chat_pictures.oldPicturesWorker, .{ self.gpa, ctx.io, self.state.endpoint, path, srcs, ctx.queue }) catch return error.OutOfMemory;
     }
 
     fn ensureActiveAssistant(self: *ChatTuiModel) Allocator.Error!*ChatEntry {
@@ -858,33 +905,13 @@ pub const ChatTuiModel = struct {
         errdefer user_entry.deinit(self.gpa);
         try user_entry.text.appendSlice(self.gpa, content);
 
-        // Attach pasted `[Image #N]` previews directly inside the user feed bubble.
-        for (pasted_pngs) |p| {
-            try user_entry.images.append(self.gpa, .{
-                .image_id = p.kitty_id,
-                .px_w = p.px_w,
-                .px_h = p.px_h,
-                .label = try self.gpa.dupe(u8, p.label),
-                .png_bytes = try self.gpa.dupe(u8, p.png_bytes),
-            });
-        }
-
-        // Also preview `/image <path> <prompt>` PNG directly in the user feed bubble.
+        // Pasted pictures, then the one of `/image <path> <prompt>`.
+        for (pasted_pngs) |p| try self.addSent(&user_entry, p.kitty_id, p.label, p.png_bytes, ctx);
         if (inline_image) |img_path| {
             if (std.Io.Dir.cwd().readFileAlloc(ctx.io, img_path, self.gpa, .limited(8 << 20))) |bytes| {
                 defer self.gpa.free(bytes);
-                if (tui.graphics.parsePngInfo(bytes)) |info| {
-                    const id = try self.stageImagePreview(ctx, img_path, bytes);
-                    try user_entry.images.append(self.gpa, .{
-                        .image_id = id,
-                        .px_w = info.width,
-                        .px_h = info.height,
-                        .label = try self.gpa.dupe(u8, img_path),
-                        .png_bytes = try self.gpa.dupe(u8, bytes),
-                    });
-                } else |err| {
-                    log.debug("inline image preview skipped: {t}", .{err});
-                }
+                const id = try self.stageImagePreview(ctx, bytes);
+                try self.addSent(&user_entry, id, img_path, bytes, ctx);
             } else |err| {
                 log.debug("inline image read skipped: {t}", .{err});
             }
@@ -927,6 +954,24 @@ pub const ChatTuiModel = struct {
             self.setToast(.err, "Too much at once, try again");
             return;
         };
+    }
+
+    /// Shows a picture the person sent with their words. `id` is the one the terminal has.
+    pub fn addSent(self: *ChatTuiModel, entry: *ChatEntry, id: u32, label: []const u8, png: []const u8, ctx: *tui.app.Context(CustomEvent)) Allocator.Error!void {
+        const info = tui.graphics.parsePngInfo(png) catch return;
+        const own_label = try self.gpa.dupe(u8, label);
+        errdefer self.gpa.free(own_label);
+        const own_png = try self.gpa.dupe(u8, png);
+        errdefer self.gpa.free(own_png);
+        var mosaic: ?protocol.png.RgbImage = null;
+        if (!ctx.caps.kitty_graphics) {
+            if (chat_pictures.Picture.fromFile(self.gpa, png)) |made| {
+                self.gpa.free(made.png);
+                mosaic = made.mosaic;
+            } else |err| log.debug("no small copy of a picture: {t}", .{err});
+        }
+        errdefer if (mosaic) |*m| m.deinit(self.gpa);
+        try entry.images.append(self.gpa, .{ .image_id = id, .px_w = info.width, .px_h = info.height, .label = own_label, .png_bytes = own_png, .mosaic = mosaic });
     }
 
     /// Executes an inline `!cmd` local shell command in `self.state.cwd` without calling the LLM (`#38`).

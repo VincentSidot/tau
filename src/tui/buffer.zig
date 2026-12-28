@@ -3,6 +3,7 @@
 //! output and Kitty Graphics placement diffing.
 
 const std = @import("std");
+const protocol = @import("protocol");
 const style_mod = @import("style.zig");
 const unicode = @import("unicode.zig");
 const graphics = @import("graphics.zig");
@@ -280,39 +281,20 @@ pub const Surface = struct {
         self.screen.back_placement_count = write_idx;
     }
 
-    /// Draws an RGB/RGBA pixel buffer using Unicode half-block characters (`▀`) for
-    /// non-Kitty terminals or headless previews (zero heap allocations).
-    pub fn drawHalfBlockImage(
-        self: Surface,
-        local: Rect,
-        pixels: []const u8,
-        px_w: u32,
-        px_h: u32,
-        channels: u8,
-    ) void {
-        const sub_s = self.sub(local);
-        if (sub_s.clip.isEmpty()) return;
-        var r: u16 = 0;
-        while (r < sub_s.clip.h) : (r += 1) {
-            var c: u16 = 0;
-            while (c < sub_s.clip.w) : (c += 1) {
-                const pair = graphics.sampleHalfBlock(
-                    pixels,
-                    px_w,
-                    px_h,
-                    channels,
-                    c,
-                    r,
-                    sub_s.clip.w,
-                    sub_s.clip.h,
-                );
-                sub_s.setCell(c, r, .{
-                    .glyph = '▀',
-                    .width = 1,
-                    .style = .{ .fg = pair.top, .bg = pair.bot },
-                });
+    /// Draws a small picture with quarters of cells, for a terminal that shows no image.
+    /// `local` is what is seen of a picture of `cols` by `rows` cells, from the row `skip`.
+    pub fn drawMosaic(self: Surface, local: Rect, img: protocol.png.RgbImage, cols: u16, rows: u16, skip: u16) void {
+        if (img.width == 0 or img.height == 0) return;
+        for (0..local.h) |r| for (0..local.w) |c| {
+            var px: [4][3]u8 = undefined;
+            for (&px, 0..) |*p, i| {
+                const x = (c * 2 + i % 2) * img.width / (@as(usize, cols) * 2);
+                const y = ((r + skip) * 2 + i / 2) * img.height / (@as(usize, rows) * 2);
+                p.* = img.pixels[(@min(y, img.height - 1) * img.width + @min(x, img.width - 1)) * 3 ..][0..3].*;
             }
-        }
+            const cell = graphics.quarterCell(px);
+            self.putChar(local.x + @as(u16, @intCast(c)), local.y + @as(u16, @intCast(r)), cell.glyph, .{ .fg = cell.fg, .bg = cell.bg });
+        };
     }
 
     /// Positions the hardware terminal cursor relative to `self.clip`.

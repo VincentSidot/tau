@@ -91,11 +91,8 @@ pub fn populateHistoryFromDetail(
                 var e: chat_stream.ChatEntry = .{ .role = .user };
                 errdefer e.deinit(gpa);
                 if (node.content) |txt| try e.text.appendSlice(gpa, txt);
-                if (node.images.len > 0 and std.mem.find(u8, e.text.items, "[Image") == null) {
-                    if (e.text.items.len > 0) try e.text.append(gpa, ' ');
-                    try e.text.print(gpa, "[{d} image(s) attached]", .{node.images.len});
-                }
-                if (e.text.items.len > 0) {
+                for (node.images) |src| try e.awaitImage(gpa, src);
+                if (e.text.items.len + e.images.items.len > 0) {
                     try entries.append(gpa, e);
                 } else {
                     e.deinit(gpa);
@@ -146,12 +143,15 @@ pub fn populateHistoryFromDetail(
                     if (entry.findCall(node.call_id orelse "")) |blk| {
                         blk.ms = node.duration_ms orelse 0;
                         blk.call.?.setStep(node.step orelse .other);
+                        if (blk.call.?.act == .draw) for (node.images) |src| try entry.awaitImage(gpa, src);
                     }
                 }
                 prev_was_asst_turn = true;
             },
         }
     }
+    // An action without a result was cut short: it does not go on.
+    for (entries.items) |*e| e.settle(0);
 }
 
 /// Reloads the active session branch history into `model.entries` in-place.
@@ -171,4 +171,5 @@ pub fn reloadSessionHistory(model: *chat_tui.ChatTuiModel) void {
     model.setTitle(title.items);
     model.scroll.scrollToBottom();
     model.doc_version +%= 1;
+    model.pictures_wanted = true;
 }

@@ -7,7 +7,7 @@ pub const style = @import("style.zig");
 pub const unicode = @import("unicode.zig");
 /// Zero-allocation incremental VT / Kitty CSI-u / UTF-8 / Paste / SGR Mouse / APC input parser.
 pub const input = @import("input.zig");
-/// Kitty Graphics Protocol (`APC G`), PNG `IHDR` metadata, LRU cache, scroll crop, and half-block fallback.
+/// Kitty Graphics Protocol (`APC G`), PNG `IHDR` metadata, LRU cache, scroll crop, and quarter-cell fallback.
 pub const graphics = @import("graphics.zig");
 /// Portable `std.Io` clipboard reader (PNG image + UTF-8 text, mockable provider).
 pub const clipboard = @import("clipboard.zig");
@@ -25,7 +25,7 @@ pub const bitmap = @import("bitmap.zig");
 pub const keymap = @import("keymap.zig");
 /// `std.Io`-native async-ready `App(Model)` runtime and headless `TestHarness(Model)`.
 pub const app = @import("app.zig");
-/// Composable zero-vtable widget suite (`Editor`, `ScrollView`, `Markdown`, `SelectList`, `ImageView`, `Bars`).
+/// Composable zero-vtable widget suite (`Editor`, `ScrollView`, `Markdown`, `SelectList`, `Bars`).
 pub const widgets = @import("widgets/root.zig");
 /// Reusable ANSI string constants & helpers (used by non-TTY CLI output).
 pub const ansi = @import("ansi.zig");

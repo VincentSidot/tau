@@ -3,6 +3,7 @@
 //! and smooth line-by-line Kitty Graphics viewport clipping.
 
 const std = @import("std");
+const protocol = @import("protocol");
 const style = @import("../style.zig");
 const unicode = @import("../unicode.zig");
 const input = @import("../input.zig");
@@ -52,6 +53,8 @@ pub const ImageAnchor = struct {
     px_h: u32,
     label: []const u8 = "",
     kitty_graphics: bool = false,
+    /// Small copy drawn with characters when the terminal shows no image.
+    mosaic: ?protocol.png.RgbImage = null,
     /// Kitty z-index (`0` = standard placeholder cells, `1` = overlay preserving underlying text).
     z_index: i32 = 0,
 };
@@ -754,6 +757,8 @@ pub const ScrollView = struct {
             };
             if (img.kitty_graphics) {
                 content.drawImage(img_rect, img.image_id, img.placement_id, clipped.crop, img.z_index);
+            } else if (img.mosaic) |m| {
+                content.drawMosaic(img_rect, m, img.full_cols, img.full_rows, @intCast(@max(0, -rel_row)));
             } else {
                 content.fill(img_rect, ' ', .{ .bg = theme.code_block.bg });
                 _ = content.putText(img_rect.x + 1, img_rect.y, img.label, theme.muted.withBg(theme.code_block.bg));
