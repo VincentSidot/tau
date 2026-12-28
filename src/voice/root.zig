@@ -18,6 +18,8 @@ pub const backend = @import("backend.zig");
 pub const tts_queue = @import("tts_queue.zig");
 /// Full-duplex hands-free semantic EOU & smart barge-in controller.
 pub const hands_free = @import("hands_free.zig");
+/// Per-language stop and backchannel cue word lists for smart barge-in (`#81`).
+pub const barge_words = @import("barge_words.zig");
 /// Voice turn orchestration worker and live streaming TTS bridge.
 pub const turn = @import("turn.zig");
 /// Core stateful voice conversation controller (`VoiceSession`).
@@ -41,6 +43,7 @@ test {
     _ = vad;
     _ = splitter;
     _ = voices;
+    _ = barge_words;
     _ = tts_queue;
     _ = @import("session_test.zig");
 }

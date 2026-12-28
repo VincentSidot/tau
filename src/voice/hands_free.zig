@@ -6,6 +6,7 @@ const std = @import("std");
 const dsp = @import("dsp.zig");
 const vad_mod = @import("vad.zig");
 const backend_mod = @import("backend.zig");
+const barge_words = @import("barge_words.zig");
 const session_mod = @import("session.zig");
 
 const log = std.log.scoped(.voice);
@@ -15,13 +16,17 @@ const VoiceSession = session_mod.VoiceSession;
 pub const HandsFreeTracker = struct {
     eou_checked_voice: ?u64 = null,
     eou_rechecked: bool = false,
-    barge_checked_start: ?u64 = null,
+    barge_utt_start: ?u64 = null,
+    barge_last_sustained_ms: u64 = 0,
+    barge_brief_checked_voice: ?u64 = null,
 
     /// Resets all decision cursors (called when hands-free is disabled or reset).
     pub fn reset(self: *HandsFreeTracker) void {
         self.eou_checked_voice = null;
         self.eou_rechecked = false;
-        self.barge_checked_start = null;
+        self.barge_utt_start = null;
+        self.barge_last_sustained_ms = 0;
+        self.barge_brief_checked_voice = null;
     }
 };
 
@@ -182,55 +187,128 @@ fn handleSmartBargeIn(
     tracker: *HandsFreeTracker,
 ) void {
     if (!vad.in_speech or vad.speech_ms < 260) return;
-    if (tracker.barge_checked_start) |prev| {
-        if (vad.utt_start_sample == prev) return;
+
+    if (tracker.barge_utt_start == null or tracker.barge_utt_start.? != vad.utt_start_sample) {
+        tracker.barge_utt_start = vad.utt_start_sample;
+        tracker.barge_last_sustained_ms = 0;
+        tracker.barge_brief_checked_voice = null;
     }
+
     const brief_done = vad.silence_ms >= 160;
     const sustained = vad.speech_ms >= 700;
     if (!brief_done and !sustained) return;
 
-    tracker.barge_checked_start = vad.utt_start_sample;
-    var is_backchannel = false;
-    var dec_opt: ?backend_mod.DecideResult = null;
-    if (vad.speech_ms < 1200) {
+    // Rule 2 (`#81`): speech reaching 1200 ms stops tau unconditionally, keeping the
+    // full utterance from its first word (`utt_start_sample` untouched).
+    if (vad.speech_ms >= 1200) {
+        commitBargeIn(sess, tracker, "barge-in ✂ >=1.2s");
+        return;
+    }
+
+    if (brief_done) {
+        // Rule 1 & Rule 4 (`#81`): short utterance has ended — decide using both words (STT)
+        // and Jev `barge_in` probability, with stop/backchannel cue lists taking priority.
+        if (tracker.barge_brief_checked_voice) |prev_v| {
+            if (prev_v == vad.last_voice_sample) return;
+        }
+        tracker.barge_brief_checked_voice = vad.last_voice_sample;
+
+        var dec_opt: ?backend_mod.DecideResult = null;
+        var verdict: barge_words.WordVerdict = .neutral;
         if (sess.extractTailDecisionWav(4000) catch null) |wav| {
             defer sess.gpa.free(wav);
             if (sess.backend.decideFn(sess.backend.ctx, sess.gpa, "barge_in", wav)) |dec| {
                 dec_opt = dec;
-                if (dec.probability >= 0.60) is_backchannel = true;
             } else |err| {
-                // Jev unavailable -> treat sustained speech as normal barge-in.
                 log.debug("barge_in decide unavailable: {t}", .{err});
             }
+            var vbuf: [32]u8 = undefined;
+            var lbuf: [16]u8 = undefined;
+            const vl = sess.copyVoiceLang(&vbuf, &lbuf);
+            if (sess.backend.transcribeFn(sess.backend.ctx, sess.gpa, wav, vl.lang)) |stt_val| {
+                var stt = stt_val;
+                defer stt.deinit(sess.gpa);
+                verdict = barge_words.classify(vl.lang, stt.text);
+            } else |err| {
+                log.debug("barge_in short stt unavailable: {t}", .{err});
+            }
+        }
+
+        const is_backchannel = switch (verdict) {
+            .stop => false,
+            .backchannel => true,
+            .neutral => if (dec_opt) |d| d.probability >= 0.60 else false,
+        };
+
+        var jbuf: [64]u8 = undefined;
+        if (is_backchannel) {
+            sess.resetVadUtterance();
+            tracker.barge_utt_start = null;
+            tracker.barge_last_sustained_ms = 0;
+            tracker.barge_brief_checked_voice = null;
+            const jmsg = if (dec_opt) |d|
+                std.mem.print(&jbuf, "backchannel ✓ p={d:.2} ({d:.0}ms)", .{ d.probability, d.elapsed_ms }) catch "backchannel ✓"
+            else
+                "backchannel ✓";
+            sess.emitEvent(.{ .jev_status = .{ .text = jmsg, .eou_holding = false } });
+        } else {
+            const jmsg = if (dec_opt) |d|
+                std.mem.print(&jbuf, "barge-in ✂ p={d:.2} ({d:.0}ms)", .{ d.probability, d.elapsed_ms }) catch "barge-in ✂"
+            else
+                "barge-in ✂";
+            commitBargeIn(sess, tracker, jmsg);
+        }
+        return;
+    }
+
+    // Rule 1 & Rule 3 (`#81`): speech is STILL ongoing (`700 <= speech_ms < 1200`, `!brief_done`).
+    // Check at 700 ms (and re-check at +250 ms intervals): low probability cuts immediately,
+    // high probability WAITS without ever dropping or resetting the utterance.
+    if (tracker.barge_last_sustained_ms != 0 and vad.speech_ms < tracker.barge_last_sustained_ms + 250) {
+        return;
+    }
+    tracker.barge_last_sustained_ms = vad.speech_ms;
+
+    var dec_opt: ?backend_mod.DecideResult = null;
+    if (sess.extractTailDecisionWav(4000) catch null) |wav| {
+        defer sess.gpa.free(wav);
+        if (sess.backend.decideFn(sess.backend.ctx, sess.gpa, "barge_in", wav)) |dec| {
+            dec_opt = dec;
+        } else |err| {
+            log.debug("barge_in sustained decide unavailable: {t}", .{err});
         }
     }
 
     var jbuf: [64]u8 = undefined;
-    if (is_backchannel) {
-        sess.resetVadUtterance();
-        const jmsg = if (dec_opt) |d|
-            std.mem.print(&jbuf, "backchannel ✓ p={d:.2} ({d:.0}ms)", .{ d.probability, d.elapsed_ms }) catch "backchannel ✓"
-        else
-            "backchannel ✓";
-        sess.emitEvent(.{ .jev_status = .{ .text = jmsg, .eou_holding = false } });
-    } else {
-        sess.interruptActive();
-        const jmsg = if (dec_opt) |d|
-            std.mem.print(&jbuf, "barge-in ✂ p={d:.2} ({d:.0}ms)", .{ d.probability, d.elapsed_ms }) catch "barge-in ✂"
-        else
-            "barge-in ✂";
-        var transitioned = false;
-        sess.mu.lockUncancelable(sess.io);
-        if (sess.state != .listening) {
-            sess.state = .listening;
-            transitioned = true;
+    if (dec_opt) |d| {
+        if (d.probability >= 0.60) {
+            const jmsg = std.mem.print(&jbuf, "barge-in wait p={d:.2} ({d:.0}ms)", .{ d.probability, d.elapsed_ms }) catch "barge-in wait";
+            sess.emitEvent(.{ .jev_status = .{ .text = jmsg, .eou_holding = false } });
+            return;
         }
-        sess.hf_recording = true;
-        sess.eou_holding = false;
-        sess.mu.unlock(sess.io);
-        sess.emitEvent(.{ .jev_status = .{ .text = jmsg, .eou_holding = false } });
-        if (transitioned) sess.emitEvent(.{ .state = .listening });
-        tracker.eou_checked_voice = null;
-        tracker.eou_rechecked = false;
+        const jmsg = std.mem.print(&jbuf, "barge-in ✂ p={d:.2} ({d:.0}ms)", .{ d.probability, d.elapsed_ms }) catch "barge-in ✂";
+        commitBargeIn(sess, tracker, jmsg);
+    } else {
+        commitBargeIn(sess, tracker, "barge-in ✂");
     }
+}
+
+fn commitBargeIn(sess: *VoiceSession, tracker: *HandsFreeTracker, jmsg: []const u8) void {
+    sess.interruptActive();
+    var transitioned = false;
+    sess.mu.lockUncancelable(sess.io);
+    if (sess.state != .listening) {
+        sess.state = .listening;
+        transitioned = true;
+    }
+    sess.hf_recording = true;
+    sess.eou_holding = false;
+    sess.mu.unlock(sess.io);
+    sess.emitEvent(.{ .jev_status = .{ .text = jmsg, .eou_holding = false } });
+    if (transitioned) sess.emitEvent(.{ .state = .listening });
+    tracker.eou_checked_voice = null;
+    tracker.eou_rechecked = false;
+    tracker.barge_utt_start = null;
+    tracker.barge_last_sustained_ms = 0;
+    tracker.barge_brief_checked_voice = null;
 }

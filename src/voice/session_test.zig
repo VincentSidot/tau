@@ -106,6 +106,11 @@ const MockNeutrino = struct {
     cancel_calls: usize = 0,
     recorded_heard: ?usize = null,
     transcript: []const u8 = "Bonjour tau, comment ça va ?",
+    transcripts: []const []const u8 = &.{},
+    stt_idx: usize = 0,
+    /// When true, `transcribe` checks whether the WAV contains the opening marker amplitude (`>= 6000`).
+    check_first_word_marker: bool = false,
+    last_stt_wav_bytes: usize = 0,
     reply_text: []const u8 = "[warm] Bonjour, je vais très bien et je vérifie ton serveur maintenant.",
     /// When true, chunked TTS holds inside `streamTtsChunk` until `release_tts` or `cancel_flag`.
     hold_tts: bool = false,
@@ -124,11 +129,29 @@ const MockNeutrino = struct {
         };
     }
 
-    fn transcribe(raw: *anyopaque, gpa: Allocator, _: []const u8, _: []const u8) backend_mod.BackendError!backend_mod.SttResult {
+    fn transcribe(raw: *anyopaque, gpa: Allocator, wav: []const u8, _: []const u8) backend_mod.BackendError!backend_mod.SttResult {
         const self: *@This() = @ptrCast(@alignCast(raw));
         self.mu.lockUncancelable(self.io);
         self.stt_calls += 1;
-        const txt = self.transcript;
+        self.last_stt_wav_bytes = wav.len;
+        const txt: []const u8 = if (self.check_first_word_marker) blk: {
+            var has_marker = false;
+            if (wav.len > 44) {
+                var off: usize = 44;
+                while (off + 2 <= wav.len) : (off += 2) {
+                    const s = std.mem.readInt(i16, wav[off .. off + 2][0..2], .little);
+                    if (s >= 6000 or s <= -6000) {
+                        has_marker = true;
+                        break;
+                    }
+                }
+            }
+            break :blk if (has_marker) "Raconte-moi une petite histoire de renard." else "histoire de renard.";
+        } else if (self.stt_idx < self.transcripts.len) blk: {
+            const t = self.transcripts[self.stt_idx];
+            self.stt_idx += 1;
+            break :blk t;
+        } else self.transcript;
         self.mu.unlock(self.io);
         return .{ .text = try gpa.dupe(u8, txt) };
     }
@@ -374,4 +397,152 @@ test "#76: push-to-talk only submits clip cleanly and never queries Jev eou" {
     try std.testing.expectEqual(@as(usize, 0), mock.eou_calls);
     try std.testing.expectEqual(@as(usize, 1), mock.stt_calls);
     try std.testing.expect(host.pcm_bytes > 0);
+}
+
+fn makeMarkedVoicedFrame(amp: i16) [320]i16 {
+    var out: [320]i16 = undefined;
+    for (0..320) |i| {
+        out[i] = if ((i / 16) % 2 == 0) amp else -amp;
+    }
+    return out;
+}
+
+test "#81: sustained speech judged 0.81 then 0.90 cuts at <=1200ms and preserves first word" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var host: RecordedHost = .{ .gpa = gpa, .io = io };
+    defer host.deinit();
+    var mock: MockNeutrino = .{
+        .io = io,
+        .barge_probs = &.{ 0.81, 0.90 },
+        .eou_probs = &.{0.92},
+        .check_first_word_marker = true,
+        .hold_tts = true,
+    };
+
+    var sess = try session_mod.VoiceSession.init(gpa, io, .{
+        .hands_free = true,
+        .manual_tick = true,
+    }, mock.backend(), host.sink());
+    defer sess.deinit();
+    try sess.start();
+
+    sess.submitText("Explique le noyau", null, null);
+    var waited: usize = 0;
+    while (!mock.tts_started.load(.acquire) and waited < 200) : (waited += 1) {
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expectEqual(backend_mod.State.speaking, sess.currentState());
+
+    const first_word = makeMarkedVoicedFrame(7500);
+    const rest_speech = makeMarkedVoicedFrame(3200);
+    const quiet = makeQuietFrame();
+
+    // 0..200 ms: first word ("Raconte-moi"), 200..720 ms: continuation -> 720 ms check returns 0.81 -> WAIT (no reset!).
+    for (0..10) |_| sess.pushMicPcm(&first_word);
+    for (0..26) |_| sess.pushMicPcm(&rest_speech);
+    sess.tickHandsFree();
+    try std.testing.expectEqual(@as(usize, 1), mock.barge_calls);
+    try std.testing.expectEqual(@as(usize, 0), host.cut_count);
+    try std.testing.expectEqual(backend_mod.State.speaking, sess.currentState());
+
+    // 720..980 ms: speech continues -> 980 ms re-check returns 0.90 -> WAIT (still no reset!).
+    for (0..13) |_| sess.pushMicPcm(&rest_speech);
+    sess.tickHandsFree();
+    try std.testing.expectEqual(@as(usize, 2), mock.barge_calls);
+    try std.testing.expectEqual(@as(usize, 0), host.cut_count);
+    try std.testing.expectEqual(backend_mod.State.speaking, sess.currentState());
+
+    // 980..1200 ms: reaches 1200 ms -> MUST cut unconditionally without calling decide again!
+    for (0..11) |_| sess.pushMicPcm(&rest_speech);
+    sess.tickHandsFree();
+    try std.testing.expectEqual(@as(usize, 2), mock.barge_calls);
+    try std.testing.expectEqual(@as(usize, 1), host.cut_count);
+    try std.testing.expectEqual(backend_mod.State.listening, sess.currentState());
+
+    // Release old TTS, finish sentence with trailing silence -> EOU submits full clip including first word!
+    mock.release_tts.store(true, .release);
+    for (0..22) |_| sess.pushMicPcm(&quiet);
+    sess.tickHandsFree();
+    sess.waitIdle(3000);
+
+    try std.testing.expect(host.heard_texts.items.len >= 1);
+    const last_heard = host.heard_texts.items[host.heard_texts.items.len - 1];
+    try std.testing.expect(std.mem.startsWith(u8, last_heard, "Raconte-moi"));
+}
+
+test "#81: short ended utterances obey words over tone (Oui/D'accord/Hum hum stay; Non arrête cuts) and low prob cuts <=0.8s" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var host: RecordedHost = .{ .gpa = gpa, .io = io };
+    defer host.deinit();
+    var mock: MockNeutrino = .{
+        .io = io,
+        .barge_probs = &.{ 0.91, 0.95, 0.36, 0.64 },
+        .transcripts = &.{ "Oui.", "D'accord.", "Hum hum.", "Non, arrête." },
+        .hold_tts = true,
+    };
+
+    var sess = try session_mod.VoiceSession.init(gpa, io, .{
+        .lang = "fr",
+        .hands_free = true,
+        .manual_tick = true,
+    }, mock.backend(), host.sink());
+    defer sess.deinit();
+    try sess.start();
+
+    sess.submitText("Explique", null, null);
+    var waited: usize = 0;
+    while (!mock.tts_started.load(.acquire) and waited < 200) : (waited += 1) {
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+
+    const voiced = makeVoicedFrame();
+    const quiet = makeQuietFrame();
+
+    // 1. "Oui." (0.91), "D'accord." (0.95), "Hum hum." (0.36 — low prob!) must ALL be ignored.
+    for (0..3) |_| {
+        for (0..15) |_| sess.pushMicPcm(&voiced);
+        for (0..12) |_| sess.pushMicPcm(&quiet);
+        sess.tickHandsFree();
+        try std.testing.expectEqual(@as(usize, 0), host.cut_count);
+        try std.testing.expectEqual(backend_mod.State.speaking, sess.currentState());
+    }
+
+    // 2. "Non, arrête." (0.64 — above 0.60!) MUST stop because words outweigh tone!
+    for (0..15) |_| sess.pushMicPcm(&voiced);
+    for (0..12) |_| sess.pushMicPcm(&quiet);
+    sess.tickHandsFree();
+    try std.testing.expectEqual(@as(usize, 1), host.cut_count);
+    try std.testing.expectEqual(backend_mod.State.listening, sess.currentState());
+    mock.release_tts.store(true, .release);
+
+    // 3. Low probability (0.04) on ongoing speech still cuts within 0.8 s (720 ms).
+    var host2: RecordedHost = .{ .gpa = gpa, .io = io };
+    defer host2.deinit();
+    var mock2: MockNeutrino = .{
+        .io = io,
+        .barge_probs = &.{0.04},
+        .hold_tts = true,
+    };
+    var sess2 = try session_mod.VoiceSession.init(gpa, io, .{
+        .lang = "fr",
+        .hands_free = true,
+        .manual_tick = true,
+    }, mock2.backend(), host2.sink());
+    defer sess2.deinit();
+    try sess2.start();
+
+    sess2.submitText("Explique encore", null, null);
+    waited = 0;
+    while (!mock2.tts_started.load(.acquire) and waited < 200) : (waited += 1) {
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    for (0..36) |_| sess2.pushMicPcm(&voiced); // 720 ms (<= 0.8 s)
+    sess2.tickHandsFree();
+    try std.testing.expectEqual(@as(usize, 1), host2.cut_count);
+    try std.testing.expectEqual(backend_mod.State.listening, sess2.currentState());
+    mock2.release_tts.store(true, .release);
 }
