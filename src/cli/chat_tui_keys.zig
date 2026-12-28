@@ -13,7 +13,6 @@ const chat_start = @import("chat_start.zig");
 const chat_tui = @import("chat_tui.zig");
 
 const Allocator = std.mem.Allocator;
-const log = std.log.scoped(.chat);
 
 /// A user prompt + optional pasted PNG attachments waiting in steer or queue.
 pub const QueuedMessage = struct {
@@ -261,13 +260,7 @@ pub fn handleKey(
             return;
         }
         if (k.code == .char and !k.mods.ctrl and !k.mods.alt and (k.code.char == 'r' or k.code.char == 'R')) {
-            if (self.enable_network) {
-                ctx.spawn(chat_stream.fetchTelemetryAsync, .{
-                    self.gpa, ctx.io, self.state.endpoint, ctx.queue,
-                }) catch |err| {
-                    log.debug("async telemetry refresh skipped: {t}", .{err});
-                };
-            }
+            self.askCard(ctx);
             ctx.markDirty();
             return;
         }

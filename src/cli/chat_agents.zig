@@ -569,13 +569,7 @@ pub fn handleSlashTui(
         .usage => {
             model.autocomplete_open = false;
             model.usage_modal_open = true;
-            if (model.enable_network) {
-                ctx.spawn(chat_stream.fetchTelemetryAsync, .{
-                    model.gpa, ctx.io, model.state.endpoint, ctx.queue,
-                }) catch |err| {
-                    log.debug("async /usage telemetry refresh skipped: {t}", .{err});
-                };
-            }
+            model.askCard(ctx);
         },
         .agents => {
             model.autocomplete_open = false;

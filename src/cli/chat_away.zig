@@ -171,6 +171,14 @@ fn restore(m: *Model, a: *Away, io: std.Io) Allocator.Error!void {
     const from_bottom = a.from_bottom;
     const lines = a.lines;
     putBack(m, a);
+    // What the daemon calls it now is for the next time it is opened: a name does not change
+    // because one looked away.
+    const title = m.title_buf;
+    const title_len = m.title_len;
+    defer {
+        m.title_buf = title;
+        m.title_len = title_len;
+    }
     if (working) {
         // What happened meanwhile is in the session; the rest of the turn is joined.
         m.settleTurn();

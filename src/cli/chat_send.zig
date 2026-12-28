@@ -252,6 +252,7 @@ pub fn launchTurn(
     ctx: *tui.app.Context(CustomEvent),
 ) Allocator.Error!void {
     const first = self.entries.items.len == 0;
+    if (!first) self.views_new = false;
     self.hear(.send);
     var user_entry: ChatEntry = .{ .role = .user };
     errdefer user_entry.deinit(self.gpa);

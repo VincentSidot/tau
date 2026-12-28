@@ -46,8 +46,6 @@ pub const attachments = @import("attachments.zig");
 pub const command_palette = @import("command_palette.zig");
 /// Asks before a command leaves the sandbox (`1..5` + why not, `#26`).
 pub const approval_modal = @import("approval_modal.zig");
-/// Interactive LLM preset picker & hot-swap modal (`/model`, `#27`).
-pub const model_modal = @import("model_modal.zig");
 
 /// Re-exported `Editor` widget.
 pub const Editor = editor.Editor;
@@ -67,8 +65,6 @@ pub const Spinner = bars.Spinner;
 pub const UsageModal = usage_modal.UsageModal;
 /// Re-exported `ApprovalModal` popup widget (`#26`).
 pub const ApprovalModal = approval_modal.ApprovalModal;
-/// Re-exported `ModelModal` popup widget (`#27`).
-pub const ModelModal = model_modal.ModelModal;
 /// Re-exported `AgentInspector` side/stacked/zoom panel widget.
 pub const AgentInspector = agent_inspector.AgentInspector;
 /// Re-exported `AttachmentPopover` preview widget.
@@ -182,7 +178,6 @@ test {
         verifyWidget(Toast);
         verifyWidget(UsageModal);
         verifyWidget(ApprovalModal);
-        verifyWidget(ModelModal);
         verifyWidget(CommandPalette);
         verifyWidget(AgentInspector);
         verifyWidget(AttachmentPopover);
@@ -199,7 +194,6 @@ test {
     _ = dropdown;
     _ = films;
     _ = headline;
-    _ = model_modal;
     _ = bars;
     _ = usage_modal;
     _ = agent_inspector;

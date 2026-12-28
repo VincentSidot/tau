@@ -33,10 +33,13 @@ pub const Space = enum {
     }
 };
 
+/// The keys of the bar in a few words, for the pages where it is not shown.
+pub const keys_hint = std.fmt.comptimePrint("F1 to F{d} change view", .{std.enums.values(Space).len});
+
 /// The space that is on the screen.
 pub fn current(m: *const Model) Space {
     if (m.sessions.open) return .sessions;
-    if (m.model_ui.modal.open) return .models;
+    if (m.model_ui.list.open) return .models;
     if (m.usage_modal_open) return .usage;
     return if (chat_away.isPicture(m)) .imagine else .chat;
 }
@@ -52,7 +55,7 @@ pub fn isOver(m: *const Model) bool {
 /// Goes back to the page.
 pub fn close(m: *Model) void {
     m.sessions.open = false;
-    m.model_ui.modal.open = false;
+    m.model_ui.list.open = false;
     m.usage_modal_open = false;
     m.menu.open = false;
 }
@@ -84,6 +87,7 @@ pub fn handleKey(m: *Model, k: tui.input.KeyEvent, ctx: *Ctx) Allocator.Error!bo
     const all = std.enums.values(Space);
     if (k.code.f == 0 or k.code.f > all.len) return false;
     const space = all[k.code.f - 1];
+    m.views_new = false;
     ctx.markDirty();
     // A question keeps the page, but not the person: the other page can be seen before the answer.
     if (m.approval_modal.open and space != .chat and space != .imagine) {

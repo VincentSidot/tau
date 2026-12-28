@@ -131,6 +131,8 @@ pub const ChatTuiModel = struct {
     names_end: u16 = 0,
     word_places: [chat_sentence.max_parts]tui.buffer.Rect = @splat(.empty),
     imagine: chat_imagine.ImagineUi = .{},
+    /// Nobody went from a view to another yet: the first thread says how.
+    views_new: bool = true,
     /// The thread left for a picture, or the picture left for a thread.
     away: ?chat_away.Away = null,
     /// How long the page was when it was left: who read the past finds the same place.
@@ -302,6 +304,12 @@ pub const ChatTuiModel = struct {
         }
     }
 
+    /// Asks the daemon how the card is, for the pages that show it.
+    pub fn askCard(self: *ChatTuiModel, ctx: *tui.app.Context(CustomEvent)) void {
+        if (!self.enable_network) return;
+        ctx.spawn(chat_stream.fetchTelemetryAsync, .{ self.gpa, ctx.io, self.state.endpoint, ctx.queue }) catch |err| log.debug("the card was not asked: {t}", .{err});
+    }
+
     /// Says something for a moment, in the corner.
     pub fn setToast(self: *ChatTuiModel, level: tui.widgets.Toast.Level, msg: []const u8) void {
         const n = @min(msg.len, self.toast_buf.len);
@@ -425,6 +433,7 @@ pub const ChatTuiModel = struct {
                     ctx.markDirty();
                     return;
                 }
+                if (self.model_ui.list.open) return self.model_ui.handleMouse(self, m, ctx);
                 if (self.usage_modal_open) {
                     if (m.kind == .press and m.button == .left) {
                         const r = self.usage_modal_rect;

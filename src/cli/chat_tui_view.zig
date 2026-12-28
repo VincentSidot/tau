@@ -7,6 +7,7 @@ const tui = @import("tui");
 const chat_tui = @import("chat_tui.zig");
 const chat_tui_keys = @import("chat_tui_keys.zig");
 const chat_films = @import("chat_films.zig");
+const chat_models = @import("chat_models.zig");
 const chat_reel = @import("chat_reel.zig");
 const chat_spaces = @import("chat_spaces.zig");
 const chat_start = @import("chat_start.zig");
@@ -246,6 +247,13 @@ pub const Page = struct {
             at.setCursor(x, 0, true);
             return;
         }
+        if (m.model_ui.list.open) {
+            _ = p.surf.putText(margin_x, y, "τ", t.muted);
+            var x = at.putText(0, 0, answers, t.muted);
+            x += at.putText(x, 0, p.modelName() orelse "nothing yet", t.fill(.write));
+            if (m.model_ui.force) _ = at.putText(x + 2, 0, "even if something runs", t.ink(.run));
+            return;
+        }
         const words = std.mem.trimStart(u8, m.editor.slice(), " \t");
         const shell = std.mem.startsWith(u8, words, "!");
         const sign: []const u8 = if (shell) "$" else "τ";
@@ -253,7 +261,7 @@ pub const Page = struct {
         const sign_st = if (shell) t.ink(.run) else if (words.len > 0) t.text else if (!p.surf.screen.kitty_graphics and state != .rest) t.ink(state.hue()) else t.muted;
         _ = p.surf.putText(margin_x, y, sign, sign_st);
         m.editor.placeholder = if (m.streaming) "Steer it, or wait" else if (p.starting) (if (m.imagine.on) "Say what to draw" else "Write the first line") else "Say something";
-        m.editor.focused = !m.model_ui.modal.open and !m.usage_modal_open and !(m.agents.open and m.agents.focused);
+        m.editor.focused = !m.usage_modal_open and !(m.agents.open and m.agents.focused);
         m.editor.render(at, t);
         if (p.surf.screen.cursor_visible) p.caret = p.surf.screen.cursor_x -| p.surf.clip.x;
     }
@@ -372,9 +380,9 @@ pub const Page = struct {
             var buf: [32]u8 = undefined;
             list.aside = std.mem.print(&buf, "{d} of {d}", .{ list.count, @max(list.count, m.sessions.total()) }) catch "";
             list.render(p.take(@min(free, list.height(if (p.h > 40) 16 else 8))), t, &m.sessions);
-        } else if (m.model_ui.modal.open) {
+        } else if (m.model_ui.list.open) {
             p.keys = "enter loads   u frees the card   f even if busy";
-            m.model_ui.modal.render(p.take(m.model_ui.modal.measure(avail).preferred.h), t);
+            p.models(free);
         } else if (m.usage_modal_open) {
             p.keys = "r asks again   esc closes";
             const modal: tui.widgets.UsageModal = .{
@@ -396,6 +404,28 @@ pub const Page = struct {
             if (size.h == 0) return;
             pop.render(p.take(size.h).sub(.{ .x = text_x, .y = 0, .w = size.w, .h = size.h }), t);
         }
+    }
+
+    /// The models tau can answer with, under the name of the one it has. Over a thread they open
+    /// above it, with the memory of the card.
+    fn models(p: *Page, free: u16) void {
+        const ui = &p.m.model_ui;
+        var room: chat_models.Room = .{};
+        const all = ui.choices(&room);
+        const want = ui.list.height(all);
+        const start = p.under;
+        const with_card = start == null and free >= want + 3;
+        const at = p.take(@min(free, want + if (with_card) @as(u16, 3) else 0));
+        if (with_card) p.card(at);
+        const surf = if (start) |y| p.surf.sub(.{ .x = 0, .y = y - 1, .w = p.w, .h = p.h - y + 1 }) else at;
+        ui.list.render(surf, p.theme, .{ .x = text_x + answers.len, .y = if (start == null) surf.height() else 0, .w = 1, .h = 1 }, all);
+    }
+
+    /// What fills the memory of the card, on the first two rows of `at`.
+    pub fn card(p: *Page, at: Surface) void {
+        const m = p.m;
+        const tel = m.telemetry.toModalData(m.state.model, m.state.session_id, m.state.branch, m.streaming);
+        tui.widgets.usage_modal.renderCard(at.sub(.{ .x = 0, .y = 0, .w = p.edge, .h = 2 }), p.theme, tel);
     }
 
     /// Gives the `rows` above what is already there, and an empty one in between.
@@ -543,12 +573,14 @@ pub const Page = struct {
 
     fn usualKeys(p: *Page) []const u8 {
         const m = p.m;
+        const steps = m.reel.turn.steps.items.len > 0;
         if (m.scroll.scroll_from_bottom > 0) return "ctrl+end goes back down";
         if (m.streaming or m.shell_running) return "esc stops it";
         if (m.state.show_thoughts) return "ctrl+t closes the steps";
-        const n = m.entries.items.len;
-        if (n > 0 and m.reel.turn.steps.items.len > 0) return "ctrl+t opens the steps";
-        return "ctrl+p everything";
+        // Said after the first answer: the names of the views are not on this page.
+        const views = chat_spaces.keys_hint;
+        if (m.views_new and m.entries.items.len > 0) return if (steps and p.w >= 76) "ctrl+t opens the steps   " ++ views else views;
+        return if (steps) "ctrl+t opens the steps" else "ctrl+p everything";
     }
 };
 
@@ -557,6 +589,8 @@ fn stepsMs(steps: []const chat_steps.Step) u64 {
     for (steps) |s| n += s.ms;
     return n;
 }
+
+const answers = "answers with ";
 
 const Leader = struct {
     keys: []const [2][]const u8 = &chat_tui_keys.leader_keys,

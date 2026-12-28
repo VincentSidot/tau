@@ -1,6 +1,6 @@
-//! The one list of the interface: a title, rows with a white bar on the chosen one, and a
-//! sentence below. Commands, models, sessions, choices and figures all open in it, above the
-//! line where one writes.
+//! The rows of every list, with a white bar on the chosen one, and the list that takes the whole
+//! width: commands and sessions open in it. The values of a setting open under their word
+//! (`dropdown.zig`), with the same rows.
 
 const std = @import("std");
 const style = @import("../style.zig");
@@ -117,30 +117,52 @@ pub const Drawer = struct {
     }
 
     fn renderRow(self: Drawer, surf: buffer.Surface, theme: style.Theme, y: u16, edge: u16, row: Row, on: bool) void {
-        if (on) surf.fill(.{ .x = layout.margin_x, .y = y, .w = edge - layout.margin_x, .h = 1 }, ' ', theme.selection);
+        const place: Place = .{
+            .y = y,
+            .bar = layout.margin_x,
+            .edge = edge,
+            .square = layout.text_x,
+            .name = layout.text_x + @as(u16, if (row.hue != null or self.squares) 3 else 0),
+            .name_cols = self.name_cols,
+        };
+        place.render(surf, theme, row, on);
+    }
+};
+
+/// Where the parts of a row go, in a drawer as in the list under a word.
+pub const Place = struct {
+    y: u16,
+    /// First column of the bar of the chosen row, and the one after its last.
+    bar: u16,
+    edge: u16,
+    square: u16,
+    name: u16,
+    /// Columns of the names, before the details.
+    name_cols: u16,
+
+    /// Draws `row` there.
+    pub fn render(p: Place, surf: buffer.Surface, theme: style.Theme, row: Row, on: bool) void {
+        if (on) surf.fill(.{ .x = p.bar, .y = p.y, .w = p.edge - p.bar, .h = 1 }, ' ', theme.selection);
         var plain = if (on) theme.selection else theme.muted;
         plain.attrs.bold = false;
-        var x = layout.text_x;
-        if (row.hue) |h| surf.putChar(x, y, if (row.hollow) '□' else '■', if (on) theme.selection else theme.ink(h));
-        if (row.hue != null or self.squares) x += 3;
+        if (row.hue) |h| surf.putChar(p.square, p.y, if (row.hollow) '□' else '■', if (on) theme.selection else theme.ink(h));
 
         var right_w: u16 = @intCast(unicode.displayWidth(row.right));
-        const wide = edge >= 96;
-        if (row.ribbon.len > 0 and wide) {
+        if (row.ribbon.len > 0 and p.edge >= 96) {
             right_w = 8;
-            var rx = edge - 1 - right_w;
+            var rx = p.edge - 1 - right_w;
             for (row.ribbon) |r| rx -|= r.cells;
-            right_w = edge - 1 - rx;
-            ribbon(surf, theme, rx, y, right_w, row.ribbon, on);
+            right_w = p.edge - 1 - rx;
+            ribbon(surf, theme, rx, p.y, right_w, row.ribbon, on);
         }
-        const room = (edge - 1) -| (x + right_w + 2);
+        const room = (p.edge - 1) -| (p.name + if (right_w > 0) right_w + 2 else 0);
         const name = unicode.truncateToWidth(row.name, room).slice;
-        const name_w = surf.putText(x, y, name, if (on) theme.selection else if (row.off) theme.muted else theme.soft);
-        const at = @max(name_w + 2, self.name_cols);
+        const name_w = surf.putText(p.name, p.y, name, if (on) theme.selection else if (row.off) theme.muted else theme.soft);
+        const at = @max(name_w + 2, p.name_cols);
         if (row.detail.len > 0 and at + 4 < room) {
-            _ = surf.putText(x + at, y, unicode.truncateToWidth(row.detail, room - at).slice, plain);
+            _ = surf.putText(p.name + at, p.y, unicode.truncateToWidth(row.detail, room - at).slice, plain);
         }
-        putRight(surf, edge - 1, y, row.right, plain);
+        putRight(surf, p.edge - 1, p.y, row.right, plain);
     }
 };
 

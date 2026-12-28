@@ -8,6 +8,7 @@ const chat_away = @import("chat_away.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_sentence = @import("chat_sentence.zig");
 const chat_sessions = @import("chat_sessions.zig");
+const chat_spaces = @import("chat_spaces.zig");
 const chat_stream = @import("chat_stream.zig");
 const chat_tui = @import("chat_tui.zig");
 const chat_tui_view = @import("chat_tui_view.zig");
@@ -185,8 +186,24 @@ pub fn render(p: *Page) bool {
 
     var y: u16 = if (big) @max(4, p.h * 17 / 100) else if (p.h > 20) 3 else 2;
     const rows: u16 = if (big) 3 else 2;
-    headline.title(&m.horizon.pictures, m.gpa, s, t, text_x, y, rows, if (m.imagine.on) .picture else .thread);
-    y = sentence(p, y + rows + 1);
+    const space = chat_spaces.current(m);
+    headline.title(&m.horizon.pictures, m.gpa, s, t, text_x, y, rows, switch (space) {
+        .chat => .thread,
+        .imagine => .picture,
+        .sessions => .sessions,
+        .models => .models,
+        .usage => .usage,
+    });
+    y += rows + 1;
+    switch (space) {
+        .chat, .imagine => y = sentence(p, y),
+        .sessions => _ = s.putText(text_x, y, "All that was said, to read again or to go on with.", t.muted),
+        .models => if (m.telemetry.vram_total_mib == 0) {
+            _ = s.putText(text_x, y, "The card does not say what it holds.", t.muted);
+        } else p.card(s.sub(.{ .x = 0, .y = y, .w = p.w, .h = 2 })),
+        .usage => _ = s.putText(text_x, y, "What this thread used, and what the card holds.", t.muted),
+    }
+    if (chat_spaces.isOver(m)) y += 1;
 
     y += if (big) 3 else 2;
     y = p.writingAt(y);

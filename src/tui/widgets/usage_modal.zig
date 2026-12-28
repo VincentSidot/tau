@@ -164,15 +164,7 @@ pub const UsageModal = struct {
         p.text("Speed", "writes {d:.1} tokens a second, reads {d:.0}, last turn {d:.1} s", .{ tps, t.prefill_tps, @as(f64, @floatFromInt(st.last_turn_ms)) / 1000.0 });
         p.gap();
 
-        const known = t.moe_vram_mib +| t.kv_vram_mib +| t.aux_vram_mib;
-        const base = t.vram_used_mib -| known;
-        if (t.vram_total_mib > 0) p.bar("Card", &.{
-            .{ .color = theme.hue(.think).fg, .value = base },
-            .{ .color = theme.hue(.read).fg, .value = t.moe_vram_mib },
-            .{ .color = theme.hue(.write).fg, .value = t.kv_vram_mib },
-            .{ .color = theme.hue(.edit).fg, .value = t.aux_vram_mib },
-        }, t.vram_total_mib, t.vram_ceiling_mib, "{d:.1} of {d:.1} GB", .{ gib(t.vram_used_mib), gib(t.vram_total_mib) });
-        if (known + base > 0) p.legend(&.{ .{ .think, "model", base }, .{ .read, "experts", t.moe_vram_mib }, .{ .write, "thread", t.kv_vram_mib }, .{ .edit, "eyes, voice, drawings", t.aux_vram_mib } });
+        p.card(t);
         if (t.moe_vram_mib > 0) {
             p.text("Experts", "{d:.0}% on the card, found there {d:.0}% of the time, {s}", .{ t.moe_resident_pct, t.moe_hit_rate * 100.0, if (t.moe_policy.len > 0) t.moe_policy else "fixed" });
         }
@@ -201,6 +193,12 @@ fn tokens(buf: []u8, n: u64) []const u8 {
 
 fn gib(mib: u64) f64 {
     return @as(f64, @floatFromInt(mib)) / 1024.0;
+}
+
+/// The memory of the card alone, on two rows.
+pub fn renderCard(surf: buffer.Surface, theme: style.Theme, telemetry: TelemetryData) void {
+    var p: Page = .{ .surf = surf, .theme = theme, .edge = surf.width() };
+    p.card(telemetry);
 }
 
 /// Writes one figure after the other, down to the end of the surface.
@@ -253,6 +251,19 @@ const Page = struct {
             x += bar_w + 2;
         }
         _ = surf.putText(x, p.y, unicode.truncateToWidth(s, p.edge -| x).slice, p.theme.soft);
+    }
+
+    /// What fills the memory of the card.
+    fn card(p: *Page, t: TelemetryData) void {
+        const known = t.moe_vram_mib +| t.kv_vram_mib +| t.aux_vram_mib;
+        const base = t.vram_used_mib -| known;
+        if (t.vram_total_mib > 0) p.bar("Card", &.{
+            .{ .color = p.theme.hue(.think).fg, .value = base },
+            .{ .color = p.theme.hue(.read).fg, .value = t.moe_vram_mib },
+            .{ .color = p.theme.hue(.write).fg, .value = t.kv_vram_mib },
+            .{ .color = p.theme.hue(.edit).fg, .value = t.aux_vram_mib },
+        }, t.vram_total_mib, t.vram_ceiling_mib, "{d:.1} of {d:.1} GB", .{ gib(t.vram_used_mib), gib(t.vram_total_mib) });
+        if (known + base > 0) p.legend(&.{ .{ .think, "model", base }, .{ .read, "experts", t.moe_vram_mib }, .{ .write, "thread", t.kv_vram_mib }, .{ .edit, "eyes, voice, drawings", t.aux_vram_mib } });
     }
 
     fn legend(p: *Page, parts: []const struct { style.Hue, []const u8, u64 }) void {

@@ -11,6 +11,7 @@ const chat_stream = @import("chat_stream.zig");
 const chat_films = @import("chat_films.zig");
 const chat_tui = @import("chat_tui.zig");
 
+const dropdown = tui.widgets.dropdown;
 const log = std.log.scoped(.chat);
 const Allocator = std.mem.Allocator;
 
@@ -229,9 +230,22 @@ pub fn postUnloadModelAsync(
     };
 }
 
-/// Stateful TUI controller for `/model` modal, live hot-swap indicator, and owned active-model string.
+/// Most models the list shows.
+const max_listed = 64;
+
+/// Room for the list of the models, made again for each key and each frame.
+pub const Room = struct {
+    options: [max_listed]dropdown.Option = undefined,
+    texts: [max_listed][40]u8 = undefined,
+};
+
+/// The models tau can load, which one is on the card, and the one on its way.
 pub const ModelUiState = struct {
-    modal: tui.widgets.ModelModal = .{},
+    list: dropdown.Dropdown = .{},
+    /// The list was asked for and is not there yet.
+    asking: bool = false,
+    /// Loads or frees even while something runs.
+    force: bool = false,
     snapshot: ?OwnedModelsSnapshot = null,
     loading_buf: [64]u8 = @splat(0),
     loading_len: u8 = 0,
@@ -241,8 +255,6 @@ pub const ModelUiState = struct {
 
     /// Releases the cached `GET /models` arena snapshot.
     pub fn deinit(self: *ModelUiState) void {
-        self.modal.models = &.{};
-        self.modal.active_model = "none";
         if (self.snapshot) |*snap| {
             snap.deinit();
             self.snapshot = null;
@@ -291,20 +303,46 @@ pub const ModelUiState = struct {
         ctx: *tui.app.Context(chat_stream.ChatAsyncEvent),
     ) void {
         model.autocomplete_open = false;
-        self.modal.open = true;
-        if (self.snapshot) |*snap| {
-            self.modal.show(snap.models, snap.active_model);
-        } else {
-            self.modal.loading = model.enable_network;
-        }
+        self.force = false;
+        self.asking = model.enable_network and self.snapshot == null;
+        self.show();
         if (model.enable_network) {
+            model.askCard(ctx);
             ctx.spawn(fetchModelsAsync, .{
                 model.gpa, ctx.io, model.state.endpoint, ctx.queue,
             }) catch |err| {
                 log.debug("async /models fetch skipped: {t}", .{err});
-                self.modal.loading = false;
+                self.asking = false;
             };
         }
+    }
+
+    fn show(self: *ModelUiState) void {
+        var room: Room = .{};
+        self.list.show(self.choices(&room));
+    }
+
+    /// The models, with their context, what they see and the memory they take.
+    pub fn choices(self: *const ModelUiState, room: *Room) dropdown.Choices {
+        const models = if (self.snapshot) |*s| s.models[0..@min(s.models.len, max_listed)] else &.{};
+        for (models, room.options[0..models.len], room.texts[0..models.len]) |m, *o, *text| {
+            var ctx_b: [16]u8 = undefined;
+            const ctx = if (m.max_model_len > 0) protocol.fmt.formatTokensCompact(&ctx_b, m.max_model_len) else "";
+            var size_b: [16]u8 = undefined;
+            const size = if (m.vram_mib > 0) std.mem.print(&size_b, "{d:.1} GB", .{@as(f64, @floatFromInt(m.vram_mib)) / 1024.0}) catch "" else "";
+            o.* = .{
+                .name = m.id,
+                .hint = std.mem.print(text, "{s:>6}  {s:<4}  {s:>8}", .{ ctx, if (m.vision) "sees" else "", size }) catch "",
+                .note = if (m.description.len > 0) m.description else m.architecture,
+                .on = m.status == .loaded or (m.status != .loading and std.mem.eql(u8, m.id, self.snapshot.?.active_model)),
+                .coming = m.status == .loading,
+            };
+        }
+        return .{
+            .options = room.options[0..models.len],
+            .letters = true,
+            .empty = if (self.asking) "Asking the card" else "The card has no model to offer",
+        };
     }
 
     /// Starts a non-blocking `POST /models/load` hot-swap.
@@ -378,47 +416,53 @@ pub const ModelUiState = struct {
         }
     }
 
-    /// Routes keyboard events when `self.modal.open` is true.
-    pub fn handleKey(
-        self: *ModelUiState,
-        model: *chat_tui.ChatTuiModel,
-        k: tui.input.KeyEvent,
-        ctx: *tui.app.Context(chat_stream.ChatAsyncEvent),
-    ) bool {
-        if (!self.modal.open) return false;
-        switch (self.modal.handleKey(k)) {
-            .none => return false,
-            .consumed => {
-                ctx.markDirty();
+    /// Keys while the list is open: it takes them all.
+    pub fn handleKey(self: *ModelUiState, model: *chat_tui.ChatTuiModel, k: tui.input.KeyEvent, ctx: *tui.app.Context(chat_stream.ChatAsyncEvent)) bool {
+        if (!self.list.open) return false;
+        ctx.markDirty();
+        var key = k;
+        if (k.code == .char and !k.mods.ctrl and !k.mods.alt and !self.list.finding) switch (k.code.char) {
+            'q', 'Q' => key.code = .escape,
+            'k', 'K' => key.code = .up,
+            'j', 'J' => key.code = .down,
+            'f', 'F' => self.force = !self.force,
+            'u', 'U' => {
+                self.list.open = false;
+                self.startUnload(model, self.force, ctx);
                 return true;
             },
-            .load => |l| {
-                self.startLoad(model, l.model, l.force, ctx);
-                ctx.markDirty();
-                return true;
-            },
-            .unload => |u| {
-                self.startUnload(model, u.force, ctx);
-                ctx.markDirty();
-                return true;
-            },
-        }
+            else => {},
+        };
+        var room: Room = .{};
+        const all = self.choices(&room);
+        const was = self.list.selected;
+        self.take(model, all, was, self.list.handleKey(all, key), ctx);
+        return true;
     }
 
-    /// Installs a freshly fetched `GET /models` snapshot into the modal cleanly.
+    /// A press or a turn of the wheel while the list is open.
+    pub fn handleMouse(self: *ModelUiState, model: *chat_tui.ChatTuiModel, ev: tui.input.MouseEvent, ctx: *tui.app.Context(chat_stream.ChatAsyncEvent)) void {
+        var room: Room = .{};
+        const all = self.choices(&room);
+        const was = self.list.selected;
+        if (ev.kind == .press and ev.button == .left) {
+            self.take(model, all, was, self.list.press(all, ev.col, ev.row), ctx);
+        } else if (ev.kind == .scroll) self.list.scroll(all, ev.button == .wheel_down) else return;
+        ctx.markDirty();
+    }
+
+    fn take(self: *ModelUiState, model: *chat_tui.ChatTuiModel, all: dropdown.Choices, was: usize, out: dropdown.Outcome, ctx: *tui.app.Context(chat_stream.ChatAsyncEvent)) void {
+        model.hearList(&self.list, was, out);
+        if (out == .take) self.startLoad(model, all.options[out.take].name, self.force, ctx);
+    }
+
+    /// Keeps the list the daemon gave.
     pub fn applySnapshot(self: *ModelUiState, snap: OwnedModelsSnapshot) void {
-        self.modal.models = &.{};
-        self.modal.active_model = "none";
         if (self.snapshot) |*old| old.deinit();
+        const first = self.asking;
         self.snapshot = snap;
-        const cur = &self.snapshot.?;
-        if (self.modal.open) {
-            self.modal.show(cur.models, cur.active_model);
-        } else {
-            self.modal.models = cur.models;
-            self.modal.active_model = cur.active_model;
-            self.modal.loading = false;
-        }
+        self.asking = false;
+        if (self.list.open and first) self.show();
     }
 
     /// Applies an async `POST /models/{load,unload}` completion event.
@@ -578,4 +622,54 @@ test "tau models CLI argument parser covers list, use, unload and --force" {
     try std.testing.expectEqual(args_mod.ModelAction.unload, m3.models.action);
     try std.testing.expect(m3.models.force);
     try std.testing.expect(m3.models.conn.json);
+}
+
+test "the models open under the name of the one that answers, and letters are keys until /" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const mock = @import("chat_tui_test.zig");
+    var state = try mock.makeMockState(gpa, io, "s-mock-models");
+    defer state.deinit();
+    var model = chat_tui.ChatTuiModel.init(gpa, &state);
+    defer model.deinit(io);
+    model.enable_network = false;
+    var harness = try tui.app.TestHarness(chat_tui.ChatTuiModel).init(gpa, io, &model, 100, 30, false);
+    defer harness.deinit();
+    harness.start();
+    const ui = &model.model_ui;
+    _ = try harness.feedBytes("\x1bOS");
+    try mock.expectOnPage(gpa, &harness, &.{ "Models", "The card has no model to offer" });
+    try mock.expectNotOnPage(gpa, &harness, "Start a thread");
+
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(gpa);
+    try body.appendSlice(gpa, "{\"active_model\":\"demo-2\",\"models\":[");
+    for (0..10) |i| try body.print(gpa, "{s}{{\"id\":\"demo-{d}\",\"architecture\":\"arch\",\"max_model_len\":262144,\"vision\":true,\"status\":\"{s}\",\"vram_mib\":18432,\"description\":\"about {d}\"}}", .{ if (i > 0) "," else "", i, if (i == 2) "loaded" else "unloaded", i });
+    try body.appendSlice(gpa, "]}");
+    ui.asking = true;
+    ui.applySnapshot(parseModelsSnapshot(gpa, body.items).?);
+    model.telemetry.vram_used_mib = 14_336;
+    model.telemetry.vram_total_mib = 24_576;
+    _ = try harness.send(.{ .resize = .{ .cols = 100, .rows = 30 } });
+    try mock.expectOnPage(gpa, &harness, &.{ "14.0 of 24.0 GB", "■ demo-2", "sees   18.0 GB", "about 2" });
+    try std.testing.expectEqual(2, ui.list.selected);
+
+    // Letters are keys, then what one searches.
+    _ = try harness.feedBytes("jf");
+    try std.testing.expectEqual(3, ui.list.selected);
+    try mock.expectOnPage(gpa, &harness, &.{ "about 3", "even if something runs" });
+    _ = try harness.feedBytes("/7");
+    try mock.expectNotOnPage(gpa, &harness, "demo-3");
+    _ = try harness.feedBytes("\r");
+    try std.testing.expectEqualStrings("demo-7", ui.activeModelSlice().?);
+    try std.testing.expect(!ui.list.open);
+
+    // Over a thread it opens above the line, and a press takes a row.
+    try model.pushSystem("said");
+    _ = try harness.feedBytes("\x1bOS");
+    try mock.expectOnPage(gpa, &harness, &.{ "answers with demo-7", "14.0 of 24.0 GB" });
+    _ = try harness.send(.{ .mouse = .{ .kind = .press, .button = .left, .col = ui.list.rows.x + 3, .row = ui.list.rows.y + 4 } });
+    try std.testing.expectEqualStrings("demo-4", ui.activeModelSlice().?);
+    _ = try harness.feedBytes("\x1bOSu");
+    try std.testing.expectEqualStrings("none", ui.activeModelSlice().?);
 }
