@@ -644,6 +644,7 @@ test {
     _ = @import("voice_ws_test.zig");
     _ = @import("voice_ws_79_test.zig");
     _ = @import("voice_ws_80_test.zig");
+    _ = @import("voice_ws_82_test.zig");
     _ = @import("media_routes.zig");
     _ = @import("vault_routes.zig");
     _ = grants_mod;

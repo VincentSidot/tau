@@ -27,6 +27,14 @@ pub const default_voice: []const u8 = "amy";
 /// Built-in reasoning effort cycle list.
 pub const thinking_levels = [_][]const u8{ "off", "low", "high" };
 
+/// Per-turn model-only note attached to spoken turns on `GET /sessions/:id/voice`
+/// when the session does not already carry a spoken persona (`#82`).
+pub const spoken_turn_note: []const u8 =
+    "Your reply will be spoken aloud. Reply in the language the user spoke, in natural spoken prose: " ++
+    "keep it short (1 to 3 sentences unless they ask for more), with no lists, tables, code blocks, " ++
+    "markdown, or emoji. If part of the answer is better read than heard (such as code or a table), " ++
+    "say so briefly and offer to write it out.";
+
 /// Default concise spoken voice persona when creating a new voice session.
 pub const default_voice_persona: []const u8 =
     \\Tu es tau, un assistant vocal concis, naturel et direct.

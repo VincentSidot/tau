@@ -455,6 +455,7 @@ pub fn startDetachedVoiceTurnRun(
 
     var copied = req_in;
     copied.content = try a.dupe(u8, req_in.content);
+    if (req_in.note) |nt| copied.note = try a.dupe(u8, nt);
     if (req_in.branch) |br| copied.branch = try a.dupe(u8, br);
     if (req_in.tool_mode) |tm| copied.tool_mode = try a.dupe(u8, tm);
     if (req_in.allowed_tools) |at| {

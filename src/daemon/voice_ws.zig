@@ -908,8 +908,14 @@ const DaemonVoiceBackend = struct {
         const eff_reasoning: ?[]const u8 = ts.reasoning_effort orelse
             (if (params.reasoning_effort.len > 0) params.reasoning_effort else null);
 
+        const eff_note: ?[]const u8 = if (voice_ts.sessionHasSpokenPersona(d, self.sid))
+            null
+        else
+            voice.voices.spoken_turn_note;
+
         const turn_req: protocol.TurnRequest = .{
             .content = params.content,
+            .note = eff_note,
             .branch = ts.branch,
             .images = params.images,
             .tool_mode = ts.tool_mode,

@@ -211,6 +211,32 @@ pub fn extractControlMsg(obj: std.json.ObjectMap) ControlMsg {
     return out;
 }
 
+/// Returns `true` when session `sid` already carries a spoken voice persona
+/// (either `mode == "voice"` or a position-0 system prompt containing the spoken persona),
+/// so `spoken_turn_note` is not attached a second time (`#82`).
+pub fn sessionHasSpokenPersona(d: *daemon_mod.Daemon, sid: []const u8) bool {
+    var refs = d.engine.store.loadRefs(sid) catch return false;
+    defer refs.deinit();
+    if (refs.refs.mode) |mid| {
+        if (std.ascii.eqlIgnoreCase(mid, "voice")) return true;
+    }
+    var lin = d.engine.store.linearizeHead(sid) catch return false;
+    defer lin.deinit();
+    for (lin.nodes) |node| {
+        if (node.kind == .system) {
+            const sys = node.content orelse "";
+            if (std.mem.find(u8, sys, voice.voices.default_voice_persona) != null or
+                std.mem.find(u8, sys, "assistant vocal") != null or
+                std.mem.find(u8, sys, "hands-free voice assistant") != null)
+            {
+                return true;
+            }
+            break;
+        }
+    }
+    return false;
+}
+
 /// Appends the complete `{"type":"ready","voices":[...],"voice":"...","turn":{...}}`
 /// JSON frame reflecting the effective turn settings in force (override > session mode > default).
 pub fn appendReadyFrameJson(
