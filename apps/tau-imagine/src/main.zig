@@ -30,12 +30,24 @@ pub const std_options: std.Options = .{
     .logFn = protocol.logging.logFn,
 };
 
+/// Sub-actions for `tau-imagine loras` CLI (`#69.8`).
+pub const LorasAction = enum { list, offer, hide };
+
 /// Parsed `tau-imagine` command.
 pub const Command = union(enum) {
     help,
     version,
     guides: struct {
         check: bool = false,
+    },
+    loras: struct {
+        action: LorasAction = .list,
+        id: ?[]const u8 = null,
+        all: bool = false,
+        json: bool = false,
+        socket: ?[]const u8 = null,
+        host: ?[]const u8 = null,
+        log_level: ?[]const u8 = null,
     },
     studio: struct {
         listen: []const u8 = "127.0.0.1:7430",
@@ -86,6 +98,62 @@ pub fn parseArgs(args: []const []const u8) ParseError!Command {
             }
         }
         return .{ .guides = .{ .check = check } };
+    }
+
+    if (std.mem.eql(u8, args[0], "loras")) {
+        var action: LorasAction = .list;
+        var id: ?[]const u8 = null;
+        var all = false;
+        var json_out = false;
+        var socket: ?[]const u8 = null;
+        var host: ?[]const u8 = null;
+        var log_level: ?[]const u8 = null;
+        var i: usize = 1;
+        while (i < args.len) : (i += 1) {
+            const f = args[i];
+            if (std.mem.eql(u8, f, "list") and i == 1) {
+                action = .list;
+            } else if (std.mem.eql(u8, f, "offer") and i == 1) {
+                action = .offer;
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                id = args[i];
+            } else if (std.mem.eql(u8, f, "hide") and i == 1) {
+                action = .hide;
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                id = args[i];
+            } else if (std.mem.eql(u8, f, "--all") or std.mem.eql(u8, f, "-a")) {
+                all = true;
+            } else if (std.mem.eql(u8, f, "--json")) {
+                json_out = true;
+            } else if (std.mem.eql(u8, f, "--socket")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                socket = args[i];
+            } else if (std.mem.eql(u8, f, "--host")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                host = args[i];
+            } else if (std.mem.eql(u8, f, "--log-level")) {
+                i += 1;
+                if (i >= args.len) return error.MissingValue;
+                log_level = args[i];
+            } else if (std.mem.eql(u8, f, "--help") or std.mem.eql(u8, f, "-h")) {
+                return .help;
+            } else {
+                return error.UnknownFlag;
+            }
+        }
+        return .{ .loras = .{
+            .action = action,
+            .id = id,
+            .all = all,
+            .json = json_out,
+            .socket = socket,
+            .host = host,
+            .log_level = log_level,
+        } };
     }
 
     if (std.mem.eql(u8, args[0], "studio") or std.mem.eql(u8, args[0], "serve")) {
@@ -259,6 +327,15 @@ pub fn main(init: std.process.Init) u8 {
             defer init.gpa.free(gdir);
             return runGuidesCmd(init.gpa, init.io, gdir, gopt.check);
         },
+        .loras => |lopt| {
+            if (lopt.log_level) |spec| protocol.logging.configure(spec);
+            var ep = protocol.resolveDaemonEndpoint(init.gpa, init.environ_map, lopt.socket, lopt.host) catch {
+                writeStderr(init.io, "tau-imagine: invalid --host / TAU_HOST (expected host:port)\n");
+                return 2;
+            };
+            defer ep.deinit(init.gpa);
+            return runLorasCmd(init.gpa, init.io, ep.endpoint, lopt);
+        },
         .studio => |st| {
             if (st.log_level) |spec| protocol.logging.configure(spec);
             var ep = protocol.resolveDaemonEndpoint(init.gpa, init.environ_map, st.socket, st.host) catch {
@@ -338,6 +415,93 @@ fn runGuidesCmd(gpa: Allocator, io: std.Io, guides_dir: []const u8, do_check: bo
     return 0;
 }
 
+fn runLorasCmd(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, opt: anytype) u8 {
+    switch (opt.action) {
+        .list => {
+            const path: []const u8 = if (opt.all) "/image-loras?all=1" else "/image-loras";
+            var resp = http.requestJson(gpa, io, endpoint, "GET", path, null) catch {
+                writeStderr(io, "tau-imagine: failed to reach tau daemon (start `tau daemon` first)\n");
+                return 1;
+            };
+            defer resp.deinit(gpa);
+            if (resp.status >= 400) {
+                writeStderr(io, resp.body);
+                writeStderr(io, "\n");
+                return 1;
+            }
+            if (opt.json) {
+                writeStdout(io, resp.body);
+                writeStdout(io, "\n");
+                return 0;
+            }
+            const loras = dc.parseLorasJson(gpa, resp.body) catch return 1;
+            defer {
+                for (loras) |*l| l.deinit(gpa);
+                if (loras.len > 0) gpa.free(loras);
+            }
+            if (loras.len == 0) {
+                writeStdout(io, if (opt.all) "(no LoRAs found)\n" else "(no offered LoRAs — run `tau-imagine loras list --all` then `tau-imagine loras offer <id>`)\n");
+                return 0;
+            }
+            var buf: [512]u8 = undefined;
+            for (loras) |l| {
+                const status_tag: []const u8 = if (l.missing) "missing" else if (l.offered) "offered" else "hidden";
+                const auto_tag: []const u8 = if (l.by_itself) " auto" else "";
+                const line = std.mem.print(&buf, "[{s}{s}]\t{s}\ttitle={s}\tstrength={d:.2}\n", .{
+                    status_tag, auto_tag, l.id, l.title, l.default_strength,
+                }) catch continue;
+                writeStdout(io, line);
+            }
+            return 0;
+        },
+        .offer, .hide => {
+            const target_id = opt.id orelse return 2;
+            const enc_id = urlEncodeSegment(gpa, target_id) catch return 1;
+            defer gpa.free(enc_id);
+            const path = gpa.print("/image-loras/{s}", .{enc_id}) catch return 1;
+            defer gpa.free(path);
+            const body: []const u8 = if (opt.action == .offer) "{\"offered\":true}" else "{\"offered\":false}";
+            var resp = http.requestRaw(gpa, io, endpoint, "PUT", path, "application/json", body, 1 << 20) catch {
+                writeStderr(io, "tau-imagine: failed to reach tau daemon (start `tau daemon` first)\n");
+                return 1;
+            };
+            defer resp.deinit(gpa);
+            if (resp.status >= 400) {
+                writeStderr(io, resp.body);
+                writeStderr(io, "\n");
+                return 1;
+            }
+            if (opt.json) {
+                writeStdout(io, resp.body);
+                writeStdout(io, "\n");
+            } else {
+                var buf: [256]u8 = undefined;
+                const verb: []const u8 = if (opt.action == .offer) "offered" else "hidden";
+                const msg = std.mem.print(&buf, "{s}: {s}\n", .{ verb, target_id }) catch "";
+                writeStdout(io, msg);
+            }
+            return 0;
+        },
+    }
+}
+
+fn urlEncodeSegment(gpa: Allocator, raw: []const u8) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    const hex = "0123456789ABCDEF";
+    for (raw) |c| {
+        const unreserved = std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == '~';
+        if (unreserved) {
+            try out.append(gpa, c);
+        } else {
+            try out.append(gpa, '%');
+            try out.append(gpa, hex[c >> 4]);
+            try out.append(gpa, hex[c & 0x0F]);
+        }
+    }
+    return out.toOwnedSlice(gpa);
+}
+
 fn runCliTurn(
     gpa: Allocator,
     io: std.Io,
@@ -386,14 +550,13 @@ fn runCliTurn(
         attached_uris.deinit(gpa);
     }
 
-    var prompt_buf: std.ArrayList(u8) = .empty;
-    defer prompt_buf.deinit(gpa);
-    prompt_buf.appendSlice(gpa, opt.request) catch return 1;
+    var note_buf: std.ArrayList(u8) = .empty;
+    defer note_buf.deinit(gpa);
 
     if (opt.edit_image) |ep_path| {
         if (stageUpload(gpa, io, http_be.backend(), sid, ep_path, "base.png")) |uri| {
             attached_uris.append(gpa, uri) catch return 1;
-            prompt_buf.appendSlice(gpa, "\n[EDIT MODE: source \"0\" is the attached base.png image.]") catch return 1;
+            note_buf.appendSlice(gpa, "[EDIT MODE: source \"0\" is the attached base.png image.]") catch return 1;
         } else {
             writeStderr(io, "tau-imagine: failed to read --edit image file\n");
             return 2;
@@ -402,7 +565,8 @@ fn runCliTurn(
     if (opt.ref_image) |rp_path| {
         if (stageUpload(gpa, io, http_be.backend(), sid, rp_path, "refs/ref_r01.png")) |uri| {
             attached_uris.append(gpa, uri) catch return 1;
-            prompt_buf.appendSlice(gpa, "\n[REFERENCE IMAGE: \"ref_r01\" is attached for ref-to-image conditioning.]") catch return 1;
+            if (note_buf.items.len > 0) note_buf.append(gpa, '\n') catch return 1;
+            note_buf.appendSlice(gpa, "[REFERENCE IMAGE: \"ref_r01\" is attached for ref-to-image conditioning.]") catch return 1;
         } else {
             writeStderr(io, "tau-imagine: failed to read --ref image file\n");
             return 2;
@@ -438,13 +602,19 @@ fn runCliTurn(
     }
     if (dstore.formatLimitsDirective(gpa, tool_ctx.tracker.user_limits) catch null) |dir| {
         defer gpa.free(dir);
-        prompt_buf.appendSlice(gpa, dir) catch return 1;
+        const tr = std.mem.trim(u8, dir, " \t\r\n");
+        if (tr.len > 0) {
+            if (note_buf.items.len > 0) note_buf.append(gpa, '\n') catch return 1;
+            note_buf.appendSlice(gpa, tr) catch return 1;
+        }
     }
 
     const eff_max_steps: ?u32 = opt.max_steps orelse dstore.stepBudgetForLimits(tool_ctx.tracker.user_limits);
+    const eff_note: ?[]const u8 = if (note_buf.items.len > 0) note_buf.items else null;
     const imgs_const: []const []const u8 = @ptrCast(attached_uris.items);
     const turn_body = std.json.Stringify.valueAlloc(gpa, .{
-        .content = prompt_buf.items,
+        .content = opt.request,
+        .note = eff_note,
         .images = imgs_const,
         .max_steps = eff_max_steps,
         .detach = true,
@@ -454,12 +624,41 @@ fn runCliTurn(
     const path = gpa.print("/sessions/{s}/turns", .{sid}) catch return 1;
     defer gpa.free(path);
 
+    const cli_submit = struct {
+        fn submit(raw: *anyopaque, a: Allocator, session_id: []const u8, req: protocol.ToolResultRequest) bool {
+            const be: *dc.HttpBackend = @ptrCast(@alignCast(raw));
+            return be.submitToolResult(a, session_id, req);
+        }
+    };
+    const CliStartPrint = struct {
+        io: std.Io,
+        json: bool,
+        fn onStart(raw: *anyopaque, name: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.json) return;
+            var buf: [160]u8 = undefined;
+            const msg = std.mem.print(&buf, "\n[tool] {s}\n", .{name}) catch "";
+            writeStderr(self.io, msg);
+        }
+    };
+    var start_printer: CliStartPrint = .{ .io = io, .json = opt.json };
+    var worker: executor.ToolWorker = .{
+        .gpa = gpa,
+        .io = io,
+        .tool_ctx = &tool_ctx,
+        .sid = sid,
+        .submit_ctx = &http_be,
+        .submitToolResultFn = cli_submit.submit,
+        .on_start_ctx = &start_printer,
+        .onToolStartFn = CliStartPrint.onStart,
+    };
+    worker.start();
+    defer worker.finishAndJoin();
+
     const CliHandler = struct {
         gpa: Allocator,
         io: std.Io,
-        http_be: *dc.HttpBackend,
-        tool_ctx: *v1.ToolContext,
-        sid: []const u8,
+        worker: *executor.ToolWorker,
         json: bool,
         had_error: bool = false,
 
@@ -484,29 +683,36 @@ fn runCliTurn(
                     const cid = ev.call_id orelse return;
                     const name = ev.name orelse return;
                     const args_json = ev.arguments orelse "{}";
+                    self.worker.enqueue(cid, name, args_json);
+                },
+                .image_stage => {
                     if (!self.json) {
-                        var buf: [160]u8 = undefined;
-                        const msg = std.mem.print(&buf, "\n[tool] {s}\n", .{name}) catch "";
+                        if (ev.stage) |st| {
+                            var buf: [128]u8 = undefined;
+                            const msg = std.mem.print(&buf, "[stage] {s} (img {d}/{d})\n", .{
+                                st,
+                                (ev.image orelse 0) + 1,
+                                ev.images orelse 1,
+                            }) catch "";
+                            writeStderr(self.io, msg);
+                        }
+                    }
+                },
+                .image_step => {
+                    if (!self.json) {
+                        const step_n: u32 = if (ev.step) |sv| switch (sv) {
+                            .num => |n| n,
+                            .kind => 0,
+                        } else 0;
+                        var buf: [128]u8 = undefined;
+                        const msg = std.mem.print(&buf, "[step] {d}/{d} (img {d}/{d})\n", .{
+                            step_n,
+                            ev.steps orelse 0,
+                            (ev.image orelse 0) + 1,
+                            ev.images orelse 1,
+                        }) catch "";
                         writeStderr(self.io, msg);
                     }
-                    self.tool_ctx.call_id = cid;
-                    defer self.tool_ctx.call_id = null;
-                    var out = executor.dispatchTool(self.gpa, self.tool_ctx, name, args_json) catch {
-                        _ = self.http_be.submitToolResult(self.gpa, self.sid, .{
-                            .call_id = cid,
-                            .output = "error: internal tau-imagine tool failure",
-                            .exit_code = 1,
-                        });
-                        return;
-                    };
-                    defer out.deinit(self.gpa);
-                    const out_imgs: []const []const u8 = @ptrCast(out.images);
-                    _ = self.http_be.submitToolResult(self.gpa, self.sid, .{
-                        .call_id = cid,
-                        .output = out.output,
-                        .images = out_imgs,
-                        .exit_code = out.exit_code,
-                    });
                 },
                 .tool_end => {
                     if (!self.json) {
@@ -528,6 +734,7 @@ fn runCliTurn(
                     }
                 },
                 .turn_done => {
+                    self.worker.waitForIdle();
                     if (!self.json) {
                         if (ev.max_steps_reached orelse false) {
                             writeStderr(self.io, "[stop_reason=step_limit]\n");
@@ -537,6 +744,9 @@ fn runCliTurn(
                 },
                 .@"error" => {
                     self.had_error = true;
+                    const is_cancelled = (if (ev.reason) |r| std.mem.eql(u8, r, "cancelled") else false) or
+                        (if (ev.message) |m| std.mem.find(u8, m, "cancelled") != null else false);
+                    if (is_cancelled) self.worker.cancelNow();
                     if (!self.json) {
                         if (ev.reason) |r| {
                             var buf: [96]u8 = undefined;
@@ -556,9 +766,7 @@ fn runCliTurn(
     var handler: CliHandler = .{
         .gpa = gpa,
         .io = io,
-        .http_be = &http_be,
-        .tool_ctx = &tool_ctx,
-        .sid = sid,
+        .worker = &worker,
         .json = opt.json,
     };
     http.postSse(gpa, io, endpoint, path, turn_body, .{
@@ -568,6 +776,7 @@ fn runCliTurn(
         writeStderr(io, "tau-imagine: stream failed\n");
         return 1;
     };
+    if (!worker.cancelled.load(.acquire)) worker.waitForIdle();
     return if (handler.had_error) 1 else 0;
 }
 
@@ -595,6 +804,8 @@ const usage_text =
     \\
     \\Usage:
     \\  tau-imagine studio [--listen <host:port>] [--socket <path> | --host <host:port>]
+    \\  tau-imagine guides [list|check]
+    \\  tau-imagine loras [list [--all] [--json] | offer <id> | hide <id>]
     \\  tau-imagine [options] "<request>"
     \\
     \\Options:
@@ -647,4 +858,7 @@ test {
     _ = studio;
     _ = @import("imagine_63_test.zig");
     _ = @import("imagine_68_test.zig");
+    _ = @import("imagine_69_test.zig");
+    _ = @import("imagine_70_test.zig");
+    _ = @import("imagine_71_test.zig");
 }

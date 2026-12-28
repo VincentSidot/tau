@@ -29,7 +29,7 @@ pub const SizePreset = struct {
     }
 };
 
-/// Metadata for one image LoRA advertised by `GET /capabilities` or `GET /v1/images/loras` (`#60`).
+/// Metadata for one image LoRA advertised by `GET /image-loras` or `GET /v1/images/loras` (`#60`, `#69`).
 pub const LoraInfo = struct {
     id: []u8,
     title: []u8,
@@ -37,7 +37,13 @@ pub const LoraInfo = struct {
     models: [][]u8 = &.{},
     trigger_words: [][]u8 = &.{},
     note: []u8 = &.{},
+    about: []u8 = &.{},
     default_strength: f32 = 1.0,
+    strength_min: f32 = 0.0,
+    strength_max: f32 = 1.5,
+    by_itself: bool = false,
+    offered: bool = true,
+    missing: bool = false,
 
     /// Releases all owned strings and slices.
     pub fn deinit(self: *LoraInfo, gpa: Allocator) void {
@@ -49,6 +55,7 @@ pub const LoraInfo = struct {
         for (self.trigger_words) |t| gpa.free(t);
         if (self.trigger_words.len > 0) gpa.free(self.trigger_words);
         if (self.note.len > 0) gpa.free(self.note);
+        if (self.about.len > 0) gpa.free(self.about);
     }
 };
 
@@ -96,9 +103,14 @@ pub const CapabilitiesInfo = struct {
     image_previews: bool = false,
     image_region_edit: bool = false,
     loras_configured: bool = false,
+    /// When `true`, `loras` came from daemon `GET /image-loras` (opt-in list; empty means none offered, `#69`).
+    offered_loras_enforced: bool = false,
     default_image_model: ?[]u8 = null,
     image_models: []ImageModelInfo = &.{},
     loras: []LoraInfo = &.{},
+    /// Full catalogue (`GET /image-loras?all=1`) retained ONLY so `refine_image` can redraw
+    /// old sessions whose LoRA was later hidden (`#69.7`).
+    catalogue_loras: []LoraInfo = &.{},
 
     /// Releases all owned strings and slices.
     pub fn deinit(self: *CapabilitiesInfo, gpa: Allocator) void {
@@ -107,6 +119,8 @@ pub const CapabilitiesInfo = struct {
         if (self.image_models.len > 0) gpa.free(self.image_models);
         for (self.loras) |*lr| lr.deinit(gpa);
         if (self.loras.len > 0) gpa.free(self.loras);
+        for (self.catalogue_loras) |*lr| lr.deinit(gpa);
+        if (self.catalogue_loras.len > 0) gpa.free(self.catalogue_loras);
         self.* = .{};
     }
 
@@ -126,9 +140,20 @@ pub const CapabilitiesInfo = struct {
         return null;
     }
 
-    /// Finds a `LoraInfo` by exact or case-insensitive `id`.
+    /// Finds an offered, non-missing `LoraInfo` by exact or case-insensitive `id`.
     pub fn findLora(self: *const CapabilitiesInfo, id: []const u8) ?LoraInfo {
         for (self.loras) |l| {
+            if (!l.offered or l.missing) continue;
+            if (std.ascii.eqlIgnoreCase(l.id, id)) return l;
+        }
+        return null;
+    }
+
+    /// Finds a `LoraInfo` in offered list first, then in full catalogue (used ONLY by `refine_image`
+    /// so old sessions using a LoRA since hidden can still be redrawn, `#69.7`).
+    pub fn findAnyLora(self: *const CapabilitiesInfo, id: []const u8) ?LoraInfo {
+        if (self.findLora(id)) |l| return l;
+        for (self.catalogue_loras) |l| {
             if (std.ascii.eqlIgnoreCase(l.id, id)) return l;
         }
         return null;
@@ -300,6 +325,24 @@ pub fn mergeLorasCatalogue(gpa: Allocator, caps: *CapabilitiesInfo, raw_loras_js
     caps.loras_configured = true;
 }
 
+/// Replaces `caps.loras` with the daemon's curated `GET /image-loras` offered list (`#69`).
+/// ALWAYS replaces even when empty (`[]` means zero LoRAs are offered).
+pub fn replaceOfferedLoras(gpa: Allocator, caps: *CapabilitiesInfo, raw_offered_json: []const u8) Allocator.Error!void {
+    const offered = try parseLorasJson(gpa, raw_offered_json);
+    for (caps.loras) |*old| old.deinit(gpa);
+    if (caps.loras.len > 0) gpa.free(caps.loras);
+    caps.loras = offered;
+    caps.offered_loras_enforced = true;
+}
+
+/// Populates `caps.catalogue_loras` from `GET /image-loras?all=1` (used ONLY by `refine_image` legacy fallback, `#69.7`).
+pub fn replaceCatalogueLoras(gpa: Allocator, caps: *CapabilitiesInfo, raw_all_json: []const u8) Allocator.Error!void {
+    const all = try parseLorasJson(gpa, raw_all_json);
+    for (caps.catalogue_loras) |*old| old.deinit(gpa);
+    if (caps.catalogue_loras.len > 0) gpa.free(caps.catalogue_loras);
+    caps.catalogue_loras = all;
+}
+
 fn parseLoraArray(gpa: Allocator, items: []const std.json.Value) Allocator.Error![]LoraInfo {
     var list: std.ArrayList(LoraInfo) = .empty;
     errdefer {
@@ -320,7 +363,13 @@ fn parseLoraArray(gpa: Allocator, items: []const std.json.Value) Allocator.Error
             const title_s = if (eo.get("title")) |v| (if (v == .string and v.string.len > 0) v.string else id_s) else id_s;
             const fam_s = if (eo.get("family")) |v| (if (v == .string) v.string else "") else "";
             const note_s = if (eo.get("note")) |v| (if (v == .string) v.string else "") else "";
+            const about_s = if (eo.get("about")) |v| (if (v == .string) v.string else "") else "";
+            const by_itself = if (eo.get("by_itself")) |v| (if (v == .bool) v.bool else false) else false;
+            const offered = if (eo.get("offered")) |v| (if (v == .bool) v.bool else true) else true;
+            const missing = if (eo.get("missing")) |v| (if (v == .bool) v.bool else false) else false;
             var def_str: f32 = 1.0;
+            var min_str: f32 = 0.0;
+            var max_str: f32 = 1.5;
             if (eo.get("strength")) |sv| {
                 if (sv == .object) {
                     if (sv.object.get("default")) |dv| {
@@ -328,6 +377,20 @@ fn parseLoraArray(gpa: Allocator, items: []const std.json.Value) Allocator.Error
                             .float => |f| @floatCast(f),
                             .integer => |n| @floatFromInt(n),
                             else => 1.0,
+                        };
+                    }
+                    if (sv.object.get("min")) |mv| {
+                        min_str = switch (mv) {
+                            .float => |f| @floatCast(f),
+                            .integer => |n| @floatFromInt(n),
+                            else => 0.0,
+                        };
+                    }
+                    if (sv.object.get("max")) |xv| {
+                        max_str = switch (xv) {
+                            .float => |f| @floatCast(f),
+                            .integer => |n| @floatFromInt(n),
+                            else => 1.5,
                         };
                     }
                 } else if (sv == .float) {
@@ -347,10 +410,16 @@ fn parseLoraArray(gpa: Allocator, items: []const std.json.Value) Allocator.Error
                 .id = try gpa.dupe(u8, id_s),
                 .title = try gpa.dupe(u8, title_s),
                 .default_strength = def_str,
+                .strength_min = min_str,
+                .strength_max = max_str,
+                .by_itself = by_itself,
+                .offered = offered,
+                .missing = missing,
             };
             errdefer info.deinit(gpa);
             if (fam_s.len > 0) info.family = try gpa.dupe(u8, fam_s);
             if (note_s.len > 0) info.note = try gpa.dupe(u8, note_s);
+            if (about_s.len > 0) info.about = try gpa.dupe(u8, about_s);
             if (eo.get("models")) |mv| {
                 if (mv == .array) info.models = try dupStringArray(gpa, mv.array.items);
             }
@@ -643,23 +712,31 @@ pub const HttpBackend = struct {
         };
     }
 
-    /// Fetches and parses `GET /capabilities` (and enriches `loras` from `GET /v1/images/loras`, `#63`).
+    /// Fetches and parses `GET /capabilities`, then loads curated offered LoRAs strictly
+    /// from `tau daemon`'s `GET /image-loras` (and `?all=1` for `refine_image` legacy fallback, `#69`).
     pub fn fetchCapabilities(self: *const HttpBackend, gpa: Allocator) Allocator.Error!CapabilitiesInfo {
         var resp = http.requestJson(gpa, self.io, self.endpoint, "GET", "/capabilities", null) catch return .{};
         defer resp.deinit(gpa);
         if (resp.status >= 400) return .{};
         var caps = try parseCapabilities(gpa, resp.body);
         errdefer caps.deinit(gpa);
-        if (caps.loras_configured or caps.image_enabled) {
-            if (http.requestJson(gpa, self.io, self.endpoint, "GET", "/v1/images/loras", null)) |lresp_val| {
-                var lresp = lresp_val;
-                defer lresp.deinit(gpa);
-                if (lresp.status >= 200 and lresp.status < 300) {
-                    try mergeLorasCatalogue(gpa, &caps, lresp.body);
-                }
-            } else |err| {
-                std.log.scoped(.imagine).debug("GET /v1/images/loras skipped: {t}", .{err});
+        if (http.requestJson(gpa, self.io, self.endpoint, "GET", "/image-loras", null)) |lresp_val| {
+            var lresp = lresp_val;
+            defer lresp.deinit(gpa);
+            if (lresp.status >= 200 and lresp.status < 300) {
+                try replaceOfferedLoras(gpa, &caps, lresp.body);
             }
+        } else |err| {
+            std.log.scoped(.imagine).debug("GET /image-loras skipped: {t}", .{err});
+        }
+        if (http.requestJson(gpa, self.io, self.endpoint, "GET", "/image-loras?all=1", null)) |aresp_val| {
+            var aresp = aresp_val;
+            defer aresp.deinit(gpa);
+            if (aresp.status >= 200 and aresp.status < 300) {
+                try replaceCatalogueLoras(gpa, &caps, aresp.body);
+            }
+        } else |err| {
+            std.log.scoped(.imagine).debug("GET /image-loras?all=1 skipped: {t}", .{err});
         }
         return caps;
     }

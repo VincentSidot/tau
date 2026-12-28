@@ -477,7 +477,7 @@ fn execRefineImage(
             if (li > 0) try body.append(gpa, ',');
             try body.appendSlice(gpa, "{\"id\":");
             try protocol.appendJsonString(gpa, &body, lr.id);
-            try body.print(gpa, ",\"strength\":{d:.2}}}", .{lr.strength});
+            try body.print(gpa, ",\"strength\":{d:.2}}}", .{lr.effectiveStrength(ctx.caps)});
         }
         try body.append(gpa, ']');
     }
@@ -530,8 +530,8 @@ fn execRefineImage(
     var ver_loras: std.ArrayList(iprefs.VersionLora) = .empty;
     defer ver_loras.deinit(gpa);
     for (eff_loras) |lr| {
-        const title: []const u8 = if (ctx.caps.findLora(lr.id)) |li| li.title else lr.id;
-        try ver_loras.append(gpa, .{ .id = lr.id, .title = title, .strength = lr.strength });
+        const title: []const u8 = if (ctx.caps.findAnyLora(lr.id)) |li| li.title else lr.id;
+        try ver_loras.append(gpa, .{ .id = lr.id, .title = title, .strength = lr.effectiveStrength(ctx.caps) });
     }
     var trig_arena = std.heap.ArenaAllocator.init(gpa);
     defer trig_arena.deinit();

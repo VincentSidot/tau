@@ -262,7 +262,7 @@ fn handleTurnProxy(
         }
         var merged = try iprefs.mergeImagePrefsFromJson(gpa, tool_ctx.tracker.imagePrefs(), img_val);
         defer merged.deinit();
-        // Validate BEFORE any model call: impossible choice -> clear 400 (`#60`).
+        // Validate BEFORE any model call: impossible choice -> clear 400 (`#60`, `#69.7`).
         if (try iprefs.validateImagePrefs(gpa, &caps, merged.prefs)) |err_msg| {
             defer gpa.free(err_msg);
             const err_json = try std.json.Stringify.valueAlloc(gpa, .{ .@"error" = err_msg }, .{});
@@ -270,6 +270,7 @@ fn handleTurnProxy(
             try req.respond(err_json, .{ .status = .bad_request, .extra_headers = &json_headers });
             return;
         }
+        try iprefs.resolveLoraDefaults(merged.arena.allocator(), &merged.prefs, &caps);
         try dstore.applyTurnImagePrefs(gpa, http_be.backend(), sid, &tool_ctx.tracker, merged.prefs, req_content);
     }
     if (req_obj.get("limits")) |lim_val| {
@@ -292,6 +293,17 @@ fn handleTurnProxy(
         .respond_options = .{ .status = .ok, .extra_headers = &sse_headers },
     });
 
+    var worker: executor.ToolWorker = .{
+        .gpa = gpa,
+        .io = io,
+        .tool_ctx = &tool_ctx,
+        .sid = sid,
+        .submit_ctx = &http_be,
+        .submitToolResultFn = submitHttpToolResult,
+    };
+    worker.start();
+    defer worker.finishAndJoin();
+
     var relay: TurnRelay = .{
         .gpa = gpa,
         .tool_ctx = &tool_ctx,
@@ -300,6 +312,7 @@ fn handleTurnProxy(
         .writeSseFn = writeBodyWriterSse,
         .submit_ctx = &http_be,
         .submitToolResultFn = submitHttpToolResult,
+        .worker = &worker,
     };
 
     const turn_path = try gpa.print("/sessions/{s}/turns", .{sid});
@@ -313,6 +326,11 @@ fn handleTurnProxy(
         }
     };
 
+    // Wait for any in-flight tool when not cancelled so the last tool finishes cleanly;
+    // when cancelled, end the browser response immediately without waiting for the drawing (`#71`).
+    if (!worker.cancelled.load(.acquire)) {
+        worker.waitForIdle();
+    }
     if (!relay.browser_gone) {
         bw.end() catch |err| log.debug("studio SSE end failed: {t}", .{err});
     }
@@ -338,8 +356,9 @@ pub fn applyTurnLimitsFromJson(
     }
 }
 
-/// SSE relay that forwards events to the browser when connected AND keeps executing
-/// `tool_call_request`s even after the browser disconnects (`#54`).
+/// SSE relay that forwards events to the browser when connected AND dispatches
+/// `tool_call_request`s onto a dedicated FIFO `ToolWorker` so live events stream
+/// uninterrupted during drawings (`#54`, `#71`).
 pub const TurnRelay = struct {
     gpa: Allocator,
     tool_ctx: *v1.ToolContext,
@@ -348,12 +367,13 @@ pub const TurnRelay = struct {
     writeSseFn: *const fn (ctx: *anyopaque, json_line: []const u8) bool,
     submit_ctx: *anyopaque,
     submitToolResultFn: *const fn (ctx: *anyopaque, gpa: Allocator, sid: []const u8, req: protocol.ToolResultRequest) bool,
+    worker: ?*executor.ToolWorker = null,
     browser_gone: bool = false,
     tools_executed: u32 = 0,
     saw_image_kept: bool = false,
     last_stop_reason: ?[]const u8 = null,
 
-    /// Handles one SSE JSON line from `tau daemon`.
+    /// Handles one SSE JSON line from `tau daemon` (always runs on the single SSE reader thread).
     pub fn onLine(ctx_ptr: *anyopaque, json_line: []const u8) void {
         const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
         const parsed = std.json.parseFromSlice(protocol.TurnEvent, self.gpa, json_line, .{
@@ -370,16 +390,22 @@ pub const TurnRelay = struct {
             if (ev.reason) |r| {
                 if (dstore.isValidStopReason(r)) self.last_stop_reason = r;
             }
-        } else if (ev.type == .turn_done and (ev.max_steps_reached orelse false)) {
-            self.last_stop_reason = "step_limit";
-            if (!self.saw_image_kept and !self.browser_gone) {
-                self.forwardSse("{\"type\":\"image_kept\",\"status\":\"stopped\",\"reason\":\"step_limit\"}");
-                self.saw_image_kept = true;
+        } else if (ev.type == .turn_done) {
+            // Ensure the last tool completes before forwarding `turn_done` so `turn_done` stays last (`#71.5`).
+            if (self.worker) |w| w.waitForIdle();
+            if (ev.max_steps_reached orelse false) {
+                self.last_stop_reason = "step_limit";
+                if (!self.saw_image_kept and !self.browser_gone) {
+                    self.forwardSse("{\"type\":\"image_kept\",\"status\":\"stopped\",\"reason\":\"step_limit\"}");
+                    self.saw_image_kept = true;
+                }
             }
         } else if (ev.type == .@"error") {
             const is_cancelled = (if (ev.reason) |r| std.mem.eql(u8, r, "cancelled") else false) or
                 (if (ev.message) |m| std.mem.find(u8, m, "cancelled") != null else false);
             if (is_cancelled) {
+                // Cancel worker immediately without waiting for the drawing (`#71.3`).
+                if (self.worker) |w| w.cancelNow();
                 self.last_stop_reason = "cancelled";
                 if (!self.saw_image_kept and !self.browser_gone) {
                     self.forwardSse("{\"type\":\"image_kept\",\"status\":\"stopped\",\"reason\":\"cancelled\"}");
@@ -388,7 +414,7 @@ pub const TurnRelay = struct {
             }
         }
 
-        // Best-effort browser streaming; NEVER abort tool execution when browser leaves (`#54`).
+        // Single-writer SSE forwarding (`#71.2`): NEVER abort tool execution when browser leaves (`#54`).
         if (!self.browser_gone) {
             self.forwardSse(json_line);
         }
@@ -398,6 +424,10 @@ pub const TurnRelay = struct {
             const name = ev.name orelse return;
             const args_json = ev.arguments orelse "{}";
             self.tools_executed += 1;
+            if (self.worker) |w| {
+                w.enqueue(cid, name, args_json);
+                return;
+            }
             self.tool_ctx.call_id = cid;
             defer self.tool_ctx.call_id = null;
             var out = executor.dispatchTool(self.gpa, self.tool_ctx, name, args_json) catch |err| {
@@ -449,8 +479,9 @@ pub fn prepareTurnBody(gpa: Allocator, raw_body: []const u8, active_limits: dsto
     return prepareTurnBodyWithImage(gpa, raw_body, active_limits, .{}, &empty_caps);
 }
 
-/// Rewrites a turn JSON body with `detach: true`, active `limits` directive, and active `image`
-/// orders + compatible LoRAs list (`#57.4`, `#60`) — append-only on user turn content.
+/// Rewrites a turn JSON body with `detach: true`, scaled/unlimited `max_steps`, and puts
+/// active `limits` + `image` directives into `note` (combining with any client-provided `note`),
+/// leaving user `content` untouched byte for byte (`#57.4`, `#60`, `#68`, `#70`).
 pub fn prepareTurnBodyWithImage(
     gpa: Allocator,
     raw_body: []const u8,
@@ -484,13 +515,28 @@ pub fn prepareTurnBodyWithImage(
     } else {
         _ = obj.swapRemove("max_steps");
     }
-    if (obj.get("content")) |cv| {
-        if (cv == .string) {
-            const lim_dir = try dstore.formatLimitsDirective(a, active_limits);
-            const img_dir = try iprefs.formatImageDirective(a, active_image, caps);
-            const merged = try a.print("{s}{s}{s}", .{ cv.string, lim_dir, img_dir });
-            try obj.put(a, "content", .{ .string = merged });
-        }
+
+    // Keep user `content` untouched byte-for-byte; append limits & image orders to `note` (`#70`).
+    const lim_dir = std.mem.trim(u8, try dstore.formatLimitsDirective(a, active_limits), " \t\r\n");
+    const img_dir = std.mem.trim(u8, try iprefs.formatImageDirective(a, active_image, caps), " \t\r\n");
+    const existing_note: []const u8 = if (obj.get("note")) |nv|
+        (if (nv == .string) std.mem.trim(u8, nv.string, " \t\r\n") else "")
+    else
+        "";
+
+    var note_buf: std.ArrayList(u8) = .empty;
+    defer note_buf.deinit(a);
+    if (existing_note.len > 0) try note_buf.appendSlice(a, existing_note);
+    if (lim_dir.len > 0) {
+        if (note_buf.items.len > 0) try note_buf.append(a, '\n');
+        try note_buf.appendSlice(a, lim_dir);
+    }
+    if (img_dir.len > 0) {
+        if (note_buf.items.len > 0) try note_buf.append(a, '\n');
+        try note_buf.appendSlice(a, img_dir);
+    }
+    if (note_buf.items.len > 0) {
+        try obj.put(a, "note", .{ .string = note_buf.items });
     }
     return std.json.Stringify.valueAlloc(gpa, parsed.value, .{});
 }

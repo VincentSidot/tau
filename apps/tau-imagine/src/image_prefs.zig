@@ -9,9 +9,17 @@ const dc = @import("daemon_client.zig");
 const Allocator = std.mem.Allocator;
 
 /// Single LoRA selection in user `image.loras` or tool arguments.
+/// `strength == null` resolves to the user's configured default for that LoRA (`#69.7`), never hardcoded `1.0`.
 pub const LoraRef = struct {
     id: []const u8,
-    strength: f32 = 1.0,
+    strength: ?f32 = null,
+
+    /// Returns explicit strength when specified, else the LoRA's configured default (`#69.7`).
+    pub fn effectiveStrength(self: LoraRef, caps: *const dc.CapabilitiesInfo) f32 {
+        if (self.strength) |s| return s;
+        if (caps.findAnyLora(self.id)) |info| return info.default_strength;
+        return 1.0;
+    }
 };
 
 /// Durable LoRA entry persisted inside `iters/iter_NN.json` and `image_version` events (`#60`).
@@ -376,8 +384,8 @@ pub fn validateImagePrefs(gpa: Allocator, caps: *const dc.CapabilitiesInfo, pref
             }
             for (loras) |lr| {
                 const info = caps.findLora(lr.id) orelse blk: {
-                    if (caps.loras.len > 0) {
-                        return try gpa.print("unknown LoRA '{s}'", .{lr.id});
+                    if (caps.offered_loras_enforced or caps.loras.len > 0 or caps.loras_configured) {
+                        return try gpa.print("LoRA '{s}' is not offered", .{lr.id});
                     }
                     break :blk dc.LoraInfo{ .id = @constCast(lr.id), .title = @constCast(lr.id) };
                 };
@@ -499,16 +507,16 @@ pub fn mergeImagePrefsFromJson(
                 errdefer list.deinit(a);
                 for (arr.items) |item| {
                     if (item == .string and item.string.len > 0) {
-                        try list.append(a, .{ .id = try a.dupe(u8, item.string), .strength = 1.0 });
+                        try list.append(a, .{ .id = try a.dupe(u8, item.string), .strength = null });
                     } else if (item == .object) {
                         const id_v = item.object.get("id") orelse continue;
                         if (id_v != .string or id_v.string.len == 0) continue;
-                        const str: f32 = if (item.object.get("strength")) |sv| switch (sv) {
+                        const str_opt: ?f32 = if (item.object.get("strength")) |sv| switch (sv) {
                             .float => |f| @floatCast(f),
                             .integer => |n| @floatFromInt(n),
-                            else => 1.0,
-                        } else 1.0;
-                        try list.append(a, .{ .id = try a.dupe(u8, id_v.string), .strength = str });
+                            else => null,
+                        } else null;
+                        try list.append(a, .{ .id = try a.dupe(u8, id_v.string), .strength = str_opt });
                     }
                 }
                 next.loras = try list.toOwnedSlice(a);
@@ -518,6 +526,18 @@ pub fn mergeImagePrefsFromJson(
     }
 
     return .{ .arena = arena, .prefs = next };
+}
+
+/// Fills in any omitted (`null`) LoRA strengths in `prefs` using the user's configured default
+/// from `caps` (`#69.7`) so persisted `plan.json` records the exact resolved strength.
+pub fn resolveLoraDefaults(a: Allocator, prefs: *ImagePrefs, caps: *const dc.CapabilitiesInfo) Allocator.Error!void {
+    const ls = prefs.loras orelse return;
+    if (ls.len == 0) return;
+    const out = try a.alloc(LoraRef, ls.len);
+    for (ls, 0..) |l, i| {
+        out[i] = .{ .id = l.id, .strength = l.effectiveStrength(caps) };
+    }
+    prefs.loras = out;
 }
 
 /// Deep-clones `ImagePrefs` into `a`.
@@ -543,6 +563,7 @@ pub fn clonePrefs(a: Allocator, src: ImagePrefs) Allocator.Error!ImagePrefs {
 }
 
 /// Collects unique trigger words from `caps` for `active_loras` (for `VersionRecord.triggers`, `#63`).
+/// Falls back to full catalogue so `refine_image` on older sessions still preserves triggers (`#69.7`).
 pub fn collectActiveTriggers(
     a: Allocator,
     caps: *const dc.CapabilitiesInfo,
@@ -551,7 +572,7 @@ pub fn collectActiveTriggers(
     var out: std.ArrayList([]const u8) = .empty;
     errdefer out.deinit(a);
     for (active_loras) |lr| {
-        const info = caps.findLora(lr.id) orelse continue;
+        const info = caps.findAnyLora(lr.id) orelse continue;
         for (info.trigger_words) |tw| {
             const clean = std.mem.trim(u8, tw, " \t\r\n");
             if (clean.len == 0) continue;
@@ -568,7 +589,7 @@ pub fn collectActiveTriggers(
     return out.toOwnedSlice(a);
 }
 
-/// Appends any missing trigger words of `active_loras` to `prompt` (`#60`).
+/// Appends any missing trigger words of `active_loras` to `prompt` (`#60`, `#69.7`).
 pub fn injectLoraTriggerWords(
     gpa: Allocator,
     prompt: []const u8,
@@ -579,7 +600,7 @@ pub fn injectLoraTriggerWords(
     defer missing.deinit(gpa);
 
     for (active_loras) |lr| {
-        const info = caps.findLora(lr.id) orelse continue;
+        const info = caps.findAnyLora(lr.id) orelse continue;
         for (info.trigger_words) |tw| {
             const clean = std.mem.trim(u8, tw, " \t\r\n");
             if (clean.len == 0) continue;
@@ -624,22 +645,24 @@ pub fn formatImageDirective(
                 try out.appendSlice(gpa, " loras=");
                 for (ls, 0..) |l, i| {
                     if (i > 0) try out.append(gpa, ',');
-                    try out.print(gpa, "{s}@{d:.2}", .{ l.id, l.strength });
+                    try out.print(gpa, "{s}@{d:.2}", .{ l.id, l.effectiveStrength(caps) });
                 }
             }
         }
         try out.append(gpa, ']');
     }
 
-    // List up to 12 compatible LoRAs (title, trigger words, note) when available.
+    // List ONLY offered, non-missing LoRAs marked `by_itself == true` (with `about`), `#69.6`.
+    // When none exist, emit NOTHING about LoRAs so the prompt is identical to having no LoRA at all.
     const eff_model = pickAutoModelForPrefs(caps, prefs);
     const target_m = caps.findModel(eff_model);
     if (target_m) |m| {
         if (m.supports_lora and caps.loras.len > 0) {
             var shown: usize = 0;
             for (caps.loras) |l| {
+                if (!l.offered or l.missing or !l.by_itself) continue;
                 if (!isLoraCompatibleWithModel(l, m)) continue;
-                if (shown == 0) try out.appendSlice(gpa, "\n[AVAILABLE LORAS (optional, up to 12):");
+                if (shown == 0) try out.appendSlice(gpa, "\n[AVAILABLE LORAS (optional, may use on your own when appropriate):");
                 if (shown >= 12) break;
                 try out.print(gpa, "\n- {s}", .{l.id});
                 if (l.title.len > 0 and !std.mem.eql(u8, l.title, l.id)) {
@@ -653,7 +676,8 @@ pub fn formatImageDirective(
                     }
                     try out.append(gpa, ']');
                 }
-                if (l.note.len > 0) try out.print(gpa, " — {s}", .{l.note});
+                const desc = if (l.about.len > 0) l.about else l.note;
+                if (desc.len > 0) try out.print(gpa, " — {s}", .{desc});
                 shown += 1;
             }
             if (shown > 0) try out.append(gpa, ']');

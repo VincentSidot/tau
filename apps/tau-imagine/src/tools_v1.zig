@@ -351,10 +351,23 @@ fn execGenerateOrEdit(
     var user_notes: std.ArrayList(u8) = .empty;
     defer user_notes.deinit(gpa);
 
+    const user_specified_loras = user_img.loras != null and user_img.loras.?.len > 0;
     const eff_loras: []const iprefs.LoraRef = if (user_img.loras) |ul| ul else (args.loras orelse &.{});
     const eff_rgba: ?bool = if (user_img.transparent) |ut| ut else args.rgba;
     const eff_seed: ?u64 = if (user_img.seed) |us| us else args.seed;
     const eff_accel: ?[]const u8 = if (iprefs.isExplicit(user_img.quality)) user_img.quality else args.acceleration;
+
+    // Director may pick a LoRA on its own ONLY if offered with `by_itself == true` (`#69.6`).
+    if (!user_specified_loras and eff_loras.len > 0) {
+        for (eff_loras) |lr| {
+            const info = ctx.caps.findLora(lr.id) orelse {
+                return .{ .output = try gpa.print("error: LoRA '{s}' is not offered", .{lr.id}), .exit_code = 2 };
+            };
+            if (!info.by_itself) {
+                return .{ .output = try gpa.print("error: LoRA '{s}' requires explicit user selection (by_itself=false)", .{lr.id}), .exit_code = 2 };
+            }
+        }
+    }
 
     const eff_model: ?[]const u8 = if (iprefs.isExplicit(user_img.model)) blk: {
         if (args.model) |am| {
@@ -563,7 +576,7 @@ fn execGenerateOrEdit(
             if (li > 0) try body.append(gpa, ',');
             try body.appendSlice(gpa, "{\"id\":");
             try protocol.appendJsonString(gpa, &body, lr.id);
-            try body.print(gpa, ",\"strength\":{d:.2}}}", .{lr.strength});
+            try body.print(gpa, ",\"strength\":{d:.2}}}", .{lr.effectiveStrength(ctx.caps)});
         }
         try body.append(gpa, ']');
     }
@@ -654,7 +667,7 @@ fn execGenerateOrEdit(
         defer ver_loras.deinit(gpa);
         for (eff_loras) |lr| {
             const title: []const u8 = if (ctx.caps.findLora(lr.id)) |li| li.title else lr.id;
-            try ver_loras.append(gpa, .{ .id = lr.id, .title = title, .strength = lr.strength });
+            try ver_loras.append(gpa, .{ .id = lr.id, .title = title, .strength = lr.effectiveStrength(ctx.caps) });
         }
         var trig_arena = std.heap.ArenaAllocator.init(gpa);
         defer trig_arena.deinit();
