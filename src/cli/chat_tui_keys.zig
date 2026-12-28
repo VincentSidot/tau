@@ -160,7 +160,7 @@ pub fn handleKey(
                         if (rsn) |p| self.gpa.free(p);
                     }
                 }
-                self.setToast(if (std.mem.eql(u8, sub.decision, "deny")) .warning else .success, sub.decision);
+                self.setToast(if (std.mem.eql(u8, sub.decision, "deny")) .warning else .success, chat_perms.decisionLabel(sub.decision));
                 ctx.markDirty();
                 return;
             },

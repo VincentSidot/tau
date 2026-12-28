@@ -90,6 +90,20 @@ pub const SandboxBadgeState = struct {
     }
 };
 
+/// Plain words for an approval decision sent on the wire.
+pub fn decisionLabel(decision: []const u8) []const u8 {
+    const words = [_][2][]const u8{
+        .{ "allow_once", "Allowed once" },
+        .{ "allow_session", "Allowed for this session" },
+        .{ "allow_project", "Allowed for this project" },
+        .{ "deny", "Refused" },
+    };
+    for (words) |w| {
+        if (std.mem.eql(u8, w[0], decision)) return w[1];
+    }
+    return decision;
+}
+
 /// Background `std.Io` worker posting `POST /sessions/:id/approve` (`allow_once|allow_session|allow_project|deny`).
 pub fn postApprovalAsync(
     gpa: Allocator,
