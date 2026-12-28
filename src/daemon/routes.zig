@@ -9,6 +9,7 @@ const media_routes = @import("media_routes.zig");
 const session_routes = @import("session_routes.zig");
 const meta_routes = @import("meta_routes.zig");
 const mode_routes = @import("mode_routes.zig");
+const image_loras = @import("image_loras.zig");
 const turn_routes = @import("turn_routes.zig");
 const model_routes = @import("model_routes.zig");
 const autonomy_routes = @import("autonomy_routes.zig");
@@ -18,7 +19,8 @@ const grants = @import("grants.zig");
 
 const Allocator = std.mem.Allocator;
 
-const json_headers = [_]std.http.Header{
+/// Standard JSON response headers shared by daemon route handlers.
+pub const json_headers = [_]std.http.Header{
     .{ .name = "content-type", .value = "application/json" },
 };
 
@@ -346,6 +348,10 @@ pub fn dispatch(
     if (method == .POST and std.mem.eql(u8, path, "/v1/images/edits")) {
         try media_routes.handleImageProxy(d, req, true);
         return;
+    }
+
+    if (std.mem.eql(u8, path, "/image-loras") or std.mem.startsWith(u8, path, "/image-loras/")) {
+        if (try image_loras.dispatch(d, req, method, path, query)) return;
     }
 
     if (method == .GET and (std.mem.eql(u8, path, "/v1/images/loras") or std.mem.startsWith(u8, path, "/v1/images/loras/"))) {

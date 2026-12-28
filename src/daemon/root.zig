@@ -17,6 +17,8 @@ pub const runs_mod = @import("runs.zig");
 pub const notify_mod = @import("notify.zig");
 /// Background SSE relay for upstream Neutrino `/v1/vram/events` (`#64`).
 pub const vram_relay_mod = @import("vram_relay.zig");
+/// Daemon-owned curated image LoRA choices (`~/.config/tau/image-loras.zon`, `#69`).
+pub const image_loras_mod = @import("image_loras.zig");
 
 const log = std.log.scoped(.daemon);
 const Allocator = std.mem.Allocator;
@@ -64,6 +66,8 @@ pub const Config = struct {
     default_model: []const u8 = "qwen4-35b-a3b",
     /// Optional LLM override used by unit tests (`null` uses `HttpClient`).
     llm_override: ?llm.Client = null,
+    /// Optional fixture JSON replacing upstream `GET /v1/images/loras` in unit tests (`#69`).
+    image_loras_json_override: ?[]const u8 = null,
     /// Enables stateless auto-title after the first complete turn (`null` = enabled unless `llm_override != null`, `#49`).
     auto_title: ?bool = null,
 };
@@ -96,6 +100,7 @@ pub const Daemon = struct {
     engine: core.Engine,
     http_llm: llm.HttpClient,
     mu: std.Io.Mutex = .init,
+    loras_mu: std.Io.Mutex = .init,
     turn_cond: std.Io.Condition = .init,
     active_cancels: std.StringHashMap(*std.atomic.Value(bool)),
     active_images: std.ArrayList(ActiveImage) = .empty,
@@ -627,11 +632,13 @@ test {
     _ = notify_mod;
     _ = vram_relay_mod;
     _ = @import("mode_routes.zig");
+    _ = image_loras_mod;
     _ = @import("media_routes.zig");
     _ = @import("vault_routes.zig");
     _ = grants_mod;
     _ = @import("vault_test.zig");
     _ = @import("artifacts_test.zig");
+    _ = @import("turn_note_test.zig");
     _ = @import("root_test.zig");
     _ = @import("qa_test.zig");
 }
