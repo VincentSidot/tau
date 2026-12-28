@@ -66,15 +66,32 @@ pub fn setVramFreeMib(io: std.Io, base_url: []const u8, free_mib: ?u64, auto_vra
     return simpleControlRequest(io, base_url, "POST", "/v1/vram/budget", body);
 }
 
-/// Proxies `GET /v1/vram/budget` or `POST /v1/vram/budget` to `neutrino-serve`
-/// and returns the raw JSON body (caller frees).
-pub fn proxyVramBudget(io: std.Io, base_url: []const u8, gpa: Allocator, post_body: ?[]const u8) llm.Error![]u8 {
+/// Raw HTTP status + body returned by `proxyJsonEndpoint` (`#45`).
+pub const RawProxyResponse = struct {
+    status: u16,
+    body: []u8,
+
+    /// Releases owned body memory.
+    pub fn deinit(self: *RawProxyResponse, gpa: Allocator) void {
+        gpa.free(self.body);
+    }
+};
+
+/// Thin HTTP/1.1 JSON proxy preserving upstream status codes and error bodies (`#45`).
+pub fn proxyJsonEndpoint(
+    io: std.Io,
+    base_url: []const u8,
+    gpa: Allocator,
+    method: []const u8,
+    path: []const u8,
+    post_body: ?[]const u8,
+    max_bytes: usize,
+) llm.Error!RawProxyResponse {
     const hp = protocol.parseHostPort(base_url) catch return error.InvalidUrl;
     const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch return error.InvalidUrl;
     const stream = addr.connect(io, .{ .mode = .stream }) catch return error.ConnectionFailed;
     defer stream.close(io);
 
-    const method: []const u8 = if (post_body != null) "POST" else "GET";
     const body = post_body orelse "";
     var wbuf: [1024]u8 = undefined;
     var sw = stream.writer(io, &wbuf);
@@ -82,14 +99,14 @@ pub fn proxyVramBudget(io: std.Io, base_url: []const u8, gpa: Allocator, post_bo
     const hdr = if (post_body != null)
         std.mem.print(
             &hbuf,
-            "{s} /v1/vram/budget HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
-            .{ method, hp.host, hp.port, body.len },
+            "{s} {s} HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+            .{ method, path, hp.host, hp.port, body.len },
         ) catch return error.IoFailed
     else
         std.mem.print(
             &hbuf,
-            "{s} /v1/vram/budget HTTP/1.1\r\nHost: {s}:{d}\r\nConnection: close\r\n\r\n",
-            .{ method, hp.host, hp.port },
+            "{s} {s} HTTP/1.1\r\nHost: {s}:{d}\r\nConnection: close\r\n\r\n",
+            .{ method, path, hp.host, hp.port },
         ) catch return error.IoFailed;
     sw.interface.writeAll(hdr) catch return error.IoFailed;
     if (body.len > 0) sw.interface.writeAll(body) catch return error.IoFailed;
@@ -97,7 +114,72 @@ pub fn proxyVramBudget(io: std.Io, base_url: []const u8, gpa: Allocator, post_bo
 
     var rbuf: [4096]u8 = undefined;
     var sr = stream.reader(io, &rbuf);
-    return readHttpBodyAlloc(gpa, &sr.interface, 256 * 1024);
+    var line_buf: [512]u8 = undefined;
+    const status_line = wire.readLineBuf(&sr.interface, &line_buf) catch return error.IoFailed;
+    const status = wire.parseHttpStatus(status_line) orelse return error.HttpError;
+
+    var is_chunked = false;
+    var content_len: ?usize = null;
+    while (true) {
+        const hline = wire.readLineBuf(&sr.interface, &line_buf) catch return error.IoFailed;
+        if (hline.len == 0) break;
+        if (wire.isChunkedHeaderLine(hline)) is_chunked = true;
+        if (std.ascii.startsWithIgnoreCase(hline, "content-length:")) {
+            const val = std.mem.trim(u8, hline["content-length:".len..], " \t");
+            if (std.fmt.parseInt(usize, val, 10) catch null) |cl| content_len = cl;
+        }
+    }
+    if (content_len) |cl| {
+        if (cl > max_bytes) return error.HttpError;
+    }
+
+    if (is_chunked) {
+        const body_owned = wire.readChunkedStreamAlloc(gpa, &sr.interface, max_bytes) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.HttpError,
+        };
+        return .{ .status = status, .body = body_owned };
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    if (content_len) |cl| {
+        try out.resize(gpa, cl);
+        var got: usize = 0;
+        while (got < cl) {
+            const n = sr.interface.readSliceShort(out.items[got..]) catch return error.IoFailed;
+            if (n == 0) break;
+            got += n;
+        }
+        out.shrinkRetainingCapacity(got);
+    } else {
+        var tmp: [4096]u8 = undefined;
+        while (true) {
+            const n = sr.interface.readSliceShort(&tmp) catch return error.IoFailed;
+            if (n == 0) break;
+            if (out.items.len + n > max_bytes) return error.HttpError;
+            try out.appendSlice(gpa, tmp[0..n]);
+        }
+    }
+    return .{ .status = status, .body = try out.toOwnedSlice(gpa) };
+}
+
+/// Proxies `GET /v1/vram/budget` or `POST /v1/vram/budget` to `neutrino-serve`
+/// and returns the raw JSON body (caller frees).
+pub fn proxyVramBudget(io: std.Io, base_url: []const u8, gpa: Allocator, post_body: ?[]const u8) llm.Error![]u8 {
+    var resp = try proxyJsonEndpoint(
+        io,
+        base_url,
+        gpa,
+        if (post_body != null) "POST" else "GET",
+        "/v1/vram/budget",
+        post_body,
+        256 * 1024,
+    );
+    if (resp.status < 200 or resp.status >= 300) {
+        resp.deinit(gpa);
+        return error.HttpError;
+    }
+    return resp.body;
 }
 
 /// Fetches `GET /health` from upstream `neutrino-serve` and returns the raw JSON body (caller frees).

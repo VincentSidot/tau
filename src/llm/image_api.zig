@@ -121,6 +121,194 @@ pub fn postImageJson(
     return httpRequestJsonAllowErrorBody(io, base_url, gpa, "POST", path, json_body, max_image_response_bytes);
 }
 
+/// Callback invoked for each upstream SSE `data:` payload during `streamImagePost` (`#55`).
+/// Returning `false` cancels upstream via `POST /v1/cancel` with `X-Request-Id`.
+pub const ImageStreamSink = struct {
+    ctx: *anyopaque,
+    onHeadersFn: *const fn (ctx: *anyopaque, status: u16, is_sse: bool) bool,
+    onDataLineFn: *const fn (ctx: *anyopaque, data: []const u8) bool,
+    onJsonBodyFn: *const fn (ctx: *anyopaque, body: []const u8) void,
+    isCancelledFn: ?*const fn (ctx: *anyopaque) bool = null,
+};
+
+/// Streams `POST /v1/images/{generations,edits}` with `"stream": true` and `X-Request-Id` (`#55`).
+/// If upstream returns `text/event-stream`, streams each `data:` line live without buffering
+/// the whole response; if an older Neutrino returns `application/json`, falls back cleanly.
+/// On cancellation, sends `POST /v1/cancel` with `X-Request-Id` to abort GPU denoising.
+pub fn streamImagePost(
+    io: std.Io,
+    base_url: []const u8,
+    gpa: Allocator,
+    is_edit: bool,
+    json_body: []const u8,
+    request_id: []const u8,
+    sink: ImageStreamSink,
+) llm.Error!void {
+    const hp = protocol.parseHostPort(base_url) catch return error.InvalidUrl;
+    const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch return error.InvalidUrl;
+    const stream = addr.connect(io, .{ .mode = .stream }) catch return error.ConnectionFailed;
+    defer stream.close(io);
+
+    const path = if (is_edit) "/v1/images/edits" else "/v1/images/generations";
+    var wbuf: [4096]u8 = undefined;
+    var sw = stream.writer(io, &wbuf);
+    const hdr = gpa.print(
+        "POST {s} HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Type: application/json\r\nAccept: text/event-stream, application/json\r\nX-Request-Id: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+        .{ path, hp.host, hp.port, request_id, json_body.len },
+    ) catch return error.OutOfMemory;
+    defer gpa.free(hdr);
+    sw.interface.writeAll(hdr) catch return error.IoFailed;
+    if (json_body.len > 0) sw.interface.writeAll(json_body) catch return error.IoFailed;
+    sw.interface.flush() catch return error.IoFailed;
+
+    var rbuf: [8192]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+    const status_line = protocol.wire.readLineAlloc(gpa, &sr.interface) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.IoFailed,
+    };
+    defer gpa.free(status_line);
+    const status = protocol.wire.parseHttpStatus(status_line) orelse return error.HttpError;
+
+    var is_sse = false;
+    var is_chunked = false;
+    var content_length: ?usize = null;
+    while (true) {
+        const hline = protocol.wire.readLineAlloc(gpa, &sr.interface) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.IoFailed,
+        };
+        defer gpa.free(hline);
+        if (hline.len == 0) break;
+        if (protocol.wire.isChunkedHeaderLine(hline)) {
+            is_chunked = true;
+        } else if (std.ascii.startsWithIgnoreCase(hline, "content-length:")) {
+            const val = std.mem.trim(u8, hline["content-length:".len..], " \t");
+            content_length = std.fmt.parseInt(usize, val, 10) catch null;
+        } else if (std.ascii.startsWithIgnoreCase(hline, "content-type:") and
+            std.ascii.findIgnoreCase(hline, "text/event-stream") != null)
+        {
+            is_sse = true;
+        }
+    }
+
+    if (!sink.onHeadersFn(sink.ctx, status, is_sse)) {
+        cancelImageRequest(io, base_url, request_id);
+        return;
+    }
+
+    if (!is_sse) {
+        const body: []u8 = if (content_length) |len| blk: {
+            if (len > max_image_response_bytes) return error.IoFailed;
+            const out = try gpa.alloc(u8, len);
+            errdefer gpa.free(out);
+            if (len > 0) sr.interface.readSliceAll(out) catch return error.IoFailed;
+            break :blk out;
+        } else if (is_chunked)
+            protocol.wire.readChunkedStreamAlloc(gpa, &sr.interface, max_image_response_bytes) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.IoFailed,
+            }
+        else
+            sr.interface.allocRemaining(gpa, .limited(max_image_response_bytes)) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.IoFailed,
+            };
+        defer gpa.free(body);
+        sink.onJsonBodyFn(sink.ctx, body);
+        return;
+    }
+
+    // Stream SSE lines live (supporting both raw SSE and HTTP/1.1 chunked SSE).
+    if (is_chunked) {
+        var line_buf: std.ArrayList(u8) = .empty;
+        defer line_buf.deinit(gpa);
+        while (true) {
+            if (sink.isCancelledFn) |cf| {
+                if (cf(sink.ctx)) {
+                    cancelImageRequest(io, base_url, request_id);
+                    return;
+                }
+            }
+            const sz_line = protocol.wire.readLineAlloc(gpa, &sr.interface) catch break;
+            defer gpa.free(sz_line);
+            const clen = switch (protocol.wire.parseChunkSizeLine(sz_line)) {
+                .size => |n| n,
+                .empty => continue,
+                .invalid => break,
+            };
+            if (clen == 0) break;
+            if (clen > max_image_response_bytes) return error.IoFailed;
+            const chunk = try gpa.alloc(u8, clen);
+            defer gpa.free(chunk);
+            sr.interface.readSliceAll(chunk) catch break;
+            _ = protocol.wire.readLineAlloc(gpa, &sr.interface) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {},
+            };
+            var start: usize = 0;
+            for (chunk, 0..) |b, idx| {
+                if (b == '\n') {
+                    try line_buf.appendSlice(gpa, chunk[start..idx]);
+                    const raw_l = std.mem.trimEnd(u8, line_buf.items, "\r");
+                    if (std.mem.startsWith(u8, raw_l, "data:")) {
+                        const data = std.mem.trim(u8, raw_l["data:".len..], " \t");
+                        if (data.len > 0 and !std.mem.eql(u8, data, "[DONE]")) {
+                            if (!sink.onDataLineFn(sink.ctx, data)) {
+                                cancelImageRequest(io, base_url, request_id);
+                                return;
+                            }
+                        }
+                    }
+                    line_buf.clearRetainingCapacity();
+                    start = idx + 1;
+                }
+            }
+            if (start < chunk.len) try line_buf.appendSlice(gpa, chunk[start..]);
+        }
+        return;
+    }
+
+    while (true) {
+        if (sink.isCancelledFn) |cf| {
+            if (cf(sink.ctx)) {
+                cancelImageRequest(io, base_url, request_id);
+                return;
+            }
+        }
+        const line = protocol.wire.readLineAlloc(gpa, &sr.interface) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => break,
+        };
+        defer gpa.free(line);
+        if (!std.mem.startsWith(u8, line, "data:")) continue;
+        const data = std.mem.trim(u8, line["data:".len..], " \t");
+        if (data.len == 0 or std.mem.eql(u8, data, "[DONE]")) continue;
+        if (!sink.onDataLineFn(sink.ctx, data)) {
+            cancelImageRequest(io, base_url, request_id);
+            return;
+        }
+    }
+}
+
+/// Sends a best-effort `POST /v1/cancel` with `X-Request-Id` to abort upstream image denoising (`#55`).
+pub fn cancelImageRequest(io: std.Io, base_url: []const u8, request_id: []const u8) void {
+    const hp = protocol.parseHostPort(base_url) catch return;
+    const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch return;
+    const stream = addr.connect(io, .{ .mode = .stream }) catch return;
+    defer stream.close(io);
+    var wbuf: [512]u8 = undefined;
+    var sw = stream.writer(io, &wbuf);
+    var hbuf: [384]u8 = undefined;
+    const req = std.mem.print(
+        &hbuf,
+        "POST /v1/cancel HTTP/1.1\r\nHost: {s}:{d}\r\nX-Request-Id: {s}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        .{ hp.host, hp.port, request_id },
+    ) catch return;
+    sw.interface.writeAll(req) catch return;
+    sw.interface.flush() catch return;
+}
+
 /// Issues `POST /v1/vision/score` (1-pass `VQAScore` on resident Qwen4-35B-A3B).
 pub fn postVisionScoreJson(
     io: std.Io,

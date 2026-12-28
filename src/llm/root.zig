@@ -429,6 +429,18 @@ pub const HttpClient = struct {
         return proxy.proxyVramBudget(self.io, self.base_url, gpa, post_body);
     }
 
+    /// Thin JSON pass-through proxy preserving upstream status and error bodies (`#45`).
+    pub fn proxyJsonEndpoint(
+        self: *HttpClient,
+        gpa: Allocator,
+        method: []const u8,
+        path: []const u8,
+        post_body: ?[]const u8,
+        max_bytes: usize,
+    ) Error!proxy.RawProxyResponse {
+        return proxy.proxyJsonEndpoint(self.io, self.base_url, gpa, method, path, post_body, max_bytes);
+    }
+
     /// Fetches `GET /health` from upstream `neutrino-serve` and returns the raw JSON body.
     pub fn proxyHealth(self: *HttpClient, gpa: Allocator) Error![]u8 {
         return proxy.proxyHealth(self.io, self.base_url, gpa);

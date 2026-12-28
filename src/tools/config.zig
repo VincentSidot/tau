@@ -15,6 +15,8 @@ pub const CustomToolSpec = struct {
     timeout_ms: u64 = 30_000,
     gpu_vram_mib: u64 = 0,
     parameters: []const u8 = "{\"type\":\"object\",\"properties\":{}}",
+    /// Optional explicit timeline `StepKind` (`think|read|search|edit|run|web|image|agent|ask|answer|other`, `#50`).
+    step: ?[]const u8 = null,
 };
 
 /// Schema for `hooks.zon` (`pre_tool`: exit 0 allow, exit 2 deny with stdout reason).
