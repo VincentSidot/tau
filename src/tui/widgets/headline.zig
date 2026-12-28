@@ -9,8 +9,27 @@ const style = @import("../style.zig");
 const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.tui_headline);
 
-/// "Start a thread" in the letters of tau studio.
-const letters = [_][]const u8{
+/// What starts. The letters are those of tau studio.
+pub const Title = enum {
+    thread,
+    picture,
+
+    fn words(self: Title) []const u8 {
+        return switch (self) {
+            .thread => "Start a thread",
+            .picture => "Start a picture",
+        };
+    }
+
+    fn letters(self: Title) []const []const u8 {
+        return switch (self) {
+            .thread => &thread_letters,
+            .picture => &picture_letters,
+        };
+    }
+};
+
+const thread_letters = [_][]const u8{
     ".###...#.................#...................#....#...........................#",
     "#...#..#.................#...................#....#...........................#",
     "#.....#####..###..##.##.#####......###......#####.#.##..##.##..###...###...##.#",
@@ -20,24 +39,36 @@ const letters = [_][]const u8{
     "#...#..#..#.#..##..#.....#..#.....#..##......#..#.#...#..#....#...#.#..##.#..##",
     ".###....##...##.#.####....##.......##.#.......##..#...#.####...###...##.#..##.#",
 };
-const words = "Start a thread";
+const picture_letters = [_][]const u8{
+    ".###...#.................#.........................#.........#.....................",
+    "#...#..#.................#...................................#.....................",
+    "#.....#####..###..##.##.#####......###......#.##..##...###..#####.#...#.##.##..###.",
+    ".###...#........#..##....#............#.....##..#..#..#...#..#....#...#..##...#...#",
+    "....#..#.....####..#.....#.........####.....#...#..#..#......#....#...#..#....#####",
+    "....#..#....#...#..#.....#........#...#.....#...#..#..#......#....#...#..#....#....",
+    "#...#..#..#.#..##..#.....#..#.....#..##.....##..#..#..#...#..#..#.#..##..#....#...#",
+    ".###....##...##.#.####....##.......##.#.....#.##..###..###....##...##.#.####...###.",
+    "............................................#......................................",
+    "............................................#......................................",
+};
 const title_placement: u32 = 60;
 const corner_placement: u32 = 61;
 
 /// Draws the title at (`x`, `y`), on about `rows` rows.
-pub fn title(pictures: *bitmap.PictureCache, gpa: Allocator, surf: buffer.Surface, theme: style.Theme, x: u16, y: u16, rows: u16) void {
+pub fn title(pictures: *bitmap.PictureCache, gpa: Allocator, surf: buffer.Surface, theme: style.Theme, x: u16, y: u16, rows: u16, what: Title) void {
+    const letters = what.letters();
     const cw: u32 = surf.screen.cell_metrics.cell_px_w;
     const ch: u32 = surf.screen.cell_metrics.cell_px_h;
     const ink = theme.text.fg.toRgb();
     const n: u32 = @max(1, (rows * ch + ch / 2) / 13);
     const cols: u16 = @intCast((letters[0].len * n + cw - 1) / cw);
     if (!surf.screen.kitty_graphics or ink == null or x + cols + 4 > surf.width() or y + rows > surf.height()) {
-        _ = surf.putText(x, y + rows / 2, words, theme.accent);
+        _ = surf.putText(x, y + rows / 2, what.words(), theme.accent);
         return;
     }
     const w = @as(u32, cols) * cw;
     const h = rows * ch;
-    const key = keyOf(.{ w, h, n, ink.? });
+    const key = keyOf(.{ w, h, n, ink.?, what });
     const id = pictures.find(surf.screen, key) catch null orelse blk: {
         var b = bitmap.Bitmap.init(gpa, w, h, 0) catch return;
         defer b.deinit(gpa);
@@ -106,11 +137,11 @@ test "the title is a picture where there are some, and words elsewhere" {
     for ([_]bool{ true, false }) |kitty| {
         screen.kitty_graphics = kitty;
         screen.beginFrame();
-        title(&pictures, gpa, screen.surface(), .dark, 6, 2, 3);
+        title(&pictures, gpa, screen.surface(), .dark, 6, 2, 3, .thread);
         corners(&pictures, gpa, screen.surface(), .dark, 10, 7, 5);
         const out = try screen.diffToSlice();
         try std.testing.expectEqual(kitty, std.mem.find(u8, out, "p=60") != null);
-        try std.testing.expectEqual(!kitty, std.mem.find(u8, out, words) != null);
+        try std.testing.expectEqual(!kitty, std.mem.find(u8, out, Title.thread.words()) != null);
         try std.testing.expectEqual(!kitty, std.mem.find(u8, out, "[") != null and screen.frontCellAt(9, 7).glyph == '[');
     }
 }

@@ -28,6 +28,8 @@ pub const select = @import("select.zig");
 pub const horizon = @import("horizon.zig");
 /// The one list of the interface.
 pub const drawer = @import("drawer.zig");
+/// The list that opens under a word one can change.
+pub const dropdown = @import("dropdown.zig");
 /// Large words and corners of the start screen.
 pub const headline = @import("headline.zig");
 /// Short films made of characters.
@@ -194,6 +196,7 @@ test {
     _ = math_png;
     _ = select;
     _ = drawer;
+    _ = dropdown;
     _ = films;
     _ = headline;
     _ = model_modal;

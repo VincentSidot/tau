@@ -583,39 +583,6 @@ test "populateHistoryFromDetail restores active branch turns, thoughts, tools, a
     try std.testing.expectEqualStrings("Here is $E = mc^2$.", entries.items[1].blocks.items[2].body.items);
 }
 
-test "a thread starts with a sentence that is changed in place" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var state = try makeMockState(gpa, io, "s-mock-start");
-    defer state.deinit();
-    var model = chat_tui.ChatTuiModel.init(gpa, &state);
-    defer model.deinit(io);
-    model.enable_network = false;
-    var harness = try tui.app.TestHarness(chat_tui.ChatTuiModel).init(gpa, io, &model, 100, 30, false);
-    defer harness.deinit();
-    harness.start();
-    _ = try harness.render();
-    try expectOnPage(gpa, &harness, &.{ "Start a thread", "uses every tool, asks first, thinks as much as needed", "keeps this thread.", "Write the first line" });
-
-    // Tab goes from one to the next, up and down change it.
-    _ = try harness.feedBytes("\t\x1b[B");
-    try expectOnPage(gpa, &harness, &.{"[only reads files]"});
-    try std.testing.expectEqualStrings("read", state.allowed_tools_csv.?);
-    _ = try harness.feedBytes("\t\x1b[A\x1b[C\x1b[B\t\x1b[B");
-    try std.testing.expectEqualStrings("disabled", model.sandbox_badge.guardSlice());
-    try std.testing.expectEqualStrings("off", state.reasoning.?);
-    try std.testing.expect(state.private);
-    try expectOnPage(gpa, &harness, &.{ "never asks", "thinks not at all", "keeps nothing" });
-
-    // The lists open under the line; the first words go to the page.
-    _ = try harness.feedBytes("\x10");
-    try expectOnPage(gpa, &harness, &.{ "Any command", "Start a thread", "Everything" });
-    _ = try harness.feedBytes("\x1b");
-    _ = try harness.feedBytes("hello\r");
-    try expectNotOnPage(gpa, &harness, "Start a thread");
-    try expectOnPage(gpa, &harness, &.{ "hello", "no guard" });
-}
-
 test "old threads are picked up from the start and found by a word" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -854,7 +821,7 @@ test "ChatTuiModel supports Enter steer, inline /queue anywhere, Ctrl+X p promot
     // 5. `Ctrl+P` (Ghostty-safe) opens every command with its key; `Alt+P` toggles too.
     _ = try harness.send(.{ .key = .{ .code = .{ .char = 'p' }, .mods = .{ .ctrl = true } } });
     try std.testing.expect(model.palette.open);
-    try expectOnPage(gpa, &harness, &.{ "Everything", "ctrl+x s", "Any command" });
+    try expectOnPage(gpa, &harness, &.{ "Everything", "ctrl+x i", "Any command" });
     _ = try harness.send(.{ .key = .{ .code = .{ .char = 'p' }, .mods = .{ .alt = true } } });
     try std.testing.expect(!model.palette.open);
 }

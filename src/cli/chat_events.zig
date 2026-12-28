@@ -43,6 +43,10 @@ pub fn handleAsyncEvent(
             self.sessions.apply(snap);
             ctx.markDirty();
         },
+        .painters => |got| {
+            self.imagine.apply(got);
+            ctx.markDirty();
+        },
         .reasoning_delta => |txt| {
             defer self.gpa.free(txt);
             self.agents.recordMainDelta(.thinking, txt, false);
@@ -76,6 +80,7 @@ pub fn handleAsyncEvent(
             const entry = try self.ensureActiveAssistant();
             self.drawing = null;
             try entry.endTool(self.gpa, end.call_id, end.output, end.exit_code, self.now_ms);
+            if (end.exit_code != 0 and end.call_id.len > 0) entry.dropDrawing(self.gpa, end.call_id);
             self.tail_version +%= 1;
             ctx.markDirty();
         },
@@ -287,8 +292,9 @@ fn placePicture(self: *ChatTuiModel, got: *chat_pictures.Arrival, ctx: *tui.app.
     img.px_w = p.w;
     img.px_h = p.h;
     img.state = .ready;
+    if (got.call_id.len > 0) std.mem.swap([]u8, &img.src, &got.src);
     // The last preview is not the drawing: that one has a place of its own.
-    if (got.call_id.len > 0 and got.src.len > 0) if (img.mosaic) |small| chat_films.pictureReady(self, small);
+    if (got.call_id.len > 0 and img.src.len > 0 and (!self.state.draws or img.isKept())) if (img.mosaic) |small| chat_films.pictureReady(self, small);
 }
 
 /// Follows the turn that already runs in the session that was just opened.
@@ -306,7 +312,7 @@ pub fn joinTurn(self: *ChatTuiModel, ctx: *tui.app.Context(CustomEvent)) Allocat
     };
     if (!running) return self.gpa.free(path);
     self.turn_cancel.store(false, .release);
-    self.turn_future = ctx.io.concurrent(chat_stream.sseTurnWorker, .{ self.gpa, ctx.io, self.state.endpoint, path, null, &self.turn_cancel, ctx.queue, null }) catch return error.OutOfMemory;
+    self.turn_future = ctx.io.concurrent(chat_stream.sseTurnWorker, .{ self.gpa, ctx.io, self.state.endpoint, null, path, null, &self.turn_cancel, ctx.queue, null }) catch return error.OutOfMemory;
     self.streaming = true;
     self.stale = true;
     self.joined = true;

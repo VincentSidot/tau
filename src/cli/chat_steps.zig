@@ -161,7 +161,10 @@ pub const Turn = struct {
             why = null;
             if (b.kind == .tool and self.steps.items.len > 0) {
                 const prev = &self.steps.items[self.steps.items.len - 1];
-                if (prev.kind == kind and blocks[prev.to - 1].kind == .tool and prev.to == from) {
+                const before = &blocks[prev.to - 1];
+                // Drawing, checking and retouching are each worth a step.
+                const alike = before.kind == .tool and (kind != .draw or before.call.?.act == b.call.?.act);
+                if (prev.kind == kind and alike and prev.to == from) {
                     prev.to = i + 1;
                     continue;
                 }
@@ -212,6 +215,10 @@ pub const Turn = struct {
                 const code = tail.call.?.exit_code orelse 0;
                 // Only the last try counts: a failure tau got past is not worth an alarm.
                 s.bad = !s.live and code != 0;
+                if (!s.live and !s.bad and tail.call.?.act == .check) {
+                    if (std.mem.find(u8, tail.body.items, "\"accepted\":true") != null) try self.words.appendSlice(gpa, ", all good");
+                    if (std.mem.find(u8, tail.body.items, "\"accepted\":false") != null) try self.words.appendSlice(gpa, ", something is wrong");
+                }
                 if (s.bad) try self.words.appendSlice(gpa, if (countCalls(own) == 1) ", which failed" else ", the last one failed");
             },
         }
@@ -250,6 +257,14 @@ const phrases = [_]Phrase{
     .{ .act = .check_on, .now = "checking on the agents", .past = "checked on the agents", .end = .none },
     .{ .act = .explore, .now = "exploring on the side", .past = "explored on the side", .end = .none },
     .{ .act = .draw, .now = "drawing", .past = "drew", .end = .{ .count = .{ .one = "a picture", .many = "pictures" } } },
+    .{ .act = .plan, .now = "listing what must be true", .past = "listed what must be true", .end = .none },
+    .{ .act = .retouch, .now = "retouching the picture", .past = "retouched the picture", .end = .none },
+    .{ .act = .polish, .now = "polishing the picture", .past = "polished the picture", .end = .none },
+    .{ .act = .blend, .now = "bringing pictures together", .past = "brought pictures together", .end = .none },
+    .{ .act = .check, .now = "checking the picture", .past = "checked the picture", .end = .none },
+    .{ .act = .compare, .now = "comparing the pictures", .past = "compared the pictures", .end = .none },
+    .{ .act = .refer, .now = "looking for references", .past = "looked for references", .end = .none },
+    .{ .act = .keep, .now = "keeping the best one", .past = "kept the best one", .end = .none },
     .{ .act = .view, .now = "looking at the picture", .past = "looked at the picture", .end = .none },
     .{ .act = .scratch, .now = "working in the scratchpad", .past = "worked in the scratchpad", .end = .none },
     .{ .act = .command, .now = "running", .past = "ran", .end = .target },

@@ -8,6 +8,7 @@ const chat_tui = @import("chat_tui.zig");
 const chat_tui_keys = @import("chat_tui_keys.zig");
 const chat_films = @import("chat_films.zig");
 const chat_reel = @import("chat_reel.zig");
+const chat_spaces = @import("chat_spaces.zig");
 const chat_start = @import("chat_start.zig");
 const chat_steps = @import("chat_steps.zig");
 
@@ -57,7 +58,8 @@ pub fn renderView(self: *const Model, surf: Surface, theme: Theme) void {
     var p: Page = .init(m, page, theme);
     if (chat_start.isShown(m) and !m.agents.zoomed and chat_start.render(&p)) {
         m.start_row = p.line_row;
-        return p.line();
+        p.line();
+        return chat_start.menu(&p);
     }
     if (m.start_row) |from| {
         m.start_row = null;
@@ -133,10 +135,12 @@ pub const Page = struct {
 
     // -- top
 
-    /// The name of the session, and what is out of the ordinary.
+    /// The names of the spaces or that of the session, and what is out of the ordinary.
     pub fn header(p: *Page) void {
         const m = p.m;
         const t = p.theme;
+        // Where one can go, unless a thread has the page: its name is there then.
+        const named = p.starting or chat_spaces.isOver(m);
         var states: States = .{};
         var bufs: [4][64]u8 = undefined;
         const loading = m.model_ui.loadingSlice();
@@ -176,9 +180,14 @@ pub const Page = struct {
             p.surf.fill(.{ .x = x, .y = 0, .w = n + 2, .h = 1 }, ' ', block);
             _ = p.surf.putText(x + 1, 0, said, block);
             x -|= 3;
+        } else if (named) {
+            const words = if (tel.running_tasks > 0) "alt+a shows the agents" else "ctrl+p everything";
+            p.right(p.edge, 0, words, t.muted);
+            x -|= @intCast(words.len + 2);
         } else {
             x = states.render(p.surf, p.edge, p.edge / 2);
         }
+        if (named) return chat_spaces.render(m, p.surf, t, x);
         _ = p.surf.putText(text_x, 0, clip(m.title(), x -| (text_x + 2)).slice, t.soft);
     }
 
@@ -239,7 +248,7 @@ pub const Page = struct {
         const state = m.lineState();
         const sign_st = if (shell) t.ink(.run) else if (words.len > 0) t.text else if (!p.surf.screen.kitty_graphics and state != .rest) t.ink(state.hue()) else t.muted;
         _ = p.surf.putText(margin_x, y, sign, sign_st);
-        m.editor.placeholder = if (m.streaming) "Steer it, or wait" else if (p.starting) "Write the first line" else "Say something";
+        m.editor.placeholder = if (m.streaming) "Steer it, or wait" else if (p.starting) (if (m.imagine.on) "Say what to draw" else "Write the first line") else "Say something";
         m.editor.focused = !m.model_ui.modal.open and !m.usage_modal_open and !(m.agents.open and m.agents.focused);
         m.editor.render(at, t);
         if (p.surf.screen.cursor_visible) p.caret = p.surf.screen.cursor_x -| p.surf.clip.x;

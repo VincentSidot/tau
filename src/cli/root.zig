@@ -887,8 +887,10 @@ fn runChat(
         break :blk owned_desktop_sock;
     } else null;
 
+    var room: [128]u8 = undefined;
     return chat.run(gpa, io, .{
         .endpoint = ep.endpoint,
+        .doors = .fromMap(environ_map, &room),
         .session_id = opt.session_id,
         .cwd = cwd,
         .branch = opt.branch,
@@ -980,5 +982,6 @@ test {
     _ = @import("chat_reel.zig");
     _ = @import("chat_pictures.zig");
     _ = @import("chat_motion.zig");
+    _ = @import("doors.zig");
     _ = @import("qa_test.zig");
 }

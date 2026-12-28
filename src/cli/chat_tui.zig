@@ -15,11 +15,14 @@ const chat_models = @import("chat_models.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_pictures = @import("chat_pictures.zig");
 const chat_send = @import("chat_send.zig");
+const chat_sentence = @import("chat_sentence.zig");
 const chat_sessions = @import("chat_sessions.zig");
+const chat_spaces = @import("chat_spaces.zig");
 const chat_start = @import("chat_start.zig");
 const chat_tui_keys = @import("chat_tui_keys.zig");
 const chat_tui_view = @import("chat_tui_view.zig");
 const chat_reel = @import("chat_reel.zig");
+const chat_imagine = @import("chat_imagine.zig");
 const chat_motion = @import("chat_motion.zig");
 
 /// Re-exported async event type produced by `chat_stream.sseTurnWorker`.
@@ -120,6 +123,12 @@ pub const ChatTuiModel = struct {
     /// The other sessions, and what is picked on the start screen.
     sessions: chat_sessions.SessionsUi = .{},
     picked: chat_start.Picked = .nothing,
+    /// The list of the part of the sentence that is picked, and where its parts are.
+    menu: tui.widgets.dropdown.Dropdown = .{},
+    /// Where the names of the spaces end, on the first row.
+    names_end: u16 = 0,
+    word_places: [chat_sentence.max_parts]tui.buffer.Rect = @splat(.empty),
+    imagine: chat_imagine.ImagineUi = .{},
     /// Turns left on their way whose last events are still in the queue.
     left_turns: u32 = 0,
     films: chat_films.Player = .{},
@@ -251,6 +260,7 @@ pub const ChatTuiModel = struct {
         self.pending_steer = null;
         if (self.pending_immediate) |*p| p.deinit(self.gpa);
         self.pending_immediate = null;
+        self.imagine.on = false;
         for (self.queued_messages.items) |*q| q.deinit(self.gpa);
         self.queued_messages.clearRetainingCapacity();
         for (self.entries.items) |*e| e.deinit(self.gpa);
@@ -263,6 +273,7 @@ pub const ChatTuiModel = struct {
         self.stale = false;
         self.link_lost = false;
         self.picked = .nothing;
+        self.menu.open = false;
         self.films.playing = null;
         self.doc_version +%= 1;
     }
@@ -385,6 +396,11 @@ pub const ChatTuiModel = struct {
                     }
                     return;
                 }
+                if (m.kind == .press and m.row == 0 and (chat_start.isShown(self) or chat_spaces.isOver(self))) {
+                    try chat_spaces.press(self, m.col, ctx);
+                    ctx.markDirty();
+                    return;
+                }
                 if (self.usage_modal_open) {
                     if (m.kind == .press and m.button == .left) {
                         const r = self.usage_modal_rect;
@@ -396,8 +412,7 @@ pub const ChatTuiModel = struct {
                     }
                     return;
                 }
-                if (m.kind == .press and m.row == 0 and chat_start.isShown(self)) {
-                    if (chat_start.spaceAt(m.col)) |id| try chat_tui_keys.executePaletteCommand(self, id, ctx);
+                if (m.kind == .press and m.button == .left and try chat_start.press(self, m.col, m.row, ctx)) {
                     ctx.markDirty();
                     return;
                 }
@@ -452,6 +467,7 @@ pub const ChatTuiModel = struct {
         }
         if (self.enable_network and self.join_wanted) self.joinTurn(ctx) catch |err| log.warn("the turn under way could not be joined: {t}", .{err});
         if (self.enable_network and self.pictures_wanted) self.fetchPictures(ctx) catch |err| log.warn("the pictures could not be fetched: {t}", .{err});
+        if (chat_start.isShown(self)) chat_imagine.refresh(self, ctx);
         if (self.sessions.open or chat_start.isShown(self)) chat_sessions.refresh(self, ctx);
         // Real time, not a count of ticks: a busy moment must not make the countdown late.
         const was = self.last_tick_ms orelse self.now_ms - tick_ms;
@@ -618,6 +634,9 @@ test {
     _ = @import("chat_tui_test.zig");
     _ = @import("chat_shell.zig");
     _ = @import("chat_films.zig");
+    _ = @import("chat_imagine.zig");
+    _ = @import("chat_sentence.zig");
     _ = @import("chat_sessions.zig");
+    _ = @import("chat_spaces.zig");
     _ = @import("chat_start.zig");
 }

@@ -330,10 +330,22 @@ const Painter = struct {
         });
     }
 
+    fn kept(p: *Painter, all: []const chat_entry.EntryImage) Allocator.Error![]const chat_entry.EntryImage {
+        var out: std.ArrayList(chat_entry.EntryImage) = .empty;
+        errdefer out.deinit(p.gpa);
+        for (all) |img| if (img.isKept()) try out.append(p.gpa, img);
+        return out.toOwnedSlice(p.gpa);
+    }
+
     /// One large picture, or several side by side.
     fn images(p: *Painter, e: *const ChatEntry) Allocator.Error!void {
-        const all = e.images.items;
         const room = p.look.edge -| text_x;
+        // Closed, only the picture that was chosen counts; its drafts are with the steps.
+        const chosen = !p.look.open and for (e.images.items) |img| {
+            if (img.isKept() and img.state == .ready) break true;
+        } else false;
+        const all = if (chosen) try p.kept(e.images.items) else e.images.items;
+        defer if (chosen) p.gpa.free(all);
         var ready: u16 = 0;
         var coming: u16 = 0;
         for (all) |img| switch (img.state) {

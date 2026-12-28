@@ -5,8 +5,8 @@ const std = @import("std");
 const http = @import("http");
 const tui = @import("tui");
 const chat = @import("chat.zig");
-const chat_agents = @import("chat_agents.zig");
 const chat_perms = @import("chat_perms.zig");
+const chat_sentence = @import("chat_sentence.zig");
 const chat_sessions = @import("chat_sessions.zig");
 const chat_stream = @import("chat_stream.zig");
 const chat_tui = @import("chat_tui.zig");
@@ -21,58 +21,16 @@ const headline = tui.widgets.headline;
 const text_x = tui.layout.text_x;
 const width = tui.unicode.displayWidth;
 
-/// What the sentence lets one choose, in its order.
-pub const Choice = enum { tools, guard, effort, memory };
-
 /// What is picked on the start screen: a part of the sentence, or one of the last threads.
-pub const Picked = union(enum) { nothing, choice: Choice, past: u8 };
-
-/// A setting and the words that say it. The setting is what the slash command takes.
-const Way = struct { value: []const u8, words: []const u8 };
-
-const ways = std.enums.directEnumArray(Choice, []const Way, 0, .{
-    .tools = &.{
-        .{ .value = "all", .words = "uses every tool" },
-        .{ .value = "read", .words = "only reads files" },
-        .{ .value = "none", .words = "just talks" },
-    },
-    .guard = &.{
-        .{ .value = "ask", .words = "asks first" },
-        .{ .value = "auto", .words = "lets a judge decide" },
-        .{ .value = "strict", .words = "stays in its folder" },
-        .{ .value = "disabled", .words = "never asks" },
-    },
-    .effort = &.{
-        .{ .value = "default", .words = "as much as needed" },
-        .{ .value = "off", .words = "not at all" },
-        .{ .value = "low", .words = "a little" },
-        .{ .value = "medium", .words = "for a while" },
-        .{ .value = "high", .words = "for a long time" },
-    },
-    .memory = &.{
-        .{ .value = "keep", .words = "keeps this thread" },
-        .{ .value = "private", .words = "keeps nothing" },
-    },
-});
+pub const Picked = union(enum) { nothing, choice: u8, past: u8 };
 
 /// Last threads shown under the line.
 const past_rows = 3;
-/// Letters of the names at the top, which also open what they say.
-const spaces = [_]struct { []const u8, []const u8 }{ .{ "SESSIONS", "open_sessions" }, .{ "MODELS", "open_models" }, .{ "USAGE", "open_usage" } };
-
-fn current(m: *const Model, c: Choice) []const u8 {
-    return switch (c) {
-        .tools => m.state.tool_mode orelse m.state.allowed_tools_csv orelse "all",
-        .guard => m.sandbox_badge.guardSlice(),
-        .effort => m.state.reasoning orelse "default",
-        .memory => if (m.state.private) "private" else "keep",
-    };
-}
-
-fn wordsOf(m: *const Model, c: Choice) []const u8 {
-    const now = current(m, c);
-    for (ways[@backingInt(c)]) |w| if (std.mem.eql(u8, w.value, now)) return w.words;
-    return if (c == .tools) "uses some tools" else now;
+/// Goes to the start of a thread or of a picture, from wherever one is.
+pub fn go(m: *Model, picture: bool, io: std.Io) Allocator.Error!void {
+    if (!isShown(m) or m.state.draws) try renew(m, false, io);
+    m.imagine.on = picture;
+    m.picked = .nothing;
 }
 
 /// Nothing was said yet: the thread starts here.
@@ -82,26 +40,34 @@ pub fn isShown(m: *const Model) bool {
 
 /// Keys of the start screen. Returns `false` for all those that belong to the page.
 pub fn handleKey(m: *Model, k: tui.input.KeyEvent, ctx: *Ctx) Allocator.Error!bool {
-    if (!isShown(m) or m.autocomplete_open or m.agents.open or k.mods.ctrl or k.mods.alt) return false;
+    if (!isShown(m) or m.autocomplete_open or m.agents.open) return false;
     const empty = m.editor.slice().len == 0;
+    const n: u8 = @intCast(chat_sentence.topics(m).len);
+    if (m.menu.open) {
+        const t = topic(m);
+        var room: chat_sentence.Room = .{};
+        ctx.markDirty();
+        try chat_sentence.take(m, t, m.menu.handleKey(chat_sentence.choices(m, t, &room), k), ctx);
+        if (k.code != .tab) return true;
+        m.menu.open = false;
+    }
+    if (k.mods.ctrl or k.mods.alt) return false;
     switch (k.code) {
         .tab => {
             if (k.mods.shift) return false;
             m.picked = switch (m.picked) {
-                .choice => |c| if (c == .memory) .nothing else .{ .choice = @fromBackingInt(@intCast(@backingInt(c) + 1)) },
-                else => .{ .choice = .tools },
+                .choice => |c| if (c + 1 == n) .nothing else .{ .choice = c + 1 },
+                else => .{ .choice = 0 },
             };
         },
         .left, .right => {
             if (!empty or m.picked != .choice) return false;
-            const n: usize = @backingInt(m.picked.choice);
-            const all = ways.len;
-            m.picked = .{ .choice = @fromBackingInt(@intCast((n + if (k.code == .right) @as(usize, 1) else all - 1) % all)) };
+            m.picked = .{ .choice = (m.picked.choice + if (k.code == .right) @as(u8, 1) else n - 1) % n };
         },
         .up, .down => {
             const down = k.code == .down;
             switch (m.picked) {
-                .choice => |c| try turn(m, c, down, ctx),
+                .choice => if (down) openMenu(m) else return false,
                 .nothing => {
                     if (!empty or !down or pastCount(m) == 0) return false;
                     m.picked = .{ .past = 0 };
@@ -114,18 +80,54 @@ pub fn handleKey(m: *Model, k: tui.input.KeyEvent, ctx: *Ctx) Allocator.Error!bo
             m.picked = .nothing;
         },
         .enter => {
+            if (m.picked == .choice) {
+                openMenu(m);
+                ctx.markDirty();
+                return true;
+            }
             if (m.picked != .past or !empty) return false;
             const it = m.sessions.recent(m.picked.past) orelse return false;
             try chat_sessions.openSession(m, it.id, ctx.io);
         },
-        .char => {
-            if (m.picked == .past) m.picked = .nothing;
-            return false;
+        .char => |c| {
+            if (c != ' ' or m.picked != .choice) {
+                m.picked = .nothing;
+                return false;
+            }
+            openMenu(m);
         },
         else => return false,
     }
     ctx.markDirty();
     return true;
+}
+
+fn topic(m: *const Model) chat_sentence.Topic {
+    const all = chat_sentence.topics(m);
+    return all[@min(m.picked.choice, all.len - 1)];
+}
+
+fn openMenu(m: *Model) void {
+    var room: chat_sentence.Room = .{};
+    m.menu.show(chat_sentence.choices(m, topic(m), &room));
+}
+
+/// A press on the page: on a word it opens its list, on a value it takes it.
+pub fn press(m: *Model, col: u16, row: u16, ctx: *Ctx) Allocator.Error!bool {
+    if (!isShown(m)) return false;
+    if (m.menu.open) {
+        const t = topic(m);
+        var room: chat_sentence.Room = .{};
+        try chat_sentence.take(m, t, m.menu.press(chat_sentence.choices(m, t, &room), col, row), ctx);
+        return true;
+    }
+    for (m.word_places[0..chat_sentence.topics(m).len], 0..) |r, i| {
+        if (row != r.y or col < r.x or col >= r.x + r.w) continue;
+        m.picked = .{ .choice = @intCast(i) };
+        openMenu(m);
+        return true;
+    }
+    return false;
 }
 
 fn pastCount(m: *const Model) u8 {
@@ -134,26 +136,9 @@ fn pastCount(m: *const Model) u8 {
     return n;
 }
 
-/// The next way of doing it, through the same command as the one that is typed.
-fn turn(m: *Model, c: Choice, down: bool, ctx: *Ctx) Allocator.Error!void {
-    const all = ways[@backingInt(c)];
-    const now = current(m, c);
-    const at = for (all, 0..) |w, i| {
-        if (std.mem.eql(u8, w.value, now)) break i;
-    } else all.len - 1;
-    const next = all[(at + if (down) @as(usize, 1) else all.len - 1) % all.len].value;
-    switch (c) {
-        .tools => try chat_agents.handleSlashTui(m, .{ .allow = next }, ctx),
-        .guard => try chat_agents.handleSlashTui(m, .{ .guard = next }, ctx),
-        .effort => try chat_agents.handleSlashTui(m, .{ .reasoning = next }, ctx),
-        .memory => try setPrivate(m, std.mem.eql(u8, next, "private"), ctx.io),
-    }
-    // The sentence says it already.
-    if (m.toast_level != .err) m.toast_len = 0;
-}
-
-/// A session is private from its birth: another one takes the place of this empty one.
-fn setPrivate(m: *Model, private: bool, io: std.Io) Allocator.Error!void {
+/// A new empty session in the place of this one, with the same guard: one is private from its
+/// birth, and has the tools of tau-imagine from its birth too.
+pub fn renew(m: *Model, private: bool, io: std.Io) Allocator.Error!void {
     const st = m.state;
     if (m.enable_network) {
         const made = chat.createSession(m.gpa, io, st.endpoint, st.cwd, st.system, st.persona, st.model, private, st.plain, st.desktop_mode != null) orelse
@@ -167,18 +152,9 @@ fn setPrivate(m: *Model, private: bool, io: std.Io) Allocator.Error!void {
         st.fresh = true;
         const out = try chat_perms.execPermissionsSlash(m.gpa, io, st, &m.sandbox_badge, .guard, guard);
         if (out.system_body) |b| m.gpa.free(b);
-    }
+    } else m.clearThread(io);
     st.private = private;
-}
-
-/// Opens the space whose name was clicked at the top.
-pub fn spaceAt(col: u16) ?[]const u8 {
-    var x: u16 = tui.layout.margin_x + 8;
-    for (spaces) |s| {
-        if (col >= x and col < x + s[0].len) return s[1];
-        x += @as(u16, @intCast(s[0].len)) + 3;
-    }
-    return null;
+    st.draws = false;
 }
 
 /// Draws the start screen. Returns `false` when the window is too small for it.
@@ -190,20 +166,11 @@ pub fn render(p: *Page) bool {
     const big = p.h > 26;
     p.starting = true;
 
-    if (m.toast_len > 0) {
-        p.header();
-    } else {
-        _ = s.putText(tui.layout.margin_x, 0, " CHAT ", t.selection);
-        var x: u16 = tui.layout.margin_x + 8;
-        for (spaces) |sp| {
-            if (x + sp[0].len + 20 < p.edge) x += s.putText(x, 0, sp[0], t.muted) + 3;
-        }
-        p.right(p.edge, 0, if (m.telemetry.running_tasks > 0) "alt+a shows the agents" else "ctrl+p everything", t.muted);
-    }
+    p.header();
 
     var y: u16 = if (big) @max(4, p.h * 17 / 100) else if (p.h > 20) 3 else 2;
     const rows: u16 = if (big) 3 else 2;
-    headline.title(&m.horizon.pictures, m.gpa, s, t, text_x, y, rows);
+    headline.title(&m.horizon.pictures, m.gpa, s, t, text_x, y, rows, if (m.imagine.on) .picture else .thread);
     y = sentence(p, y + rows + 1);
 
     y += if (big) 3 else 2;
@@ -228,28 +195,39 @@ pub fn render(p: *Page) bool {
 fn sentence(p: *Page, first: u16) u16 {
     const m = p.m;
     const t = p.theme;
-    const room = @min(p.w - 8, 66);
+    const edge = @min(p.w - 8, 66);
     var y = first;
-    var x = text_x + p.surf.putText(text_x, y, "tau ", t.muted);
-    const links = [ways.len][]const u8{ ", ", ", thinks ", " and ", "." };
+    var x = text_x;
     var under = t.text;
     under.attrs.underline = true;
-    var picked: ?struct { u16, u16, u16 } = null;
-    for (links, 0..) |link, i| {
-        const c: Choice = @fromBackingInt(@intCast(i));
-        const words = wordsOf(m, c);
+    for (chat_sentence.topics(m), 0..) |part, i| {
+        var room: chat_sentence.Room = .{};
+        const words = chat_sentence.wordsOf(m, part, &room);
         const n: u16 = @intCast(width(words));
-        if (x + n > room) {
+        x += p.surf.putText(x, y, chat_sentence.lead(part), t.muted);
+        if (x + n > edge) {
             y += 1;
             x = text_x;
         }
-        _ = p.surf.putText(x, y, words, under);
-        if (m.picked == .choice and m.picked.choice == c) picked = .{ x, y, n };
+        const shown = m.menu.open and m.picked == .choice and m.picked.choice == i;
+        _ = p.surf.putText(x, y, words, if (shown) t.fill(.write) else under);
+        m.word_places[i] = .{ .x = x, .y = y, .w = n, .h = 1 };
         x += n;
-        x += p.surf.putText(x, y, link, t.muted);
     }
-    if (picked) |at| headline.corners(&m.horizon.pictures, m.gpa, p.surf, t, at[0], at[1], at[2]);
+    _ = p.surf.putText(x, y, ".", t.muted);
+    if (m.picked == .choice) {
+        const at = m.word_places[m.picked.choice];
+        headline.corners(&m.horizon.pictures, m.gpa, p.surf, t, at.x, at.y, at.w);
+    }
     return y;
+}
+
+/// The list of the part that is open, over everything else.
+pub fn menu(p: *Page) void {
+    const m = p.m;
+    if (!m.menu.open or m.picked != .choice) return;
+    var room: chat_sentence.Room = .{};
+    m.menu.render(p.surf, p.theme, m.word_places[m.picked.choice], chat_sentence.choices(m, topic(m), &room));
 }
 
 /// The model that will answer, and the folder it works in.
@@ -257,11 +235,17 @@ fn about(p: *Page, y: u16) void {
     const m = p.m;
     const t = p.theme;
     if (m.model_ui.isLoading()) return p.stripAt(y, text_x);
+    if (m.imagine.on) {
+        const wrong = m.imagine.trouble();
+        const n = p.surf.putText(text_x, y, if (wrong == null) "■" else "□", t.ink(if (wrong == null) .edit else .run)) + 1;
+        _ = p.surf.putText(text_x + n, y, wrong orelse if (m.picked == .choice) "enter shows all it can be" else "ctrl+v adds a picture to start from", if (wrong == null) t.muted else t.soft);
+        return;
+    }
     const model = p.modelName();
     _ = p.surf.putText(text_x, y, if (model == null) "□" else "■", t.ink(if (model == null) .run else .done));
     var x = text_x + 2 + p.surf.putText(text_x + 2, y, model orelse "no model", t.soft);
     const hint: []const u8 = switch (m.picked) {
-        .choice => "up and down change it",
+        .choice => "enter shows all it can be",
         .past => "enter opens it",
         .nothing => if (model == null) "ctrl+x l loads one" else std.Io.Dir.path.basename(m.state.cwd),
     };
@@ -312,14 +296,4 @@ pub fn dropEmpty(m: *Model, io: std.Io) void {
     defer m.gpa.free(path);
     var resp = http.requestJson(m.gpa, io, st.endpoint, "DELETE", path, null) catch |err| return log.debug("empty session kept: {t}", .{err});
     resp.deinit(m.gpa);
-}
-
-test "the sentence turns through real settings" {
-    for (ways) |all| {
-        try std.testing.expect(all.len >= 2);
-        for (all, 0..) |a, n| for (all[n + 1 ..]) |b| try std.testing.expect(!std.mem.eql(u8, a.value, b.value));
-    }
-    try std.testing.expectEqualStrings("open_sessions", spaceAt(12).?);
-    try std.testing.expectEqualStrings("open_models", spaceAt(22).?);
-    try std.testing.expectEqual(null, spaceAt(4));
 }

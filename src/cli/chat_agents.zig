@@ -11,6 +11,7 @@ const chat_stream = @import("chat_stream.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_autonomy = @import("chat_autonomy.zig");
 const chat_tui = @import("chat_tui.zig");
+const chat_tui_keys = @import("chat_tui_keys.zig");
 
 const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.chat);
@@ -564,6 +565,7 @@ pub fn handleSlashTui(
         .model => |arg_opt| model.model_ui.handleSlash(model, arg_opt, ctx),
         .loop => |arg_opt| try chat_autonomy.handleLoopTui(model, arg_opt, ctx),
         .cron => |arg_opt| try chat_autonomy.handleCronTui(model, arg_opt, ctx),
+        .imagine => try chat_tui_keys.executePaletteCommand(model, "start_picture", ctx),
         .usage => {
             model.autocomplete_open = false;
             model.usage_modal_open = true;

@@ -16,7 +16,7 @@ pub const EntryImage = struct {
     /// The drawing `index` of the action `call_id`: a new version takes the same place.
     call_id: []u8 = &.{},
     index: u32 = 0,
-    /// Where the session keeps it (`media:…`).
+    /// Where the session keeps it: `media:…`, or `artifact:…` for the one that was kept in the end.
     src: []u8 = &.{},
     /// Small copy, for a terminal that shows no image.
     mosaic: ?protocol.png.RgbImage = null,
@@ -26,6 +26,11 @@ pub const EntryImage = struct {
 
     /// Whether it can be shown.
     pub const State = enum { ready, coming, lost };
+
+    /// It is the result, chosen among all those that were drawn.
+    pub fn isKept(self: EntryImage) bool {
+        return std.mem.startsWith(u8, self.src, "artifact:");
+    }
 
     /// Frees the owned texts and pixels.
     pub fn deinit(self: *EntryImage, gpa: Allocator) void {
@@ -50,11 +55,43 @@ pub const Act = enum {
     check_on,
     explore,
     draw,
+    retouch,
+    polish,
+    blend,
+    plan,
+    check,
+    compare,
+    refer,
+    keep,
     view,
     scratch,
     command,
     other,
+
+    /// Whether its result is a picture to show.
+    pub fn draws(self: Act) bool {
+        return switch (self) {
+            .draw, .retouch, .polish, .blend => true,
+            .change, .read, .look, .know, .learn, .web, .page, .send_out, .check_on, .explore => false,
+            .plan, .check, .compare, .refer, .keep, .view, .scratch, .command, .other => false,
+        };
+    }
 };
+
+/// The tools of tau-imagine.
+const picture_tools: std.StaticStringMap(Act) = .initComptime(.{
+    .{ "generate_image", .draw },
+    .{ "edit_image", .retouch },
+    .{ "refine_image", .polish },
+    .{ "compose_layers", .blend },
+    .{ "merge_candidates", .blend },
+    .{ "set_plan", .plan },
+    .{ "audit_image", .check },
+    .{ "inspect_region", .view },
+    .{ "compare_images", .compare },
+    .{ "search_reference", .refer },
+    .{ "finish_imagine", .keep },
+});
 
 /// One action of the model, reduced to what the screen shows.
 pub const ToolCall = struct {
@@ -125,10 +162,15 @@ pub const ToolCall = struct {
             .target = own_target,
             .code = try gpa.dupe(u8, protocol.truncateUtf8(code, max_code)),
             .lang = lang,
-            // An action that was cut short has no kind in the session.
-            .step = if (step == .other and act == .draw) .image else step,
+            .step = stepOf(name, step),
             .act = act,
         };
+    }
+
+    /// The kind of an action. The daemon does not know every tool of tau-imagine, and an action
+    /// that was cut short has no kind in the session.
+    fn stepOf(name: []const u8, step: protocol.StepKind) protocol.StepKind {
+        return if (picture_tools.has(name)) .image else step;
     }
 
     /// Releases the owned texts.
@@ -141,7 +183,7 @@ pub const ToolCall = struct {
 
     /// Takes the kind the daemon wrote in the session, once it is known.
     pub fn setStep(self: *ToolCall, step: protocol.StepKind) void {
-        self.step = step;
+        self.step = stepOf(self.name, step);
         self.act = classify(self.name, step, self.code);
     }
 
@@ -149,6 +191,7 @@ pub const ToolCall = struct {
     pub fn classify(name: []const u8, step: protocol.StepKind, args_json: []const u8) Act {
         const starts = std.mem.startsWith;
         const has = std.mem.find;
+        if (picture_tools.get(name)) |act| return act;
         if (starts(u8, name, "mcp_kerr_")) {
             if (std.mem.endsWith(u8, name, "_propose")) {
                 const only_looks = has(u8, args_json, "\"list_") != null or has(u8, args_json, "\"read_") != null;
@@ -158,7 +201,6 @@ pub const ToolCall = struct {
         }
         if (std.mem.eql(u8, name, "bash")) return if (step == .search) .look else .command;
         if (std.mem.eql(u8, name, "eval")) return if (step == .image) .draw else .scratch;
-        if (starts(u8, name, "edit_image") or starts(u8, name, "generate_image")) return .draw;
         for ([_][]const u8{ "edit", "write", "create", "patch", "apply" }) |p| if (starts(u8, name, p)) return .change;
         if (starts(u8, name, "read")) return .read;
         if (starts(u8, name, "delegate")) return .send_out;
@@ -340,6 +382,19 @@ pub const ChatEntry = struct {
         errdefer gpa.free(own);
         try self.images.append(gpa, .{ .call_id = own, .index = index });
         return &self.images.items[self.images.items.len - 1];
+    }
+
+    /// The drawing `call_id` failed: its last preview is not a picture.
+    pub fn dropDrawing(self: *ChatEntry, gpa: Allocator, call_id: []const u8) void {
+        var i: usize = 0;
+        while (i < self.images.items.len) {
+            if (call_id.len == 0 or !std.mem.eql(u8, self.images.items[i].call_id, call_id)) {
+                i += 1;
+                continue;
+            }
+            var img = self.images.orderedRemove(i);
+            img.deinit(gpa);
+        }
     }
 
     /// Opens a question to the person.

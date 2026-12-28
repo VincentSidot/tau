@@ -8,6 +8,7 @@ const chat = @import("chat.zig");
 const slash = @import("slash.zig");
 const chat_stream = @import("chat_stream.zig");
 const chat_agents = @import("chat_agents.zig");
+const chat_imagine = @import("chat_imagine.zig");
 const chat_pictures = @import("chat_pictures.zig");
 const chat_shell = @import("chat_shell.zig");
 const chat_tui = @import("chat_tui.zig");
@@ -54,6 +55,9 @@ pub fn submitComposer(self: *ChatTuiModel, ctx: *tui.app.Context(CustomEvent)) A
             .pasted_text => {},
         }
     }
+
+    const talks = chat_shell.parseBangCommand(trimmed) == null and slash.parseSlashCommand(trimmed) == null;
+    if (talks and self.imagine.on and !try chat_imagine.begin(self, ctx.io)) return;
 
     try self.editor.pushHistory(self.gpa, self.editor.slice());
     self.editor.clear(self.gpa);
@@ -247,6 +251,7 @@ pub fn launchTurn(
     pasted_pngs: []const chat_stream.PastedImageCopy,
     ctx: *tui.app.Context(CustomEvent),
 ) Allocator.Error!void {
+    const first = self.entries.items.len == 0;
     var user_entry: ChatEntry = .{ .role = .user };
     errdefer user_entry.deinit(self.gpa);
     try user_entry.text.appendSlice(self.gpa, content);
@@ -273,7 +278,15 @@ pub fn launchTurn(
 
     if (!self.enable_network) return;
 
-    const body = chat_stream.buildTurnRequestBody(self.gpa, ctx.io, self.state, content, inline_image, pasted_pngs) catch |err| switch (err) {
+    const made = if (self.state.draws)
+        chat_imagine.turnBody(self, ctx.io, content, pasted_pngs, first)
+    else
+        chat_stream.buildTurnRequestBody(self.gpa, ctx.io, self.state, content, inline_image, pasted_pngs);
+    const body = made catch |err| switch (err) {
+        error.NotSent => {
+            self.setToast(.err, "This picture could not be given to tau-imagine");
+            return;
+        },
         error.ImageReadFailed => {
             self.setToast(.err, "This picture cannot be read");
             return;
@@ -289,11 +302,11 @@ pub fn launchTurn(
     self.turn_cancel.store(false, .release);
     self.streaming = true;
 
-    const desktop_bridge: ?chat_stream.DesktopBridge = if (self.state.desktop_socket) |ds| .{
+    const desktop_bridge: ?chat_stream.DesktopBridge = if (self.state.desktop_socket) |ds| if (self.state.draws) null else .{
         .session_id = self.state.session_id,
         .desktop_socket = ds,
     } else null;
-    self.turn_future = ctx.io.concurrent(chat_stream.sseTurnWorker, .{ self.gpa, ctx.io, self.state.endpoint, path, body, &self.turn_cancel, ctx.queue, desktop_bridge }) catch {
+    self.turn_future = ctx.io.concurrent(chat_stream.sseTurnWorker, .{ self.gpa, ctx.io, self.state.endpoint, if (self.state.draws) self.state.doors.imagine else null, path, body, &self.turn_cancel, ctx.queue, desktop_bridge }) catch {
         self.gpa.free(path);
         self.gpa.free(body);
         self.streaming = false;

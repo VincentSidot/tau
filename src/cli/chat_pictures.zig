@@ -152,6 +152,12 @@ pub fn sendDrawn(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, sessio
     }
 }
 
+/// Fetches the picture that was kept in the end, as `chat_imagine.keptPicture` names it.
+pub fn sendKept(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, session_path: []const u8, call_id: []const u8, src: []const u8, queue: *Queue) void {
+    var picture = fetch(gpa, io, endpoint, session_path, src) orelse return;
+    send(gpa, io, queue, call_id, 0, src, picture) catch picture.deinit(gpa);
+}
+
 /// Fetches the pictures of an old session one after the other. Takes ownership of `srcs`.
 pub fn oldPicturesWorker(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, session_path: []u8, srcs: [][]u8, queue: *Queue) void {
     defer {
@@ -187,8 +193,12 @@ pub fn wanted(gpa: Allocator, entries: []const chat_entry.ChatEntry) Allocator.E
 }
 
 fn fetch(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, session_path: []const u8, src: []const u8) ?Picture {
-    const file = std.mem.cutPrefix(u8, src, "media:") orelse return null;
-    const path = gpa.print("{s}/media/{s}", .{ session_path, file }) catch return null;
+    const path = (if (std.mem.cutPrefix(u8, src, "media:")) |file|
+        gpa.print("{s}/media/{s}", .{ session_path, file })
+    else if (std.mem.cutPrefix(u8, src, "artifact:")) |file|
+        gpa.print("{s}/artifacts/{s}", .{ session_path, file })
+    else
+        return null) catch return null;
     defer gpa.free(path);
     var resp = http.requestJsonLimited(gpa, io, endpoint, "GET", path, null, max_file) catch return null;
     defer resp.deinit(gpa);

@@ -1,0 +1,257 @@
+//! The list that opens under a word one can change: every value, the one in use marked, and
+//! where it makes sense a number of one's own. Long lists are searched by typing.
+
+const std = @import("std");
+const style = @import("../style.zig");
+const unicode = @import("../unicode.zig");
+const buffer = @import("../buffer.zig");
+const input = @import("../input.zig");
+const drawer = @import("drawer.zig");
+
+const Rect = buffer.Rect;
+
+/// Lists longer than this are searched by typing.
+const long = 8;
+/// Rows shown at once, at most.
+const max_rows = 12;
+const max_name = 40;
+
+/// One value. `on`: it is the one in use.
+pub const Option = struct { name: []const u8, hint: []const u8 = "", on: bool = false };
+
+/// The numbers one may type.
+pub const Number = struct { min: u32, max: u32 };
+
+/// What can be chosen, made again for each key and each frame.
+pub const Choices = struct {
+    options: []const Option,
+    number: ?Number = null,
+
+    fn searched(self: Choices) bool {
+        return self.number == null and self.options.len > long;
+    }
+};
+
+/// What a key did.
+pub const Outcome = union(enum) {
+    none,
+    closed,
+    /// The option with this place in `Choices.options`.
+    take: usize,
+    number: u32,
+};
+
+/// The list and what is written in it.
+pub const Dropdown = struct {
+    open: bool = false,
+    /// Row chosen, among those that match.
+    selected: usize = 0,
+    typed: drawer.Query = .{},
+    /// The number was out of its limits.
+    refused: bool = false,
+    /// First option on the screen, and where the options are drawn.
+    first: usize = 0,
+    rows: Rect = .empty,
+
+    /// Opens it on the value in use.
+    pub fn show(self: *Dropdown, choices: Choices) void {
+        self.* = .{ .open = true };
+        for (choices.options, 0..) |o, i| if (o.on) {
+            self.selected = i;
+        };
+    }
+
+    /// The options that match, one after the other.
+    fn at(self: *const Dropdown, choices: Choices, n: usize) ?usize {
+        const q = if (choices.searched()) self.typed.text() else "";
+        var left = n;
+        for (choices.options, 0..) |o, i| {
+            if (q.len > 0 and std.ascii.findIgnoreCase(o.name, q) == null and std.ascii.findIgnoreCase(o.hint, q) == null) continue;
+            if (left == 0) return i;
+            left -= 1;
+        }
+        return null;
+    }
+
+    fn count(self: *const Dropdown, choices: Choices) usize {
+        var n: usize = 0;
+        while (self.at(choices, n) != null) n += 1;
+        return n;
+    }
+
+    /// Keys while it is open: it takes them all.
+    pub fn handleKey(self: *Dropdown, choices: Choices, k: input.KeyEvent) Outcome {
+        const n = self.count(choices);
+        switch (k.code) {
+            .escape => return self.close(.closed),
+            .up, .down => {
+                // What is searched stays while one walks in what was found.
+                if (choices.number != null) self.typed.len = 0;
+                self.refused = false;
+                if (n > 0) self.selected = (self.selected + if (k.code == .down) @as(usize, 1) else n - 1) % n;
+            },
+            .home => self.selected = 0,
+            .end => self.selected = n -| 1,
+            .enter => {
+                const free = choices.number orelse return self.takeRow(choices, self.selected);
+                if (self.typed.len == 0) return self.takeRow(choices, self.selected);
+                const v = std.fmt.parseInt(u32, self.typed.text(), 10) catch free.max +| 1;
+                if (v >= free.min and v <= free.max) return self.close(.{ .number = v });
+                self.refused = true;
+            },
+            .char => |c| {
+                const digit = c >= '0' and c <= '9';
+                const wanted = if (choices.number != null) digit and self.typed.len < 9 else choices.searched();
+                if (k.isCtrlC()) return self.close(.closed);
+                if (wanted or k.mods.ctrl) _ = self.write(choices, k);
+            },
+            .backspace => _ = self.write(choices, k),
+            else => {},
+        }
+        return .none;
+    }
+
+    fn write(self: *Dropdown, choices: Choices, k: input.KeyEvent) bool {
+        self.refused = false;
+        if (choices.searched()) self.selected = 0;
+        return self.typed.handleKey(k);
+    }
+
+    fn takeRow(self: *Dropdown, choices: Choices, row: usize) Outcome {
+        return if (self.at(choices, row)) |i| self.close(.{ .take = i }) else .none;
+    }
+
+    fn close(self: *Dropdown, out: Outcome) Outcome {
+        self.open = false;
+        return out;
+    }
+
+    /// A press at (`col`, `row`): on an option it takes it, elsewhere it closes.
+    pub fn press(self: *Dropdown, choices: Choices, col: u16, row: u16) Outcome {
+        const r = self.rows;
+        if (row < r.y or row >= r.y +| r.h or col < r.x or col >= r.x +| r.w) return self.close(.closed);
+        return self.takeRow(choices, self.first + (row - r.y));
+    }
+
+    /// Goes `n` options up or down without turning around.
+    pub fn scroll(self: *Dropdown, choices: Choices, down: bool) void {
+        self.selected = if (down) @min(self.selected + 1, self.count(choices) -| 1) else self.selected -| 1;
+    }
+
+    /// Draws it under `word`, or above it when there is more room there.
+    pub fn render(self: *Dropdown, surf: buffer.Surface, theme: style.Theme, word: Rect, choices: Choices) void {
+        const total = self.count(choices);
+        const foot: u16 = if (choices.number != null or choices.searched()) 1 else 0;
+        var name_w: u16 = 0;
+        var hint_w: u16 = 0;
+        for (choices.options) |o| {
+            name_w = @max(name_w, @min(max_name, @as(u16, @intCast(unicode.displayWidth(o.name)))));
+            hint_w = @max(hint_w, @as(u16, @intCast(unicode.displayWidth(o.hint))));
+        }
+        const inner = @max(name_w + 5 + if (hint_w > 0) hint_w + 2 else 0, if (foot > 0) @as(u16, 30) else 0);
+        const w = @min(inner + 2, surf.width());
+        const x = @min(word.x -| 4, surf.width() - w);
+
+        const want: u16 = @as(u16, @intCast(@min(@max(total, 1), max_rows))) + foot + 2;
+        const below = surf.height() -| (word.y + 1);
+        const up = want > below and word.y > below;
+        const h = @min(want, if (up) word.y else below);
+        if (h < 3 + foot or w < 12) return;
+        const y = if (up) word.y - h else word.y + 1;
+        const box: Rect = .{ .x = x, .y = y, .w = w, .h = h };
+        surf.occludeImages(box);
+        surf.setCursor(0, 0, false);
+        surf.fill(box, ' ', theme.panel_bg);
+        surf.drawBox(box, .single, theme.border, "", theme.border);
+
+        const vis: usize = h - 2 - foot;
+        self.selected = @min(self.selected, total -| 1);
+        self.first = @min(self.first, total -| vis);
+        if (self.selected < self.first) self.first = self.selected;
+        if (self.selected >= self.first + vis) self.first = self.selected - vis + 1;
+        self.rows = .{ .x = x + 1, .y = y + 1, .w = w - 2, .h = @intCast(@min(vis, total)) };
+        if (total == 0) _ = surf.putText(x + 4, y + 1, "Nothing by that name", theme.muted);
+        for (0..self.rows.h) |r| {
+            const o = choices.options[self.at(choices, self.first + r).?];
+            const ry = self.rows.y + @as(u16, @intCast(r));
+            // A number that is being written is what enter takes, not a row.
+            const on = self.first + r == self.selected and (choices.number == null or self.typed.len == 0);
+            if (on) surf.fill(.{ .x = x + 1, .y = ry, .w = w - 2, .h = 1 }, ' ', theme.selection);
+            if (o.on) surf.putChar(x + 2, ry, '■', if (on) theme.selection else theme.ink(.write));
+            _ = surf.putText(x + 4, ry, unicode.truncateToWidth(o.name, @min(max_name, w -| 6)).slice, if (on) theme.selection else theme.text);
+            var plain = if (on) theme.selection else theme.muted;
+            plain.attrs.bold = false;
+            const hx = x + 4 + name_w + 2;
+            if (hx + 6 < x + w) _ = surf.putText(hx, ry, unicode.truncateToWidth(o.hint, x + w - 2 - hx).slice, plain);
+        }
+        if (self.first > 0) surf.putChar(x + w - 1, y + 1, '▲', theme.muted);
+        if (self.first + vis < total) surf.putChar(x + w - 1, y + h - 2 - foot, '▼', theme.muted);
+        if (foot > 0) self.renderFoot(surf, theme, x, y + h - 2, w, choices);
+    }
+
+    /// Where one types: a number and its limits, or a few letters.
+    fn renderFoot(self: *const Dropdown, surf: buffer.Surface, theme: style.Theme, x: u16, y: u16, w: u16, choices: Choices) void {
+        var buf: [64]u8 = undefined;
+        const at_x = x + 4;
+        const n = surf.putText(at_x, y, self.typed.text(), theme.accent);
+        if (self.typed.len > 0) surf.setCursor(at_x + n, y, true);
+        const words = if (choices.number) |f|
+            std.mem.print(&buf, "{s} {d} to {d}", .{ if (self.refused) "only" else if (n == 0) "or type a number," else "from", f.min, f.max }) catch ""
+        else if (n == 0) "type to find one" else "";
+        const wx = at_x + if (n == 0) 0 else n + 2;
+        _ = surf.putText(wx, y, unicode.truncateToWidth(words, x + w -| (wx + 1)).slice, if (self.refused) theme.ink(.bad) else theme.muted);
+    }
+};
+
+fn typeIn(d: *Dropdown, choices: Choices, keys: []const u8) Outcome {
+    var last: Outcome = .none;
+    for (keys) |c| last = d.handleKey(choices, .{ .code = if (c == '\r') .enter else if (c == 'V') .down else if (c == '^') .up else .{ .char = c } });
+    return last;
+}
+
+test "a value is chosen among all of them, or a number is typed within its limits" {
+    const choices: Choices = .{ .options = &.{ .{ .name = "One" }, .{ .name = "4 drafts", .on = true }, .{ .name = "8 drafts" } }, .number = .{ .min = 1, .max = 8 } };
+    var d: Dropdown = .{};
+    d.show(choices);
+    try std.testing.expectEqual(1, d.selected);
+    try std.testing.expectEqual(Outcome{ .take = 2 }, typeIn(&d, choices, "V\r"));
+    try std.testing.expect(!d.open);
+
+    d.show(choices);
+    try std.testing.expectEqual(Outcome.none, typeIn(&d, choices, "12\r"));
+    try std.testing.expect(d.open and d.refused);
+    _ = d.handleKey(choices, .{ .code = .backspace });
+    _ = d.handleKey(choices, .{ .code = .backspace });
+    try std.testing.expectEqual(Outcome{ .number = 7 }, typeIn(&d, choices, "x7\r"));
+    d.show(choices);
+    try std.testing.expectEqual(Outcome{ .take = 0 }, typeIn(&d, choices, "7^\r"));
+    d.show(choices);
+    try std.testing.expectEqual(Outcome.closed, d.handleKey(choices, .{ .code = .escape }));
+}
+
+test "a long list is searched, scrolls, and opens where there is room" {
+    const gpa = std.testing.allocator;
+    var names: [20]Option = undefined;
+    var room: [20][8]u8 = undefined;
+    for (&names, &room, 0..) |*o, *b, i| o.* = .{ .name = try std.mem.print(b, "model-{d}", .{i}), .hint = "a hint" };
+    const choices: Choices = .{ .options = &names };
+    var screen = buffer.Screen.init(gpa);
+    defer screen.deinit();
+    try screen.resize(60, 16);
+    var d: Dropdown = .{};
+    for ([_]u16{ 1, 13 }) |y| {
+        d.show(choices);
+        d.selected = 19;
+        screen.beginFrame();
+        d.render(screen.surface(), .dark, .{ .x = 10, .y = y, .w = 5, .h = 1 }, choices);
+        _ = try screen.diffToSlice();
+        try std.testing.expectEqual(y == 1, d.rows.y > y);
+        const row = try screen.frontRowTextAlloc(gpa, d.rows.y + d.rows.h - 1);
+        defer gpa.free(row);
+        try std.testing.expect(std.mem.find(u8, row, "model-19  a hint") != null);
+    }
+    _ = typeIn(&d, choices, "-1");
+    try std.testing.expectEqual(11, d.count(choices));
+    d.render(screen.surface(), .dark, .{ .x = 10, .y = 1, .w = 5, .h = 1 }, choices);
+    try std.testing.expectEqual(Outcome{ .take = 11 }, d.press(choices, d.rows.x, d.rows.y + 2));
+}

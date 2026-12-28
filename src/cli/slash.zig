@@ -21,6 +21,7 @@ pub const SlashCommand = union(enum) {
     reasoning: ?[]const u8,
     tools,
     allow: ?[]const u8,
+    imagine,
     image: struct {
         path: []const u8,
         prompt: ?[]const u8 = null,
@@ -90,6 +91,7 @@ pub fn parseSlashCommand(line: []const u8) ?SlashCommand {
     if (std.mem.eql(u8, cmd, "profile") or std.mem.eql(u8, cmd, "profiles")) return .{ .profile_cmd = arg };
     if (std.mem.eql(u8, cmd, "search")) return .{ .search = arg };
     if (std.mem.eql(u8, cmd, "new")) return .new_session;
+    if (std.mem.eql(u8, cmd, "imagine")) return .imagine;
     if (std.mem.eql(u8, cmd, "image") or std.mem.eql(u8, cmd, "img")) {
         const a = arg orelse return .{ .unknown = trimmed };
         const p_sp = std.mem.findAny(u8, a, " \t");
@@ -112,6 +114,7 @@ pub fn handleSlash(st: *ChatState, cmd: SlashCommand) bool {
         .reasoning => |arg_opt| handleReasoning(st, arg_opt),
         .tools => handleTools(st),
         .allow => |arg_opt| handleAllow(st, arg_opt),
+        .imagine => render.writeStderr(st.io, "pictures are drawn in the full screen interface: tau chat in a terminal, then /imagine\n"),
         .image => |img| handleImage(st, img.path, img.prompt),
         .fork => |name_opt| handleFork(st, name_opt),
         .branch => |name_opt| handleBranch(st, name_opt),

@@ -8,6 +8,7 @@ const protocol = @import("protocol");
 const http = @import("http");
 const tui = @import("tui");
 const render = @import("render.zig");
+const Doors = @import("doors.zig").Doors;
 /// Thin client-side IPC bridge to `tau-desktop` (`#41`).
 pub const chat_desktop = @import("chat_desktop.zig");
 /// Raw-mode interactive TUI frontend for `tau chat`.
@@ -40,6 +41,7 @@ pub const ChatOptions = struct {
     plain: bool = false,
     desktop_mode: ?protocol.desktop.DesktopMode = null,
     desktop_socket: ?[]const u8 = null,
+    doors: Doors = .{},
     term_env: tui.term.TermEnv = .{},
 };
 
@@ -94,6 +96,9 @@ pub const ChatState = struct {
     desktop_socket: ?[]u8 = null,
     event_cursor: u64 = 0,
     term_env: tui.term.TermEnv = .{},
+    doors: Doors = .{},
+    /// The session is one of tau-imagine: it gets what is said, and draws.
+    draws: bool = false,
 
     /// Releases all owned session/option strings.
     pub fn deinit(self: *ChatState) void {
@@ -135,6 +140,7 @@ pub const ChatState = struct {
         self.branch = br_dup;
         self.event_cursor = 0;
         self.fresh = false;
+        self.draws = false;
     }
 };
 
@@ -276,6 +282,7 @@ fn initState(gpa: Allocator, io: std.Io, opts: ChatOptions) ?ChatState {
         .fresh = !resumed,
         .desktop_mode = opts.desktop_mode,
         .term_env = opts.term_env,
+        .doors = opts.doors,
     };
     st.setOwnedOpt(&st.desktop_socket, opts.desktop_socket) catch {
         st.deinit();

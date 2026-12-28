@@ -8,6 +8,7 @@ const chat_agents = @import("chat_agents.zig");
 const chat_films = @import("chat_films.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_sessions = @import("chat_sessions.zig");
+const chat_spaces = @import("chat_spaces.zig");
 const chat_start = @import("chat_start.zig");
 const chat_tui = @import("chat_tui.zig");
 
@@ -64,6 +65,7 @@ pub fn extractQueueDirective(gpa: Allocator, raw: []const u8) Allocator.Error!Qu
 pub const palette_commands = [_]tui.widgets.command_palette.PaletteItem{
     .{ .id = "open_models", .label = "Models", .description = "load one, free the card", .keybind = "ctrl+x l" },
     .{ .id = "open_sessions", .label = "Sessions", .description = "find an old one, open it", .keybind = "ctrl+x o" },
+    .{ .id = "start_picture", .label = "Imagine", .description = "say what to draw, watch it appear", .keybind = "ctrl+x i" },
     .{ .id = "toggle_thoughts", .label = "Open the steps", .description = "thoughts, commands, results", .keybind = "ctrl+t" },
     .{ .id = "toggle_agents", .label = "Agents", .description = "watch them, talk to them", .keybind = "alt+a" },
     .{ .id = "open_usage", .label = "Usage", .description = "tokens, card, memory, speed", .keybind = "ctrl+x u" },
@@ -98,6 +100,7 @@ pub const leader_keys = [_][2][]const u8{
     .{ "c", "copy the last code" },
     .{ "a", "agents" },
     .{ "o", "sessions" },
+    .{ "i", "start a picture" },
     .{ "l", "models" },
     .{ "u", "usage" },
     .{ "t", "open the steps" },
@@ -192,17 +195,12 @@ pub fn handleKey(
         }
     }
 
-    // 0b. Interactive `/model` picker modal takes priority when open.
-    if (self.model_ui.handleKey(self, k, ctx)) return;
-
-    // 0c. The list of the sessions, then the start screen.
-    if (try chat_sessions.handleKey(self, k, ctx)) return;
-
     // 1. VS Code-style Command Palette (`Ctrl+P` / `Alt+P` / `Ctrl+Shift+P`) has top priority when open.
     const is_palette_key = k.code == .char and (k.code.char == 'p' or k.code.char == 'P') and
         ((k.mods.ctrl and !k.mods.alt) or (k.mods.alt and !k.mods.ctrl and !k.mods.shift));
     if (is_palette_key) {
         self.leader_pending = false;
+        self.menu.open = false;
         if (self.palette.open) {
             self.palette.close();
         } else {
@@ -232,9 +230,16 @@ pub fn handleKey(
     }
     if (k.code == .char and k.mods.ctrl and !k.mods.alt and !k.mods.shift and (k.code.char == 'x' or k.code.char == 'X')) {
         self.leader_pending = true;
+        self.menu.open = false;
         ctx.markDirty();
         return;
     }
+
+    // 3. Interactive `/model` picker modal takes priority when open.
+    if (self.model_ui.handleKey(self, k, ctx)) return;
+
+    // 4. The list of the sessions, then the start screen.
+    if (try chat_sessions.handleKey(self, k, ctx)) return;
 
     // While the `/usage` modal popup is open, Esc/Enter/q dismisses it and `r` refreshes.
     if (self.usage_modal_open) {
@@ -486,6 +491,7 @@ fn handleLeaderSecondKey(
         },
         'a' => self.toggleAgentsPanel(ctx),
         'o' => try executePaletteCommand(self, "open_sessions", ctx),
+        'i' => try executePaletteCommand(self, "start_picture", ctx),
         'l' => try executePaletteCommand(self, "open_models", ctx),
         'u' => try executePaletteCommand(self, "open_usage", ctx),
         't' => try executePaletteCommand(self, "toggle_thoughts", ctx),
@@ -496,6 +502,14 @@ fn handleLeaderSecondKey(
         else => self.setToast(.info, "No such key, ctrl+p shows everything"),
     }
 }
+
+const space_ids: std.StaticStringMap(chat_spaces.Space) = .initComptime(.{
+    .{ "start_thread", .chat },
+    .{ "start_picture", .imagine },
+    .{ "open_sessions", .sessions },
+    .{ "open_models", .models },
+    .{ "open_usage", .usage },
+});
 
 /// Executes one Command Palette action ID.
 pub fn executePaletteCommand(
@@ -517,13 +531,8 @@ pub fn executePaletteCommand(
         }
     } else if (std.mem.eql(u8, cmd_id, "toggle_agents")) {
         self.toggleAgentsPanel(ctx);
-    } else if (std.mem.eql(u8, cmd_id, "open_usage")) {
-        try chat_agents.handleSlashTui(self, .{ .usage = {} }, ctx);
-    } else if (std.mem.eql(u8, cmd_id, "open_sessions")) {
-        self.sessions.show();
-        chat_sessions.refresh(self, ctx);
-    } else if (std.mem.eql(u8, cmd_id, "open_models")) {
-        try chat_agents.handleSlashTui(self, .{ .model = null }, ctx);
+    } else if (space_ids.get(cmd_id)) |space| {
+        try chat_spaces.open(self, space, ctx);
     } else if (std.mem.eql(u8, cmd_id, "loop_status")) {
         try chat_agents.handleSlashTui(self, .{ .loop = "status" }, ctx);
     } else if (std.mem.eql(u8, cmd_id, "loop_stop")) {

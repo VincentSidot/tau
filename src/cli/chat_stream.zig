@@ -13,6 +13,7 @@ const chat_agents = @import("chat_agents.zig");
 const chat_models = @import("chat_models.zig");
 const chat_autonomy = @import("chat_autonomy.zig");
 const chat_perms = @import("chat_perms.zig");
+const chat_imagine = @import("chat_imagine.zig");
 const chat_pictures = @import("chat_pictures.zig");
 const chat_sessions = @import("chat_sessions.zig");
 const chat_shell = @import("chat_shell.zig");
@@ -28,6 +29,7 @@ pub const slash_catalog = [_]tui.widgets.select.Item{
     .{ .label = "/reasoning ", .detail = "how much it thinks: off, low, medium, high, auto" },
     .{ .label = "/tools", .detail = "what tau can use" },
     .{ .label = "/allow ", .detail = "the tools it may use: names, all, none" },
+    .{ .label = "/imagine", .detail = "start a picture" },
     .{ .label = "/image ", .detail = "send a picture with your next words" },
     .{ .label = "/fork ", .detail = "branch off from here" },
     .{ .label = "/branch ", .detail = "go to another branch" },
@@ -220,13 +222,14 @@ pub const ChatAsyncEvent = union(enum) {
     /// Something was missed: the session has to be read again once the turn is over.
     stale,
     drawing: chat_pictures.Progress,
+    painters: chat_imagine.Painters,
     picture: chat_pictures.Arrival,
     sessions: chat_sessions.Snapshot,
 
     /// Comes from the turn that is followed, not from the daemon in general.
     pub fn isOfTurn(self: ChatAsyncEvent) bool {
         return switch (self) {
-            .telemetry, .tasks_snapshot, .models_snapshot, .model_action_done, .shell_done, .picture, .sessions => false,
+            .telemetry, .tasks_snapshot, .models_snapshot, .model_action_done, .shell_done, .picture, .painters, .sessions => false,
             else => true,
         };
     }
@@ -267,12 +270,14 @@ pub const DesktopBridge = struct {
 const max_tries = 15;
 
 /// Background `std.Io.concurrent` worker streaming one turn's SSE events into `queue`.
-/// Without a `body` it joins the turn that is already running.
+/// Without a `body` it joins the turn that is already running. The turn goes in by `door` when it
+/// is not the daemon that takes it; all the rest is asked of the daemon.
 /// Takes ownership of `path` and `body` and frees them on completion or cancellation.
 pub fn sseTurnWorker(
     gpa: Allocator,
     io: std.Io,
     endpoint: protocol.Endpoint,
+    door: ?protocol.Endpoint,
     path: []u8,
     body: ?[]u8,
     cancel_flag: *std.atomic.Value(bool),
@@ -293,6 +298,7 @@ pub fn sseTurnWorker(
         session_path: []const u8,
         /// Last event that came, and whether the turn told that it was over.
         seq: u64 = 0,
+        heard: bool = false,
         over: bool = false,
 
         fn onSeq(raw_ctx: *anyopaque, seq: u64) void {
@@ -342,6 +348,7 @@ pub fn sseTurnWorker(
             const parsed = std.json.parseFromSlice(protocol.TurnEvent, self.gpa, json_line, .{ .ignore_unknown_fields = true }) catch return;
             defer parsed.deinit();
             const ev = parsed.value;
+            self.heard = true;
             switch (ev.type) {
                 .reasoning => {
                     const t = ev.text orelse return;
@@ -418,7 +425,11 @@ pub fn sseTurnWorker(
                         .kind => |k| k,
                         .num => .other,
                     } else .other;
-                    if (chat_entry.ToolCall.classify(ev.name orelse "", step, "") == .draw) {
+                    const act = chat_entry.ToolCall.classify(ev.name orelse "", step, "");
+                    if (act == .keep and end.exit_code == 0) {
+                        var buf: [64]u8 = undefined;
+                        chat_pictures.sendKept(self.gpa, self.io, self.endpoint, self.session_path, ev.call_id orelse "", chat_imagine.keptPicture(ev.output orelse "", &buf), self.queue);
+                    } else if (act.draws()) {
                         chat_pictures.sendDrawn(self.gpa, self.io, self.endpoint, self.session_path, ev.call_id orelse "", self.queue);
                     }
                 },
@@ -512,15 +523,21 @@ pub fn sseTurnWorker(
 
     const cb: http.LineCallback = .{ .ctx = &bridge, .onJsonLineFn = Bridge.onLine, .onSeqFn = Bridge.onSeq };
     var trouble: ?http.ClientError = null;
-    if (body) |b| http.postSseCancelable(gpa, io, endpoint, path, b, cancel_flag, cb) catch |err| {
+    if (body) |b| http.postSseCancelable(gpa, io, door orelse endpoint, path, b, cancel_flag, cb) catch |err| {
         trouble = err;
     };
     // The daemon owns the turn: when only the link was lost, the rest is still there.
     const refused = if (trouble) |t| t == error.HttpError else false;
-    const never_sent = body != null and bridge.seq == 0;
+    const never_sent = body != null and !bridge.heard;
+    // Without a number one cannot tell what was missed.
+    if (body != null and bridge.heard and !bridge.over and bridge.seq == 0) queue.putOneUncancelable(io, .{ .custom = .stale }) catch return;
     if (!bridge.over and !refused and !never_sent and !cancel_flag.load(.acquire)) bridge.follow(cancel_flag, cb);
     if (!bridge.over and !cancel_flag.load(.acquire)) {
-        const why: []const u8 = if (refused)
+        const why: []const u8 = if (door != null and refused)
+            "tau-imagine refused it. It may still be drawing for this session."
+        else if (door != null and never_sent)
+            "tau-imagine is not running. Start it with `tau-imagine studio`, then say it again."
+        else if (refused)
             "The daemon refused it. This session may already be at work somewhere else."
         else if (never_sent)
             "The daemon does not answer. Start it with `tau daemon`, then say it again."

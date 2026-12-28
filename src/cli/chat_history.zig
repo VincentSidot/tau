@@ -3,11 +3,31 @@
 const std = @import("std");
 const protocol = @import("protocol");
 const http = @import("http");
+const chat_imagine = @import("chat_imagine.zig");
 const chat_stream = @import("chat_stream.zig");
 const chat_render = @import("chat_render.zig");
 const chat_tui = @import("chat_tui.zig");
 
 const Allocator = std.mem.Allocator;
+
+/// What a session is, besides its words.
+pub const About = struct {
+    title_buf: [160]u8 = undefined,
+    title_len: usize = 0,
+    /// tau-imagine works in it.
+    draws: bool = false,
+
+    /// Its name.
+    pub fn title(self: *const About) []const u8 {
+        return self.title_buf[0..self.title_len];
+    }
+
+    fn setTitle(self: *About, text: []const u8) void {
+        const cut = protocol.truncateUtf8(text, self.title_buf.len);
+        @memcpy(self.title_buf[0..cut.len], cut);
+        self.title_len = cut.len;
+    }
+};
 
 /// Fetches `GET /sessions/<sid>` and populates `entries` with the linearized history of `branch`
 /// (used when resuming `tau chat -s <id>`, switching branches, or rolling back).
@@ -18,7 +38,7 @@ pub fn loadSessionHistory(
     session_id: []const u8,
     branch: []const u8,
     entries: *std.ArrayList(chat_stream.ChatEntry),
-    title: *std.ArrayList(u8),
+    about: *About,
 ) Allocator.Error!bool {
     const path = try gpa.print("/sessions/{s}", .{session_id});
     defer gpa.free(path);
@@ -28,8 +48,8 @@ pub fn loadSessionHistory(
     const parsed = std.json.parseFromSlice(protocol.SessionDetailResponse, gpa, resp.body, .{ .ignore_unknown_fields = true }) catch return false;
     defer parsed.deinit();
     try populateHistoryFromDetail(gpa, parsed.value, branch, entries);
-    title.clearRetainingCapacity();
-    try title.appendSlice(gpa, parsed.value.summary.title orelse "");
+    about.setTitle(parsed.value.summary.title orelse "");
+    about.draws = std.mem.eql(u8, parsed.value.summary.kind orelse "", "imagine") or chat_imagine.isIn(entries.items);
     return true;
 }
 
@@ -143,7 +163,9 @@ pub fn populateHistoryFromDetail(
                     if (entry.findCall(node.call_id orelse "")) |blk| {
                         blk.ms = node.duration_ms orelse 0;
                         blk.call.?.setStep(node.step orelse .other);
-                        if (blk.call.?.act == .draw) for (node.images) |src| try entry.awaitImage(gpa, src);
+                        var buf: [64]u8 = undefined;
+                        if (blk.call.?.act == .keep and (node.exit_code orelse 0) == 0) try entry.awaitImage(gpa, chat_imagine.keptPicture(node.content orelse "", &buf));
+                        if (blk.call.?.act.draws()) for (node.images) |src| try entry.awaitImage(gpa, src);
                     }
                 }
                 prev_was_asst_turn = true;
@@ -157,9 +179,8 @@ pub fn populateHistoryFromDetail(
 /// Reloads the active session branch history into `model.entries` in-place.
 pub fn reloadSessionHistory(model: *chat_tui.ChatTuiModel) void {
     var fresh: std.ArrayList(chat_stream.ChatEntry) = .empty;
-    var title: std.ArrayList(u8) = .empty;
-    defer title.deinit(model.gpa);
-    const ok = loadSessionHistory(model.gpa, model.state.io, model.state.endpoint, model.state.session_id, model.state.branch, &fresh, &title) catch false;
+    var about: About = .{};
+    const ok = loadSessionHistory(model.gpa, model.state.io, model.state.endpoint, model.state.session_id, model.state.branch, &fresh, &about) catch false;
     if (!ok) {
         for (fresh.items) |*e| e.deinit(model.gpa);
         fresh.deinit(model.gpa);
@@ -168,7 +189,8 @@ pub fn reloadSessionHistory(model: *chat_tui.ChatTuiModel) void {
     for (model.entries.items) |*e| e.deinit(model.gpa);
     model.entries.deinit(model.gpa);
     model.entries = fresh;
-    model.setTitle(title.items);
+    model.setTitle(about.title());
+    model.state.draws = about.draws;
     model.scroll.scrollToBottom();
     model.doc_version +%= 1;
     model.pictures_wanted = true;

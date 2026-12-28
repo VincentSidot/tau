@@ -224,6 +224,7 @@ pub fn handleLoopTui(
                 model.gpa,
                 ctx.io,
                 model.state.endpoint,
+                null,
                 path,
                 body,
                 &model.turn_cancel,

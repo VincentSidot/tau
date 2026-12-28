@@ -194,9 +194,8 @@ pub fn openSession(m: *Model, id: []const u8, io: std.Io) Allocator.Error!void {
         for (entries.items) |*e| e.deinit(m.gpa);
         entries.deinit(m.gpa);
     }
-    var title: std.ArrayList(u8) = .empty;
-    defer title.deinit(m.gpa);
-    const there = try chat_history.loadSessionHistory(m.gpa, io, m.state.endpoint, id, "main", &entries, &title);
+    var about: chat_history.About = .{};
+    const there = try chat_history.loadSessionHistory(m.gpa, io, m.state.endpoint, id, "main", &entries, &about);
     if (!there) {
         for (entries.items) |*e| e.deinit(m.gpa);
         entries.deinit(m.gpa);
@@ -210,7 +209,8 @@ pub fn openSession(m: *Model, id: []const u8, io: std.Io) Allocator.Error!void {
     m.state.private = protocol.isPrivateSessionId(own);
     m.entries.deinit(m.gpa);
     m.entries = entries;
-    m.setTitle(title.items);
+    m.setTitle(about.title());
+    m.state.draws = about.draws;
     m.pictures_wanted = true;
     m.join_wanted = true;
     m.scroll.scrollToBottom();
