@@ -23,9 +23,25 @@ pub const ToolOutput = struct {
     }
 };
 
-/// All 13 `tau-imagine` Art-Director tools registered as `client_tools` on `tau daemon`
+/// All 15 `tau-imagine` Art-Director tools registered as `client_tools` on `tau daemon`
 /// (`timeout_ms = 0` disables timeout so multi-seed generation & refinement never expire).
 pub const client_tool_defs = [_]protocol.ClientToolDef{
+    .{
+        .name = "set_plan",
+        .description = "Persist the durable session Plan (plan.json) with the user request, a 3-6 item atomic checklist with stable IDs (\"c1\"..\"c6\"), and autonomous limits (drafts, check, rounds). Call this first before generating.",
+        .parameters_json =
+        \\{"type":"object","properties":{"request":{"type":"string","description":"Canonical user brief"},"checklist":{"type":"array","minItems":1,"maxItems":6,"items":{"type":"object","properties":{"id":{"type":"string","description":"Short stable ID e.g. c1, c2"},"text":{"type":"string","description":"Atomic Yes/No requirement"}},"required":["id","text"]}},"drafts":{"type":"integer","minimum":1,"maximum":8},"check":{"type":"boolean"},"rounds":{"type":"integer","minimum":0,"maximum":8}},"required":["request","checklist"]}
+        ,
+        .timeout_ms = 0,
+    },
+    .{
+        .name = "leave_defect",
+        .description = "Record that the user explicitly chose to leave/accept a checklist defect ID (left_defects.json) so it is no longer audited or counted against acceptance.",
+        .parameters_json =
+        \\{"type":"object","properties":{"id":{"type":"string","description":"Checklist item ID to mark as left/ignored (e.g. c2)"}},"required":["id"]}
+        ,
+        .timeout_ms = 0,
+    },
     .{
         .name = "generate_image",
         .description = "Generate an image (or multi-seed draft batch) via tau daemon. Saves the result into the session Artifact Store and returns the rendered image directly into your visual context. For Ideogram 4.6, pass the structured JSON layout prompt with 0-1000 [y_min,x_min,y_max,x_max] bboxes.",
@@ -36,9 +52,9 @@ pub const client_tool_defs = [_]protocol.ClientToolDef{
     },
     .{
         .name = "edit_image",
-        .description = "Edit or compose from one or more reference sources (\"0\" for edit base image, \"1\"..\"N\" for previous iterations, \"ref_r01\" for session references, or a local image path) via multi-ref editing.",
+        .description = "Edit or compose from one or more reference sources (\"0\" for edit base image, \"1\"..\"N\" for previous iterations, \"ref_r01\" for session references, or a local image path) via multi-ref editing. Pass optional `region` [y0,x0,y1,x1] (0-1000) for local retouches.",
         .parameters_json =
-        \\{"type":"object","properties":{"prompt":{"type":"string","description":"English edit instruction or ref-to-image description"},"sources":{"type":"array","items":{"type":"string"},"description":"Source artifact IDs: \"0\" (base), \"1\"..\"N\" (iteration), \"ref_rNN\", or file path"},"model":{"type":"string","description":"Optional model id"},"width":{"type":"integer","description":"Optional output width multiple of 16"},"height":{"type":"integer","description":"Optional output height multiple of 16"},"denoise":{"type":"number","description":"Optional img2img denoise strength 0.05..1.0 for refinement passes"},"seed":{"type":"integer","description":"Optional deterministic seed"},"steps":{"type":"integer","description":"Optional denoising steps"},"acceleration":{"type":"string","enum":["quality","draft"]}},"required":["prompt","sources"]}
+        \\{"type":"object","properties":{"prompt":{"type":"string","description":"English edit instruction or ref-to-image description"},"sources":{"type":"array","items":{"type":"string"},"description":"Source artifact IDs: \"0\" (base), \"1\"..\"N\" (iteration), \"ref_rNN\", or file path"},"region":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"integer","minimum":0,"maximum":1000},"description":"Optional 0-1000 [y0,x0,y1,x1] local retouch region"},"model":{"type":"string","description":"Optional model id"},"width":{"type":"integer","description":"Optional output width multiple of 16"},"height":{"type":"integer","description":"Optional output height multiple of 16"},"denoise":{"type":"number","description":"Optional img2img denoise strength 0.05..1.0 for refinement passes"},"seed":{"type":"integer","description":"Optional deterministic seed"},"steps":{"type":"integer","description":"Optional denoising steps"},"acceleration":{"type":"string","enum":["quality","draft"]}},"required":["prompt","sources"]}
         ,
         .timeout_ms = 0,
     },
@@ -150,12 +166,12 @@ pub fn buildSystemPrompt(gpa: Allocator, mode: []const u8, model_hint: ?[]const 
         \\Model routing: {s}.
         \\
         \\Workflow (strictly follow):
-        \\1. PLAN FIRST: Formulate a concise Canonical Scene Spec (subject, pose, setting, lighting, style, exact text) and a 3-6 item atomic Yes/No DSG checklist. Never bloat prompts across iterations — patch specific slots (or JSON elements for Ideogram 4.6) instead.
+        \\1. PLAN FIRST: Call `set_plan` with the canonical request and a 3-6 item atomic Yes/No checklist with stable IDs (`c1`..`c6`). Never bloat prompts across iterations — patch specific slots (or JSON elements for Ideogram 4.6) instead. If the user says a defect is fine, call `leave_defect` with its checklist ID.
         \\2. GAP-TRIGGERED RESEARCH: Only call `search_reference` when the brief requires real-world/niche/specific visual facts (vehicles, architecture, uniforms, products). Skip for purely creative prompts. When using downloaded `ref_rNN` in `edit_image`, explicitly tag each ref's role ("use ref_r01 only for chassis geometry, ignore its lighting").
-        \\3. MACRO-BATCH DRAFT -> POLISH: Prefer generating 2-4 fast drafts (`acceleration: "draft"`, `n: 2..4`) before spending full-quality passes. Never resubmit an identical `(prompt, seed, width, height)`.
+        \\3. MACRO-BATCH DRAFT -> POLISH: Prefer generating fast drafts (`acceleration: "draft"`, `n` within plan `limits.drafts`) before spending full-quality passes. Never resubmit an identical `(prompt, seed, width, height)`.
         \\4. IDEOGRAM 4.6 JSON BBOX: When targeting `ideogram-4.6`, write the structured JSON prompt `{{"aspect_ratio":"...","high_level_description":"...","compositional_deconstruction":{{"background":"...","elements":[{{"type":"obj"|"text","bbox":[y0,x0,y1,x1],"text":"...","desc":"..."}}]}}}}` on the 0-1000 top-left grid.
-        \\5. BLIND AUDIT: Call `audit_image` on your best candidate(s) (use `compare_with` for blind A/B comparison of top-2). Use `inspect_region` before claiming subtle text/hand/face defects.
-        \\6. ANTI-DRIFT & STOP RULE: Never chain more than 2 edits linearly (`depth <= 2`); restart from clean ancestor if drift occurs. Cap refinement at 3 rounds; if 2 consecutive audits reject without new issues, pick the best iteration.
+        \\5. BLIND AUDIT: When plan `limits.check` is true, call `audit_image` on your best candidate(s) (returns structured verdicts per checklist ID with optional 0-1000 defect `bbox`). Use `edit_image(..., region=[y0,x0,y1,x1])` for targeted local retouches and `inspect_region` before claiming subtle text/hand/face defects.
+        \\6. ANTI-DRIFT & STOP RULE: Never chain more than 2 edits linearly (`depth <= 2`); restart from clean ancestor if drift occurs. Respect plan `limits.rounds` (default 3); if 2 consecutive audits reject the exact same set of failed checklist IDs, pick the best iteration or ask the user.
         \\7. SELF-ENHANCEMENT & FINISH: Optionally call `refine_image` (factual `thinking=off` re-description + low-denoise pass), then call `finish_imagine` with the winning iteration. Always write image prompts in ENGLISH; reply to the user in their language.
     ,
         .{ mode_note, model_note },

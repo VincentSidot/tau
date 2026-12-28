@@ -12,6 +12,7 @@ const http = @import("http");
 const dc = @import("daemon_client.zig");
 const art = @import("artifacts.zig");
 const v1 = @import("tools_v1.zig");
+const dstore = @import("director_store.zig");
 const director = @import("tools_director.zig");
 const v2 = @import("tools_v2.zig");
 const executor = @import("executor.zig");
@@ -46,6 +47,9 @@ pub const Command = union(enum) {
         ref_image: ?[]const u8 = null,
         model: ?[]const u8 = null,
         max_steps: u32 = 16,
+        drafts: ?u32 = null,
+        check: ?bool = null,
+        rounds: ?u32 = null,
         json: bool = false,
     },
 };
@@ -106,6 +110,9 @@ pub fn parseArgs(args: []const []const u8) ParseError!Command {
     var ref_image: ?[]const u8 = null;
     var model: ?[]const u8 = null;
     var max_steps: u32 = 16;
+    var drafts: ?u32 = null;
+    var check: ?bool = null;
+    var rounds: ?u32 = null;
     var json = false;
 
     var i: usize = 0;
@@ -147,6 +154,16 @@ pub fn parseArgs(args: []const []const u8) ParseError!Command {
             i += 1;
             if (i >= args.len) return error.MissingValue;
             max_steps = std.fmt.parseInt(u32, args[i], 10) catch return error.InvalidNumber;
+        } else if (std.mem.eql(u8, f, "--drafts")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            drafts = std.fmt.parseInt(u32, args[i], 10) catch return error.InvalidNumber;
+        } else if (std.mem.eql(u8, f, "--rounds")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            rounds = std.fmt.parseInt(u32, args[i], 10) catch return error.InvalidNumber;
+        } else if (std.mem.eql(u8, f, "--no-check")) {
+            check = false;
         } else if (std.mem.eql(u8, f, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, f, "--help") or std.mem.eql(u8, f, "-h")) {
@@ -170,6 +187,9 @@ pub fn parseArgs(args: []const []const u8) ParseError!Command {
         .ref_image = ref_image,
         .model = model,
         .max_steps = max_steps,
+        .drafts = drafts,
+        .check = check,
+        .rounds = rounds,
         .json = json,
     } };
 }
@@ -318,12 +338,20 @@ fn runCliTurn(
         .backend = http_be.backend(),
     };
     defer tool_ctx.deinit(gpa);
+    dstore.rebuildTrackerFromArtifacts(gpa, http_be.backend(), sid, &tool_ctx.tracker) catch |err| {
+        std.log.scoped(.imagine).debug("tracker rebuild failed: {t}", .{err});
+    };
+    if (opt.drafts) |dr| tool_ctx.tracker.limits.drafts = dr;
+    if (opt.check) |ck| tool_ctx.tracker.limits.check = ck;
+    if (opt.rounds) |rd| tool_ctx.tracker.limits.rounds = rd;
+    tool_ctx.tracker.limits = tool_ctx.tracker.limits.normalized();
 
     const imgs_const: []const []const u8 = @ptrCast(attached_uris.items);
     const turn_body = std.json.Stringify.valueAlloc(gpa, .{
         .content = prompt_buf.items,
         .images = imgs_const,
         .max_steps = opt.max_steps,
+        .detach = true,
     }, .{ .emit_null_optional_fields = false }) catch return 1;
     defer gpa.free(turn_body);
 
@@ -487,6 +515,7 @@ test "tau-imagine parseArgs covers studio server and CLI image generation flags"
 test {
     _ = dc;
     _ = art;
+    _ = dstore;
     _ = v1;
     _ = director;
     _ = v2;

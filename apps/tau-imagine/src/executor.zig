@@ -9,7 +9,7 @@ const v2 = @import("tools_v2.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Executes any of the 13 `tau-imagine` `client_tools` and returns an owned `ToolOutput`.
+/// Executes any of the 15 `tau-imagine` `client_tools` and returns an owned `ToolOutput`.
 pub fn dispatchTool(
     gpa: Allocator,
     ctx: *v1.ToolContext,
@@ -23,7 +23,9 @@ pub fn dispatchTool(
     {
         return v1.execute(gpa, ctx, name, arguments_json);
     }
-    if (std.mem.eql(u8, name, "audit_image") or
+    if (std.mem.eql(u8, name, "set_plan") or
+        std.mem.eql(u8, name, "leave_defect") or
+        std.mem.eql(u8, name, "audit_image") or
         std.mem.eql(u8, name, "refine_image") or
         std.mem.eql(u8, name, "search_reference") or
         std.mem.eql(u8, name, "finish_imagine"))
@@ -87,7 +89,7 @@ pub fn defaultTasteDir(gpa: Allocator, environ_map: *const std.process.Environ.M
     return gpa.dupe(u8, "/tmp/tau-imagine");
 }
 
-test "buildCreateSessionBody produces valid JSON with all 13 client_tools" {
+test "buildCreateSessionBody produces valid JSON with all 15 client_tools" {
     const gpa = std.testing.allocator;
     const body = try buildCreateSessionBody(gpa, "/tmp", "sys prompt", null);
     defer gpa.free(body);
@@ -95,5 +97,5 @@ test "buildCreateSessionBody produces valid JSON with all 13 client_tools" {
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
     defer parsed.deinit();
     const ct = parsed.value.object.get("client_tools").?;
-    try std.testing.expectEqual(@as(usize, 13), ct.array.items.len);
+    try std.testing.expectEqual(@as(usize, 15), ct.array.items.len);
 }

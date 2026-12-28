@@ -13,6 +13,7 @@ const http = @import("http");
 const dc = @import("daemon_client.zig");
 const art = @import("artifacts.zig");
 const v1 = @import("tools_v1.zig");
+const dstore = @import("director_store.zig");
 const executor = @import("executor.zig");
 
 const log = std.log.scoped(.imagine_studio);
@@ -109,7 +110,18 @@ fn dispatch(
         return;
     }
 
-    // Intercept `POST /sessions` to inject the 13 Art-Director `client_tools`.
+    // Single canonical Art-Director system prompt owned by `tau-imagine` (`#54`).
+    if (method == .GET and std.mem.eql(u8, path, "/prompt")) {
+        const mode: []const u8 = if (q_idx) |q| (if (std.mem.find(u8, raw_target[q + 1 ..], "mode=edit") != null) "edit" else "generate") else "generate";
+        const prompt = try art.buildSystemPrompt(gpa, mode, null);
+        defer gpa.free(prompt);
+        const resp = try std.json.Stringify.valueAlloc(gpa, .{ .mode = mode, .prompt = prompt }, .{});
+        defer gpa.free(resp);
+        try req.respond(resp, .{ .status = .ok, .extra_headers = &json_headers });
+        return;
+    }
+
+    // Intercept `POST /sessions` to inject the 15 Art-Director `client_tools`.
     if (method == .POST and std.mem.eql(u8, path, "/sessions")) {
         try handleCreateSession(gpa, io, cfg, req);
         return;
@@ -143,27 +155,24 @@ fn handleCreateSession(
 
     const InReq = struct {
         cwd: []const u8 = ".",
-        system: ?[]const u8 = null,
+        mode: []const u8 = "generate",
         model: ?[]const u8 = null,
     };
     var parsed_opt: ?std.json.Parsed(InReq) = null;
     defer if (parsed_opt) |p| p.deinit();
     var cwd: []const u8 = ".";
-    var sys_opt: ?[]const u8 = null;
+    var mode: []const u8 = "generate";
     var model_opt: ?[]const u8 = null;
     if (std.json.parseFromSlice(InReq, gpa, body, .{ .ignore_unknown_fields = true }) catch null) |p| {
         parsed_opt = p;
         cwd = p.value.cwd;
-        sys_opt = p.value.system;
+        mode = p.value.mode;
         model_opt = p.value.model;
     }
 
-    var owned_sys: ?[]u8 = null;
-    defer if (owned_sys) |s| gpa.free(s);
-    const eff_sys = sys_opt orelse blk: {
-        owned_sys = try art.buildSystemPrompt(gpa, "generate", null);
-        break :blk owned_sys.?;
-    };
+    // Single canonical Art-Director system prompt owned by `tau-imagine` (`#54`).
+    const eff_sys = try art.buildSystemPrompt(gpa, mode, model_opt);
+    defer gpa.free(eff_sys);
 
     const fwd = try executor.buildCreateSessionBody(gpa, cwd, eff_sys, model_opt);
     defer gpa.free(fwd);
@@ -202,99 +211,140 @@ fn handleTurnProxy(
     };
     defer tool_ctx.deinit(gpa);
 
+    // Rebuild durable director state (plan, versions, depths, audits, stop-rule streak)
+    // from the daemon's Artifact Store before starting the turn (`#54`).
+    try dstore.rebuildTrackerFromArtifacts(gpa, http_be.backend(), sid, &tool_ctx.tracker);
+
+    // Apply optional user-supplied `limits` ({drafts, check, rounds}) from the turn request.
+    const TurnMeta = struct {
+        limits: ?dstore.PlanLimits = null,
+    };
+    if (std.json.parseFromSlice(TurnMeta, gpa, body, .{ .ignore_unknown_fields = true }) catch null) |pm| {
+        defer pm.deinit();
+        if (pm.value.limits) |lim| {
+            tool_ctx.tracker.limits = lim.normalized();
+        }
+    }
+
+    // Ensure `detach: true` so the run survives browser disconnects (`#47`, `#54`).
+    const fwd_body = try ensureDetachTrue(gpa, body);
+    defer gpa.free(fwd_body);
+
     var stream_buf: [4096]u8 = undefined;
     var bw = try req.respondStreaming(&stream_buf, .{
         .respond_options = .{ .status = .ok, .extra_headers = &sse_headers },
     });
 
-    const Relay = struct {
-        gpa: Allocator,
-        bw: *std.http.BodyWriter,
-        http_be: *dc.HttpBackend,
-        tool_ctx: *v1.ToolContext,
-        sid: []const u8,
-        failed: bool = false,
-
-        fn onLine(ctx_ptr: *anyopaque, json_line: []const u8) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
-            if (self.failed) return;
-            self.writeSse(json_line);
-
-            const parsed = std.json.parseFromSlice(protocol.TurnEvent, self.gpa, json_line, .{
-                .ignore_unknown_fields = true,
-            }) catch return;
-            defer parsed.deinit();
-            const ev = parsed.value;
-            if (ev.type == .tool_call_request) {
-                const cid = ev.call_id orelse return;
-                const name = ev.name orelse return;
-                const args_json = ev.arguments orelse "{}";
-                var out = executor.dispatchTool(self.gpa, self.tool_ctx, name, args_json) catch |err| {
-                    log.warn("studio client_tool '{s}' error: {t}", .{ name, err });
-                    _ = self.http_be.submitToolResult(self.gpa, self.sid, .{
-                        .call_id = cid,
-                        .output = "error: internal studio tool execution failure",
-                        .exit_code = 1,
-                    });
-                    return;
-                };
-                defer out.deinit(self.gpa);
-                const imgs_const: []const []const u8 = @ptrCast(out.images);
-                _ = self.http_be.submitToolResult(self.gpa, self.sid, .{
-                    .call_id = cid,
-                    .output = out.output,
-                    .images = imgs_const,
-                    .exit_code = out.exit_code,
-                });
-            }
-        }
-
-        fn writeSse(self: *@This(), json_line: []const u8) void {
-            self.bw.writer.writeAll("data: ") catch {
-                self.failed = true;
-                return;
-            };
-            self.bw.writer.writeAll(json_line) catch {
-                self.failed = true;
-                return;
-            };
-            self.bw.writer.writeAll("\n\n") catch {
-                self.failed = true;
-                return;
-            };
-            self.bw.writer.flush() catch {
-                self.failed = true;
-                return;
-            };
-            self.bw.flush() catch {
-                self.failed = true;
-                return;
-            };
-        }
-    };
-
-    var relay: Relay = .{
+    var relay: TurnRelay = .{
         .gpa = gpa,
-        .bw = &bw,
-        .http_be = &http_be,
         .tool_ctx = &tool_ctx,
         .sid = sid,
+        .write_ctx = &bw,
+        .writeSseFn = writeBodyWriterSse,
+        .submit_ctx = &http_be,
+        .submitToolResultFn = submitHttpToolResult,
     };
 
     const turn_path = try gpa.print("/sessions/{s}/turns", .{sid});
     defer gpa.free(turn_path);
-    http.postSse(gpa, io, cfg.daemon_endpoint, turn_path, body, .{
+    http.postSse(gpa, io, cfg.daemon_endpoint, turn_path, fwd_body, .{
         .ctx = &relay,
-        .onJsonLineFn = Relay.onLine,
+        .onJsonLineFn = TurnRelay.onLine,
     }) catch {
-        if (!relay.failed) {
-            relay.writeSse("{\"type\":\"error\",\"message\":\"tau daemon SSE stream failed\"}");
+        if (!relay.browser_gone) {
+            relay.forwardSse("{\"type\":\"error\",\"message\":\"tau daemon SSE stream failed\"}");
         }
     };
 
-    if (!relay.failed) {
+    if (!relay.browser_gone) {
         bw.end() catch |err| log.debug("studio SSE end failed: {t}", .{err});
     }
+}
+
+/// SSE relay that forwards events to the browser when connected AND keeps executing
+/// `tool_call_request`s even after the browser disconnects (`#54`).
+pub const TurnRelay = struct {
+    gpa: Allocator,
+    tool_ctx: *v1.ToolContext,
+    sid: []const u8,
+    write_ctx: *anyopaque,
+    writeSseFn: *const fn (ctx: *anyopaque, json_line: []const u8) bool,
+    submit_ctx: *anyopaque,
+    submitToolResultFn: *const fn (ctx: *anyopaque, gpa: Allocator, sid: []const u8, req: protocol.ToolResultRequest) bool,
+    browser_gone: bool = false,
+    tools_executed: u32 = 0,
+
+    /// Handles one SSE JSON line from `tau daemon`.
+    pub fn onLine(ctx_ptr: *anyopaque, json_line: []const u8) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+        // Best-effort browser streaming; NEVER abort tool execution when browser leaves (`#54`).
+        if (!self.browser_gone) {
+            self.forwardSse(json_line);
+        }
+
+        const parsed = std.json.parseFromSlice(protocol.TurnEvent, self.gpa, json_line, .{
+            .ignore_unknown_fields = true,
+        }) catch return;
+        defer parsed.deinit();
+        const ev = parsed.value;
+        if (ev.type == .tool_call_request) {
+            const cid = ev.call_id orelse return;
+            const name = ev.name orelse return;
+            const args_json = ev.arguments orelse "{}";
+            self.tools_executed += 1;
+            var out = executor.dispatchTool(self.gpa, self.tool_ctx, name, args_json) catch |err| {
+                log.warn("studio client_tool '{s}' error: {t}", .{ name, err });
+                _ = self.submitToolResultFn(self.submit_ctx, self.gpa, self.sid, .{
+                    .call_id = cid,
+                    .output = "error: internal studio tool execution failure",
+                    .exit_code = 1,
+                });
+                return;
+            };
+            defer out.deinit(self.gpa);
+            const imgs_const: []const []const u8 = @ptrCast(out.images);
+            _ = self.submitToolResultFn(self.submit_ctx, self.gpa, self.sid, .{
+                .call_id = cid,
+                .output = out.output,
+                .images = imgs_const,
+                .exit_code = out.exit_code,
+            });
+        }
+    }
+
+    fn forwardSse(self: *@This(), json_line: []const u8) void {
+        if (!self.writeSseFn(self.write_ctx, json_line)) {
+            self.browser_gone = true;
+        }
+    }
+};
+
+fn writeBodyWriterSse(ctx_ptr: *anyopaque, json_line: []const u8) bool {
+    const bw: *std.http.BodyWriter = @ptrCast(@alignCast(ctx_ptr));
+    bw.writer.writeAll("data: ") catch return false;
+    bw.writer.writeAll(json_line) catch return false;
+    bw.writer.writeAll("\n\n") catch return false;
+    bw.writer.flush() catch return false;
+    bw.flush() catch return false;
+    return true;
+}
+
+fn submitHttpToolResult(ctx_ptr: *anyopaque, gpa: Allocator, sid: []const u8, req: protocol.ToolResultRequest) bool {
+    const http_be: *dc.HttpBackend = @ptrCast(@alignCast(ctx_ptr));
+    return http_be.submitToolResult(gpa, sid, req);
+}
+
+fn ensureDetachTrue(gpa: Allocator, raw_body: []const u8) Allocator.Error![]u8 {
+    const trimmed = std.mem.trim(u8, raw_body, " \t\r\n");
+    if (trimmed.len < 2 or trimmed[0] != '{' or trimmed[trimmed.len - 1] != '}') {
+        return gpa.dupe(u8, raw_body);
+    }
+    if (std.mem.find(u8, trimmed, "\"detach\"") != null) {
+        return gpa.dupe(u8, trimmed);
+    }
+    const inner = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t\r\n");
+    if (inner.len == 0) return gpa.dupe(u8, "{\"detach\":true}");
+    return gpa.print("{{{s},\"detach\":true}}", .{inner});
 }
 
 fn handleGenericProxy(
@@ -345,4 +395,76 @@ test "studio embeds Studio HTML referencing /capabilities and tool_call_request"
     try std.testing.expect(std.mem.startsWith(u8, studio_html, "<!doctype html>"));
     try std.testing.expect(std.mem.find(u8, studio_html, "/capabilities") != null);
     try std.testing.expect(std.mem.find(u8, studio_html, "tool_call_request") != null);
+}
+
+test "studio #54: browser disconnect mid-turn still executes client_tool and posts result" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var mock: v1.MockBackend = .{ .gpa = gpa };
+    defer mock.deinit();
+    var caps: dc.CapabilitiesInfo = .{ .image_enabled = true };
+    var tool_ctx: v1.ToolContext = .{
+        .io = io,
+        .session_id = "s-gone",
+        .taste_dir = "/tmp",
+        .caps = &caps,
+        .backend = mock.backend(),
+    };
+    defer tool_ctx.deinit(gpa);
+
+    const Sink = struct {
+        writes_attempted: u32 = 0,
+        submitted: u32 = 0,
+        last_exit: i32 = -1,
+        fn failWrite(ctx: *anyopaque, _: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.writes_attempted += 1;
+            return false; // Simulate closed browser socket!
+        }
+        fn recordSubmit(ctx: *anyopaque, _: Allocator, _: []const u8, req: protocol.ToolResultRequest) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.submitted += 1;
+            self.last_exit = req.exit_code;
+            return true;
+        }
+    };
+    var sink: Sink = .{};
+    var relay: TurnRelay = .{
+        .gpa = gpa,
+        .tool_ctx = &tool_ctx,
+        .sid = "s-gone",
+        .write_ctx = &sink,
+        .writeSseFn = Sink.failWrite,
+        .submit_ctx = &sink,
+        .submitToolResultFn = Sink.recordSubmit,
+    };
+
+    // First delta detects browser disconnect.
+    TurnRelay.onLine(&relay, "{\"type\":\"delta\",\"text\":\"hello\"}");
+    try std.testing.expect(relay.browser_gone);
+    try std.testing.expectEqual(@as(u32, 1), sink.writes_attempted);
+
+    // Subsequent tool_call_request STILL executes and posts result back to daemon!
+    TurnRelay.onLine(&relay,
+        \\{"type":"tool_call_request","call_id":"c1","name":"set_plan","arguments":"{\"request\":\"red mug\",\"checklist\":[{\"id\":\"c1\",\"text\":\"red mug\"}]}"}
+    );
+    try std.testing.expectEqual(@as(u32, 1), relay.tools_executed);
+    try std.testing.expectEqual(@as(u32, 1), sink.submitted);
+    try std.testing.expectEqual(@as(i32, 0), sink.last_exit);
+    try std.testing.expectEqual(@as(u32, 1), sink.writes_attempted);
+
+    // Verify plan.json was durably persisted even though the browser was gone!
+    var plan_opt = try dstore.loadPlan(gpa, mock.backend(), "s-gone");
+    defer if (plan_opt) |*p| p.deinit();
+    try std.testing.expect(plan_opt != null);
+    try std.testing.expectEqualStrings("red mug", plan_opt.?.record.request);
+
+    // Verify ensureDetachTrue injects detach:true without duplicating it.
+    const d1 = try ensureDetachTrue(gpa, "{\"content\":\"hi\"}");
+    defer gpa.free(d1);
+    try std.testing.expect(std.mem.find(u8, d1, "\"detach\":true") != null);
+    const d2 = try ensureDetachTrue(gpa, "{\"content\":\"hi\",\"detach\":false}");
+    defer gpa.free(d2);
+    try std.testing.expectEqualStrings("{\"content\":\"hi\",\"detach\":false}", d2);
 }

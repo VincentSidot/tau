@@ -9,16 +9,23 @@ const protocol = @import("protocol");
 const dc = @import("daemon_client.zig");
 const art = @import("artifacts.zig");
 const v1 = @import("tools_v1.zig");
+const dstore = @import("director_store.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Dispatches `audit_image`, `refine_image`, `search_reference`, and `finish_imagine`.
+/// Dispatches `set_plan`, `leave_defect`, `audit_image`, `refine_image`, `search_reference`, and `finish_imagine`.
 pub fn execute(
     gpa: Allocator,
     ctx: *v1.ToolContext,
     name: []const u8,
     arguments_json: []const u8,
 ) Allocator.Error!art.ToolOutput {
+    if (std.mem.eql(u8, name, "set_plan")) {
+        return execSetPlan(gpa, ctx, arguments_json);
+    }
+    if (std.mem.eql(u8, name, "leave_defect")) {
+        return execLeaveDefect(gpa, ctx, arguments_json);
+    }
     if (std.mem.eql(u8, name, "audit_image")) {
         return execAuditImage(gpa, ctx, arguments_json);
     }
@@ -32,6 +39,73 @@ pub fn execute(
         return execFinishImagine(gpa, ctx, arguments_json);
     }
     return .{ .output = try gpa.print("error: unknown director tool '{s}'", .{name}), .exit_code = 1 };
+}
+
+fn execSetPlan(
+    gpa: Allocator,
+    ctx: *v1.ToolContext,
+    arguments_json: []const u8,
+) Allocator.Error!art.ToolOutput {
+    const Args = struct {
+        request: []const u8,
+        checklist: []const dstore.ChecklistItem,
+        drafts: ?u32 = null,
+        check: ?bool = null,
+        rounds: ?u32 = null,
+    };
+    const parsed = std.json.parseFromSlice(Args, gpa, arguments_json, .{ .ignore_unknown_fields = true }) catch {
+        return .{ .output = try gpa.dupe(u8, "error: invalid arguments for set_plan"), .exit_code = 2 };
+    };
+    defer parsed.deinit();
+    const args = parsed.value;
+    if (args.checklist.len == 0 or args.checklist.len > 6) {
+        return .{ .output = try gpa.dupe(u8, "error: checklist must have 1 to 6 atomic items"), .exit_code = 2 };
+    }
+
+    const limits = (dstore.PlanLimits{
+        .drafts = args.drafts orelse ctx.tracker.limits.drafts,
+        .check = args.check orelse ctx.tracker.limits.check,
+        .rounds = args.rounds orelse ctx.tracker.limits.rounds,
+    }).normalized();
+    ctx.tracker.limits = limits;
+
+    dstore.savePlan(gpa, ctx.backend, ctx.session_id, .{
+        .v = 1,
+        .request = args.request,
+        .checklist = args.checklist,
+        .limits = limits,
+    }) catch |err| {
+        return .{ .output = try gpa.print("error: failed to save plan.json: {t}", .{err}), .exit_code = 1 };
+    };
+    return .{
+        .output = try gpa.print("saved plan.json ({d} checklist items, limits: drafts={d}, check={}, rounds={d})", .{
+            args.checklist.len, limits.drafts, limits.check, limits.rounds,
+        }),
+        .exit_code = 0,
+    };
+}
+
+fn execLeaveDefect(
+    gpa: Allocator,
+    ctx: *v1.ToolContext,
+    arguments_json: []const u8,
+) Allocator.Error!art.ToolOutput {
+    const Args = struct { id: []const u8 };
+    const parsed = std.json.parseFromSlice(Args, gpa, arguments_json, .{ .ignore_unknown_fields = true }) catch {
+        return .{ .output = try gpa.dupe(u8, "error: invalid arguments for leave_defect"), .exit_code = 2 };
+    };
+    defer parsed.deinit();
+    const id = std.mem.trim(u8, parsed.value.id, " \t\r\n");
+    if (id.len == 0) {
+        return .{ .output = try gpa.dupe(u8, "error: leave_defect requires non-empty id"), .exit_code = 2 };
+    }
+    dstore.addLeftDefect(gpa, ctx.backend, ctx.session_id, id) catch |err| {
+        return .{ .output = try gpa.print("error: failed to save left_defects.json: {t}", .{err}), .exit_code = 1 };
+    };
+    return .{
+        .output = try gpa.print("recorded left defect '{s}': excluded from future audits", .{id}),
+        .exit_code = 0,
+    };
 }
 
 fn execAuditImage(
@@ -83,32 +157,54 @@ fn execAuditImage(
         }
     }
 
+    var plan_opt = try dstore.loadPlan(gpa, ctx.backend, ctx.session_id);
+    defer if (plan_opt) |*p| p.deinit();
+    var left_defects = try dstore.loadLeftDefects(gpa, ctx.backend, ctx.session_id);
+    defer left_defects.deinit();
+
     var brief: std.ArrayList(u8) = .empty;
     defer brief.deinit(gpa);
     try brief.print(gpa, "User request:\n{s}\n", .{args.request});
-    if (args.checklist) |cl| {
+
+    // Build active checklist from durable plan.json (excluding left defects) or inline checklist arg.
+    var active_clauses: std.ArrayList([]const u8) = .empty;
+    defer active_clauses.deinit(gpa);
+    if (plan_opt) |p| {
+        if (p.record.checklist.len > 0) {
+            try brief.appendSlice(gpa, "\nAtomic Checklist (evaluate EVERY active id verbatim):\n");
+            for (p.record.checklist) |item| {
+                if (left_defects.contains(item.id)) continue;
+                try brief.print(gpa, "- [{s}] {s}\n", .{ item.id, item.text });
+                try active_clauses.append(gpa, item.text);
+            }
+        }
+    } else if (args.checklist) |cl| {
         if (cl.len > 0) {
-            try brief.appendSlice(gpa, "\nAtomic DSG Checklist (verify every item):\n");
+            try brief.appendSlice(gpa, "\nAtomic Checklist (use ids c1..cN):\n");
             for (cl, 0..) |item, i| {
-                try brief.print(gpa, "{d}. {s}\n", .{ i + 1, item });
+                var id_buf: [16]u8 = undefined;
+                const cid = std.mem.print(&id_buf, "c{d}", .{i + 1}) catch "c";
+                if (left_defects.contains(cid)) continue;
+                try brief.print(gpa, "- [{s}] {s}\n", .{ cid, item });
+                try active_clauses.append(gpa, item);
             }
-            if (ctx.caps.vision_vqa_score and imgs.items.len > 0) {
-                const candidate_uri = if (is_edit and imgs.items.len >= 2) imgs.items[1] else imgs.items[0];
-                var vqa_req: std.ArrayList(u8) = .empty;
-                defer vqa_req.deinit(gpa);
-                try vqa_req.appendSlice(gpa, "{\"image\":");
-                try protocol.appendJsonString(gpa, &vqa_req, candidate_uri);
-                try vqa_req.appendSlice(gpa, ",\"clauses\":[");
-                for (cl, 0..) |item, i| {
-                    if (i > 0) try vqa_req.append(gpa, ',');
-                    try protocol.appendJsonString(gpa, &vqa_req, item);
-                }
-                try vqa_req.appendSlice(gpa, "]}");
-                if (ctx.backend.postVisionScore(gpa, vqa_req.items) catch null) |vqa_resp| {
-                    defer gpa.free(vqa_resp);
-                    try brief.print(gpa, "\nObjective 1-pass VQAScore P(\"Yes\") per clause (use as calibrated evidence):\n{s}\n", .{vqa_resp});
-                }
-            }
+        }
+    }
+    if (active_clauses.items.len > 0 and ctx.caps.vision_vqa_score and imgs.items.len > 0) {
+        const candidate_uri = if (is_edit and imgs.items.len >= 2) imgs.items[1] else imgs.items[0];
+        var vqa_req: std.ArrayList(u8) = .empty;
+        defer vqa_req.deinit(gpa);
+        try vqa_req.appendSlice(gpa, "{\"image\":");
+        try protocol.appendJsonString(gpa, &vqa_req, candidate_uri);
+        try vqa_req.appendSlice(gpa, ",\"clauses\":[");
+        for (active_clauses.items, 0..) |item, i| {
+            if (i > 0) try vqa_req.append(gpa, ',');
+            try protocol.appendJsonString(gpa, &vqa_req, item);
+        }
+        try vqa_req.appendSlice(gpa, "]}");
+        if (ctx.backend.postVisionScore(gpa, vqa_req.items) catch null) |vqa_resp| {
+            defer gpa.free(vqa_resp);
+            try brief.print(gpa, "\nObjective 1-pass VQAScore P(\"Yes\") per clause (use as calibrated evidence):\n{s}\n", .{vqa_resp});
         }
     }
     if (is_edit) {
@@ -120,9 +216,10 @@ fn execAuditImage(
 
     const auditor_sys =
         \\You are an independent, skeptical image auditor. You never see the art director's reasoning.
-        \\Evaluate using VIEScore/EditScore: SC (semantic compliance 0-10), PQ (perceptual quality 0-10), RC (region/identity consistency 0-10), overall = sqrt(SC * min(PQ, RC)).
-        \\Reply ONLY with a compact JSON object:
-        \\{"accepted":bool,"winner":"A"|"B"|null,"scores":{"sc":0-10,"pq":0-10,"rc":0-10},"failed_checklist":[...],"issues":[{"desc":"...","severity":"minor|major|critical"}],"recommended_op":"accept|regenerate|edit|fork_ancestor","summary":"1-2 sentences"}
+        \\Return ONLY valid JSON matching the required schema:
+        \\- `verdicts`: one entry per active checklist ID (`id`, `pass`, concise `note`, optional `bbox` [y0,x0,y1,x1] on 0..1000 grid pointing to the defect or null).
+        \\- `accepted`: true only if every active checklist item passes without major quality/drift defects.
+        \\- `recommended_op`: one of "accept" | "regenerate" | "edit" | "region" | "fork_ancestor".
     ;
 
     const imgs_const: []const []const u8 = @ptrCast(imgs.items);
@@ -132,23 +229,50 @@ fn execAuditImage(
         .images = imgs_const,
         .reasoning_effort = "low",
         .max_tokens = 1024,
+        .response_format_json = dstore.auditor_response_format_json,
     }) catch |err| {
         return .{ .output = try gpa.print("error: blind auditor call failed: {t}", .{err}), .exit_code = 1 };
     };
     defer gpa.free(content);
 
-    const accepted = std.mem.find(u8, content, "\"accepted\":true") != null or
-        std.mem.find(u8, content, "\"accepted\": true") != null;
     const iter_n = std.fmt.parseInt(u32, args.source, 10) catch 0;
-    const stop_triggered = ctx.tracker.recordAudit(iter_n, accepted, content);
+    var owned_audit = dstore.parseAuditResponse(gpa, iter_n, content, left_defects.ids) catch {
+        return .{
+            .output = try gpa.print("error: malformed auditor JSON response (did not match audit schema): {s}", .{content[0..@min(content.len, 256)]}),
+            .exit_code = 1,
+        };
+    };
+    defer owned_audit.deinit();
+
+    if (iter_n > 0) {
+        dstore.saveAuditRecord(gpa, ctx.backend, ctx.session_id, owned_audit.record) catch |err| {
+            std.log.scoped(.imagine).debug("saveAuditRecord failed: {t}", .{err});
+        };
+        if (owned_audit.record.accepted) {
+            try dstore.updateVersionStatus(gpa, ctx.backend, ctx.session_id, iter_n, "kept");
+        }
+    }
+
+    const failed_hash = try dstore.failedIdSetHash(gpa, owned_audit.record.failed_ids);
+    const stop_triggered = ctx.tracker.recordAuditHash(iter_n, owned_audit.record.accepted, failed_hash);
+    const rounds_reached = ctx.tracker.limits.rounds > 0 and ctx.tracker.audit_rounds >= ctx.tracker.limits.rounds and !owned_audit.record.accepted;
+
+    const canonical = try std.json.Stringify.valueAlloc(gpa, owned_audit.record, .{ .emit_null_optional_fields = false });
+    defer gpa.free(canonical);
 
     if (stop_triggered) {
         return .{
-            .output = try gpa.print("{s}\n\n[STOP RULE TRIGGERED: 2 consecutive rejects with no new issue — call finish_imagine with your best iteration or ask the user.]", .{content}),
+            .output = try gpa.print("{s}\n\n[STOP RULE TRIGGERED: 2 consecutive rejects on the same failed checklist IDs — call finish_imagine with your best iteration or ask the user.]", .{canonical}),
             .exit_code = 0,
         };
     }
-    return .{ .output = try gpa.dupe(u8, content), .exit_code = 0 };
+    if (rounds_reached) {
+        return .{
+            .output = try gpa.print("{s}\n\n[ROUND LIMIT REACHED ({d}/{d}) — call finish_imagine with your best iteration or ask the user.]", .{ canonical, ctx.tracker.audit_rounds, ctx.tracker.limits.rounds }),
+            .exit_code = 0,
+        };
+    }
+    return .{ .output = try gpa.dupe(u8, canonical), .exit_code = 0 };
 }
 
 fn execRefineImage(
@@ -220,9 +344,26 @@ fn execRefineImage(
     defer gpa.free(out_png);
 
     const next_n = try art.nextArtifactIndex(gpa, ctx.backend, ctx.session_id, "iters");
-    const iter_n = art.saveIteration(gpa, ctx.backend, ctx.session_id, next_n, out_png, "{\"refined\":true}") catch |err| {
+    const parents = [_][]const u8{args.source};
+    const parent_num = std.fmt.parseInt(u32, args.source, 10) catch null;
+    const ref_meta = try std.json.Stringify.valueAlloc(gpa, dstore.VersionRecord{
+        .v = 1,
+        .n = next_n,
+        .op = "refine",
+        .parents = &parents,
+        .prompt = desc,
+        .model = args.model orelse "qwen-image-2.1-turbo",
+        .w = args.width orelse 1024,
+        .h = args.height orelse 1024,
+        .seed = 0,
+        .depth = ctx.tracker.nextEditDepth(parent_num),
+        .status = "final",
+    }, .{ .emit_null_optional_fields = false });
+    defer gpa.free(ref_meta);
+    const iter_n = art.saveIteration(gpa, ctx.backend, ctx.session_id, next_n, out_png, ref_meta) catch |err| {
         return .{ .output = try gpa.print("error: failed to save refined iteration: {t}", .{err}), .exit_code = 1 };
     };
+    try ctx.tracker.record(gpa, iter_n, desc, 0, args.width orelse 1024, args.height orelse 1024, parent_num);
     ctx.backend.putArtifact(gpa, ctx.session_id, "final.png", out_png) catch |err| {
         std.log.scoped(.imagine).debug("non-fatal final.png upload failed: {t}", .{err});
     };
@@ -393,6 +534,9 @@ fn execFinishImagine(
     ctx.backend.putArtifact(gpa, ctx.session_id, "final.png", bytes) catch |err| {
         return .{ .output = try gpa.print("error: failed to save final.png: {t}", .{err}), .exit_code = 1 };
     };
+    if (std.fmt.parseInt(u32, parsed.value.source, 10) catch null) |win_n| {
+        try dstore.updateVersionStatus(gpa, ctx.backend, ctx.session_id, win_n, "final");
+    }
 
     return .{
         .output = try gpa.print("finished: saved source '{s}' -> final.png\nsummary: {s}", .{

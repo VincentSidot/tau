@@ -21,6 +21,7 @@ pub const ImageModelInfo = struct {
     prompt_format: []u8,
     supports_rgba: bool = false,
     supports_denoise: bool = false,
+    supports_region: bool = false,
     default_steps: u32 = 6,
 
     /// Releases all owned strings.
@@ -45,6 +46,22 @@ pub const CapabilitiesInfo = struct {
         for (self.image_models) |*im| im.deinit(gpa);
         if (self.image_models.len > 0) gpa.free(self.image_models);
         self.* = .{};
+    }
+
+    /// Returns `true` if `requested_model` (or default when null) advertises `supports_region` (`neutrino#172`).
+    pub fn supportsRegionEdit(self: *const CapabilitiesInfo, requested_model: ?[]const u8) bool {
+        const target = if (requested_model) |rm|
+            if (rm.len > 0 and !std.ascii.eqlIgnoreCase(rm, "auto")) rm else (self.default_image_model orelse "")
+        else
+            (self.default_image_model orelse "");
+        for (self.image_models) |im| {
+            if (std.ascii.eqlIgnoreCase(im.id, target) or std.ascii.eqlIgnoreCase(im.family, target) or
+                (target.len > 0 and im.id.len >= target.len and std.ascii.eqlIgnoreCase(im.id[0..target.len], target)))
+            {
+                return im.supports_region;
+            }
+        }
+        return false;
     }
 
     /// Returns `true` if `requested_model` (or default when null) uses Ideogram `"json_bbox"` prompting.
@@ -114,6 +131,7 @@ pub fn parseCapabilities(gpa: Allocator, raw_json: []const u8) Allocator.Error!C
                         const pf_s = if (eo.get("prompt_format")) |v| (if (v == .string) v.string else "natural_text") else "natural_text";
                         const rgba = if (eo.get("supports_rgba")) |v| (if (v == .bool) v.bool else false) else false;
                         const denoise = if (eo.get("supports_denoise")) |v| (if (v == .bool) v.bool else false) else false;
+                        const region = if (eo.get("supports_region")) |v| (if (v == .bool) v.bool else false) else false;
                         const steps: u32 = if (eo.get("default_steps")) |v|
                             (if (v == .integer and v.integer > 0) @intCast(v.integer) else 6)
                         else
@@ -130,6 +148,7 @@ pub fn parseCapabilities(gpa: Allocator, raw_json: []const u8) Allocator.Error!C
                             .prompt_format = pf_dup,
                             .supports_rgba = rgba,
                             .supports_denoise = denoise,
+                            .supports_region = region,
                             .default_steps = steps,
                         });
                     }

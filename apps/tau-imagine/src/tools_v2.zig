@@ -7,6 +7,7 @@ const protocol = @import("protocol");
 const dc = @import("daemon_client.zig");
 const art = @import("artifacts.zig");
 const v1 = @import("tools_v1.zig");
+const dstore = @import("director_store.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -113,9 +114,27 @@ fn execComposeLayers(
     }
 
     const next_n = try art.nextArtifactIndex(gpa, ctx.backend, ctx.session_id, "iters");
-    const iter_n = art.saveIteration(gpa, ctx.backend, ctx.session_id, next_n, final_png, "{\"composited\":true}") catch |err| {
+    var parents_list: std.ArrayList([]const u8) = .empty;
+    defer parents_list.deinit(gpa);
+    try parents_list.append(gpa, args.background);
+    for (args.layers) |l| try parents_list.append(gpa, l.source);
+    const comp_meta = try std.json.Stringify.valueAlloc(gpa, dstore.VersionRecord{
+        .v = 1,
+        .n = next_n,
+        .op = "compose",
+        .parents = parents_list.items,
+        .prompt = args.prompt orelse "",
+        .model = if (owned_harm != null) "qwen-image-2.1-turbo" else "cpu-composite",
+        .w = canvas.width,
+        .h = canvas.height,
+        .depth = 0,
+        .status = "candidate",
+    }, .{ .emit_null_optional_fields = false });
+    defer gpa.free(comp_meta);
+    const iter_n = art.saveIteration(gpa, ctx.backend, ctx.session_id, next_n, final_png, comp_meta) catch |err| {
         return .{ .output = try gpa.print("error: failed to save composite iteration: {t}", .{err}), .exit_code = 1 };
     };
+    try ctx.tracker.record(gpa, iter_n, args.prompt orelse "", 0, canvas.width, canvas.height, null);
 
     const imgs = try gpa.alloc([]u8, 1);
     errdefer gpa.free(imgs);
@@ -239,9 +258,24 @@ fn execMergeCandidates(
     defer gpa.free(out_png);
 
     const next_n = try art.nextArtifactIndex(gpa, ctx.backend, ctx.session_id, "iters");
-    const iter_n = art.saveIteration(gpa, ctx.backend, ctx.session_id, next_n, out_png, "{\"merged\":true}") catch |err| {
+    const merge_meta = try std.json.Stringify.valueAlloc(gpa, dstore.VersionRecord{
+        .v = 1,
+        .n = next_n,
+        .op = "merge",
+        .parents = &args.sources,
+        .prompt = args.instructions,
+        .model = args.model orelse "qwen-image-2.1-turbo",
+        .w = 1024,
+        .h = 1024,
+        .seed = if (args.seed) |sd| @intCast(sd) else 0,
+        .depth = 1,
+        .status = "candidate",
+    }, .{ .emit_null_optional_fields = false });
+    defer gpa.free(merge_meta);
+    const iter_n = art.saveIteration(gpa, ctx.backend, ctx.session_id, next_n, out_png, merge_meta) catch |err| {
         return .{ .output = try gpa.print("error: failed to save merged iteration: {t}", .{err}), .exit_code = 1 };
     };
+    try ctx.tracker.record(gpa, iter_n, args.instructions, args.seed orelse 0, 1024, 1024, null);
     const imgs = try gpa.alloc([]u8, 1);
     errdefer gpa.free(imgs);
     imgs[0] = try art.encodePngDataUri(gpa, out_png);

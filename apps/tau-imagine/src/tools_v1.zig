@@ -7,6 +7,7 @@ const std = @import("std");
 const protocol = @import("protocol");
 const dc = @import("daemon_client.zig");
 const art = @import("artifacts.zig");
+const dstore = @import("director_store.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -25,15 +26,26 @@ pub const IterRecord = struct {
     accepted: bool = false,
 };
 
-/// In-memory session guardrails for an Art-Director run.
+/// In-memory session guardrails for an Art-Director run (rebuilt from disk every turn, `#54`).
 pub const DirectorTracker = struct {
     iters: std.ArrayList(IterRecord) = .empty,
     stale_reject_streak: u32 = 0,
     last_issue_hash: u64 = 0,
+    audit_rounds: u32 = 0,
+    limits: dstore.PlanLimits = .{},
 
     /// Releases tracked iteration records.
     pub fn deinit(self: *DirectorTracker, gpa: Allocator) void {
         self.iters.deinit(gpa);
+    }
+
+    /// Resets tracked state while keeping capacity for cross-turn rebuild.
+    pub fn reset(self: *DirectorTracker) void {
+        self.iters.clearRetainingCapacity();
+        self.stale_reject_streak = 0;
+        self.last_issue_hash = 0;
+        self.audit_rounds = 0;
+        self.limits = .{};
     }
 
     /// Computes a stable 64-bit hash of `(prompt, seed, width, height)` for duplicate detection.
@@ -84,6 +96,21 @@ pub const DirectorTracker = struct {
         parent_iter: ?u32,
     ) Allocator.Error!void {
         const depth = self.nextEditDepth(parent_iter);
+        try self.recordWithDepth(gpa, n, prompt, seed, width, height, parent_iter, depth);
+    }
+
+    /// Records an iteration with an explicit restored `depth` (used when rebuilding from disk).
+    pub fn recordWithDepth(
+        self: *DirectorTracker,
+        gpa: Allocator,
+        n: u32,
+        prompt: []const u8,
+        seed: u64,
+        width: u32,
+        height: u32,
+        parent_iter: ?u32,
+        depth: u32,
+    ) Allocator.Error!void {
         try self.iters.append(gpa, .{
             .n = n,
             .prompt_hash = signatureHash(prompt, seed, width, height),
@@ -95,9 +122,10 @@ pub const DirectorTracker = struct {
         });
     }
 
-    /// Records an audit outcome and returns `true` when the stop-rule triggers
-    /// (2 consecutive rejects without introducing any new issue).
-    pub fn recordAudit(self: *DirectorTracker, iter_n: u32, accepted: bool, issues_text: []const u8) bool {
+    /// Records an audit outcome using a canonical hash of the failed checklist ID set (`#54`),
+    /// returning `true` when the stop rule triggers (2 consecutive rejects on the same failed ID set).
+    pub fn recordAuditHash(self: *DirectorTracker, iter_n: u32, accepted: bool, failed_set_hash: u64) bool {
+        self.audit_rounds += 1;
         for (self.iters.items) |*it| {
             if (it.n == iter_n) it.accepted = accepted;
         }
@@ -106,14 +134,19 @@ pub const DirectorTracker = struct {
             self.last_issue_hash = 0;
             return false;
         }
-        const h = std.hash.Wyhash.hash(0, issues_text);
-        if (h == self.last_issue_hash and h != 0) {
+        if (failed_set_hash != 0 and failed_set_hash == self.last_issue_hash) {
             self.stale_reject_streak += 1;
         } else {
-            self.last_issue_hash = h;
+            self.last_issue_hash = failed_set_hash;
             self.stale_reject_streak = 1;
         }
         return self.stale_reject_streak >= 2;
+    }
+
+    /// Convenience wrapper hashing raw text (kept for legacy tests).
+    pub fn recordAudit(self: *DirectorTracker, iter_n: u32, accepted: bool, issues_text: []const u8) bool {
+        const h = if (issues_text.len > 0) std.hash.Wyhash.hash(0, issues_text) else 0;
+        return self.recordAuditHash(iter_n, accepted, h);
     }
 };
 
@@ -178,6 +211,7 @@ fn execGenerateOrEdit(
         prompt: []const u8,
         model: ?[]const u8 = null,
         sources: ?[]const []const u8 = null,
+        region: ?[4]u32 = null,
         width: ?u32 = null,
         height: ?u32 = null,
         seed: ?u64 = null,
@@ -260,6 +294,12 @@ fn execGenerateOrEdit(
         }
     }
 
+    if (args.region) |reg| {
+        if (reg[0] >= reg[2] or reg[1] >= reg[3] or reg[2] > 1000 or reg[3] > 1000) {
+            return .{ .output = try gpa.dupe(u8, "error: region must be [y0,x0,y1,x1] within 0..1000 with y0<y1 and x0<x1"), .exit_code = 2 };
+        }
+    }
+
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(gpa);
     try body.appendSlice(gpa, "{\"prompt\":");
@@ -273,10 +313,17 @@ fn execGenerateOrEdit(
     if (args.width) |w| try body.print(gpa, ",\"width\":{d}", .{w});
     if (args.height) |h| try body.print(gpa, ",\"height\":{d}", .{h});
     if (args.seed) |sd| try body.print(gpa, ",\"seed\":{d}", .{sd});
-    if (args.n) |n_cnt| try body.print(gpa, ",\"n\":{d}", .{n_cnt});
+    if (args.n) |n_cnt| try body.print(gpa, ",\"n\":{d}", .{@min(n_cnt, ctx.tracker.limits.drafts)});
     if (args.steps) |st| try body.print(gpa, ",\"steps\":{d}", .{st});
     if (args.denoise) |dn| try body.print(gpa, ",\"denoise\":{d:.3}", .{dn});
     if (args.rgba) |rg| try body.print(gpa, ",\"rgba\":{}", .{rg});
+    if (is_edit) {
+        if (args.region) |reg| {
+            if (ctx.caps.supportsRegionEdit(args.model)) {
+                try body.print(gpa, ",\"region\":[{d},{d},{d},{d}]", .{ reg[0], reg[1], reg[2], reg[3] });
+            }
+        }
+    }
     if (args.acceleration) |acc| {
         if (std.mem.eql(u8, acc, "draft")) {
             try body.appendSlice(gpa, ",\"dicache\":\"fast\"");
@@ -345,10 +392,24 @@ fn execGenerateOrEdit(
         const png_bytes = art.decodeBase64OrDataUri(gpa, b64_v.string) catch continue;
         defer gpa.free(png_bytes);
         const item_seed: i64 = if (item.object.get("seed")) |sv| (if (sv == .integer) sv.integer else top_seed) else top_seed;
-
-        const meta = try gpa.print("{{\"model\":\"{s}\",\"width\":{d},\"height\":{d},\"seed\":{d},\"edit\":{}}}", .{
-            model_used, out_w, out_h, item_seed, is_edit,
-        });
+        const depth = ctx.tracker.nextEditDepth(primary_parent_iter);
+        const op_name: []const u8 = if (is_edit) (if (args.region != null) "region" else "edit") else "generate";
+        const parents_slice: []const []const u8 = args.sources orelse &.{};
+        const rec: dstore.VersionRecord = .{
+            .v = 1,
+            .n = next_iter,
+            .op = op_name,
+            .parents = parents_slice,
+            .prompt = prompt,
+            .model = model_used,
+            .w = if (out_w > 0) @intCast(out_w) else req_w,
+            .h = if (out_h > 0) @intCast(out_h) else req_h,
+            .seed = item_seed,
+            .region = if (is_edit) args.region else null,
+            .depth = depth,
+            .status = "candidate",
+        };
+        const meta = try std.json.Stringify.valueAlloc(gpa, rec, .{ .emit_null_optional_fields = false });
         defer gpa.free(meta);
         const iter_n = art.saveIteration(gpa, ctx.backend, ctx.session_id, next_iter, png_bytes, meta) catch |err| {
             return .{ .output = try gpa.print("error: failed to save iteration: {t}", .{err}), .exit_code = 1 };
@@ -502,7 +563,7 @@ fn execCompareImages(
 pub const MockBackend = struct {
     gpa: Allocator,
     png_b64: []const u8 = "",
-    complete_reply: []const u8 = "{\"accepted\":true}",
+    complete_reply: []const u8 = "{\"accepted\":true,\"verdicts\":[{\"id\":\"c1\",\"pass\":true,\"note\":\"ok\",\"bbox\":null}],\"summary\":\"good\",\"recommended_op\":\"accept\"}",
     image_calls: u32 = 0,
     files: std.StringHashMapUnmanaged([]u8) = .empty,
 
@@ -571,11 +632,25 @@ pub const MockBackend = struct {
         const self: *MockBackend = @ptrCast(@alignCast(ctx));
         var iters: u32 = 0;
         var crops: u32 = 0;
+        var ver_keys: std.ArrayList([]const u8) = .empty;
+        defer ver_keys.deinit(gpa);
+        var aud_keys: std.ArrayList([]const u8) = .empty;
+        defer aud_keys.deinit(gpa);
         var it = self.files.keyIterator();
         while (it.next()) |k| {
             if (std.mem.startsWith(u8, k.*, "iters/") and std.mem.endsWith(u8, k.*, ".png")) iters += 1;
             if (std.mem.startsWith(u8, k.*, "crops/") and std.mem.endsWith(u8, k.*, ".png")) crops += 1;
+            if (std.mem.startsWith(u8, k.*, "iters/") and std.mem.endsWith(u8, k.*, ".json")) try ver_keys.append(gpa, k.*);
+            if (std.mem.startsWith(u8, k.*, "audits/") and std.mem.endsWith(u8, k.*, ".json")) try aud_keys.append(gpa, k.*);
         }
+        const sort_asc = struct {
+            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        };
+        std.mem.sort([]const u8, ver_keys.items, {}, sort_asc.lessThan);
+        std.mem.sort([]const u8, aud_keys.items, {}, sort_asc.lessThan);
+
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(gpa);
         try out.appendSlice(gpa, "{\"iters\":[");
@@ -588,7 +663,21 @@ pub const MockBackend = struct {
             if (i > 0) try out.append(gpa, ',');
             try out.print(gpa, "\"c{d}.png\"", .{i + 1});
         }
-        try out.appendSlice(gpa, "],\"refs\":[]}");
+        try out.appendSlice(gpa, "],\"refs\":[],\"plan\":");
+        try out.appendSlice(gpa, self.files.get("plan.json") orelse "null");
+        try out.appendSlice(gpa, ",\"left_defects\":");
+        try out.appendSlice(gpa, self.files.get("left_defects.json") orelse "{\"v\":1,\"ids\":[]}");
+        try out.appendSlice(gpa, ",\"versions\":[");
+        for (ver_keys.items, 0..) |k, i| {
+            if (i > 0) try out.append(gpa, ',');
+            try out.appendSlice(gpa, self.files.get(k).?);
+        }
+        try out.appendSlice(gpa, "],\"audits\":[");
+        for (aud_keys.items, 0..) |k, i| {
+            if (i > 0) try out.append(gpa, ',');
+            try out.appendSlice(gpa, self.files.get(k).?);
+        }
+        try out.appendSlice(gpa, "]}");
         return out.toOwnedSlice(gpa);
     }
 };
