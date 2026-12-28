@@ -87,17 +87,13 @@ pub fn appendMarkdownWithOptions(
                 code_lang = syntax.detectLang(raw_lang);
                 code_paren_depth = 0;
                 code_buf.clearRetainingCapacity();
-                code_header_row = try sv.beginLine(gpa, theme.code_block.bg);
-                if (indent.len > 0) try sv.pushRun(gpa, indent, theme.code_block);
-                try sv.pushRun(gpa, "╭─ ", theme.border.withBg(theme.code_block.bg));
-                try sv.pushRun(gpa, if (raw_lang.len > 0) raw_lang else "code", theme.accent_soft.withBg(theme.code_block.bg));
+                code_header_row = try sv.beginLine(gpa, .default);
+                if (indent.len > 0) try sv.pushDecor(gpa, indent, theme.muted);
+                try sv.pushDecor(gpa, if (raw_lang.len > 0) raw_lang else "code", theme.muted);
             } else {
                 in_code = false;
                 code_lang = .plain;
                 code_paren_depth = 0;
-                _ = try sv.beginLine(gpa, theme.code_block.bg);
-                if (indent.len > 0) try sv.pushRun(gpa, indent, theme.code_block);
-                try sv.pushRun(gpa, "╰───", theme.border.withBg(theme.code_block.bg));
                 const span_rows: u16 = @intCast(@min(sv.lines.items.len -| code_header_row, std.math.maxInt(u16)));
                 if (code_buf.items.len > 0) {
                     try sv.pushCodeRegion(gpa, code_header_row, span_rows, indent_w, code_buf.items);
@@ -111,7 +107,7 @@ pub fn appendMarkdownWithOptions(
         if (in_code) {
             if (code_buf.items.len > 0) try code_buf.append(gpa, '\n');
             try code_buf.appendSlice(gpa, line);
-            try emitCodeLine(gpa, sv, line, inner_w, indent, code_lang, &code_paren_depth, theme);
+            try emitCodeLine(gpa, sv, line, inner_w, indent, indent_w, code_lang, &code_paren_depth, theme);
             idx += 1;
             continue;
         }
@@ -193,7 +189,7 @@ pub fn appendMarkdownWithOptions(
         // Horizontal rule.
         if (std.mem.eql(u8, trimmed, "---") or std.mem.eql(u8, trimmed, "***") or std.mem.eql(u8, trimmed, "___")) {
             _ = try sv.beginLine(gpa, .default);
-            if (indent.len > 0) try sv.pushRun(gpa, indent, theme.border);
+            if (indent.len > 0) try sv.pushDecor(gpa, indent, theme.border);
             const rule_w = @min(@as(usize, inner_w), 40);
             for (0..rule_w) |_| try sv.pushRun(gpa, "─", theme.border);
             idx += 1;
@@ -202,26 +198,26 @@ pub fn appendMarkdownWithOptions(
 
         // Blockquote.
         if (std.mem.startsWith(u8, trimmed, "> ")) {
-            try appendInlineWrapped(gpa, sv, trimmed[2..], inner_w -| 2, indent, "│ ", theme.muted.merge(.{ .attrs = .{ .italic = true } }), theme);
+            try appendInlineWrapped(gpa, sv, trimmed[2..], inner_w -| 2, indent, "▏ ", theme.accent_soft.merge(.{ .attrs = .{ .italic = true } }), theme);
             idx += 1;
             continue;
         }
 
         // Task checkboxes (`- [x] ` / `- [ ] `).
         if (std.mem.startsWith(u8, trimmed, "- [x] ") or std.mem.startsWith(u8, trimmed, "- [X] ")) {
-            try appendInlineWrapped(gpa, sv, trimmed[6..], inner_w -| 2, indent, "☑ ", theme.success, theme);
+            try appendInlineWrapped(gpa, sv, trimmed[6..], inner_w -| 2, indent, "■ ", theme.text, theme);
             idx += 1;
             continue;
         }
         if (std.mem.startsWith(u8, trimmed, "- [ ] ")) {
-            try appendInlineWrapped(gpa, sv, trimmed[6..], inner_w -| 2, indent, "☐ ", theme.text, theme);
+            try appendInlineWrapped(gpa, sv, trimmed[6..], inner_w -| 2, indent, "□ ", theme.text, theme);
             idx += 1;
             continue;
         }
 
         // Bullet list.
         if (std.mem.startsWith(u8, trimmed, "- ") or std.mem.startsWith(u8, trimmed, "* ")) {
-            try appendInlineWrapped(gpa, sv, trimmed[2..], inner_w -| 2, indent, "• ", theme.text, theme);
+            try appendInlineWrapped(gpa, sv, trimmed[2..], inner_w -| 2, indent, "– ", theme.text, theme);
             idx += 1;
             continue;
         }
@@ -256,7 +252,6 @@ fn emitDisplayMath(
 ) Allocator.Error!void {
     const expr = std.mem.trim(u8, expr_raw, " \t\r\n");
     const bg = theme.code_block.bg;
-    const bar_st = theme.accent_soft.withBg(bg);
     const block_hash = std.hash.Wyhash.hash(0, expr);
     const eff_mode: math_png.MathRenderMode = if (opts.math_cache) |mc|
         mc.overrides.resolve(block_hash, opts.math_mode)
@@ -284,7 +279,7 @@ fn emitDisplayMath(
                 const chunk_w: usize = @max(@as(usize, 8), fitted.cols);
                 for (0..fitted.rows) |_| {
                     _ = try sv.beginLine(gpa, bg);
-                    if (indent.len > 0) try sv.pushRun(gpa, indent, theme.code_block);
+                    if (indent.len > 0) try sv.pushDecor(gpa, indent, theme.code_block);
                     if (off < expr.len) {
                         const cut = unicode.truncateToWidth(expr[off..], @intCast(chunk_w));
                         try sv.pushRun(gpa, cut.slice, hidden_st);
@@ -312,14 +307,7 @@ fn emitDisplayMath(
                 });
 
                 // Slim footer row right below PNG (hosts interactive hover `[LaTeX] [PNG] [Unicode]`).
-                _ = try sv.beginLine(gpa, bg);
-                if (indent.len > 0) try sv.pushRun(gpa, indent, theme.code_block);
-                const backend_tag: []const u8 = switch (acq.entry.backend) {
-                    .pure_zig => "╰─ math · PNG",
-                    .external_typst => "╰─ math · typst",
-                    .external_latex => "╰─ math · LaTeX",
-                };
-                try sv.pushRun(gpa, backend_tag, theme.muted.withBg(bg));
+                try sv.pushBlank(gpa);
                 try sv.pushMathRegion(gpa, start_row, fitted.rows + 1, indent_w, expr, block_hash, .png_hd, acq.entry.backend);
                 return;
             }
@@ -336,15 +324,12 @@ fn emitDisplayMath(
         var row_cnt: u16 = 0;
         while (line_it.next()) |raw_ln| {
             _ = try sv.beginLine(gpa, bg);
-            if (indent.len > 0) try sv.pushRun(gpa, indent, theme.code_block);
-            try sv.pushRun(gpa, "┃ ", bar_st);
+            if (indent.len > 0) try sv.pushDecor(gpa, indent, theme.code_block);
             try sv.pushRun(gpa, unicode.truncateToWidth(raw_ln, inner_w -| 2).slice, raw_st);
             row_cnt +|= 1;
         }
         if (opts.math_cache != null) {
-            _ = try sv.beginLine(gpa, bg);
-            if (indent.len > 0) try sv.pushRun(gpa, indent, theme.code_block);
-            try sv.pushRun(gpa, "╰─ math · raw", theme.muted.withBg(bg));
+            try sv.pushBlank(gpa);
             row_cnt +|= 1;
             try sv.pushMathRegion(gpa, start_row, row_cnt, indent_w, expr, block_hash, .latex_raw, .pure_zig);
         }
@@ -360,16 +345,13 @@ fn emitDisplayMath(
     var row_cnt: u16 = 0;
     for (block.lines) |ln| {
         _ = try sv.beginLine(gpa, bg);
-        if (indent.len > 0) try sv.pushRun(gpa, indent, theme.code_block);
-        try sv.pushRun(gpa, "┃ ", bar_st);
+        if (indent.len > 0) try sv.pushDecor(gpa, indent, theme.code_block);
         const cut = unicode.truncateToWidth(ln, inner_w -| 2);
         try sv.pushRun(gpa, cut.slice, math_st);
         row_cnt +|= 1;
     }
     if (opts.math_cache != null) {
-        _ = try sv.beginLine(gpa, bg);
-        if (indent.len > 0) try sv.pushRun(gpa, indent, theme.code_block);
-        try sv.pushRun(gpa, "╰─ math · 2D", theme.muted.withBg(bg));
+        try sv.pushBlank(gpa);
         row_cnt +|= 1;
         try sv.pushMathRegion(gpa, start_row, row_cnt, indent_w, expr, block_hash, .unicode_2d, .pure_zig);
     }
@@ -381,17 +363,34 @@ fn emitCodeLine(
     line: []const u8,
     inner_w: u16,
     indent: []const u8,
+    indent_w: u16,
     lang: syntax.Lang,
     paren_depth: *u8,
     theme: style.Theme,
 ) Allocator.Error!void {
-    const bg = theme.code_block.bg;
-    _ = try sv.beginLine(gpa, bg);
-    if (indent.len > 0) try sv.pushRun(gpa, indent, theme.code_block);
-    try sv.pushRun(gpa, "│ ", theme.border.withBg(bg));
-
-    const cut = unicode.truncateToWidth(line, inner_w -| 2).slice;
-    try syntax.emitHighlightedLine(gpa, sv, cut, lang, bg, theme, paren_depth);
+    // A changed line takes the ground of its side.
+    const bg = if (lang == .diff and std.mem.startsWith(u8, line, "+"))
+        theme.diff_add.bg
+    else if (lang == .diff and std.mem.startsWith(u8, line, "-"))
+        theme.diff_del.bg
+    else
+        theme.code_block.bg;
+    // One cell of ground before the text and up to the edge of the block.
+    var rest = line;
+    var first = true;
+    while (first or rest.len > 0) {
+        const n = try sv.beginLine(gpa, bg);
+        sv.lines.items[n].bg_x0 = indent_w -| 1;
+        sv.lines.items[n].bg_x1 = indent_w + inner_w;
+        if (indent.len > 0) try sv.pushDecor(gpa, indent, .{ .bg = bg });
+        const room = if (first) inner_w else inner_w -| 2;
+        if (!first) try sv.pushDecor(gpa, "› ", theme.muted.withBg(bg));
+        const cut = unicode.truncateToWidth(rest, room).slice;
+        try syntax.emitHighlightedLine(gpa, sv, cut, lang, bg, theme, paren_depth);
+        if (cut.len == 0) break;
+        rest = rest[cut.len..];
+        first = false;
+    }
 }
 
 fn isTableRow(trimmed: []const u8) bool {
@@ -463,47 +462,44 @@ fn emitTable(
         total_w -= 1;
     }
 
-    try emitTableBorder(gpa, sv, col_w[0..num_cols], indent, "┌", "┬", "┐", theme.border);
+    var numeric: [12]bool = @splat(true);
     for (rows, 0..) |r, ri| {
+        if (ri < 2) continue;
+        const n = parseTableCells(r, &cells_tmp);
+        for (0..n) |c| numeric[c] = numeric[c] and looksLikeNumber(cells_tmp[c]);
+    }
+    numeric[0] = false;
+
+    for (rows, 0..) |r, ri| {
+        _ = try sv.beginLine(gpa, .default);
+        if (indent.len > 0) try sv.pushDecor(gpa, indent, .{});
         if (ri == 1) {
-            try emitTableBorder(gpa, sv, col_w[0..num_cols], indent, "├", "┼", "┤", theme.border);
+            var rule_w: usize = (num_cols - 1) * 3;
+            for (col_w[0..num_cols]) |w| rule_w += w;
+            for (0..rule_w) |_| try sv.pushDecor(gpa, "─", theme.border);
             continue;
         }
         const n = parseTableCells(r, &cells_tmp);
-        const cell_st = if (ri == 0) theme.accent else theme.text;
-        _ = try sv.beginLine(gpa, .default);
-        if (indent.len > 0) try sv.pushRun(gpa, indent, theme.border);
-        try sv.pushRun(gpa, "│", theme.border);
+        const cell_st = if (ri == 0) theme.muted else theme.text;
         for (0..num_cols) |c| {
-            const raw_val = if (c < n) cells_tmp[c] else "";
-            const cut = unicode.truncateToWidth(raw_val, col_w[c]);
-            try sv.pushRun(gpa, " ", cell_st);
-            try sv.pushRun(gpa, cut.slice, cell_st);
+            const cut = unicode.truncateToWidth(if (c < n) cells_tmp[c] else "", col_w[c]);
             const pad = col_w[c] -| @as(u16, @intCast(cut.cols));
-            for (0..pad) |_| try sv.pushRun(gpa, " ", cell_st);
-            try sv.pushRun(gpa, " │", theme.border);
+            if (c > 0) try sv.pushRun(gpa, "   ", cell_st);
+            if (numeric[c]) for (0..pad) |_| try sv.pushRun(gpa, " ", cell_st);
+            try sv.pushRun(gpa, cut.slice, cell_st);
+            if (!numeric[c] and c + 1 < num_cols) for (0..pad) |_| try sv.pushRun(gpa, " ", cell_st);
         }
     }
-    try emitTableBorder(gpa, sv, col_w[0..num_cols], indent, "└", "┴", "┘", theme.border);
 }
 
-fn emitTableBorder(
-    gpa: Allocator,
-    sv: *scroll_view.ScrollView,
-    widths: []const u16,
-    indent: []const u8,
-    left: []const u8,
-    mid: []const u8,
-    right: []const u8,
-    st: style.Style,
-) Allocator.Error!void {
-    _ = try sv.beginLine(gpa, .default);
-    if (indent.len > 0) try sv.pushRun(gpa, indent, st);
-    try sv.pushRun(gpa, left, st);
-    for (widths, 0..) |w, idx| {
-        for (0..w + 2) |_| try sv.pushRun(gpa, "─", st);
-        try sv.pushRun(gpa, if (idx + 1 < widths.len) mid else right, st);
-    }
+/// A cell that is only a quantity (`1 480 rpm`, `12 %`, `0.4`) reads better set to the right.
+fn looksLikeNumber(cell: []const u8) bool {
+    if (cell.len == 0) return true;
+    var i: usize = 0;
+    if (cell[0] == '-' or cell[0] == '+') i = 1;
+    if (i >= cell.len or !std.ascii.isDigit(cell[i])) return false;
+    while (i < cell.len and (std.ascii.isDigit(cell[i]) or cell[i] == '.' or cell[i] == ',' or cell[i] == ' ')) : (i += 1) {}
+    return cell.len - i <= 4;
 }
 
 fn parseOrderedPrefix(trimmed: []const u8) ?[]const u8 {
@@ -529,7 +525,7 @@ fn appendInlineWrapped(
 ) Allocator.Error!void {
     const avail_w: u16 = @max(@as(u16, 8), max_w);
     _ = try sv.beginLine(gpa, .default);
-    if (indent.len > 0) try sv.pushRun(gpa, indent, base_style);
+    if (indent.len > 0) try sv.pushDecor(gpa, indent, base_style);
     if (bullet.len > 0) try sv.pushRun(gpa, bullet, theme.accent_soft);
     var cur_w: usize = 0;
 
@@ -665,7 +661,7 @@ fn emitWrappedToken(
     const w = unicode.displayWidth(tok);
     if (cur_w.* > 0 and cur_w.* + w > avail_w) {
         _ = try sv.beginLine(gpa, .default);
-        if (indent.len > 0) try sv.pushRun(gpa, indent, st);
+        if (indent.len > 0) try sv.pushDecor(gpa, indent, st);
         if (hanging) try sv.pushRun(gpa, "  ", st);
         cur_w.* = 0;
     }
@@ -678,7 +674,7 @@ fn emitWrappedToken(
             const room = avail_w -| @as(u16, @intCast(@min(cur_w.*, avail_w)));
             if (room == 0) {
                 _ = try sv.beginLine(gpa, .default);
-                if (indent.len > 0) try sv.pushRun(gpa, indent, st);
+                if (indent.len > 0) try sv.pushDecor(gpa, indent, st);
                 if (hanging) try sv.pushRun(gpa, "  ", st);
                 cur_w.* = 0;
                 continue;
@@ -715,17 +711,16 @@ test "appendMarkdown renders headings, tables, checkboxes, links, strike, and sy
         \\```
     ;
     try appendMarkdown(gpa, &sv, md, 60, "  ", style.Theme.dark);
-    try std.testing.expect(sv.lineCount() >= 13);
-    try std.testing.expect(std.mem.find(u8, sv.text_pool.items, "☑ ") != null);
+    try std.testing.expect(sv.lineCount() >= 10);
+    try std.testing.expect(std.mem.find(u8, sv.text_pool.items, "■ ") != null);
     try std.testing.expect(std.mem.find(u8, sv.text_pool.items, "mc²") != null);
-    try std.testing.expect(std.mem.find(u8, sv.text_pool.items, "┃ ") != null);
-    try std.testing.expect(std.mem.find(u8, sv.text_pool.items, "┌") != null);
+    try std.testing.expect(std.mem.find(u8, sv.text_pool.items, "─") != null);
     try std.testing.expect(std.mem.find(u8, sv.text_pool.items, "Zig") != null);
     try std.testing.expect(std.mem.find(u8, sv.text_pool.items, "tau") != null);
     try std.testing.expect(std.mem.find(u8, sv.text_pool.items, "pub") != null);
 }
 
-test "fenced code blocks render clickable [Copy] pill and return raw un-wrapped multi-line code (#37)" {
+test "fenced code blocks render a clickable copy button and return raw un-wrapped multi-line code (#37)" {
     const gpa = std.testing.allocator;
     var sv: scroll_view.ScrollView = .{};
     defer sv.deinit(gpa);
@@ -755,13 +750,13 @@ test "fenced code blocks render clickable [Copy] pill and return raw un-wrapped 
 
     try std.testing.expectEqual(@as(u8, 1), sv.code_hit_count);
     const btn = sv.code_hits[0].btn_copy;
-    try std.testing.expect(btn.w >= 6);
+    try std.testing.expect(btn.w >= 4);
 
     const hdr_row = try screen.frontRowTextAlloc(gpa, btn.y);
     defer gpa.free(hdr_row);
-    try std.testing.expect(std.mem.find(u8, hdr_row, "[Copy]") != null);
+    try std.testing.expect(std.mem.find(u8, hdr_row, "copy") != null);
 
-    // Click inside `[Copy]` returns the exact un-wrapped multi-line raw code and flashes `✓ Copied`.
+    // Click inside `copy` returns the exact un-wrapped multi-line raw code and flashes `copied`.
     const ev = sv.handleMouse(.{ .kind = .press, .button = .left, .col = btn.x + 1, .row = btn.y }, 10);
     switch (ev) {
         .copy_code => |copied| try std.testing.expectEqualStrings(expected_raw, copied),
@@ -772,5 +767,5 @@ test "fenced code blocks render clickable [Copy] pill and return raw un-wrapped 
     _ = try screen.diffToSlice();
     const flashed_row = try screen.frontRowTextAlloc(gpa, btn.y);
     defer gpa.free(flashed_row);
-    try std.testing.expect(std.mem.find(u8, flashed_row, "✓ Copied") != null);
+    try std.testing.expect(std.mem.find(u8, flashed_row, "copied") != null);
 }

@@ -74,7 +74,7 @@ test "ChatTuiModel handles /slash autocomplete, Markdown tables, thoughts, and t
         defer gpa.free(line);
         if (std.mem.find(u8, line, "Done") != null) found_done = true;
         if (std.mem.find(u8, line, "planning step") != null) found_thought = true;
-        if (std.mem.find(u8, line, "┌") != null) found_table = true;
+        if (std.mem.find(u8, line, "Module   Status") != null) found_table = true;
     }
     try std.testing.expect(found_done);
     try std.testing.expect(found_thought);
@@ -251,7 +251,7 @@ test "ChatTuiModel renders Kitty z=1 math PNG over copyable LaTeX, hover copy bu
     }
     try std.testing.expect(std.mem.find(u8, joined_rows.items, "\\frac{QK^T}{\\sqrt{d_k}}") != null);
 
-    // 2. Hover mouse over the math block -> `[LaTeX] [PNG] [Unicode]` action bar lights up!
+    // 2. Hover mouse over the math block -> the action row lights up!
     try std.testing.expect(model.scroll.math_hit_count >= 1);
     const hit = model.scroll.math_hits[0];
     _ = try harness.send(.{ .mouse = .{
@@ -262,11 +262,11 @@ test "ChatTuiModel renders Kitty z=1 math PNG over copyable LaTeX, hover copy bu
     } });
     const footer_row = try harness.rowTextAlloc(hit.btn_latex.y);
     defer gpa.free(footer_row);
-    try std.testing.expect(std.mem.find(u8, footer_row, "[LaTeX]") != null);
-    try std.testing.expect(std.mem.find(u8, footer_row, "[PNG]") != null);
-    try std.testing.expect(std.mem.find(u8, footer_row, "[Unicode]") != null);
+    try std.testing.expect(std.mem.find(u8, footer_row, "copy latex") != null);
+    try std.testing.expect(std.mem.find(u8, footer_row, "copy picture") != null);
+    try std.testing.expect(std.mem.find(u8, footer_row, "text") != null);
 
-    // 3. Click `[LaTeX]` -> emits OSC 52 AND writes exact LaTeX to clipboard provider!
+    // 3. Click `copy latex` -> emits OSC 52 AND writes exact LaTeX to clipboard provider!
     const copy_latex_frame = try harness.send(.{ .mouse = .{
         .kind = .press,
         .button = .left,
@@ -276,7 +276,7 @@ test "ChatTuiModel renders Kitty z=1 math PNG over copyable LaTeX, hover copy bu
     try std.testing.expect(std.mem.find(u8, copy_latex_frame, "\x1b]52;c;") != null);
     try std.testing.expectEqualStrings("\\frac{QK^T}{\\sqrt{d_k}}", clip.last_text);
 
-    // 4. Click `[PNG]` -> renders transparent high-DPI PNG and writes valid PNG to clipboard!
+    // 4. Click `copy picture` -> renders transparent high-DPI PNG and writes valid PNG to clipboard!
     _ = try harness.send(.{ .mouse = .{
         .kind = .press,
         .button = .left,

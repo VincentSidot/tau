@@ -200,9 +200,10 @@ pub const Surface = struct {
     }
 
     /// Records a Kitty Graphics placement covering `local` (clipped to `self.clip`).
-    /// When `z_index <= 0`, marks covered cells as image placeholders (`width == 3`);
-    /// when `z_index > 0`, preserves underlying text cells so native terminal
-    /// drag-selection copies hidden text (e.g. raw LaTeX beneath an opaque math PNG).
+    /// When `z_index == 0`, marks covered cells as image placeholders (`width == 3`).
+    /// Any other value leaves the cells alone: above the text (`> 0`) the terminal's own
+    /// drag-selection still copies what is hidden (raw LaTeX beneath an opaque math PNG),
+    /// below it (`< 0`) the text stays readable over the picture (the mark).
     pub fn drawImage(
         self: Surface,
         local: Rect,
@@ -214,7 +215,7 @@ pub const Surface = struct {
         const sub_s = self.sub(local);
         if (sub_s.clip.isEmpty()) return;
 
-        if (z_index <= 0) {
+        if (z_index == 0) {
             // Reserve cells as image placeholders.
             const placeholder: Cell = .{ .glyph = ' ', .width = 3, .style = .{} };
             var r: u16 = 0;
@@ -337,6 +338,8 @@ pub const Screen = struct {
     cursor_x: u16 = 0,
     cursor_y: u16 = 0,
     cursor_visible: bool = false,
+    /// Cursor as the terminal shows it since the last frame (`null`: hidden).
+    front_cursor: ?[2]u16 = null,
     force_full_redraw: bool = true,
 
     /// Initializes an empty `Screen` backed by `gpa`.
@@ -441,13 +444,14 @@ pub const Screen = struct {
 
     /// Diffs `back` against `front` (cells + Kitty placements), emits a synchronized
     /// `DEC 2026` frame into `self.out`, swaps front/back buffers, and returns the bytes.
-    /// Performs **zero steady-state heap allocations** after warmup.
+    /// Performs **zero steady-state heap allocations** after warmup, and returns an empty
+    /// slice when the terminal already shows this frame.
     pub fn diffToSlice(self: *Screen) Allocator.Error![]const u8 {
         self.out.clearRetainingCapacity();
         if (self.cols == 0 or self.rows == 0) return self.out.items;
 
         // Begin synchronized update + hide cursor during paint.
-        try self.out.appendSlice(self.gpa, "\x1b[?2026h\x1b[?25l");
+        try self.out.appendSlice(self.gpa, frame_prefix);
 
         // Flush any queued terminal escapes (e.g. OSC 52 clipboard copy).
         if (self.pending_escapes.items.len > 0) {
@@ -547,6 +551,10 @@ pub const Screen = struct {
             }
         }
 
+        const cursor: ?[2]u16 = if (self.cursor_visible) .{ self.cursor_x, self.cursor_y } else null;
+        const quiet = self.out.items.len == frame_prefix.len and std.meta.eql(cursor, self.front_cursor);
+        self.front_cursor = cursor;
+
         if (self.cursor_visible) {
             try appendCup(self.gpa, &self.out, self.cursor_x, self.cursor_y);
             try self.out.appendSlice(self.gpa, "\x1b[?25h");
@@ -562,6 +570,7 @@ pub const Screen = struct {
         );
         self.front_placement_count = self.back_placement_count;
         self.force_full_redraw = false;
+        if (quiet) self.out.clearRetainingCapacity();
 
         return self.out.items;
     }
@@ -619,6 +628,8 @@ pub const Screen = struct {
         return std.mem.eql(u8, self.front_pool.get(prev.glyph), self.back_pool.get(next.glyph));
     }
 };
+
+const frame_prefix = "\x1b[?2026h\x1b[?25l";
 
 fn containsPlacement(slice: []const graphics.Placement, target: graphics.Placement) bool {
     for (slice) |p| {
@@ -707,13 +718,13 @@ test "Cell packs to exactly 128 bits and diffs minimally with zero steady-state 
     screen.gpa = no_alloc.allocator();
     defer screen.gpa = saved;
 
-    // Frame 2: identical content -> minimal frame (no CUP, no SGR!).
+    // Frame 2: identical content -> not one byte.
     screen.beginFrame();
     const s2 = screen.surface();
     s2.drawBox(.{ .x = 0, .y = 0, .w = 20, .h = 3 }, .rounded, .{ .fg = .cyan }, "tau", .{ .fg = .bright_white, .attrs = .{ .bold = true } });
     _ = s2.putText(1, 1, "héllo 中文", .{ .fg = .green });
     const f2 = try screen.diffToSlice();
-    try std.testing.expectEqualStrings("\x1b[?2026h\x1b[?25l\x1b[0m\x1b[?2026l", f2);
+    try std.testing.expectEqualStrings("", f2);
 
     // Frame 3: change 1 char -> only that cell emitted!
     screen.beginFrame();

@@ -18,6 +18,8 @@ pub const RunSpan = struct {
     byte_start: u32,
     byte_len: u32,
     style: style.Style,
+    /// Margin, marker or time: drawn, but left out when the line is copied.
+    decor: bool = false,
 };
 
 /// One visual line referencing a contiguous slice of `RunSpan`s.
@@ -25,6 +27,9 @@ pub const LineEntry = struct {
     run_start: u32,
     run_count: u16,
     bg_fill: style.Color = .default,
+    /// Columns covered by `bg_fill` (`bg_x1` is clipped to the viewport).
+    bg_x0: u16 = 0,
+    bg_x1: u16 = std.math.maxInt(u16),
 };
 
 /// An image embedded in the virtual document at row range `[start_row .. start_row + full_rows)`.
@@ -132,6 +137,8 @@ pub const ScrollView = struct {
     /// Distance in visual lines from the bottom (`0` = pinned to latest streaming output).
     scroll_from_bottom: usize = 0,
     show_scrollbar: bool = true,
+    /// Column where the text block ends, for the words set against it (`0`: the viewport).
+    right_edge: u16 = 0,
     /// Optional line height cached from the last `render()` call (for page scroll).
     last_viewport_rows: u16 = 20,
     /// Last rendered content viewport rect & top line index (used for mouse drag selection).
@@ -189,6 +196,78 @@ pub const ScrollView = struct {
         self.lines.items[self.lines.items.len - 1].run_count +|= 1;
     }
 
+    /// Appends a run that is drawn but never copied (margins, colored squares, rules).
+    pub fn pushDecor(self: *ScrollView, gpa: Allocator, text: []const u8, st: style.Style) Allocator.Error!void {
+        const before = self.runs.items.len;
+        try self.pushRun(gpa, text, st);
+        if (self.runs.items.len > before) self.runs.items[before].decor = true;
+    }
+
+    /// Appends `n` decor spaces.
+    pub fn pushPad(self: *ScrollView, gpa: Allocator, n: usize, st: style.Style) Allocator.Error!void {
+        const spaces: [64]u8 = @splat(' ');
+        var left = n;
+        while (left > 0) {
+            const k = @min(left, spaces.len);
+            try self.pushDecor(gpa, spaces[0..k], st);
+            left -= k;
+        }
+    }
+
+    /// Columns taken so far by the most recently started line.
+    pub fn lineWidth(self: *const ScrollView) usize {
+        if (self.lines.items.len == 0) return 0;
+        const line = self.lines.items[self.lines.items.len - 1];
+        var w: usize = 0;
+        for (self.runs.items[line.run_start .. line.run_start + line.run_count]) |run| {
+            w += unicode.displayWidth(self.text_pool.items[run.byte_start .. run.byte_start + run.byte_len]);
+        }
+        return w;
+    }
+
+    /// Sets `text` against column `edge` of the current line (skipped when there is no room).
+    pub fn pushRight(self: *ScrollView, gpa: Allocator, text: []const u8, edge: u16, st: style.Style) Allocator.Error!void {
+        const used = self.lineWidth();
+        const w = unicode.displayWidth(text);
+        if (used + 1 + w > edge) return;
+        try self.pushPad(gpa, edge - w - used, .{});
+        try self.pushDecor(gpa, text, st);
+    }
+
+    /// Length of every pool, to go back to with `truncate`.
+    pub const Mark = struct {
+        text: usize = 0,
+        runs: usize = 0,
+        lines: usize = 0,
+        images: usize = 0,
+        math: usize = 0,
+        code: usize = 0,
+    };
+
+    /// Remembers where the document ends now.
+    pub fn mark(self: *const ScrollView) Mark {
+        return .{
+            .text = self.text_pool.items.len,
+            .runs = self.runs.items.len,
+            .lines = self.lines.items.len,
+            .images = self.images.items.len,
+            .math = self.math_regions.items.len,
+            .code = self.code_regions.items.len,
+        };
+    }
+
+    /// Drops everything appended after `m`, so that only the end of a long document is built again.
+    pub fn truncate(self: *ScrollView, m: Mark) void {
+        self.text_pool.shrinkRetainingCapacity(m.text);
+        self.runs.shrinkRetainingCapacity(m.runs);
+        self.lines.shrinkRetainingCapacity(m.lines);
+        self.images.shrinkRetainingCapacity(m.images);
+        self.math_regions.shrinkRetainingCapacity(m.math);
+        self.code_regions.shrinkRetainingCapacity(m.code);
+        self.math_hit_count = 0;
+        self.code_hit_count = 0;
+    }
+
     /// Appends one complete single-style line.
     pub fn pushLine(self: *ScrollView, gpa: Allocator, text: []const u8, st: style.Style) Allocator.Error!void {
         _ = try self.beginLine(gpa, .default);
@@ -219,7 +298,7 @@ pub const ScrollView = struct {
                 continue;
             }
             _ = try self.beginLine(gpa, .default);
-            if (indent.len > 0) try self.pushRun(gpa, indent, st);
+            if (indent.len > 0) try self.pushDecor(gpa, indent, .{});
             var cur_w: usize = 0;
 
             var word_it = std.mem.tokenizeScalar(u8, para, ' ');
@@ -227,7 +306,7 @@ pub const ScrollView = struct {
                 const w_cols = unicode.displayWidth(word);
                 if (cur_w > 0 and cur_w + 1 + w_cols > avail_w) {
                     _ = try self.beginLine(gpa, .default);
-                    if (indent.len > 0) try self.pushRun(gpa, indent, st);
+                    if (indent.len > 0) try self.pushDecor(gpa, indent, .{});
                     cur_w = 0;
                 }
                 if (cur_w > 0) {
@@ -244,7 +323,7 @@ pub const ScrollView = struct {
                         const room = avail_w -| @as(u16, @intCast(@min(cur_w, avail_w)));
                         if (room == 0) {
                             _ = try self.beginLine(gpa, .default);
-                            if (indent.len > 0) try self.pushRun(gpa, indent, st);
+                            if (indent.len > 0) try self.pushDecor(gpa, indent, .{});
                             cur_w = 0;
                             continue;
                         }
@@ -255,7 +334,7 @@ pub const ScrollView = struct {
                         rest = rest[cut.slice.len..];
                         if (rest.len > 0) {
                             _ = try self.beginLine(gpa, .default);
-                            if (indent.len > 0) try self.pushRun(gpa, indent, st);
+                            if (indent.len > 0) try self.pushDecor(gpa, indent, .{});
                             cur_w = 0;
                         }
                     }
@@ -524,6 +603,10 @@ pub const ScrollView = struct {
         const r_end = line.run_start + line.run_count;
         for (self.runs.items[line.run_start..r_end]) |run| {
             const txt = self.text_pool.items[run.byte_start .. run.byte_start + run.byte_len];
+            if (run.decor) {
+                cur_col +|= @intCast(@min(unicode.displayWidth(txt), std.math.maxInt(u16)));
+                continue;
+            }
             var it = unicode.GraphemeIterator.init(txt);
             while (it.next()) |cluster| {
                 if (cluster.width == 0) continue;
@@ -585,8 +668,10 @@ pub const ScrollView = struct {
 
         const total = self.lines.items.len;
         const vis: usize = surf.height();
-        const needs_bar = self.show_scrollbar and total > vis and surf.width() > 4;
-        const content_w: u16 = if (needs_bar) surf.width() - 1 else surf.width();
+        // The bar only says where one is in the past: at the end there is nothing to say.
+        const needs_bar = self.show_scrollbar and total > vis and surf.width() > 4 and self.scroll_from_bottom > 0;
+        const content_w: u16 = if (self.show_scrollbar and surf.width() > 4) surf.width() - 1 else surf.width();
+        const edge: u16 = if (self.right_edge > 0) @min(self.right_edge, content_w) else content_w -| 1;
         const content = surf.sub(.{ .x = 0, .y = 0, .w = content_w, .h = surf.height() });
 
         const max_s = if (total > vis) total - vis else 0;
@@ -603,7 +688,8 @@ pub const ScrollView = struct {
         for (self.lines.items[start_line..end_line], 0..) |line, rel_i| {
             const doc_line = start_line + rel_i;
             if (line.bg_fill.tag != .default) {
-                content.fill(.{ .x = 0, .y = row_y, .w = content_w, .h = 1 }, ' ', .{ .bg = line.bg_fill });
+                const x0 = @min(line.bg_x0, content_w);
+                content.fill(.{ .x = x0, .y = row_y, .w = @min(line.bg_x1, content_w) -| x0, .h = 1 }, ' ', .{ .bg = line.bg_fill });
             }
             var col: u16 = 0;
             const r_end = line.run_start + line.run_count;
@@ -650,30 +736,30 @@ pub const ScrollView = struct {
             if (img.kitty_graphics) {
                 content.drawImage(img_rect, img.image_id, img.placement_id, clipped.crop, img.z_index);
             } else {
-                content.drawBox(img_rect, .rounded, theme.border, img.label, theme.accent_soft);
+                content.fill(img_rect, ' ', .{ .bg = theme.code_block.bg });
+                _ = content.putText(img_rect.x + 1, img_rect.y, img.label, theme.muted.withBg(theme.code_block.bg));
             }
         }
 
         // Record screen-space hitboxes and paint `[Copy]` pills on visible fenced code blocks (`#37`).
         const mut_self: *ScrollView = @constCast(self);
         mut_self.code_hit_count = 0;
-        const bg = theme.code_block.bg;
         for (self.code_regions.items, 0..) |creg, c_idx| {
             const rel_hdr: i32 = @as(i32, @intCast(creg.header_row)) - @as(i32, @intCast(start_line));
             if (rel_hdr < 0 or rel_hdr >= @as(i32, surf.height())) continue;
             const hy: u16 = @intCast(rel_hdr);
             const is_flashed = self.code_copied_flash_idx == c_idx;
             const is_hovered = self.hovered_code_idx == c_idx;
-            const lbl: []const u8 = if (is_flashed) "✓ Copied" else "[Copy]";
-            const lbl_w: u16 = @intCast(unicode.displayWidth(lbl));
-            if (content_w <= creg.indent_cols + lbl_w + 8) continue;
-            const bx: u16 = content_w -| (lbl_w + 1);
+            const lbl: []const u8 = if (is_flashed) "copied" else "copy";
+            const lbl_w: u16 = @intCast(lbl.len);
+            if (edge <= creg.indent_cols + lbl_w + 8) continue;
+            const bx: u16 = edge - lbl_w;
             const btn_st = if (is_flashed)
-                theme.success.withBg(bg)
+                theme.success
             else if (is_hovered)
-                theme.accent.merge(.{ .attrs = .{ .bold = true, .reverse = true } }).withBg(bg)
+                theme.text.merge(.{ .attrs = .{ .underline = true } })
             else
-                theme.accent_soft.withBg(bg);
+                theme.muted.merge(.{ .attrs = .{ .underline = true } });
             _ = content.putText(bx, hy, lbl, btn_st);
             if (mut_self.code_hit_count < max_code_hits) {
                 mut_self.code_hits[mut_self.code_hit_count] = .{
@@ -702,13 +788,13 @@ pub const ScrollView = struct {
             const footer_visible = footer_rel >= 0 and footer_rel < @as(i32, surf.height());
 
             const mode_lbl: []const u8 = switch (reg.mode) {
-                .png_hd => "[Unicode]",
-                .unicode_2d => "[Raw]",
-                .latex_raw => "[PNG]",
+                .png_hd => "text",
+                .unicode_2d => "source",
+                .latex_raw => "picture",
             };
-            const btn_l_lbl = "[LaTeX]";
-            const btn_p_lbl = "[PNG]";
-            const bar_w: u16 = @intCast(btn_l_lbl.len + 1 + btn_p_lbl.len + 1 + mode_lbl.len);
+            const btn_l_lbl = "copy latex";
+            const btn_p_lbl = "copy picture";
+            const bar_w: u16 = @intCast(btn_l_lbl.len + 3 + btn_p_lbl.len + 3 + mode_lbl.len);
 
             var hit: MathHit = .{
                 .region_idx = r_idx,
@@ -723,11 +809,11 @@ pub const ScrollView = struct {
                 .btn_mode = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
             };
 
-            if (footer_visible and content_w > reg.indent_cols + bar_w + 4) {
+            if (footer_visible and edge > reg.indent_cols + bar_w + 4) {
                 const fy: u16 = @intCast(footer_rel);
-                const bx0: u16 = content_w -| (bar_w + 1);
-                const bx1: u16 = bx0 + @as(u16, @intCast(btn_l_lbl.len)) + 1;
-                const bx2: u16 = bx1 + @as(u16, @intCast(btn_p_lbl.len)) + 1;
+                const bx0: u16 = edge -| bar_w;
+                const bx1: u16 = bx0 + @as(u16, @intCast(btn_l_lbl.len)) + 3;
+                const bx2: u16 = bx1 + @as(u16, @intCast(btn_p_lbl.len)) + 3;
                 hit.btn_latex = .{ .x = surf.clip.x + bx0, .y = surf.clip.y + fy, .w = @intCast(btn_l_lbl.len), .h = 1 };
                 hit.btn_png = .{ .x = surf.clip.x + bx1, .y = surf.clip.y + fy, .w = @intCast(btn_p_lbl.len), .h = 1 };
                 hit.btn_mode = .{ .x = surf.clip.x + bx2, .y = surf.clip.y + fy, .w = @intCast(mode_lbl.len), .h = 1 };
@@ -735,13 +821,12 @@ pub const ScrollView = struct {
                 const is_hovered = self.hovered_math_idx == r_idx;
                 const is_flashed = self.copied_flash_idx == r_idx;
                 if (is_flashed) {
-                    _ = content.putText(bx0, fy, "✓ Copied to clipboard", theme.success.withBg(bg));
+                    _ = content.putText(edge -| 6, fy, "copied", theme.success);
                 } else if (is_hovered) {
-                    const st_base = theme.accent_soft.withBg(bg);
-                    const st_hi = theme.accent.merge(.{ .attrs = .{ .bold = true, .reverse = true } }).withBg(bg);
-                    _ = content.putText(bx0, fy, btn_l_lbl, if (self.hovered_btn == .latex) st_hi else st_base);
-                    _ = content.putText(bx1, fy, btn_p_lbl, if (self.hovered_btn == .png) st_hi else st_base);
-                    _ = content.putText(bx2, fy, mode_lbl, if (self.hovered_btn == .mode) st_hi else st_base);
+                    const st_hi = theme.text.merge(.{ .attrs = .{ .underline = true } });
+                    _ = content.putText(bx0, fy, btn_l_lbl, if (self.hovered_btn == .latex) st_hi else theme.muted);
+                    _ = content.putText(bx1, fy, btn_p_lbl, if (self.hovered_btn == .png) st_hi else theme.muted);
+                    _ = content.putText(bx2, fy, mode_lbl, if (self.hovered_btn == .mode) st_hi else theme.muted);
                 }
             }
 
@@ -762,16 +847,7 @@ pub const ScrollView = struct {
             else
                 0;
 
-            var y: u16 = 0;
-            while (y < h_u16) : (y += 1) {
-                const in_thumb = y >= thumb_y and y < thumb_y +| thumb_h;
-                surf.putChar(
-                    bar_x,
-                    y,
-                    if (in_thumb) '┃' else '│',
-                    if (in_thumb) theme.accent_soft else theme.border,
-                );
-            }
+            surf.drawVLine(bar_x, thumb_y, thumb_h, '▐', theme.border);
         }
     }
 };
@@ -841,4 +917,25 @@ test "ScrollView mouse drag selects text across lines and extracts UTF-8 selecti
     const sel = (try sv.extractSelectedTextAlloc(gpa)).?;
     defer gpa.free(sel);
     try std.testing.expectEqualStrings("world\nsecond", sel);
+}
+
+test "ScrollView decor is drawn but never copied, and truncate goes back to a mark" {
+    const gpa = std.testing.allocator;
+    var sv: ScrollView = .{};
+    defer sv.deinit(gpa);
+    _ = try sv.beginLine(gpa, .default);
+    try sv.pushPad(gpa, 6, .{});
+    try sv.pushRun(gpa, "Read 3 files", .{});
+    try sv.pushRight(gpa, "2 s", 30, .{});
+    const m = sv.mark();
+    try sv.pushLine(gpa, "gone", .{});
+    sv.truncate(m);
+    try std.testing.expectEqual(@as(usize, 1), sv.lineCount());
+    try std.testing.expectEqual(@as(usize, 30), sv.lineWidth());
+
+    sv.sel_anchor = .{ .line = 0, .col = 0 };
+    sv.sel_head = .{ .line = 0, .col = 40 };
+    const sel = (try sv.extractSelectedTextAlloc(gpa)).?;
+    defer gpa.free(sel);
+    try std.testing.expectEqualStrings("Read 3 files", sel);
 }

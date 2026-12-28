@@ -161,7 +161,8 @@ test "Screen + 2-pass layout + ScrollView + Editor + StackedBar perform zero ste
         ed.render(screen.surface().sub(r.input), style.Theme.dark);
         status.render(screen.surface().sub(r.status), style.Theme.dark);
         const frame = try screen.diffToSlice();
-        try testing.expect(frame.len > 0);
+        // The document is shorter than the window, so nothing moves: not one byte is sent.
+        try testing.expectEqual(@as(usize, 0), frame.len);
     }
     try testing.expectEqual(@as(usize, 0), no_alloc.allocations);
 }
