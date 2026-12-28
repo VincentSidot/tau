@@ -176,11 +176,11 @@ pub fn renderView(self: *const chat_tui.ChatTuiModel, surf: tui.buffer.Surface, 
     if (!rects.input.isEmpty()) self.editor.render(surf.sub(rects.input), theme);
     if (!rects.status.isEmpty()) status.render(surf.sub(rects.status), theme);
 
-    // Interactive Shell Elevation Approval Modal (`1..5` + deny reason) overlays everything when active.
+    // Interactive Shell Elevation Approval Modal (`1..5` + deny reason + scrollable details) overlays everything when active.
     if (self.approval_modal.open) {
         const ah = self.approval_modal.measure(avail);
         const arect = tui.layout.centeredModal(full, ah.preferred.w, ah.preferred.h);
-        if (!arect.isEmpty()) self.approval_modal.render(surf.sub(arect), theme);
+        if (!arect.isEmpty()) mut_self.approval_modal.render(surf.sub(arect), theme);
         return;
     }
 

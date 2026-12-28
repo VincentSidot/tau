@@ -125,6 +125,7 @@ pub const ChatTuiModel = struct {
         self.scroll.deinit(self.gpa);
         self.autocomplete.deinit(self.gpa);
         self.math_cache.deinit(self.gpa);
+        self.approval_modal.deinit(self.gpa);
         self.model_ui.deinit();
         self.agents.deinit();
     }
@@ -208,6 +209,18 @@ pub const ChatTuiModel = struct {
                 ctx.markDirty();
             },
             .mouse => |m| {
+                if (self.approval_modal.open) {
+                    if (m.kind == .scroll) {
+                        if (m.button == .wheel_up) {
+                            self.approval_modal.scrollUp(3);
+                            ctx.markDirty();
+                        } else if (m.button == .wheel_down) {
+                            self.approval_modal.scrollDown(3);
+                            ctx.markDirty();
+                        }
+                    }
+                    return;
+                }
                 if (self.usage_modal_open) {
                     if (m.kind == .press and m.button == .left) {
                         const r = self.usage_modal_rect;
@@ -391,7 +404,7 @@ pub const ChatTuiModel = struct {
             .approval_required => |aev_val| {
                 var aev = aev_val;
                 defer aev.deinit(self.gpa);
-                self.approval_modal.showWithDeadline(aev.approval_id, aev.cmd, aev.needs, aev.reason, aev.judge_verdict, aev.timeout_ms);
+                try self.approval_modal.showWithDeadline(self.gpa, aev.approval_id, aev.cmd, aev.needs, aev.reason, aev.judge_verdict, aev.timeout_ms);
                 ctx.markDirty();
             },
             .approval_resolved => |aid| {
