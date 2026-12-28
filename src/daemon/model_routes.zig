@@ -70,6 +70,7 @@ pub fn handleLoadModel(
         d.cancelAllWork();
     }
 
+    d.notify.emitModel("model_loading", model_id);
     d.activeLlmClient().loadModel(d.gpa, model_id) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ModelBusy => {
@@ -91,6 +92,7 @@ pub fn handleLoadModel(
     };
 
     d.setActiveModel(model_id);
+    d.notify.emitModel("model_ready", model_id);
     if (parsed.value.session_id) |sid| {
         if (sid.len > 0) {
             d.engine.store.setSessionModel(sid, model_id) catch |err| {
@@ -162,6 +164,7 @@ pub fn handleUnloadModel(
     };
 
     d.setActiveModel("none");
+    d.notify.emitModel("model_unloaded", unload_req.model orelse "none");
     try routes.respondJson(d.gpa, req, .ok, protocol.ModelActionResponse{
         .success = true,
         .model = "none",

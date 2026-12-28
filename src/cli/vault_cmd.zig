@@ -25,6 +25,7 @@ pub const VaultAction = enum {
     grant,
     grants,
     revoke,
+    orphans,
 };
 
 /// Parsed options for `tau vault` (excluding shared `ConnOpts`).
@@ -40,6 +41,8 @@ pub const VaultOptions = struct {
     ttl_seconds: ?u64 = null,
     frozen: bool = false,
     grant_id: ?[]const u8 = null,
+    delete_orphan: ?[]const u8 = null,
+    confirm_yes: bool = false,
 };
 
 /// Executes a `tau vault` command against `endpoint` and returns a POSIX exit code.
@@ -63,6 +66,7 @@ pub fn runVault(
         .grant => runGrant(gpa, io, endpoint, json, opt),
         .grants => runGrantsList(gpa, io, endpoint, json),
         .revoke => runRevoke(gpa, io, endpoint, json, opt),
+        .orphans => runOrphans(gpa, io, endpoint, json, opt),
     };
 }
 
@@ -586,4 +590,48 @@ fn storeOsKeyringKek(io: std.Io, kek_b64: []const u8) bool {
         };
     }
     return false;
+}
+
+fn runOrphans(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, json: bool, opt: VaultOptions) u8 {
+    if (opt.delete_orphan) |sid| {
+        if (!opt.confirm_yes) {
+            render.writeStderr(io, "tau vault orphans: pass --yes to confirm deletion of orphan artifact directory\n");
+            return 2;
+        }
+        const path = gpa.print("/vault/orphan-artifacts/{s}", .{sid}) catch return 1;
+        defer gpa.free(path);
+        var resp = http.requestJson(gpa, io, endpoint, "DELETE", path, null) catch |err| return reportErr(io, err);
+        defer resp.deinit(gpa);
+        if (json or resp.status != 200) {
+            render.writeStdout(io, resp.body);
+            render.writeStdout(io, "\n");
+            return if (resp.status == 200) 0 else 1;
+        }
+        render.writeStdout(io, "orphan artifact directory deleted\n");
+        return 0;
+    }
+
+    var resp = http.requestJson(gpa, io, endpoint, "GET", "/vault/orphan-artifacts", null) catch |err| return reportErr(io, err);
+    defer resp.deinit(gpa);
+    if (json or resp.status != 200) {
+        render.writeStdout(io, resp.body);
+        render.writeStdout(io, "\n");
+        return if (resp.status == 200) 0 else 1;
+    }
+    const OrphanResp = struct { orphans: []const []const u8 = &.{} };
+    const parsed = std.json.parseFromSlice(OrphanResp, gpa, resp.body, .{ .ignore_unknown_fields = true }) catch {
+        render.writeStdout(io, resp.body);
+        render.writeStdout(io, "\n");
+        return 0;
+    };
+    defer parsed.deinit();
+    if (parsed.value.orphans.len == 0) {
+        render.writeStdout(io, "no orphan artifact directories\n");
+        return 0;
+    }
+    for (parsed.value.orphans) |oid| {
+        render.writeStdout(io, oid);
+        render.writeStdout(io, ".artifacts\n");
+    }
+    return 0;
 }

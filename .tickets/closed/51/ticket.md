@@ -1,7 +1,7 @@
 ---
 id: 51
 title: Search across sessions: titles and content, vault-aware
-status: OPEN
+status: CLOSED
 priority: medium
 area: daemon
 target: studio-m3
@@ -31,6 +31,7 @@ Find an old conversation from any interface.
 ## Log
 
 - 2026-12-28 created (OPEN)
+- 2026-12-28 OPEN -> CLOSED: Implemented vault-aware cross-session search (GET /search, tau search, TUI /search) via Store with accent/case folding, optional NFA regex, UTF-8-safe snippets, stable cursors, 423 when locked, --private exclusion, share-grant 403, and fixed eval history/get+search for encrypted/private sessions.
 
 ## Attachments
 

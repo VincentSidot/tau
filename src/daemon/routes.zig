@@ -101,6 +101,68 @@ pub fn dispatch(
         }
     }
 
+    if (method == .GET and std.mem.eql(u8, path, "/search")) {
+        if (grants.isShareGrantRequest(req, query)) {
+            try respondError(ra, req, .forbidden, "share grant not permitted on /search");
+            return;
+        }
+        const raw_q = queryParam(query, "q") orelse "";
+        const q = try protocol.urlDecode(ra, raw_q);
+        const proj: ?[]const u8 = if (queryParam(query, "project")) |rp|
+            (if (rp.len > 0) try protocol.urlDecode(ra, rp) else null)
+        else
+            null;
+        const kind_p: ?[]const u8 = if (queryParam(query, "kind")) |rk| (if (rk.len > 0) rk else null) else null;
+        const from_ts: ?i64 = if (queryParam(query, "from")) |rf| std.fmt.parseInt(i64, rf, 10) catch null else null;
+        const to_ts: ?i64 = if (queryParam(query, "to")) |rt| std.fmt.parseInt(i64, rt, 10) catch null else null;
+        const lim: usize = if (queryParam(query, "limit")) |rl| std.fmt.parseInt(usize, rl, 10) catch 25 else 25;
+        const cur: ?[]const u8 = if (queryParam(query, "cursor")) |rc|
+            (if (rc.len > 0) try protocol.urlDecode(ra, rc) else null)
+        else
+            null;
+        const use_rx = if (queryParam(query, "regex")) |rr|
+            std.mem.eql(u8, rr, "1") or std.mem.eql(u8, rr, "true")
+        else
+            false;
+
+        var fd_copy = client_fd;
+        const peer_check = struct {
+            fn isCancelled(ctx: *anyopaque) bool {
+                const fdp: *const std.posix.fd_t = @ptrCast(@alignCast(ctx));
+                return daemon_mod.client_tools.isPeerDisconnected(fdp.*);
+            }
+        };
+        var res = @import("core").search.searchSessions(&d.engine.store, d.gpa, .{
+            .q = q,
+            .project = proj,
+            .kind = kind_p,
+            .from_ts = from_ts,
+            .to_ts = to_ts,
+            .limit = lim,
+            .cursor = cur,
+            .use_regex = use_rx,
+        }, .{ .ctx = &fd_copy, .isCancelledFn = peer_check.isCancelled }) catch |err| switch (err) {
+            error.InvalidQuery => {
+                try respondError(ra, req, .bad_request, "missing search query parameter 'q'");
+                return;
+            },
+            error.InvalidRegex => {
+                try respondError(ra, req, .bad_request, "invalid regex query");
+                return;
+            },
+            else => |serr| {
+                try respondStoreError(ra, req, serr);
+                return;
+            },
+        };
+        defer res.deinit();
+        try respondJson(d.gpa, req, .ok, protocol.timeline.SearchResponse{
+            .hits = res.hits,
+            .next_cursor = res.next_cursor,
+        });
+        return;
+    }
+
     if (method == .GET and std.mem.eql(u8, path, "/skills")) {
         try session_routes.handleListSkills(d, req, query);
         return;
@@ -116,6 +178,18 @@ pub fn dispatch(
 
     if (std.mem.eql(u8, path, "/vram") and (method == .GET or method == .POST)) {
         try media_routes.handleVram(d, req, method);
+        return;
+    }
+    if (method == .GET and std.mem.eql(u8, path, "/vram/status")) {
+        try media_routes.handleVramArbiter(d, req, .GET, "/v1/vram/status", false, query);
+        return;
+    }
+    if (method == .POST and std.mem.eql(u8, path, "/vram/policy")) {
+        try media_routes.handleVramArbiter(d, req, .POST, "/v1/vram/policy", true, query);
+        return;
+    }
+    if (method == .POST and std.mem.eql(u8, path, "/vram/workflows")) {
+        try media_routes.handleVramArbiter(d, req, .POST, "/v1/vram/workflows", false, query);
         return;
     }
 
@@ -154,6 +228,36 @@ pub fn dispatch(
                     .delivered => try respondJson(ra, req, .ok, protocol.OkResponse{}),
                     .not_found => try respondError(ra, req, .not_found, "task not found"),
                     .not_running => try respondError(ra, req, .conflict, "task is no longer running"),
+                }
+                return;
+            }
+            if (method == .POST and std.mem.eql(u8, action, "extend")) {
+                const body = (try readBody(ra, req)) orelse {
+                    try respondError(ra, req, .payload_too_large, "request body too large");
+                    return;
+                };
+                var steps: u32 = 4;
+                if (std.mem.trim(u8, body, " \t\r\n").len > 0) {
+                    const parsed = std.json.parseFromSliceLeaky(protocol.timeline.ExtendTaskRequest, ra, body, .{ .ignore_unknown_fields = true }) catch {
+                        try respondError(ra, req, .bad_request, "invalid extend payload");
+                        return;
+                    };
+                    steps = parsed.steps;
+                }
+                switch (try d.engine.tasks.extend(&d.engine, tid, steps, d.activeLlmClient())) {
+                    .extended => {
+                        var owned_opt = try d.engine.tasks.get(tid);
+                        if (owned_opt) |*owned| {
+                            defer owned.deinit();
+                            try respondJson(ra, req, .ok, owned.info);
+                        } else {
+                            try respondJson(ra, req, .ok, protocol.OkResponse{});
+                        }
+                    },
+                    .not_found => try respondError(ra, req, .not_found, "task not found"),
+                    .already_running => try respondError(ra, req, .conflict, "task is still running"),
+                    .cannot_extend => try respondError(ra, req, .conflict, "cancelled task cannot be extended"),
+                    .too_many_active => try respondError(ra, req, .too_many_requests, "maximum concurrent tasks active"),
                 }
                 return;
             }
@@ -452,6 +556,7 @@ pub fn respondStoreError(
         error.InvalidPassphrase => try respondError(gpa, req, .unauthorized, "invalid vault passphrase or key"),
         error.SlotNotFound => try respondError(gpa, req, .not_found, "vault key slot not found"),
         error.LastSlotCannotDelete => try respondError(gpa, req, .conflict, "cannot delete the last vault key slot"),
+        error.ArtifactQuotaExceeded => try respondError(gpa, req, .payload_too_large, "private session artifact RAM limit exceeded"),
         error.OutOfMemory => return error.OutOfMemory,
     }
 }

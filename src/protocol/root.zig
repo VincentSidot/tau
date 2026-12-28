@@ -25,6 +25,10 @@ pub const modes = @import("modes.zig");
 pub const notify = @import("notify.zig");
 /// Encrypted-at-rest session vault & Neutrino L3 KV key wire types (`#32`).
 pub const vault = @import("vault.zig");
+/// Persisted step timelines, `TaskAction`, and cross-session search wire types (`#50`, `#51`).
+pub const timeline = @import("timeline.zig");
+/// Canonical step category (`#50`).
+pub const StepKind = timeline.StepKind;
 /// Granular termination reason (`Neutrino #156` / `tau #30`).
 pub const StopReason = stop.StopReason;
 /// Repetition loop detector metrics (`Neutrino #156` / `tau #30`).
@@ -121,6 +125,11 @@ pub const SessionNode = struct {
     stop_reason: ?StopReason = null,
     thinking_budget_hit: ?bool = null,
     loop_metrics: ?LoopMetrics = null,
+    /// Optional step timing & classification metadata (`#50`; never serialized to LLM prompts).
+    started_ms: ?i64 = null,
+    duration_ms: ?u64 = null,
+    thinking_ms: ?u64 = null,
+    step: ?StepKind = null,
 };
 
 /// Named branch pointer stored inside `<id>.refs.json`.
@@ -209,6 +218,8 @@ pub const SessionSummary = struct {
     profile: ?[]const u8 = null,
     /// Optional note returned by `PATCH /sessions/:id` when switching mode mid-session (`#52`).
     mode_note: ?[]const u8 = null,
+    /// Optional compact `[kind, ms]` strip (at most 24 entries) populated when `GET /sessions?timeline=1` (`#50`).
+    timeline: ?[]const timeline.TimelinePoint = null,
 };
 
 /// Returns `true` when `session_id` identifies a RAM-only `--private` session (`p-...`).
@@ -466,6 +477,12 @@ pub const TaskInfo = struct {
     @"error": ?[]const u8 = null,
     created_ts: i64 = 0,
     finished_ts: ?i64 = null,
+    /// Multi-agent hierarchy & structured timeline fields (`#50`).
+    parent_id: ?[]const u8 = null,
+    group_id: ?[]const u8 = null,
+    depth: u8 = 1,
+    name: ?[]const u8 = null,
+    actions: []const timeline.TaskAction = &.{},
 };
 
 /// Response body for `GET /tasks`.
@@ -572,6 +589,14 @@ pub const TurnEvent = struct {
     thinking_budget_hit: ?bool = null,
     loop_metrics: ?LoopMetrics = null,
     max_steps_reached: ?bool = null,
+    /// Classified step kind (`tool_start`/`tool_end`, `#50`) or denoising step number (`image_step`, `#55`).
+    step: ?timeline.StepValue = null,
+    /// 0-based image index in a multi-image generation (`image_step`, `#55`).
+    image: ?u32 = null,
+    /// Total image count in a multi-image generation (`image_step`, `#55`).
+    images: ?u32 = null,
+    /// Optional base64/data-URI denoising preview frame (`image_step`, `#55`).
+    preview: ?[]const u8 = null,
 };
 
 /// Discriminator for `TurnEvent` SSE payloads.
@@ -594,6 +619,7 @@ pub const EventKind = enum {
     image_version,
     image_audit,
     image_kept,
+    image_step,
     @"error",
 };
 

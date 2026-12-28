@@ -94,17 +94,27 @@ pub const NotificationSettings = struct {
 };
 
 /// Envelope published on `GET /events` (`#48` / `#56`).
+/// Carries lightweight daemon-wide state transitions (never raw LLM tokens or tool output).
+/// Policy: `--private` (`p-*`) sessions are never announced on `/events`; when the vault
+/// is locked, sensitive strings (`title`, `goal`, `command`, `summary`, `private_title`) are omitted.
 pub const DaemonEvent = struct {
     seq: u64 = 0,
     epoch: u64 = 0,
     ts_ms: i64 = 0,
-    /// Event kind: `"cron_fired" | "cron_done" | "notify" | "notification_seen" | "resync"`.
+    /// Event kind (`session_*`, `run_*`, `approval_*`, `task_*`, `cron_*`, `model_*`, `vram_changed`, `notify`, `notification_seen`, `resync`).
     type: []const u8,
     session_id: ?[]const u8 = null,
     run_id: ?[]const u8 = null,
+    task_id: ?[]const u8 = null,
     job_id: ?[]const u8 = null,
+    phase: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    status: ?[]const u8 = null,
     ok: ?bool = null,
     duration_ms: ?u64 = null,
+    title: ?[]const u8 = null,
+    goal: ?[]const u8 = null,
+    command: ?[]const u8 = null,
     summary: ?[]const u8 = null,
     notification: ?NotifyPayload = null,
     notification_id: ?[]const u8 = null,

@@ -86,6 +86,7 @@ pub fn run(
             break :blk execJsonCmd(gpa, io, environ_map, opt.conn, "GET", p, null, true);
         },
         .crons => |conn| execJsonCmd(gpa, io, environ_map, conn, "GET", "/crons", null, true),
+        .search => |opt| runSearch(gpa, io, environ_map, opt),
     };
 }
 
@@ -372,7 +373,26 @@ fn runVram(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.M
         }, .{ .emit_null_optional_fields = false }) catch return 1;
     }
 
-    var resp = http.requestJson(gpa, io, ep.endpoint, if (is_post) "POST" else "GET", "/vram", body_owned) catch |err| return reportClientError(io, err);
+    if (!is_post) {
+        var resp = http.requestJson(gpa, io, ep.endpoint, "GET", "/vram/status", null) catch |err| return reportClientError(io, err);
+        defer resp.deinit(gpa);
+        if (opt.conn.json or resp.status != 200) {
+            render.writeStdout(io, resp.body);
+            render.writeStdout(io, "\n");
+            return if (resp.status == 200) 0 else 1;
+        }
+        const tbl = render.formatVramStatusTable(gpa, resp.body) catch {
+            render.writeStdout(io, resp.body);
+            render.writeStdout(io, "\n");
+            return 0;
+        };
+        defer gpa.free(tbl);
+        render.writeStdout(io, tbl);
+        if (tbl.len == 0 or tbl[tbl.len - 1] != '\n') render.writeStdout(io, "\n");
+        return 0;
+    }
+
+    var resp = http.requestJson(gpa, io, ep.endpoint, "POST", "/vram", body_owned) catch |err| return reportClientError(io, err);
     defer resp.deinit(gpa);
     render.writeStdout(io, resp.body);
     render.writeStdout(io, "\n");
@@ -784,7 +804,44 @@ fn commandLogLevel(cmd: args_mod.Command) ?[]const u8 {
         .modes => |c| c.log_level,
         .profiles => |o| o.conn.log_level,
         .crons => |c| c.log_level,
+        .search => |o| o.conn.log_level,
     };
+}
+
+fn runSearch(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, opt: anytype) u8 {
+    var ep = resolveEndpoint(gpa, io, environ_map, opt.conn) orelse return 2;
+    defer ep.deinit(gpa);
+
+    const enc_q = protocol.urlEncode(gpa, opt.query) catch return 1;
+    defer gpa.free(enc_q);
+    var path: std.ArrayList(u8) = .empty;
+    defer path.deinit(gpa);
+    path.print(gpa, "/search?q={s}", .{enc_q}) catch return 1;
+    if (opt.project) |p| {
+        const ep_p = protocol.urlEncode(gpa, p) catch return 1;
+        defer gpa.free(ep_p);
+        path.print(gpa, "&project={s}", .{ep_p}) catch return 1;
+    }
+    if (opt.kind) |k| path.print(gpa, "&kind={s}", .{k}) catch return 1;
+    if (opt.limit) |l| path.print(gpa, "&limit={d}", .{l}) catch return 1;
+    if (opt.regex) path.appendSlice(gpa, "&regex=1") catch return 1;
+
+    var resp = http.requestJson(gpa, io, ep.endpoint, "GET", path.items, null) catch |err| return reportClientError(io, err);
+    defer resp.deinit(gpa);
+    if (opt.conn.json or resp.status != 200) {
+        render.writeStdout(io, resp.body);
+        render.writeStdout(io, "\n");
+        return if (resp.status == 200) 0 else 1;
+    }
+    const fmt = render.formatSearchResults(gpa, resp.body) catch {
+        render.writeStdout(io, resp.body);
+        render.writeStdout(io, "\n");
+        return 0;
+    };
+    defer gpa.free(fmt);
+    render.writeStdout(io, fmt);
+    render.writeStdout(io, "\n");
+    return 0;
 }
 
 fn runVault(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, conn: ConnOpts, opts: vault_cmd.VaultOptions) u8 {

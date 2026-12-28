@@ -26,8 +26,10 @@ const RingEntry = struct {
     /// For `.delta`/`.reasoning`: raw UTF-8 text (zero JSON overhead in ring, coalesced on replay).
     /// For all other kinds: pre-serialized `TurnEvent` JSON bytes.
     payload: []u8 = &.{},
-    /// For `.tool_call_request`: `call_id` so replay skips already-answered client tool calls.
+    /// For `.tool_call_request` / `.image_step`: `call_id` for dedup/skip on replay.
     call_id: []u8 = &.{},
+    /// For `.image_step`: 0-based image index so replay keeps only the latest preview per image (`#55`).
+    image_idx: u32 = 0,
 
     fn deinit(self: *RingEntry, gpa: Allocator) void {
         if (self.payload.len > 0) gpa.free(self.payload);
@@ -165,7 +167,7 @@ pub const SessionRun = struct {
             payload = self.gpa.dupe(u8, t) catch return;
         } else {
             payload = std.json.Stringify.valueAlloc(self.gpa, ev, .{ .emit_null_optional_fields = false }) catch return;
-            if (ev.type == .tool_call_request) {
+            if (ev.type == .tool_call_request or ev.type == .image_step) {
                 if (ev.call_id) |c| {
                     cid = self.gpa.dupe(u8, c) catch {
                         self.gpa.free(payload);
@@ -181,6 +183,30 @@ pub const SessionRun = struct {
             if (payload.len > 0) self.gpa.free(payload);
             if (cid.len > 0) self.gpa.free(cid);
             return;
+        }
+
+        // For `image_step`, compact any previous buffered entry for the same `(call_id, image)`
+        // so replay retains ONLY the latest preview per image and never floods the ring (`#55`).
+        const img_key: u32 = ev.image orelse 0;
+        if (ev.type == .image_step and self.ring_len > 0) {
+            var pos: usize = 0;
+            while (pos < self.ring_len) : (pos += 1) {
+                const idx = (self.ring_head + pos) % self.ring_cap;
+                const slot = &self.ring[idx];
+                if (slot.kind == .image_step and slot.image_idx == img_key and std.mem.eql(u8, slot.call_id, cid)) {
+                    slot.deinit(self.gpa);
+                    var k = pos;
+                    while (k + 1 < self.ring_len) : (k += 1) {
+                        const dst = (self.ring_head + k) % self.ring_cap;
+                        const src = (self.ring_head + k + 1) % self.ring_cap;
+                        self.ring[dst] = self.ring[src];
+                    }
+                    const tail = (self.ring_head + self.ring_len - 1) % self.ring_cap;
+                    self.ring[tail] = .{};
+                    self.ring_len -= 1;
+                    break;
+                }
+            }
         }
 
         self.last_seq += 1;
@@ -202,8 +228,9 @@ pub const SessionRun = struct {
             .kind = ev.type,
             .payload = payload,
             .call_id = cid,
+            .image_idx = img_key,
         };
-        if (self.ring_len == 1) self.oldest_seq = seq;
+        if (self.oldest_seq == 0) self.oldest_seq = seq;
 
         self.cond.broadcast(self.io);
         self.mu.unlock(self.io);
@@ -322,17 +349,12 @@ pub const SessionRun = struct {
                 need_resync = true;
             } else if (self.last_seq > cursor) {
                 is_replay = (self.last_seq - cursor) > 1;
-                const avail_start = self.oldest_seq;
-                const start_seq = @max(cursor + 1, avail_start);
-                const count: usize = @intCast(self.last_seq - start_seq + 1);
-                const max_drain: usize = @min(count, 256);
+                var pos: usize = 0;
+                while (pos < self.ring_len and self.ring[(self.ring_head + pos) % self.ring_cap].seq <= cursor) : (pos += 1) {}
 
-                var i: usize = 0;
-                while (i < max_drain) {
-                    const target_seq = start_seq + i;
-                    const offset: usize = @intCast(target_seq - self.oldest_seq);
-                    if (offset >= self.ring_len) break;
-                    const idx = (self.ring_head + offset) % self.ring_cap;
+                var drained: usize = 0;
+                while (pos < self.ring_len and drained < 256) {
+                    const idx = (self.ring_head + pos) % self.ring_cap;
                     const entry = &self.ring[idx];
 
                     // Coalesce consecutive `.delta` or `.reasoning` events keeping highest `seq`.
@@ -340,11 +362,8 @@ pub const SessionRun = struct {
                         const kind = entry.kind;
                         var merged: std.ArrayList(u8) = .empty;
                         var high_seq = entry.seq;
-                        while (i < max_drain) {
-                            const s2 = start_seq + i;
-                            const off2: usize = @intCast(s2 - self.oldest_seq);
-                            if (off2 >= self.ring_len) break;
-                            const e2 = &self.ring[(self.ring_head + off2) % self.ring_cap];
+                        while (pos < self.ring_len and drained < 256) {
+                            const e2 = &self.ring[(self.ring_head + pos) % self.ring_cap];
                             if (e2.kind != kind) break;
                             merged.appendSlice(gpa, e2.payload) catch {
                                 merged.deinit(gpa);
@@ -352,7 +371,8 @@ pub const SessionRun = struct {
                                 return;
                             };
                             high_seq = e2.seq;
-                            i += 1;
+                            pos += 1;
+                            drained += 1;
                         }
                         const owned = merged.toOwnedSlice(gpa) catch {
                             merged.deinit(gpa);
@@ -373,7 +393,8 @@ pub const SessionRun = struct {
                         if (pending_calls) |pc| {
                             if (!pc.isPending(self.io, self.session_id, entry.call_id)) {
                                 cursor = entry.seq;
-                                i += 1;
+                                pos += 1;
+                                drained += 1;
                                 continue;
                             }
                         }
@@ -389,8 +410,10 @@ pub const SessionRun = struct {
                         return;
                     };
                     cursor = entry.seq;
-                    i += 1;
+                    pos += 1;
+                    drained += 1;
                 }
+                if (pos >= self.ring_len and cursor < self.last_seq) cursor = self.last_seq;
             } else if (self.status != .running) {
                 is_done = true;
             } else {
@@ -755,4 +778,50 @@ test "RunRegistry #47: delta merge on replay, resync on stale cursor, client_too
     defer gout.deinit(gpa);
     try std.testing.expectEqual(@as(i32, 124), gout.exit_code);
     try std.testing.expect(std.mem.find(u8, gout.output, "no attached subscriber") != null);
+}
+
+test "SessionRun image_step compaction retains only latest preview per image across 4x12 steps and two subscribers (#55)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var reg = RunRegistry.init(gpa, io);
+    defer reg.deinit();
+    reg.ring_cap = 16;
+
+    const run = try reg.beginRun("s-img", .turn, "draw 4", true, false);
+    defer run.release();
+
+    // Push 4 images x 12 denoising steps = 48 events into a ring of capacity 16.
+    for (0..4) |img_i| {
+        for (1..13) |st| {
+            var pbuf: [64]u8 = undefined;
+            const prev = try std.mem.print(&pbuf, "data:image/png;base64,IMG{d}_STEP{d}", .{ img_i, st });
+            run.pushEvent(.{
+                .type = .image_step,
+                .call_id = "call-img-1",
+                .image = @intCast(img_i),
+                .images = 4,
+                .step = .{ .num = @intCast(st) },
+                .steps = 12,
+                .preview = prev,
+            });
+        }
+    }
+    reg.completeRun(run, .done);
+
+    // Ring must hold ONLY 4 entries (latest step 12 for each of the 4 images), never overflowing cap 16!
+    try std.testing.expectEqual(@as(usize, 4), run.ring_len);
+
+    // Two independent subscribers replaying from 0 both see only step 12 for images 0..3.
+    for (0..2) |_| {
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        run.streamToWriter(gpa, &out.writer, null, null, null, 0, false, null);
+        const s = out.written();
+        try std.testing.expect(std.mem.find(u8, s, "IMG0_STEP12") != null);
+        try std.testing.expect(std.mem.find(u8, s, "IMG1_STEP12") != null);
+        try std.testing.expect(std.mem.find(u8, s, "IMG2_STEP12") != null);
+        try std.testing.expect(std.mem.find(u8, s, "IMG3_STEP12") != null);
+        try std.testing.expect(std.mem.find(u8, s, "IMG0_STEP1\"") == null);
+    }
 }

@@ -248,6 +248,7 @@ fn turnRunWorker(job: *TurnJob) void {
 
     run.on_approval_ctx = d;
     run.onApprovalFn = onRunApproval;
+    d.notify.emitRun("run_started", run.session_id, run.run_id, "running", "running");
 
     const client = d.activeLlmClient();
     const res = d.engine.runTurnWithClientBridge(
@@ -265,6 +266,7 @@ fn turnRunWorker(job: *TurnJob) void {
         var outcome = outcome_const.*;
         outcome.deinit(d.gpa);
         d.runs.completeRun(run, .done);
+        d.notify.emitRun("run_done", run.session_id, run.run_id, null, "done");
         d.notify.maybeNotify(.answer_ready, run.session_id, run.run_id, run.prompt, dur_s, run.detach, d.isVaultLocked());
         // Stateless low-priority auto-title after first complete turn (`#49`).
         if (d.isAutoTitleEnabled()) {
@@ -285,6 +287,7 @@ fn turnRunWorker(job: *TurnJob) void {
         run.pushEvent(.{ .type = .@"error", .message = msg });
         const st: protocol.RunStatus = if (err == error.Cancelled) .cancelled else .failed;
         d.runs.completeRun(run, st);
+        d.notify.emitRun("run_failed", run.session_id, run.run_id, null, @tagName(st));
         if (st == .failed) {
             d.notify.maybeNotify(.run_failed, run.session_id, run.run_id, msg, dur_s, run.detach, d.isVaultLocked());
         }
@@ -293,6 +296,7 @@ fn turnRunWorker(job: *TurnJob) void {
 
 fn onRunApproval(raw: *anyopaque, session_id: []const u8, run_id: []const u8, cmd_opt: ?[]const u8) void {
     const d: *daemon_mod.Daemon = @ptrCast(@alignCast(raw));
+    d.notify.emitApproval("approval_required", session_id, run_id, cmd_opt, "pending");
     d.notify.maybeNotify(.approval_needed, session_id, run_id, cmd_opt, 0, true, d.isVaultLocked());
 }
 

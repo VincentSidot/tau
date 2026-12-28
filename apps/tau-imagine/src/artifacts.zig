@@ -358,6 +358,25 @@ test "lintIdeogramJson validates bboxes and catches invalid bounds and text over
     try std.testing.expect(!r_inv.valid);
 }
 
+/// Saves the denoising preview strip for iteration `iter_n` (`iters/iter_NN.steps.png`)
+/// through the vault-aware daemon artifact store (`#53`, `#55`).
+/// Explicitly disabled for `--private` (`p-*`) sessions so previews are never persisted.
+pub fn saveStepsStrip(
+    gpa: Allocator,
+    io: std.Io,
+    endpoint: protocol.Endpoint,
+    session_id: []const u8,
+    iter_n: u32,
+    strip_png: []const u8,
+) Allocator.Error!bool {
+    if (strip_png.len == 0 or protocol.isPrivateSessionId(session_id)) return false;
+    const path = try gpa.print("/sessions/{s}/artifacts/iters/iter_{d:0>2}.steps.png", .{ session_id, iter_n });
+    defer gpa.free(path);
+    var resp = @import("http").requestRaw(gpa, io, endpoint, "PUT", path, "image/png", strip_png, 32 << 20) catch return false;
+    defer resp.deinit(gpa);
+    return resp.status >= 200 and resp.status < 300;
+}
+
 test "sourceToRelArtifact resolves base, iterations, refs, and ignores raw file paths" {
     const gpa = std.testing.allocator;
     const r0 = (try sourceToRelArtifact(gpa, "0")).?;

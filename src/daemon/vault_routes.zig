@@ -72,6 +72,29 @@ pub fn dispatch(
             return true;
         }
     }
+    if (method == .GET and std.mem.eql(u8, path, "/vault/orphan-artifacts")) {
+        var orphans = store.artifacts.listOrphanArtifacts(&d.engine.store, d.gpa) catch |err| {
+            try routes.respondStoreError(d.gpa, req, err);
+            return true;
+        };
+        defer orphans.deinit();
+        const OrphanResp = struct { orphans: []const []const u8 };
+        try routes.respondJson(d.gpa, req, .ok, OrphanResp{ .orphans = orphans.ids });
+        return true;
+    }
+    if (method == .DELETE and std.mem.startsWith(u8, path, "/vault/orphan-artifacts/")) {
+        const sid = path["/vault/orphan-artifacts/".len..];
+        const deleted = store.artifacts.deleteOrphanArtifact(&d.engine.store, sid) catch |err| {
+            try routes.respondStoreError(d.gpa, req, err);
+            return true;
+        };
+        if (!deleted) {
+            try routes.respondError(d.gpa, req, .not_found, "orphan artifact directory not found");
+            return true;
+        }
+        try routes.respondJson(d.gpa, req, .ok, protocol.OkResponse{});
+        return true;
+    }
     return false;
 }
 

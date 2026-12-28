@@ -40,6 +40,15 @@ pub const AgentSpawnConfig = te.AgentSpawnConfig;
 /// Re-exported per-agent telemetry metadata (`#23`).
 pub const AgentMeta = te.AgentMeta;
 
+/// Outcome returned by `TaskManager.extend` (`#50`).
+pub const ExtendOutcome = enum {
+    extended,
+    not_found,
+    already_running,
+    cannot_extend,
+    too_many_active,
+};
+
 const TaskEntry = te.TaskEntry;
 const EventRing = te.EventRing;
 const parseTaskId = te.parseTaskId;
@@ -394,11 +403,106 @@ pub const TaskManager = struct {
         if (entry.current_activity) |old| self.gpa.free(old);
         entry.current_activity = act_copy;
         if (rec_copy) |rc| {
+            const now_ms: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(self.io).nanoseconds, std.time.ns_per_ms));
+            const dur_ms: u64 = if (entry.last_action_ts_ms > 0 and now_ms > entry.last_action_ts_ms)
+                @intCast(now_ms - entry.last_action_ts_ms)
+            else
+                0;
+            entry.last_action_ts_ms = now_ms;
             if (entry.recent_actions.items.len >= max_recent_actions) {
                 self.gpa.free(entry.recent_actions.orderedRemove(0));
             }
             entry.recent_actions.append(self.gpa, rc) catch self.gpa.free(rc);
+
+            if (self.gpa.dupe(u8, activity)) |lbl| {
+                const tool_tok = if (std.mem.findScalar(u8, activity, '(')) |p| activity[0..p] else activity;
+                const kind = core.step_kind.classifyTool(std.mem.trim(u8, tool_tok, " \t"), activity, null);
+                if (entry.timed_actions.items.len >= max_recent_actions) {
+                    const old_ta = entry.timed_actions.orderedRemove(0);
+                    self.gpa.free(old_ta.label);
+                }
+                entry.timed_actions.append(self.gpa, .{
+                    .ts_ms = now_ms,
+                    .kind = kind,
+                    .label = lbl,
+                    .duration_ms = dur_ms,
+                }) catch self.gpa.free(lbl);
+            } else |err| log.debug("timed action label alloc skipped: {t}", .{err});
         }
+    }
+
+    /// Restarts a finished/exhausted task with `extra_steps` more steps, resuming from
+    /// its previous summary inside existing concurrency limits (`POST /tasks/:id/extend`, `#50`).
+    pub fn extend(
+        self: *TaskManager,
+        engine: *core.Engine,
+        task_id: []const u8,
+        extra_steps: u32,
+        client: llm.Client,
+    ) Allocator.Error!ExtendOutcome {
+        _ = self.reapFinished();
+        const num_id = parseTaskId(task_id) orelse return .not_found;
+        const clamped = std.math.clamp(if (extra_steps == 0) @as(u32, 4) else extra_steps, 1, 32);
+
+        self.mu.lockUncancelable(self.io);
+        const entry = self.entries_by_id.get(num_id) orelse {
+            self.mu.unlock(self.io);
+            return .not_found;
+        };
+        if (entry.status == .running) {
+            self.mu.unlock(self.io);
+            return .already_running;
+        }
+        if (entry.status == .cancelled) {
+            self.mu.unlock(self.io);
+            return .cannot_extend;
+        }
+        var active: u32 = 0;
+        for (self.entry_order.items) |e| {
+            if (e.status == .running) active += 1;
+        }
+        if (active >= max_active_agents) {
+            self.mu.unlock(self.io);
+            return .too_many_active;
+        }
+
+        const old_thread = entry.thread;
+        entry.thread = null;
+        if (entry.summary) |prev_sum| {
+            const note = try self.gpa.print("Continue from your previous findings (extended +{d} steps): {s}", .{ clamped, prev_sum });
+            entry.inbox.append(self.gpa, note) catch self.gpa.free(note);
+            self.gpa.free(prev_sum);
+            entry.summary = null;
+        }
+        if (entry.err_msg) |em| {
+            self.gpa.free(em);
+            entry.err_msg = null;
+        }
+        entry.status = .running;
+        entry.phase = .thinking;
+        entry.finished_ts = null;
+        entry.max_steps += clamped;
+        entry.cancel_flag.store(false, .release);
+        if (self.completed_count > 0) self.completed_count -= 1;
+
+        const args: WorkerArgs = .{
+            .manager = self,
+            .engine = engine,
+            .entry = entry,
+            .client = client,
+            .max_steps = clamped,
+        };
+        const th = std.Thread.spawn(.{}, workerMain, .{args}) catch {
+            entry.status = .failed;
+            self.completed_count += 1;
+            self.mu.unlock(self.io);
+            if (old_thread) |ot| ot.join();
+            return .cannot_extend;
+        };
+        entry.thread = th;
+        self.mu.unlock(self.io);
+        if (old_thread) |ot| ot.join();
+        return .extended;
     }
 
     /// Appends a bounded live phase + token/tool trace chunk onto an active task entry.
@@ -794,3 +898,90 @@ pub const TaskManager = struct {
         return task_tools.execCancelTask(self, gpa, args_json);
     }
 };
+
+test "TaskManager extend restarts finished task, rejects running and cancelled, and exposes enriched TaskInfo (#50)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_path);
+    const sessions_dir = try gpa.print("{s}/sessions", .{root_path});
+    defer gpa.free(sessions_dir);
+
+    var eng = try core.Engine.init(gpa, io, sessions_dir, null);
+    defer eng.deinit();
+    const sid = try eng.store.createSession(root_path, "mock", "System");
+    defer gpa.free(sid);
+
+    var replies = [_]llm.MockReply{
+        .{ .content = "Initial findings." },
+        .{ .content = "Extended findings." },
+    };
+    var mock: llm.MockClient = .{ .io = io, .replies = &replies };
+
+    const tid = try eng.tasks.spawn(&eng, sid, "Investigate KV cache hits", null, "low", 2, mock.client());
+    defer gpa.free(tid);
+
+    // Wait for completion.
+    var deadline: usize = 0;
+    while (deadline < 200) : (deadline += 1) {
+        var info_opt = try eng.tasks.get(tid);
+        if (info_opt) |*o| {
+            defer o.deinit();
+            if (o.info.status == .done) break;
+        }
+        io.sleep(.fromMilliseconds(10), .awake) catch break;
+    }
+
+    // Verify enriched TaskInfo fields (`name`, `depth`).
+    {
+        var done_info = (try eng.tasks.get(tid)).?;
+        defer done_info.deinit();
+        try std.testing.expectEqual(protocol.TaskStatus.done, done_info.info.status);
+        try std.testing.expect(done_info.info.name != null);
+        try std.testing.expectEqualStrings("Investigate KV cache", done_info.info.name.?);
+        try std.testing.expectEqual(@as(u8, 1), done_info.info.depth);
+    }
+
+    // Extend finished task -> succeeds and increases `max_steps`.
+    try std.testing.expectEqual(ExtendOutcome.extended, try eng.tasks.extend(&eng, tid, 3, mock.client()));
+    deadline = 0;
+    while (deadline < 200) : (deadline += 1) {
+        var info_opt = try eng.tasks.get(tid);
+        if (info_opt) |*o| {
+            defer o.deinit();
+            if (o.info.status == .done and o.info.max_steps == 5) break;
+        }
+        io.sleep(.fromMilliseconds(10), .awake) catch break;
+    }
+    {
+        var ext_info = (try eng.tasks.get(tid)).?;
+        defer ext_info.deinit();
+        try std.testing.expectEqual(@as(u32, 5), ext_info.info.max_steps);
+        try std.testing.expectEqualStrings("Extended findings.", ext_info.info.summary.?);
+    }
+
+    // Unknown task -> not_found.
+    try std.testing.expectEqual(ExtendOutcome.not_found, try eng.tasks.extend(&eng, "t-9999", 2, mock.client()));
+
+    // Cancelled task -> cannot_extend.
+    var slow_replies = [_]llm.MockReply{.{ .content = "Slow", .delay_ms = 500 }};
+    var slow_mock: llm.MockClient = .{ .io = io, .replies = &slow_replies };
+    const tid2 = try eng.tasks.spawn(&eng, sid, "Slow cancelled job", null, "low", 2, slow_mock.client());
+    defer gpa.free(tid2);
+    // While running -> already_running.
+    try std.testing.expectEqual(ExtendOutcome.already_running, try eng.tasks.extend(&eng, tid2, 2, slow_mock.client()));
+    try std.testing.expect(eng.tasks.cancel(tid2));
+    deadline = 0;
+    while (deadline < 200) : (deadline += 1) {
+        var info_opt = try eng.tasks.get(tid2);
+        if (info_opt) |*o| {
+            defer o.deinit();
+            if (o.info.status == .cancelled) break;
+        }
+        io.sleep(.fromMilliseconds(10), .awake) catch break;
+    }
+    try std.testing.expectEqual(ExtendOutcome.cannot_extend, try eng.tasks.extend(&eng, tid2, 2, slow_mock.client()));
+}

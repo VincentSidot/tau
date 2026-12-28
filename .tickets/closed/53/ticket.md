@@ -1,7 +1,7 @@
 ---
 id: 53
 title: Image artifacts ignore the vault: written in cleartext, also for private sessions, and kept after session deletion
-status: OPEN
+status: CLOSED
 priority: high
 area: daemon
 target: studio-m1
@@ -37,6 +37,7 @@ created: 2026-12-28
 ## Log
 
 - 2026-12-28 created (OPEN)
+- 2026-12-28 OPEN -> CLOSED: Moved per-session artifact I/O behind Store (AEAD-encrypted under session DEK with 0700/0600 modes, bounded RAM-only for --private, 423 when locked, deleteSession cleanup, idempotent vaultMigrate encryption, and orphan listing/confirmed deletion via /vault/orphan-artifacts and tau vault orphans).
 
 ## Attachments
 

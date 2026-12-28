@@ -7,6 +7,7 @@ const store = @import("root.zig");
 const store_io = @import("io.zig");
 const vault_mod = @import("vault.zig");
 const media_mod = @import("media.zig");
+const artifacts_mod = @import("artifacts.zig");
 
 const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.vault_io);
@@ -330,16 +331,30 @@ pub fn migratePlainSessionsLocked(st: *store.Store) store.Error!protocol.vault.V
         for (sids.items) |s| st.gpa.free(s);
         sids.deinit(st.gpa);
     }
+    var enc_sids: std.ArrayList([]u8) = .empty;
+    defer {
+        for (enc_sids.items) |s| st.gpa.free(s);
+        enc_sids.deinit(st.gpa);
+    }
 
     var it = dir.iterate();
     while (it.next(st.io) catch return error.IoFailed) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".refs.json")) continue;
-        const sid = entry.name[0 .. entry.name.len - ".refs.json".len];
-        const dup = st.gpa.dupe(u8, sid) catch return error.OutOfMemory;
-        sids.append(st.gpa, dup) catch {
-            st.gpa.free(dup);
-            return error.OutOfMemory;
-        };
+        if (entry.kind != .file) continue;
+        if (std.mem.endsWith(u8, entry.name, ".refs.json")) {
+            const sid = entry.name[0 .. entry.name.len - ".refs.json".len];
+            const dup = st.gpa.dupe(u8, sid) catch return error.OutOfMemory;
+            sids.append(st.gpa, dup) catch {
+                st.gpa.free(dup);
+                return error.OutOfMemory;
+            };
+        } else if (std.mem.endsWith(u8, entry.name, ".refs.json.enc")) {
+            const sid = entry.name[0 .. entry.name.len - ".refs.json.enc".len];
+            const dup = st.gpa.dupe(u8, sid) catch return error.OutOfMemory;
+            enc_sids.append(st.gpa, dup) catch {
+                st.gpa.free(dup);
+                return error.OutOfMemory;
+            };
+        }
     }
 
     var migrated: u32 = 0;
@@ -359,6 +374,13 @@ pub fn migratePlainSessionsLocked(st: *store.Store) store.Error!protocol.vault.V
             },
         };
         migrated += 1;
+    }
+    // Also encrypt any legacy cleartext artifacts inside already-encrypted sessions (`#53`).
+    for (enc_sids.items) |sid| {
+        _ = artifacts_mod.migrateSessionArtifactsLocked(st, sid) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
     }
     return .{ .migrated = migrated, .skipped = skipped, .failed = failed };
 }
@@ -432,6 +454,7 @@ fn migrateOneSessionLocked(st: *store.Store, sid: []const u8) store.Error!void {
     for (old_media_files.items) |mp| {
         std.Io.Dir.cwd().deleteFile(st.io, mp) catch |err| log.debug("migrate unlink media skipped: {t}", .{err});
     }
+    _ = try artifacts_mod.migrateSessionArtifactsLocked(st, sid);
     st.cache.invalidate(st.gpa, sid);
 }
 

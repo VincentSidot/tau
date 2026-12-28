@@ -3,8 +3,17 @@
 
 const std = @import("std");
 const protocol = @import("protocol");
+const step_kind = @import("step_kind.zig");
 
 const Allocator = std.mem.Allocator;
+
+/// Owned timed action recorded on a `TaskEntry` (`#50`).
+pub const OwnedTaskAction = struct {
+    ts_ms: i64,
+    kind: protocol.StepKind,
+    label: []u8,
+    duration_ms: u64 = 0,
+};
 
 /// Arena-owned list of task snapshots returned by `TaskManager.list`.
 pub const OwnedTaskList = struct {
@@ -95,6 +104,9 @@ pub const TaskEntry = struct {
     current_activity: ?[]u8 = null,
     live_trace: std.ArrayList(u8) = .empty,
     recent_actions: std.ArrayList([]u8) = .empty,
+    timed_actions: std.ArrayList(OwnedTaskAction) = .empty,
+    last_action_ts_ms: i64 = 0,
+    name: ?[]u8 = null,
     reports: std.ArrayList([]u8) = .empty,
     inbox: std.ArrayList([]u8) = .empty,
     summary: ?[]u8 = null,
@@ -154,6 +166,8 @@ pub const TaskEntry = struct {
         errdefer gpa.free(goal_copy);
         const re_copy = try gpa.dupe(u8, reasoning_effort);
         errdefer gpa.free(re_copy);
+        const name_copy = try step_kind.deriveShortTaskName(gpa, goal);
+        errdefer gpa.free(name_copy);
 
         var scope_copy: ?[][]u8 = null;
         errdefer if (scope_copy) |sc| {
@@ -180,6 +194,7 @@ pub const TaskEntry = struct {
             .session_id = sid_copy,
             .goal = goal_copy,
             .reasoning_effort = re_copy,
+            .name = name_copy,
             .tools_scope = scope_copy,
             .status = .running,
             .max_steps = max_steps,
@@ -249,6 +264,9 @@ pub const TaskEntry = struct {
         self.live_trace.deinit(gpa);
         for (self.recent_actions.items) |a| gpa.free(a);
         self.recent_actions.deinit(gpa);
+        for (self.timed_actions.items) |a| gpa.free(a.label);
+        self.timed_actions.deinit(gpa);
+        if (self.name) |n| gpa.free(n);
         for (self.reports.items) |r| gpa.free(r);
         self.reports.deinit(gpa);
         for (self.inbox.items) |m| gpa.free(m);
@@ -339,6 +357,15 @@ pub fn cloneEntryInfo(a: Allocator, entry: *const TaskEntry, now_s: i64) Allocat
     const end_ts = entry.finished_ts orelse now_s;
     const recent = try a.alloc([]const u8, entry.recent_actions.items.len);
     for (entry.recent_actions.items, 0..) |act, i| recent[i] = try a.dupe(u8, act);
+    const timed = try a.alloc(protocol.timeline.TaskAction, entry.timed_actions.items.len);
+    for (entry.timed_actions.items, 0..) |ta, i| {
+        timed[i] = .{
+            .ts_ms = ta.ts_ms,
+            .kind = ta.kind,
+            .label = try a.dupe(u8, ta.label),
+            .duration_ms = ta.duration_ms,
+        };
+    }
     const reps = try a.alloc([]const u8, entry.reports.items.len);
     for (entry.reports.items, 0..) |r, i| reps[i] = try a.dupe(u8, r);
     return .{
@@ -361,5 +388,10 @@ pub fn cloneEntryInfo(a: Allocator, entry: *const TaskEntry, now_s: i64) Allocat
         .@"error" = if (entry.err_msg) |e| try a.dupe(u8, e) else null,
         .created_ts = entry.created_ts,
         .finished_ts = entry.finished_ts,
+        .parent_id = if (entry.parent_id) |p| try a.dupe(u8, p) else null,
+        .group_id = if (entry.group_id) |g| try a.dupe(u8, g) else null,
+        .depth = entry.depth,
+        .name = if (entry.name) |n| try a.dupe(u8, n) else null,
+        .actions = timed,
     };
 }

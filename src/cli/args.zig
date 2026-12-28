@@ -173,6 +173,14 @@ pub const Command = union(enum) {
         model: []const u8,
     },
     crons: ConnOpts,
+    search: struct {
+        conn: ConnOpts = .{},
+        query: []const u8,
+        project: ?[]const u8 = null,
+        kind: ?[]const u8 = null,
+        limit: ?usize = null,
+        regex: bool = false,
+    },
 };
 
 /// Errors returned while parsing CLI arguments.
@@ -220,6 +228,7 @@ pub fn parseArgs(args: []const []const u8) ParseError!Command {
     if (std.mem.eql(u8, sub, "modes")) return .{ .modes = try parseSimpleConn(args[1..]) };
     if (std.mem.eql(u8, sub, "profiles")) return parseProfilesArgs(args[1..]);
     if (std.mem.eql(u8, sub, "crons")) return .{ .crons = try parseSimpleConn(args[1..]) };
+    if (std.mem.eql(u8, sub, "search")) return parseSearchArgs(args[1..]);
 
     return error.UnknownCommand;
 }
@@ -835,6 +844,10 @@ fn parseVaultArgs(rest: []const []const u8) ParseError!Command {
             opts.use_os_keyring = true;
         } else if (std.mem.eql(u8, f, "--frozen")) {
             opts.frozen = true;
+        } else if (std.mem.eql(u8, f, "--yes")) {
+            opts.confirm_yes = true;
+        } else if (std.mem.eql(u8, f, "--delete")) {
+            opts.delete_orphan = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--ttl")) {
             opts.ttl_seconds = parseDurationSeconds(try nextVal(rest, &i)) orelse return error.InvalidNumber;
         } else if (std.mem.eql(u8, f, "-s") or std.mem.eql(u8, f, "--session")) {
@@ -875,6 +888,8 @@ fn parseVaultArgs(rest: []const []const u8) ParseError!Command {
                 opts.action = .grants;
             } else if (std.mem.eql(u8, f, "revoke")) {
                 opts.action = .revoke;
+            } else if (std.mem.eql(u8, f, "orphans")) {
+                opts.action = .orphans;
             } else {
                 return error.UnknownCommand;
             }
@@ -904,6 +919,40 @@ fn parseProfilesArgs(rest: []const []const u8) ParseError!Command {
         } else return error.UnknownFlag;
     }
     return .{ .profiles = .{ .conn = conn, .model = model orelse return error.MissingValue } };
+}
+
+fn parseSearchArgs(rest: []const []const u8) ParseError!Command {
+    var conn: ConnOpts = .{};
+    var query: ?[]const u8 = null;
+    var project: ?[]const u8 = null;
+    var kind: ?[]const u8 = null;
+    var limit: ?usize = null;
+    var regex = false;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        if (try tryParseConnFlag(rest, &i, &conn)) continue;
+        const f = rest[i];
+        if (std.mem.eql(u8, f, "--help") or std.mem.eql(u8, f, "-h")) return .help;
+        if (std.mem.eql(u8, f, "--project")) {
+            project = try nextVal(rest, &i);
+        } else if (std.mem.eql(u8, f, "--kind")) {
+            kind = try nextVal(rest, &i);
+        } else if (std.mem.eql(u8, f, "--limit")) {
+            limit = std.fmt.parseInt(usize, try nextVal(rest, &i), 10) catch return error.InvalidNumber;
+        } else if (std.mem.eql(u8, f, "--regex")) {
+            regex = true;
+        } else if (f.len > 0 and f[0] != '-' and query == null) {
+            query = f;
+        } else return error.UnknownFlag;
+    }
+    return .{ .search = .{
+        .conn = conn,
+        .query = query orelse return error.MissingValue,
+        .project = project,
+        .kind = kind,
+        .limit = limit,
+        .regex = regex,
+    } };
 }
 
 fn parseWatchArgs(rest: []const []const u8) ParseError!Command {

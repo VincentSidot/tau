@@ -1,7 +1,7 @@
 ---
 id: 45
 title: Relay the full neutrino VRAM arbiter (/vram/status, /vram/policy, /vram/workflows) and use it in tau vram
-status: OPEN
+status: CLOSED
 priority: high
 area: daemon
 target: studio-m1
@@ -34,6 +34,7 @@ tau relays an older, narrower route, so interfaces either miss the information o
 ## Log
 
 - 2026-12-28 created (OPEN)
+- 2026-12-28 OPEN -> CLOSED: Added thin pass-through VRAM arbiter proxies (GET /vram/status, POST /vram/policy with share-grant denial, POST /vram/workflows) factored via proxyJsonEndpoint, plus formatted table & --json output in tau vram and TUI /vram.
 
 ## Attachments
 

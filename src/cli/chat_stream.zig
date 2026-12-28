@@ -351,6 +351,10 @@ pub const ChatAsyncEvent = union(enum) {
     models_snapshot: chat_models.OwnedModelsSnapshot,
     model_action_done: chat_models.ModelActionEvent,
     shell_done: chat_shell.ShellResultEvent,
+    image_preview: struct {
+        label: []u8,
+        png_bytes: []u8,
+    },
 };
 
 /// Optional desktop `client_tools` callback wiring passed into `sseTurnWorker`.
@@ -491,6 +495,43 @@ pub fn sseTurnWorker(
                 .@"error" => {
                     const msg = self.gpa.dupe(u8, ev.message orelse "unknown error") catch return;
                     self.queue.putOneUncancelable(self.io, .{ .custom = .{ .turn_error = msg } }) catch self.gpa.free(msg);
+                },
+                .image_step => {
+                    const step_n: u32 = if (ev.step) |sv| switch (sv) {
+                        .num => |n| n,
+                        .kind => 0,
+                    } else 0;
+                    const msg = self.gpa.print("[image {d}/{d} step {d}/{d}]", .{
+                        (ev.image orelse 0) + 1,
+                        ev.images orelse 1,
+                        step_n,
+                        ev.steps orelse 0,
+                    }) catch return;
+                    self.queue.putOneUncancelable(self.io, .{ .custom = .{ .system_note = msg } }) catch self.gpa.free(msg);
+                    if (ev.preview) |pv| {
+                        if (std.mem.startsWith(u8, pv, "data:image/png;base64,")) {
+                            const b64 = pv["data:image/png;base64,".len..];
+                            if (std.base64.standard.Decoder.calcSizeForSlice(b64) catch null) |dlen| {
+                                if (dlen > 0 and dlen <= (4 << 20)) {
+                                    if (self.gpa.alloc(u8, dlen) catch null) |raw_png| {
+                                        if (std.base64.standard.Decoder.decode(raw_png, b64)) |_| {
+                                            const lbl = self.gpa.print("preview step {d}/{d}", .{ step_n, ev.steps orelse 0 }) catch {
+                                                self.gpa.free(raw_png);
+                                                return;
+                                            };
+                                            self.queue.putOneUncancelable(self.io, .{ .custom = .{ .image_preview = .{
+                                                .label = lbl,
+                                                .png_bytes = raw_png,
+                                            } } }) catch {
+                                                self.gpa.free(lbl);
+                                                self.gpa.free(raw_png);
+                                            };
+                                        } else |_| self.gpa.free(raw_png);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 },
                 .resync, .image_plan, .image_version, .image_audit, .image_kept => {},
                 .usage => {
@@ -672,6 +713,7 @@ pub fn execDaemonSlash(
             var resp = http.requestJson(gpa, io, st.endpoint, "GET", "/modes", null) catch
                 return .{ .toast = "failed to query /modes", .toast_level = .err };
             defer resp.deinit(gpa);
+            if (resp.status < 200 or resp.status >= 300) return formatHttpSlashErr(gpa, "/modes", resp);
             return .{ .system_body = try gpa.dupe(u8, resp.body) };
         },
         .profile_cmd => |arg_opt| {
@@ -683,43 +725,62 @@ pub fn execDaemonSlash(
                 var resp = http.requestJson(gpa, io, st.endpoint, "PATCH", path, body) catch
                     return .{ .toast = "failed to update profile", .toast_level = .err };
                 defer resp.deinit(gpa);
-                return if (resp.status == 200)
-                    .{ .toast = "profile updated", .toast_level = .success }
-                else
-                    .{ .toast = "failed to update profile", .toast_level = .err };
+                if (resp.status < 200 or resp.status >= 300) return formatHttpSlashErr(gpa, "/profile", resp);
+                return .{ .toast = "profile updated", .toast_level = .success };
             }
             const path = try gpa.print("/profiles/{s}", .{st.model orelse "default"});
             defer gpa.free(path);
             var resp = http.requestJson(gpa, io, st.endpoint, "GET", path, null) catch
                 return .{ .toast = "failed to query /profiles", .toast_level = .err };
             defer resp.deinit(gpa);
+            if (resp.status < 200 or resp.status >= 300) return formatHttpSlashErr(gpa, "/profiles", resp);
             return .{ .system_body = try gpa.dupe(u8, resp.body) };
         },
         .vram => {
-            var resp = http.requestJson(gpa, io, st.endpoint, "GET", "/vram", null) catch
-                return .{ .toast = "failed to query /vram", .toast_level = .err };
+            var resp = http.requestJson(gpa, io, st.endpoint, "GET", "/vram/status", null) catch
+                return .{ .toast = "failed to query /vram/status", .toast_level = .err };
             defer resp.deinit(gpa);
-            return .{ .system_body = try gpa.dupe(u8, resp.body) };
+            if (resp.status < 200 or resp.status >= 300) return formatHttpSlashErr(gpa, "/vram", resp);
+            return .{ .system_body = try render.formatVramStatusTable(gpa, resp.body) };
         },
         .void_cmd => |arg_opt| return try chat_perms.execVoidSlash(gpa, io, st, arg_opt),
         .tasks => {
-            const path = try gpa.print("/sessions/{s}/tasks", .{st.session_id});
+            const path = try gpa.print("/tasks?session_id={s}", .{st.session_id});
             defer gpa.free(path);
             var resp = http.requestJson(gpa, io, st.endpoint, "GET", path, null) catch
                 return .{ .toast = "failed to query tasks", .toast_level = .err };
             defer resp.deinit(gpa);
-            return .{ .system_body = try gpa.dupe(u8, resp.body) };
+            if (resp.status < 200 or resp.status >= 300) return formatHttpSlashErr(gpa, "/tasks", resp);
+            return .{ .system_body = try render.formatTasksTable(gpa, resp.body) };
         },
         .tree => {
-            const path = try gpa.print("/sessions/{s}/tree", .{st.session_id});
+            const path = try gpa.print("/sessions/{s}", .{st.session_id});
             defer gpa.free(path);
             var resp = http.requestJson(gpa, io, st.endpoint, "GET", path, null) catch
-                return .{ .toast = "failed to query tree", .toast_level = .err };
+                return .{ .toast = "failed to query session tree", .toast_level = .err };
             defer resp.deinit(gpa);
-            return .{ .system_body = try gpa.dupe(u8, resp.body) };
+            if (resp.status < 200 or resp.status >= 300) return formatHttpSlashErr(gpa, "/tree", resp);
+            return .{ .system_body = try render.formatSessionTree(gpa, resp.body, st.branch) };
+        },
+        .search => |arg_opt| {
+            const q = arg_opt orelse return .{ .toast = "usage: /search <words>", .toast_level = .warning };
+            const enc = try protocol.urlEncode(gpa, q);
+            defer gpa.free(enc);
+            const path = try gpa.print("/search?q={s}", .{enc});
+            defer gpa.free(path);
+            var resp = http.requestJson(gpa, io, st.endpoint, "GET", path, null) catch
+                return .{ .toast = "failed to query /search", .toast_level = .err };
+            defer resp.deinit(gpa);
+            if (resp.status < 200 or resp.status >= 300) return formatHttpSlashErr(gpa, "/search", resp);
+            return .{ .system_body = try render.formatSearchResults(gpa, resp.body) };
         },
         else => return .{ .toast = "command executed", .toast_level = .info },
     }
+}
+
+fn formatHttpSlashErr(gpa: Allocator, cmd_label: []const u8, resp: http.HttpResponse) Allocator.Error!DaemonSlashOutcome {
+    const msg = try gpa.print("error ({d}) from {s}: {s}", .{ resp.status, cmd_label, resp.body });
+    return .{ .toast = "daemon returned an error", .toast_level = .err, .system_body = msg };
 }
 
 const DaemonTelemetryJson = struct {

@@ -334,6 +334,26 @@ pub const ChatTuiModel = struct {
                 try self.pushSystem(msg);
                 ctx.markDirty();
             },
+            .image_preview => |pv| {
+                defer self.gpa.free(pv.label);
+                defer self.gpa.free(pv.png_bytes);
+                if (ctx.caps.kitty_graphics) {
+                    const kid = try self.stageImagePreview(ctx, pv.label, pv.png_bytes);
+                    if (kid > 0 and self.entries.items.len > 0) {
+                        const info = tui.graphics.parsePngInfo(pv.png_bytes) catch null;
+                        if (info) |inf| {
+                            const last = &self.entries.items[self.entries.items.len - 1];
+                            try last.images.append(self.gpa, .{
+                                .label = try self.gpa.dupe(u8, pv.label),
+                                .image_id = kid,
+                                .px_w = inf.width,
+                                .px_h = inf.height,
+                            });
+                        }
+                    }
+                }
+                ctx.markDirty();
+            },
             .turn_finished => |was_canceled| {
                 self.streaming = false;
                 self.agents.finishMainTurn();

@@ -40,6 +40,10 @@ pub const cron_expr_mod = @import("cron_expr.zig");
 pub const scheduler_mod = @import("scheduler.zig");
 /// `loop/*` and `cron/*` Lisp `eval` host bindings (`#28` / `#29`).
 pub const eval_autonomy_mod = @import("eval_autonomy.zig");
+/// Pure step classifier, compact session timeline builder, and task-name helper (`#50`).
+pub const step_kind = @import("step_kind.zig");
+/// Vault-aware cross-session search across titles & content (`#51`).
+pub const search = @import("search.zig");
 const eval_host_mod = @import("eval_host.zig");
 const eval_ctx_mod = @import("eval_ctx.zig");
 
@@ -366,13 +370,13 @@ pub const Engine = struct {
             }
         }
 
-        var bridge: SinkBridge = .{ .sink = sink };
-        const delta_sink: ?llm.DeltaSink = if (sink != null) .{
+        var bridge: SinkBridge = .{ .sink = sink, .io = self.store.io };
+        const delta_sink: ?llm.DeltaSink = .{
             .ctx = &bridge,
             .onReasoningFn = SinkBridge.onReasoning,
             .onContentFn = SinkBridge.onContent,
             .onProgressFn = SinkBridge.onProgress,
-        } else null;
+        };
 
         var auto_thinking = thinking_mod.resolveForTurn(eff.reasoning_effort, turn_content);
         const is_auto_thinking = if (eff.reasoning_effort) |re| std.mem.eql(u8, re, "auto") else false;
@@ -416,6 +420,9 @@ pub const Engine = struct {
             var kv_id_buf: [store.vault.kv_key_id_len]u8 = undefined;
             const is_priv = protocol.isPrivateSessionId(session_id);
             const kv_key_id = if (is_priv) null else self.store.sessionKvKeyId(session_id, &kv_id_buf);
+            const asst_started_ms: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(self.store.io).nanoseconds, std.time.ns_per_ms));
+            const asst_t0_ns = std.Io.Clock.awake.now(self.store.io).nanoseconds;
+            bridge.resetTiming();
             var completion = try client.completeStream(gpa, .{
                 .model = owned_refs.refs.model,
                 .nodes = resolved.nodes,
@@ -467,6 +474,17 @@ pub const Engine = struct {
             const proto_calls = try llm.sse.asProtocolCalls(gpa, completion.tool_calls);
             defer gpa.free(proto_calls);
 
+            const asst_dur_ms: u64 = blk: {
+                const elapsed_ns = std.Io.Clock.awake.now(self.store.io).nanoseconds - asst_t0_ns;
+                break :blk if (elapsed_ns > 0) @intCast(@divTrunc(elapsed_ns, std.time.ns_per_ms)) else 0;
+            };
+            const asst_thinking_ms: ?u64 = if (completion.reasoning.len > 0) bridge.thinkingMs() else null;
+            const asst_step: protocol.StepKind = if (proto_calls.len == 0)
+                .answer
+            else if (completion.reasoning.len > 0)
+                .think
+            else
+                .other;
             const asst_id = try self.store.appendNodeOnBranch(session_id, target_branch, null, .{
                 .id = "",
                 .kind = .assistant,
@@ -476,6 +494,10 @@ pub const Engine = struct {
                 .stop_reason = completion.stop_reason,
                 .thinking_budget_hit = if (completion.thinking_budget_hit) true else null,
                 .loop_metrics = completion.loop_metrics,
+                .started_ms = asst_started_ms,
+                .duration_ms = asst_dur_ms,
+                .thinking_ms = asst_thinking_ms,
+                .step = asst_step,
             });
             gpa.free(last_head);
             last_head = asst_id;
@@ -603,12 +625,17 @@ pub const Engine = struct {
                     cancelled_mid_batch = true;
                     continue;
                 }
+                const custom_step: ?[]const u8 = if (cfg.findTool(tc.name)) |ct| ct.step else null;
+                const tool_step = step_kind.classifyTool(tc.name, tc.arguments, custom_step);
+                const tool_started_ms: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(self.store.io).nanoseconds, std.time.ns_per_ms));
+                const tool_t0_ns = std.Io.Clock.awake.now(self.store.io).nanoseconds;
                 if (sink) |s| {
                     s.emit(.{
                         .type = .tool_start,
                         .call_id = tc.id,
                         .name = tc.name,
                         .arguments = tc.arguments,
+                        .step = .{ .kind = tool_step },
                     });
                 }
 
@@ -690,6 +717,10 @@ pub const Engine = struct {
                         tr.output = merged;
                     }
                 }
+                const tool_dur_ms: u64 = blk: {
+                    const elapsed_ns = std.Io.Clock.awake.now(self.store.io).nanoseconds - tool_t0_ns;
+                    break :blk if (elapsed_ns > 0) @intCast(@divTrunc(elapsed_ns, std.time.ns_per_ms)) else 0;
+                };
                 const tool_node_id = try self.store.appendNodeOnBranch(session_id, target_branch, null, .{
                     .id = "",
                     .kind = .tool,
@@ -698,6 +729,9 @@ pub const Engine = struct {
                     .content = tr.output,
                     .images = tr_imgs,
                     .exit_code = tr.exit_code,
+                    .started_ms = tool_started_ms,
+                    .duration_ms = tool_dur_ms,
+                    .step = tool_step,
                 });
                 gpa.free(last_head);
                 last_head = tool_node_id;
@@ -709,6 +743,8 @@ pub const Engine = struct {
                         .name = tc.name,
                         .output = tr.output,
                         .exit_code = tr.exit_code,
+                        .step = .{ .kind = tool_step },
+                        .elapsed_ms = tool_dur_ms,
                     });
                 }
             }
@@ -866,9 +902,27 @@ pub const defaultTemperatureForEffort = thinking_mod.defaultTemperatureForEffort
 
 const SinkBridge = struct {
     sink: ?EventSink,
+    io: std.Io,
+    first_reasoning_ns: ?i96 = null,
+    last_reasoning_ns: ?i96 = null,
+
+    fn resetTiming(self: *SinkBridge) void {
+        self.first_reasoning_ns = null;
+        self.last_reasoning_ns = null;
+    }
+
+    fn thinkingMs(self: *const SinkBridge) u64 {
+        const s = self.first_reasoning_ns orelse return 0;
+        const e = self.last_reasoning_ns orelse return 0;
+        if (e <= s) return 0;
+        return @intCast(@divTrunc(e - s, std.time.ns_per_ms));
+    }
 
     fn onReasoning(ctx: *anyopaque, text: []const u8) void {
         const self: *SinkBridge = @ptrCast(@alignCast(ctx));
+        const now = std.Io.Clock.awake.now(self.io).nanoseconds;
+        if (self.first_reasoning_ns == null) self.first_reasoning_ns = now;
+        self.last_reasoning_ns = now;
         if (self.sink) |s| s.emit(.{ .type = .reasoning, .text = text });
     }
 
@@ -910,4 +964,6 @@ test {
     _ = @import("tests_permissions.zig");
     _ = @import("tests_autonomy.zig");
     _ = @import("tests_mcp.zig");
+    _ = step_kind;
+    _ = search;
 }

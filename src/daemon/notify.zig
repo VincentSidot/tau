@@ -11,6 +11,7 @@ const protocol = @import("protocol");
 const core = @import("core");
 const daemon_mod = @import("root.zig");
 const routes = @import("routes.zig");
+const grants = @import("grants.zig");
 
 const nw = protocol.notify;
 const Allocator = std.mem.Allocator;
@@ -139,6 +140,7 @@ pub const NotificationManager = struct {
 
     /// Publishes a `cron_fired` event on `/events`.
     pub fn emitCronFired(self: *NotificationManager, session_id: []const u8, job_id: []const u8) void {
+        if (protocol.isPrivateSessionId(session_id)) return;
         const ts_ms = nowUnixMs(self.io);
         self.publishEvent(.{
             .ts_ms = ts_ms,
@@ -158,16 +160,116 @@ pub const NotificationManager = struct {
         summary: []const u8,
         vault_locked: bool,
     ) void {
+        if (protocol.isPrivateSessionId(session_id)) return;
         const ts_ms = nowUnixMs(self.io);
-        self.publishEvent(.{
+        const ev_locked: nw.DaemonEvent = .{
             .ts_ms = ts_ms,
             .type = "cron_done",
             .session_id = session_id,
             .job_id = job_id,
             .ok = ok,
             .duration_ms = duration_ms,
-            .summary = if (vault_locked) null else summary,
+        };
+        var ev_unlocked = ev_locked;
+        if (!vault_locked and summary.len > 0) ev_unlocked.summary = summary;
+        self.publishDualEvent(ev_unlocked, ev_locked, null);
+    }
+
+    /// Publishes `session_created | session_updated | session_deleted` (`#48`).
+    /// Never announces `--private` (`p-*`) sessions; redacts `title` when vault locked.
+    pub fn emitSession(self: *NotificationManager, ev_type: []const u8, session_id: []const u8, title_opt: ?[]const u8) void {
+        if (protocol.isPrivateSessionId(session_id)) return;
+        const ts_ms = nowUnixMs(self.io);
+        const ev_l: nw.DaemonEvent = .{ .ts_ms = ts_ms, .type = ev_type, .session_id = session_id };
+        var ev_u = ev_l;
+        ev_u.title = title_opt;
+        self.publishDualEvent(ev_u, ev_l, null);
+    }
+
+    /// Publishes `run_started | run_phase | run_done | run_failed` (`#48`).
+    pub fn emitRun(
+        self: *NotificationManager,
+        ev_type: []const u8,
+        session_id: []const u8,
+        run_id: []const u8,
+        phase_opt: ?[]const u8,
+        status_opt: ?[]const u8,
+    ) void {
+        if (protocol.isPrivateSessionId(session_id)) return;
+        const ts_ms = nowUnixMs(self.io);
+        self.publishEvent(.{
+            .ts_ms = ts_ms,
+            .type = ev_type,
+            .session_id = session_id,
+            .run_id = run_id,
+            .phase = phase_opt,
+            .status = status_opt,
         }, null);
+    }
+
+    /// Publishes `approval_required | approval_resolved` (`#48`, command redacted when locked).
+    pub fn emitApproval(
+        self: *NotificationManager,
+        ev_type: []const u8,
+        session_id: []const u8,
+        run_id_opt: ?[]const u8,
+        cmd_opt: ?[]const u8,
+        status_opt: ?[]const u8,
+    ) void {
+        if (protocol.isPrivateSessionId(session_id)) return;
+        const ts_ms = nowUnixMs(self.io);
+        const ev_l: nw.DaemonEvent = .{
+            .ts_ms = ts_ms,
+            .type = ev_type,
+            .session_id = session_id,
+            .run_id = run_id_opt,
+            .status = status_opt,
+        };
+        var ev_u = ev_l;
+        ev_u.command = cmd_opt;
+        self.publishDualEvent(ev_u, ev_l, null);
+    }
+
+    /// Publishes `task_started | task_progress | task_done` (`#48`, goal redacted when locked).
+    pub fn emitTask(
+        self: *NotificationManager,
+        ev_type: []const u8,
+        session_id: []const u8,
+        task_id: []const u8,
+        goal_opt: ?[]const u8,
+        status_opt: ?[]const u8,
+    ) void {
+        if (protocol.isPrivateSessionId(session_id)) return;
+        const ts_ms = nowUnixMs(self.io);
+        const ev_l: nw.DaemonEvent = .{
+            .ts_ms = ts_ms,
+            .type = ev_type,
+            .session_id = session_id,
+            .task_id = task_id,
+            .status = status_opt,
+        };
+        var ev_u = ev_l;
+        ev_u.goal = goal_opt;
+        self.publishDualEvent(ev_u, ev_l, null);
+    }
+
+    /// Publishes `model_loading | model_ready | model_unloaded` (`#48`).
+    pub fn emitModel(self: *NotificationManager, ev_type: []const u8, model: []const u8) void {
+        const ts_ms = nowUnixMs(self.io);
+        self.publishEvent(.{ .ts_ms = ts_ms, .type = ev_type, .model = model }, null);
+    }
+
+    /// Publishes `vram_changed` (`#48`).
+    pub fn emitVramChanged(self: *NotificationManager) void {
+        const ts_ms = nowUnixMs(self.io);
+        self.publishEvent(.{ .ts_ms = ts_ms, .type = "vram_changed" }, null);
+    }
+
+    /// Wakes `/events` and `/sessions/:id/events` condition waiters (`#48`).
+    pub fn wakeWaiters(self: *NotificationManager) void {
+        self.mu.lockUncancelable(self.io);
+        self.cond.broadcast(self.io);
+        self.mu.unlock(self.io);
     }
 
     /// Evaluates trigger policy at `now_unix_sec` (fake-clock injectable) and emits a
@@ -398,6 +500,35 @@ pub const NotificationManager = struct {
         self.mu.unlock(self.io);
     }
 
+    fn publishDualEvent(self: *NotificationManager, ev_unlocked: nw.DaemonEvent, ev_locked: nw.DaemonEvent, notify_id_opt: ?[]const u8) void {
+        self.mu.lockUncancelable(self.io);
+        const seq = self.next_seq;
+        self.next_seq += 1;
+        var eu = ev_unlocked;
+        eu.seq = seq;
+        eu.epoch = self.epoch;
+        var el = ev_locked;
+        el.seq = seq;
+        el.epoch = self.epoch;
+        const j_l = std.json.Stringify.valueAlloc(self.gpa, el, .{ .emit_null_optional_fields = false }) catch {
+            self.mu.unlock(self.io);
+            return;
+        };
+        const j_u = std.json.Stringify.valueAlloc(self.gpa, eu, .{ .emit_null_optional_fields = false }) catch {
+            self.gpa.free(j_l);
+            self.mu.unlock(self.io);
+            return;
+        };
+        const slot = &self.ring[seq % event_ring_cap];
+        slot.deinit(self.gpa);
+        slot.seq = seq;
+        slot.notify_id = if (notify_id_opt) |nid| (self.gpa.dupe(u8, nid) catch null) else null;
+        slot.json_locked = j_l;
+        slot.json_unlocked = j_u;
+        self.cond.broadcast(self.io);
+        self.mu.unlock(self.io);
+    }
+
     fn publishEventLocked(self: *NotificationManager, ev_in: nw.DaemonEvent, notify_id_opt: ?[]const u8) void {
         const seq = self.next_seq;
         self.next_seq += 1;
@@ -480,6 +611,10 @@ pub fn dispatch(
             try routes.respondError(d.gpa, req, .method_not_allowed, "method not allowed");
             return true;
         }
+        if (grants.isShareGrantRequest(req, query)) {
+            try routes.respondError(d.gpa, req, .forbidden, "share grant not permitted on /events");
+            return true;
+        }
         try handleEventStream(d, req, query, client_fd);
         return true;
     }
@@ -547,6 +682,7 @@ fn handleEventStream(
     client_fd: std.posix.fd_t,
 ) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
     const after_seq = parseQueryU64(query, "after");
+    const req_epoch = parseQueryU64(query, "epoch");
     const wait_ms = parseQueryU64(query, "wait_ms");
     const deadline_ns: ?i96 = if (wait_ms > 0)
         std.Io.Clock.awake.now(d.io).nanoseconds + @as(i96, @intCast(wait_ms)) * std.time.ns_per_ms
@@ -564,6 +700,22 @@ fn handleEventStream(
 
     var cursor: u64 = after_seq;
     var last_ping_ns = std.Io.Clock.awake.now(d.io).nanoseconds;
+
+    // If caller supplied a prior `epoch` from before a daemon restart, emit `resync` immediately (`#48`).
+    if (req_epoch > 0 and req_epoch != d.notify.epoch) {
+        d.notify.mu.lockUncancelable(d.io);
+        const latest_now = d.notify.next_seq - 1;
+        d.notify.mu.unlock(d.io);
+        const ev_json = try std.json.Stringify.valueAlloc(d.gpa, nw.DaemonEvent{
+            .seq = latest_now,
+            .epoch = d.notify.epoch,
+            .ts_ms = nowUnixMs(d.io),
+            .type = "resync",
+        }, .{ .emit_null_optional_fields = false });
+        defer d.gpa.free(ev_json);
+        if (!writeSseFrame(&bw, latest_now, ev_json)) return;
+        cursor = latest_now;
+    }
 
     while (!d.stop_flag.load(.acquire)) {
         const flags = d.engine.store.vaultFlags();
@@ -742,4 +894,76 @@ test "notify #56: fake-clock thresholds, quiet hours, dedup on reconnect, neutra
     defer all.deinit();
     try std.testing.expectEqual(@as(usize, 1), all.jobs.len);
     try std.testing.expectEqualStrings("job-keep", all.jobs[0].id);
+}
+
+test "daemon events #48: replay, ring resync, epoch change, locked redaction, private suppression & grant refusal" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const test_http = @import("test_http.zig");
+
+    var mgr = NotificationManager.init(gpa, io);
+    defer mgr.deinit();
+
+    // 1. Private sessions (`p-*`) are never announced on `/events`.
+    mgr.emitSession("session_created", "p-secret-1", "Private title");
+    mgr.emitSession("session_created", "s-pub-1", "Public title");
+    mgr.emitApproval("approval_required", "s-pub-1", "r-1", "rm -rf /secret", "pending");
+
+    var resync = false;
+    var last: u64 = 0;
+    const locked_frames = try mgr.collectReplay(gpa, 0, true, &resync, &last);
+    defer {
+        for (locked_frames) |f| gpa.free(f);
+        gpa.free(locked_frames);
+    }
+    try std.testing.expect(!resync);
+    try std.testing.expectEqual(@as(usize, 2), locked_frames.len);
+    for (locked_frames) |f| {
+        try std.testing.expect(std.mem.find(u8, f, "p-secret-1") == null);
+        try std.testing.expect(std.mem.find(u8, f, "Public title") == null);
+        try std.testing.expect(std.mem.find(u8, f, "rm -rf /secret") == null);
+    }
+
+    // 2. Overflow ring past `event_ring_cap` -> stale cursor triggers `resync`.
+    for (0..(event_ring_cap + 10)) |_| mgr.emitVramChanged();
+    const wrapped = try mgr.collectReplay(gpa, 1, false, &resync, &last);
+    defer {
+        for (wrapped) |f| gpa.free(f);
+        gpa.free(wrapped);
+    }
+    try std.testing.expect(resync);
+
+    // 3. Live daemon `/events`: epoch mismatch emits `resync`, and share grant is refused with 403.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_abs);
+    const sock_path = try gpa.print("{s}/tau.sock", .{tmp_abs});
+    defer gpa.free(sock_path);
+    const sess_dir = try gpa.print("{s}/sessions", .{tmp_abs});
+    defer gpa.free(sess_dir);
+
+    var d = try daemon_mod.Daemon.bind(gpa, io, .{
+        .endpoint = .{ .unix = sock_path },
+        .sessions_dir = sess_dir,
+    });
+    defer d.deinit();
+
+    const ua = try std.Io.net.UnixAddress.init(sock_path);
+    const Ctx = struct {
+        d: *daemon_mod.Daemon,
+        fn run(self: @This()) void {
+            for (0..2) |_| _ = self.d.serveOne();
+        }
+    };
+    const th = try std.Thread.spawn(.{}, Ctx.run, .{Ctx{ .d = &d }});
+    defer th.join();
+
+    const r_grant = try test_http.get(gpa, io, ua, "/events?token=tau_share_0123456789abcdef0123456789abcdef");
+    defer gpa.free(r_grant);
+    try std.testing.expect(std.mem.find(u8, r_grant, "403 Forbidden") != null);
+
+    const r_epoch = try test_http.get(gpa, io, ua, "/events?after=0&epoch=1&wait_ms=10");
+    defer gpa.free(r_epoch);
+    try std.testing.expect(std.mem.find(u8, r_epoch, "\"type\":\"resync\"") != null);
 }

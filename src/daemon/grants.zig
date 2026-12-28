@@ -314,6 +314,21 @@ pub fn handleRevokeGrant(
     try routes.respondJson(d.gpa, req, .ok, protocol.OkResponse{});
 }
 
+/// Returns `true` when `req` carries a share-grant token (`tau_share_...`) via
+/// `Authorization`, `X-Share-Token`, or `?token=` query parameter (`#45`, `#48`, `#51`).
+pub fn isShareGrantRequest(req: *const std.http.Server.Request, query: []const u8) bool {
+    if (routes.queryParam(query, "token")) |tok| {
+        if (std.mem.startsWith(u8, tok, "tau_share_")) return true;
+    }
+    var it = req.iterateHeaders();
+    while (it.next()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "authorization") or std.ascii.eqlIgnoreCase(h.name, "x-share-token")) {
+            if (std.mem.find(u8, h.value, "tau_share_") != null) return true;
+        }
+    }
+    return false;
+}
+
 /// Dispatches read-only `GET /share/:token` and `GET /share/:token/media/:filename`.
 pub fn dispatchShare(
     d: *daemon_mod.Daemon,

@@ -14,6 +14,8 @@ pub const vault = @import("vault.zig");
 pub const vault_io = @import("vault_io.zig");
 /// Session metadata patch, filter, and summary cache helpers (`#49`).
 pub const meta = @import("meta.zig");
+/// Vault-aware & RAM-backed per-session image artifact store (`#53`).
+pub const artifacts = @import("artifacts.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -37,6 +39,7 @@ pub const Error = error{
     InvalidPassphrase,
     SlotNotFound,
     LastSlotCannotDelete,
+    ArtifactQuotaExceeded,
 };
 
 /// Arena-owned list of session nodes parsed from a `.jsonl` file.
@@ -815,6 +818,8 @@ pub const Store = struct {
         defer self.gpa.free(jpath);
         const mdir = try media.mediaDirPathAlloc(self.gpa, self.dir_path, session_id);
         defer self.gpa.free(mdir);
+        const adir = try artifacts.artifactsDirPathAlloc(self.gpa, self.dir_path, session_id);
+        defer self.gpa.free(adir);
 
         std.Io.Dir.cwd().deleteFile(self.io, rpath) catch |err| switch (err) {
             error.FileNotFound => return error.SessionNotFound,
@@ -825,6 +830,7 @@ pub const Store = struct {
             else => return error.IoFailed,
         };
         media.deleteMediaDirPath(self, session_id, mdir);
+        artifacts.deleteArtifactsDirPath(self, session_id, adir);
         self.vault.evictDek(self.gpa, session_id);
         self.cache.invalidate(self.gpa, session_id);
         self.summary_cache.invalidate();
@@ -957,6 +963,7 @@ pub const Store = struct {
 
 test {
     _ = media;
+    _ = artifacts;
     _ = mem_mod;
     _ = vault;
     _ = vault_io;

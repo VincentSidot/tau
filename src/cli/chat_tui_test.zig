@@ -828,3 +828,79 @@ test "ChatTuiModel executes !cmd inline shell escape and copies fenced output vi
     _ = try harness.send(.{ .key = .{ .code = .{ .char = 'c' } } });
     try std.testing.expect(std.mem.find(u8, model.toast_buf[0..model.toast_len], "copied code block") != null);
 }
+
+test "daemon-backed slash commands /tasks, /tree, /modes and non-2xx errors against real in-process daemon (#46)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const daemon = @import("daemon");
+    const chat_stream = @import("chat_stream.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_abs);
+    const sock_path = try gpa.print("{s}/tau.sock", .{tmp_abs});
+    defer gpa.free(sock_path);
+    const sess_dir = try gpa.print("{s}/sessions", .{tmp_abs});
+    defer gpa.free(sess_dir);
+
+    var d = try daemon.Daemon.bind(gpa, io, .{
+        .endpoint = .{ .unix = sock_path },
+        .sessions_dir = sess_dir,
+    });
+    defer d.deinit();
+
+    const sid = try d.engine.store.createSession(tmp_abs, "qwen4-35b-a3b", "System prompt");
+    defer gpa.free(sid);
+    const n2 = try d.engine.store.appendNode(sid, .{ .id = "", .kind = .user, .content = "Hello tree" });
+    defer gpa.free(n2);
+
+    const ServerCtx = struct {
+        d: *daemon.Daemon,
+        fn run(self: @This()) void {
+            for (0..4) |_| _ = self.d.serveOne();
+        }
+    };
+    const srv = try std.Thread.spawn(.{}, ServerCtx.run, .{ServerCtx{ .d = &d }});
+    defer srv.join();
+
+    var st: chat.ChatState = .{
+        .gpa = gpa,
+        .io = io,
+        .endpoint = .{ .unix = sock_path },
+        .cwd = tmp_abs,
+        .system = null,
+        .persona = null,
+        .model = null,
+        .session_id = try gpa.dupe(u8, sid),
+        .branch = try gpa.dupe(u8, "main"),
+    };
+    defer st.deinit();
+
+    // 1. /tasks hits GET /tasks?session_id=... and returns formatted output (not 404).
+    const tasks_out = try chat_stream.execDaemonSlash(gpa, io, &st, .tasks);
+    defer if (tasks_out.system_body) |b| gpa.free(b);
+    try std.testing.expect(tasks_out.toast_level != .err);
+    try std.testing.expect(tasks_out.system_body != null);
+    try std.testing.expect(std.mem.find(u8, tasks_out.system_body.?, "no background tasks") != null);
+
+    // 2. /tree hits GET /sessions/:id and builds formatted branch + node tree with active branch marked.
+    const tree_out = try chat_stream.execDaemonSlash(gpa, io, &st, .tree);
+    defer if (tree_out.system_body) |b| gpa.free(b);
+    try std.testing.expect(tree_out.toast_level != .err);
+    try std.testing.expect(tree_out.system_body != null);
+    try std.testing.expect(std.mem.find(u8, tree_out.system_body.?, "* main") != null);
+    try std.testing.expect(std.mem.find(u8, tree_out.system_body.?, "Hello tree") != null);
+
+    // 3. /modes succeeds cleanly against live daemon.
+    const modes_out = try chat_stream.execDaemonSlash(gpa, io, &st, .{ .mode_cmd = null });
+    defer if (modes_out.system_body) |b| gpa.free(b);
+    try std.testing.expect(modes_out.toast_level != .err);
+
+    // 4. Non-2xx response (missing session on /tree) is surfaced as an error, not a valid tree.
+    try st.setSession("s-nonexistent", "main");
+    const err_out = try chat_stream.execDaemonSlash(gpa, io, &st, .tree);
+    defer if (err_out.system_body) |b| gpa.free(b);
+    try std.testing.expectEqual(tui.widgets.Toast.Level.err, err_out.toast_level);
+    try std.testing.expect(std.mem.find(u8, err_out.system_body.?, "error (404)") != null);
+}

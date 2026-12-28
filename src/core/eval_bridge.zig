@@ -471,37 +471,53 @@ const BridgeState = struct {
     }
 
     fn handleHistory(self: *BridgeState, aa: Allocator, name: []const u8, args: []const Value) EvalError!Value {
-        const jpath = self.ctx.vfs.session_jsonl_path orelse return makeResultErr(aa, "history unavailable for this session");
+        // Read strictly through `Store` so plain, encrypted (`.jsonl.enc`), and `--private`
+        // sessions all work identically (`#51`).
+        var all = self.ctx.engine.store.loadAllNodes(self.ctx.session_id) catch |err| {
+            return makeResultErr(aa, try aa.print("{s} failed: {t}", .{ name, err }));
+        };
+        defer all.deinit();
+
         if (std.mem.eql(u8, name, "history/get")) {
             if (args.len != 1 or args[0] != .string) return makeResultErr(aa, "history/get expects (history/get \"n1\")");
-            const txt = voidfs.history.readTurnAlloc(self.ctx.gpa, self.ctx.engine.tools_reg.io, jpath, args[0].string, 32 * 1024) catch |err| {
-                return makeResultErr(aa, try aa.print("history/get failed: {t}", .{err}));
-            };
-            defer self.ctx.gpa.free(txt);
-            return .{ .string = try aa.dupe(u8, txt) };
+            for (all.nodes) |n| {
+                if (std.mem.eql(u8, n.id, args[0].string)) {
+                    const txt = n.content orelse "";
+                    const clip = txt[0..@min(txt.len, 32 * 1024)];
+                    return .{ .string = try aa.dupe(u8, clip) };
+                }
+            }
+            return makeResultErr(aa, "history/get failed: NodeNotFound");
         }
         if (std.mem.eql(u8, name, "history/search")) {
             if (args.len < 1 or args[0] != .string) return makeResultErr(aa, "history/search expects (history/search \"query\" [opts])");
-            var opts: voidfs.history.SearchOptions = .{};
+            var limit: usize = 20;
             if (args.len >= 2 and args[1] == .map) {
                 if (lisp.value.mapGet(args[1].map, "limit")) |lv| {
-                    if (lv == .int and lv.int > 0) opts.limit = @intCast(lv.int);
+                    if (lv == .int and lv.int > 0) limit = @intCast(@min(lv.int, 100));
                 }
             }
-            var sr = voidfs.history.search(self.ctx.gpa, self.ctx.engine.tools_reg.io, jpath, args[0].string, opts) catch |err| {
-                return makeResultErr(aa, try aa.print("history/search failed: {t}", .{err}));
-            };
-            defer sr.deinit(self.ctx.gpa);
-            const out = try aa.alloc(Value, sr.hits.len);
-            for (sr.hits, 0..) |h, i| {
+            var q_fold = try core.search.foldText(aa, args[0].string);
+            defer q_fold.deinit(aa);
+            var hits: std.ArrayList(Value) = .empty;
+            errdefer hits.deinit(aa);
+            for (all.nodes) |n| {
+                if (hits.items.len >= limit) break;
+                const txt = n.content orelse continue;
+                var t_fold = try core.search.foldText(aa, txt);
+                defer t_fold.deinit(aa);
+                const pos = std.mem.find(u8, t_fold.buf, q_fold.buf) orelse continue;
+                const orig_p = if (pos < t_fold.orig_off.len) t_fold.orig_off[pos] else 0;
+                const s_start = if (orig_p > 40) orig_p - 40 else 0;
+                const s_end = @min(txt.len, s_start + 160);
                 var m: []const lisp.value.MapEntry = &.{};
-                m = try lisp.value.mapAssoc(aa, m, "id", .{ .string = try aa.dupe(u8, h.id) });
-                m = try lisp.value.mapAssoc(aa, m, "kind", .{ .keyword = @tagName(h.kind) });
-                m = try lisp.value.mapAssoc(aa, m, "snippet", .{ .string = try aa.dupe(u8, h.snippet) });
-                m = try lisp.value.mapAssoc(aa, m, "bytes", .{ .int = @intCast(h.content_bytes) });
-                out[i] = .{ .map = m };
+                m = try lisp.value.mapAssoc(aa, m, "id", .{ .string = try aa.dupe(u8, n.id) });
+                m = try lisp.value.mapAssoc(aa, m, "kind", .{ .keyword = @tagName(n.kind) });
+                m = try lisp.value.mapAssoc(aa, m, "snippet", .{ .string = try aa.dupe(u8, txt[s_start..s_end]) });
+                m = try lisp.value.mapAssoc(aa, m, "bytes", .{ .int = @intCast(txt.len) });
+                try hits.append(aa, .{ .map = m });
             }
-            return .{ .vec = out };
+            return .{ .vec = try hits.toOwnedSlice(aa) };
         }
         return makeResultErr(aa, "unknown history/* function; see (help :history)");
     }

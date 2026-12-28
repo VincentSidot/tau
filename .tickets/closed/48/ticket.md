@@ -1,7 +1,7 @@
 ---
 id: 48
 title: GET /events: one daemon-wide event stream with sequence, replay and resync
-status: OPEN
+status: CLOSED
 priority: high
 area: daemon
 target: studio-m2
@@ -37,6 +37,7 @@ One light stream that tells any interface what is going on: which session works,
 ## Log
 
 - 2026-12-28 created (OPEN)
+- 2026-12-28 OPEN -> CLOSED: Expanded daemon-wide GET /events?after=<seq>&epoch=<epoch> SSE stream with session/run/approval/task/model/vram/cron events, vault-locked redaction, --private suppression, share-grant 403 refusal, Condition-backed /sessions/:id/events, and event-driven tau watch.
 
 ## Attachments
 

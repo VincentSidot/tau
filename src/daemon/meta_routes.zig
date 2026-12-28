@@ -91,6 +91,7 @@ pub fn handleAutoTitle(
     var arena = std.heap.ArenaAllocator.init(d.gpa);
     defer arena.deinit();
     const summary = try store_mod.meta.summaryFromRefs(arena.allocator(), sid, refs.refs, d.engine.store.isSessionEncrypted(sid));
+    d.notify.emitSession("session_updated", sid, refs.refs.title);
     try routes.respondJson(d.gpa, req, .ok, summary);
 }
 

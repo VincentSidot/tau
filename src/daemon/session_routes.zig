@@ -41,6 +41,11 @@ pub fn handleListSessions(
         filter.before = std.fmt.parseInt(i64, v, 10) catch null;
     }
 
+    const want_timeline = if (routes.queryParam(query, "timeline")) |v|
+        std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true")
+    else
+        false;
+
     d.mu.lockUncancelable(d.io);
     var list = d.engine.store.listSessionsFiltered(filter) catch |err| {
         d.mu.unlock(d.io);
@@ -49,6 +54,16 @@ pub fn handleListSessions(
     };
     d.mu.unlock(d.io);
     defer list.deinit();
+
+    var tl_arena = std.heap.ArenaAllocator.init(d.gpa);
+    defer tl_arena.deinit();
+    if (want_timeline) {
+        for (list.items) |*s| {
+            var branch = d.engine.store.linearizeHead(s.id) catch continue;
+            defer branch.deinit();
+            s.timeline = try core.step_kind.buildSessionTimeline(tl_arena.allocator(), branch.nodes);
+        }
+    }
 
     const payload: protocol.SessionsListResponse = .{ .sessions = list.items };
     try routes.respondJson(d.gpa, req, .ok, payload);
@@ -164,6 +179,7 @@ pub fn handleCreateSession(
         refs.refs,
         d.engine.store.isSessionEncrypted(sid),
     );
+    d.notify.emitSession("session_created", sid, refs.refs.title);
     try routes.respondJson(d.gpa, req, .created, summary);
 }
 
@@ -330,6 +346,7 @@ pub fn handleDeleteSession(
     d.engine.crons.deleteSession(sid);
     d.engine.ctx_tracker.remove(sid);
     _ = d.activeLlmClient().evictNamespace(d.gpa, old_ns);
+    d.notify.emitSession("session_deleted", sid, null);
     try routes.respondJson(d.gpa, req, .ok, protocol.OkResponse{});
 }
 
@@ -509,18 +526,24 @@ pub fn handleSessionEvents(
     var dummy_cancel = std.atomic.Value(bool).init(false);
     var emitter: turn_routes.SseEmitter = .{ .gpa = d.gpa, .io = d.io, .bw = &bw, .cancel_flag = &dummy_cancel };
 
-    var waited: u64 = 0;
-    while (!emitter.failed) {
+    const deadline_ns = std.Io.Clock.awake.now(d.io).nanoseconds + @as(i96, @intCast(wait_ms)) * std.time.ns_per_ms;
+    while (!emitter.failed and !d.stop_flag.load(.acquire)) {
         var batch = try d.engine.tasks.collectEvents(sid, cursor);
         defer batch.deinit();
         cursor = batch.last_seq;
         for (batch.events) |ev| {
             turn_routes.SseEmitter.emit(&emitter, ev);
         }
-        if (batch.events.len > 0 or waited >= wait_ms) break;
-        const step = @min(@as(u64, 15), wait_ms - waited);
-        d.io.sleep(.fromMilliseconds(@intCast(step)), .awake) catch break;
-        waited += step;
+        const now_ns = std.Io.Clock.awake.now(d.io).nanoseconds;
+        if (batch.events.len > 0 or now_ns >= deadline_ns) break;
+        const rem_ms: i64 = @intCast(@min(@divTrunc(deadline_ns - now_ns, std.time.ns_per_ms), 250));
+        d.notify.mu.lockUncancelable(d.io);
+        d.notify.cond.waitTimeout(d.io, &d.notify.mu, .{
+            .duration = .{ .raw = .fromMilliseconds(@max(rem_ms, 1)), .clock = .awake },
+        }) catch |err| switch (err) {
+            error.Timeout, error.Canceled => {},
+        };
+        d.notify.mu.unlock(d.io);
     }
 
     if (!emitter.failed) {
@@ -808,6 +831,7 @@ pub fn handleApprove(
         try routes.respondError(d.gpa, req, .not_found, "approval request not found, wrong session, or already resolved");
         return;
     }
+    d.notify.emitApproval("approval_resolved", sid, null, null, parsed.value.decision);
     try routes.respondJson(d.gpa, req, .ok, protocol.OkResponse{});
 }
 

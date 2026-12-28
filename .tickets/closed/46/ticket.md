@@ -1,7 +1,7 @@
 ---
 id: 46
 title: Fix TUI /tasks and /tree: they call daemon routes that do not exist
-status: OPEN
+status: CLOSED
 priority: medium
 area: cli
 target: studio-m1
@@ -26,6 +26,7 @@ created: 2026-12-28
 ## Log
 
 - 2026-12-28 created (OPEN)
+- 2026-12-28 OPEN -> CLOSED: Fixed TUI /tasks (GET /tasks?session_id=...) and /tree (GET /sessions/:id) with readable formatters, enforced non-2xx HTTP error handling across daemon-backed slash commands, and added real in-process daemon tests.
 
 ## Attachments
 

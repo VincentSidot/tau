@@ -529,21 +529,63 @@ fn watchPollerWorker(
 ) void {
     defer if (session_filter) |sf| gpa.free(sf);
     const sid = session_filter orelse "";
-    while (!cancel_flag.load(.acquire)) {
-        const tel = chat_stream.fetchTelemetryOnce(gpa, io, endpoint);
-        const tasks = chat_agents.fetchTasksOnce(gpa, io, endpoint, sid);
-        if (tel != null or tasks != null) {
-            queue.putOne(io, .{ .custom = .{ .snapshot = .{ .telemetry = tel, .tasks = tasks } } }) catch {
-                if (tasks) |t_val| {
-                    var t = t_val;
-                    t.deinit();
-                }
-                return;
-            };
+
+    // Event-driven subscriber backed by `GET /events?after=<seq>` (`#48`) so idle `tau watch`
+    // uses zero polling CPU; refreshes immediately on daemon events with a backoff fallback.
+    const StreamCtx = struct {
+        gpa: Allocator,
+        io: std.Io,
+        endpoint: protocol.Endpoint,
+        sid: []const u8,
+        queue: *std.Io.Queue(tui.app.AppEvent(WatchEvent)),
+        cursor: u64 = 0,
+        epoch: u64 = 0,
+
+        fn pushSnapshot(self: *@This()) void {
+            const tel = chat_stream.fetchTelemetryOnce(self.gpa, self.io, self.endpoint);
+            const tasks = chat_agents.fetchTasksOnce(self.gpa, self.io, self.endpoint, self.sid);
+            if (tel != null or tasks != null) {
+                self.queue.putOne(self.io, .{ .custom = .{ .snapshot = .{ .telemetry = tel, .tasks = tasks } } }) catch {
+                    if (tasks) |t_val| {
+                        var t = t_val;
+                        t.deinit();
+                    }
+                };
+            }
         }
+
+        fn onLine(raw: *anyopaque, line: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (std.json.parseFromSlice(protocol.notify.DaemonEvent, self.gpa, line, .{ .ignore_unknown_fields = true })) |p| {
+                defer p.deinit();
+                if (p.value.seq > self.cursor) self.cursor = p.value.seq;
+                if (p.value.epoch > 0) self.epoch = p.value.epoch;
+            } else |err| log.debug("watch /events parse skipped: {t}", .{err});
+            self.pushSnapshot();
+        }
+    };
+
+    var sctx: StreamCtx = .{ .gpa = gpa, .io = io, .endpoint = endpoint, .sid = sid, .queue = queue };
+    sctx.pushSnapshot();
+
+    while (!cancel_flag.load(.acquire)) {
+        var path_buf: [128]u8 = undefined;
+        const path = if (sctx.epoch > 0)
+            std.mem.print(&path_buf, "/events?after={d}&epoch={d}", .{ sctx.cursor, sctx.epoch }) catch "/events"
+        else
+            std.mem.print(&path_buf, "/events?after={d}", .{sctx.cursor}) catch "/events";
+
+        const ok = if (http.getSseCancelable(gpa, io, endpoint, path, cancel_flag, .{
+            .ctx = &sctx,
+            .onJsonLineFn = StreamCtx.onLine,
+        })) |_| true else |_| false;
+        if (cancel_flag.load(.acquire)) break;
+        if (!ok) sctx.pushSnapshot();
+
         var slept: u64 = 0;
-        while (slept < interval_ms and !cancel_flag.load(.acquire)) {
-            const step = @min(@as(u64, 100), interval_ms - slept);
+        const wait_ms = @max(interval_ms, 500);
+        while (slept < wait_ms and !cancel_flag.load(.acquire)) {
+            const step = @min(@as(u64, 100), wait_ms - slept);
             io.sleep(.fromMilliseconds(@intCast(step)), .awake) catch break;
             slept += step;
         }

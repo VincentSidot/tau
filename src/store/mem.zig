@@ -11,12 +11,16 @@ const Allocator = std.mem.Allocator;
 
 /// Maximum concurrent RAM-only `--private` sessions retained by a daemon.
 pub const max_private_sessions: usize = 64;
+/// Maximum total RAM artifact bytes retained per `--private` session (`#53`).
+pub const max_private_artifact_bytes: usize = 64 << 20;
 
 const MemSession = struct {
     id: []u8,
     jsonl: std.ArrayList(u8) = .empty,
     refs_json: std.ArrayList(u8) = .empty,
     media: std.StringHashMapUnmanaged([]u8) = .empty,
+    artifacts: std.StringHashMapUnmanaged([]u8) = .empty,
+    artifact_bytes: usize = 0,
     last_touch: u64 = 0,
 
     fn deinit(self: *MemSession, gpa: Allocator) void {
@@ -29,6 +33,12 @@ const MemSession = struct {
             gpa.free(kv.value_ptr.*);
         }
         self.media.deinit(gpa);
+        var ait = self.artifacts.iterator();
+        while (ait.next()) |kv| {
+            gpa.free(kv.key_ptr.*);
+            gpa.free(kv.value_ptr.*);
+        }
+        self.artifacts.deinit(gpa);
     }
 };
 
@@ -118,6 +128,72 @@ pub const MemStore = struct {
         self.clock += 1;
         entry.last_touch = self.clock;
         return gpa.dupe(u8, bytes) catch return error.OutOfMemory;
+    }
+
+    /// Stores an artifact blob strictly in RAM for `--private` session `sid` with bounded quota (`#53`).
+    pub fn putArtifact(self: *MemStore, gpa: Allocator, sid: []const u8, rel: []const u8, bytes: []const u8) store.Error!void {
+        const entry = self.findMut(sid) orelse return error.SessionNotFound;
+        const existing_len: usize = if (entry.artifacts.get(rel)) |old| old.len else 0;
+        const next_total = entry.artifact_bytes - existing_len + bytes.len;
+        if (next_total > max_private_artifact_bytes) return error.ArtifactQuotaExceeded;
+
+        const v = gpa.dupe(u8, bytes) catch return error.OutOfMemory;
+        errdefer gpa.free(v);
+        if (entry.artifacts.getPtr(rel)) |val_ptr| {
+            gpa.free(val_ptr.*);
+            val_ptr.* = v;
+        } else {
+            const k = gpa.dupe(u8, rel) catch return error.OutOfMemory;
+            errdefer gpa.free(k);
+            entry.artifacts.put(gpa, k, v) catch return error.OutOfMemory;
+        }
+        entry.artifact_bytes = next_total;
+        self.clock += 1;
+        entry.last_touch = self.clock;
+    }
+
+    /// Returns an owned copy of RAM artifact `rel` for `--private` session `sid` (`#53`).
+    pub fn getArtifactAlloc(self: *MemStore, gpa: Allocator, sid: []const u8, rel: []const u8) store.Error![]u8 {
+        const entry = self.findMut(sid) orelse return error.SessionNotFound;
+        const bytes = entry.artifacts.get(rel) orelse return error.NodeNotFound;
+        self.clock += 1;
+        entry.last_touch = self.clock;
+        return gpa.dupe(u8, bytes) catch return error.OutOfMemory;
+    }
+
+    /// Returns `true` when RAM artifact `rel` exists for `--private` session `sid` (`#53`).
+    pub fn hasArtifact(self: *MemStore, sid: []const u8, rel: []const u8) store.Error!bool {
+        const entry = self.findMut(sid) orelse return error.SessionNotFound;
+        return entry.artifacts.contains(rel);
+    }
+
+    /// Appends sorted filenames matching `prefix` (e.g. `"iters/"`) and `ext` (e.g. `".png"`) for `--private` session `sid`.
+    pub fn listArtifactNamesAlloc(
+        self: *MemStore,
+        gpa: Allocator,
+        sid: []const u8,
+        prefix: []const u8,
+        ext: []const u8,
+        out: *std.ArrayList([]u8),
+    ) store.Error!void {
+        const entry = self.findMut(sid) orelse return error.SessionNotFound;
+        var it = entry.artifacts.keyIterator();
+        while (it.next()) |kptr| {
+            const k = kptr.*;
+            if (!std.mem.startsWith(u8, k, prefix)) continue;
+            const name = k[prefix.len..];
+            if (!std.mem.endsWith(u8, name, ext)) continue;
+            const dup = gpa.dupe(u8, name) catch return error.OutOfMemory;
+            out.append(gpa, dup) catch {
+                gpa.free(dup);
+                return error.OutOfMemory;
+            };
+        }
+        std.mem.sort([]u8, out.items, {}, struct {
+            fn lessThan(_: void, a: []u8, b: []u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lessThan);
     }
 
     /// Removes and frees `sid` from RAM. Returns `true` if found and removed.

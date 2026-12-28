@@ -45,6 +45,7 @@ pub const SlashCommand = union(enum) {
     title: ?[]const u8,
     mode_cmd: ?[]const u8,
     profile_cmd: ?[]const u8,
+    search: ?[]const u8,
     new_session,
     unknown: []const u8,
 };
@@ -87,6 +88,7 @@ pub fn parseSlashCommand(line: []const u8) ?SlashCommand {
     if (std.mem.eql(u8, cmd, "title") or std.mem.eql(u8, cmd, "rename")) return .{ .title = arg };
     if (std.mem.eql(u8, cmd, "mode") or std.mem.eql(u8, cmd, "modes")) return .{ .mode_cmd = arg };
     if (std.mem.eql(u8, cmd, "profile") or std.mem.eql(u8, cmd, "profiles")) return .{ .profile_cmd = arg };
+    if (std.mem.eql(u8, cmd, "search")) return .{ .search = arg };
     if (std.mem.eql(u8, cmd, "new")) return .new_session;
     if (std.mem.eql(u8, cmd, "image") or std.mem.eql(u8, cmd, "img")) {
         const a = arg orelse return .{ .unknown = trimmed };
@@ -137,6 +139,7 @@ pub fn handleSlash(st: *ChatState, cmd: SlashCommand) bool {
         .title => |arg_opt| handleTitleRepl(st, arg_opt),
         .mode_cmd => |arg_opt| handleModeOrProfileRepl(st, true, arg_opt),
         .profile_cmd => |arg_opt| handleModeOrProfileRepl(st, false, arg_opt),
+        .search => |arg_opt| handleSearchRepl(st, arg_opt),
         .new_session => handleNewSession(st),
         .unknown => |name| {
             var buf: [160]u8 = undefined;
@@ -178,6 +181,31 @@ fn handleModeOrProfileRepl(st: *ChatState, is_mode: bool, arg_opt: ?[]const u8) 
     };
     defer resp.deinit(st.gpa);
     render.writeStdout(st.io, resp.body);
+    render.writeStdout(st.io, "\n");
+}
+
+fn handleSearchRepl(st: *ChatState, arg_opt: ?[]const u8) void {
+    const q = arg_opt orelse {
+        render.writeStderr(st.io, "usage: /search <words>\n");
+        return;
+    };
+    const enc = protocol.urlEncode(st.gpa, q) catch return;
+    defer st.gpa.free(enc);
+    const path = st.gpa.print("/search?q={s}", .{enc}) catch return;
+    defer st.gpa.free(path);
+    var resp = http.requestJson(st.gpa, st.io, st.endpoint, "GET", path, null) catch |err| {
+        chat.reportErr(st.io, err);
+        return;
+    };
+    defer resp.deinit(st.gpa);
+    if (resp.status != 200) {
+        render.writeStderr(st.io, resp.body);
+        render.writeStderr(st.io, "\n");
+        return;
+    }
+    const formatted = render.formatSearchResults(st.gpa, resp.body) catch return;
+    defer st.gpa.free(formatted);
+    render.writeStdout(st.io, formatted);
     render.writeStdout(st.io, "\n");
 }
 

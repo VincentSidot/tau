@@ -18,6 +18,7 @@ tau skills [show <name>] [--cwd <dir>] [--json]
 tau vram [--free <MiB> | --ceiling <MiB> | --auto | --no-auto]
 tau ls [--json]
 tau sessions [--json]
+tau search <words> [--project <p>] [--kind user|assistant|tool|title] [--regex] [--limit <n>] [--json]
 ```
 
 ### Sessions, Turns & Tree Control
@@ -54,6 +55,7 @@ tau vault export-session -s "$SID" [--passphrase <pw>]
 tau vault grant -s "$SID" [--ttl 30m] [--frozen] [--label <name>]
 tau vault grants [--json]
 tau vault revoke <grant_id>
+tau vault orphans [--delete <sid> --yes] [--json]
 ```
 
 ### Interactive TUI, Background Tasks, Events & Standalone

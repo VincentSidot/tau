@@ -1,7 +1,7 @@
 ---
 id: 50
 title: Record step kind and duration in sessions, and complete TaskInfo (parent, name, timed actions, extend)
-status: OPEN
+status: CLOSED
 priority: medium
 area: core
 target: studio-m3
@@ -37,6 +37,7 @@ Interfaces show work as a timeline (thought 14 s, read 3 files 6 s, edited...). 
 ## Log
 
 - 2026-12-28 created (OPEN)
+- 2026-12-28 OPEN -> CLOSED: Added StepKind classifier (with .zon custom tool override), persisted started_ms/duration_ms/thinking_ms/step on SessionNode (KV-prefix byte-identical), GET /sessions?timeline=1 compact strip, enriched TaskInfo (parent_id/group_id/depth/name/timed actions), and POST /tasks/:id/extend.
 
 ## Attachments
 

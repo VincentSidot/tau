@@ -1,7 +1,7 @@
 ---
 id: 55
 title: Relay image steps and live previews from neutrino to the run stream
-status: OPEN
+status: CLOSED
 priority: medium
 area: daemon
 target: studio-m5
@@ -35,6 +35,7 @@ neutrino #170 (steps, cancel) and #171 (previews). Can start with a mock upstrea
 ## Log
 
 - 2026-12-28 created (OPEN)
+- 2026-12-28 OPEN -> CLOSED: Added streaming image proxy (stream:true) stripping session_id/call_id before upstream, relaying live SSE and image_step events onto active runs with latest-preview ring compaction, X-Request-Id + /v1/cancel abort on run cancel, JSON fallback for older neutrino, TUI progress+Kitty preview, and private-safe saveStepsStrip.
 
 ## Attachments
 
