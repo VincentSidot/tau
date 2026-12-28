@@ -79,6 +79,7 @@ In `tau chat`:
 | `F1` … `F5` | Chat, Imagine, sessions, models, usage, from anywhere; the page that is left waits as it was |
 | `Tab` / `Shift+Tab`, then `Enter`, `Space` or `↓` | On the start screens: goes round the line and the parts of the sentence, one way or the other; opens the list of what a part can be. In the list: `↑` `↓`, `Enter`, `Esc`; type to search a long one, or a number where there is one |
 | `Ctrl+X` then `i` / `o` / `l` / `u` | Imagine / sessions / models / usage; the other letters show under the line |
+| Hold `Space` / `Ctrl+N` | Dictates at the cursor until the key is let go / until any key. `Esc` drops it. Nothing is sent before `Enter` |
 | `Ctrl+T` | Opens the steps of the turns |
 | `Shift+Tab` in a thread / `Alt+R` / `Alt+A` / `Alt+M` | Who decides / how much tau thinks / agents / formulas |
 | `Enter` / `Esc` while tau works | Tells it something / stops it |
@@ -87,6 +88,7 @@ In `tau chat`:
 - Pictures (`F2`, `/imagine`) are drawn by `tau-imagine studio`, found at `TAU_IMAGINE_URL` (default `http://127.0.0.1:7430`). Without it the start screen says so.
 - `TAU_MOTION=off|small|all` (default `all`): `small` keeps the line alive without the films, `off` moves nothing. Over SSH, with `NO_COLOR` or without the focus, films never play.
 - `TAU_SOUND=off` keeps it silent. Sounds are baked in the binary (`tools/bake_sounds.mjs`) and played by `pw-cat`, `pacat` or `play`; without them, over SSH or without the focus there is no sound.
+- Dictation is written down by the daemon (`POST /v1/audio/transcriptions`) from what `pw-cat`, `parec` or `sox` records; no sound is kept. Dictated words are underlined with dots, and typed again once corrected; a message says which ones it has (`dictated`). Over SSH there is none: the microphone is on the other side.
 - Pictures need the Kitty graphics protocol; elsewhere (tmux, plain terminals) they are drawn with quarter blocks.
 
 ---

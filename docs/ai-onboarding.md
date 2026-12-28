@@ -83,10 +83,11 @@ Read [AGENTS.md](../AGENTS.md) and [docs/SPEC.md](SPEC.md) before modifying code
 - `src/voidfs/` — in-RAM `/void/` VFS & `/proc`-style multi-agent workspace (`/void/manual`, `/void/self`, `/void/agents`, `/void/groups`, refcounted `MediaStore`, staleness-aware `ValueStore`, streaming `history/`).
 - `src/core/` — pure agent loop + `TaskManager` + `thinking=auto` router (no HTTP, no terminal).
 - `src/voice/` — shared host-agnostic voice conversation module (`VoiceSession`, VAD/DSP, Jev EOU/barge-in, `WordFeeder`, `HeardMapper`, voice catalog).
+- `src/devices/` — microphone and loudspeaker of the client machine, through `pw-cat`, `pacat`/`parec` or `sox` (`tau chat` + `tau-assistant`); never opened by unit tests.
 - `src/daemon/` — multi-threaded HTTP/1.1 + SSE + WebSocket server + `client_tools` + `/complete`, `/v1/audio/*`, `/voices`, `/sessions/:id/voice`, `/v1/images/*`, `/v1/vision/score`, `/sessions/:id/artifacts*`.
 - `src/tui/` — shared pure-Zig ANSI/input/transcript renderer (`tau chat` + `tau-assistant`).
 - `src/cli/` — stateless CLI (`args.zig`, `http.zig`, `render.zig`, `chat.zig`, `slash.zig`).
-- `apps/tau-assistant/` — standalone voice assistant binary (imports only `protocol`, `http`, `tui`, `voice`).
+- `apps/tau-assistant/` — standalone voice assistant binary (imports only `protocol`, `http`, `tui`, `voice`, `devices`).
 - `apps/tau-imagine/` — standalone Art-Director CLI & Studio Web UI binary (imports only `protocol`, `http`) + CPU verifier sidecar.
 - `apps/tau-lang/` — standalone non-LLM `tau-lang` CLI & REPL binary (imports only `protocol`, `lisp`, `voidfs`).
 - `apps/tau-desktop/` — standalone client-side Wayland/Hyprland Computer Use driver & local IPC service (imports only `protocol`, `http`).
