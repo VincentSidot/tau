@@ -6,6 +6,7 @@ const std = @import("std");
 const dc = @import("daemon_client.zig");
 const v1 = @import("tools_v1.zig");
 const iprefs = @import("image_prefs.zig");
+const aparse = @import("audit_parse.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -367,200 +368,14 @@ pub const OwnedLeftDefects = struct {
     }
 };
 
-/// Computes a canonical order-independent hash of a set of failed checklist IDs.
-/// Two rejections with the exact same failed ID set (regardless of order or prose)
-/// produce the exact same non-zero hash.
-pub fn failedIdSetHash(gpa: Allocator, failed_ids: []const []const u8) Allocator.Error!u64 {
-    if (failed_ids.len == 0) return 0;
-    const sorted = try gpa.dupe([]const u8, failed_ids);
-    defer gpa.free(sorted);
-    std.mem.sort([]const u8, sorted, {}, struct {
-        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.lessThan);
+/// Computes a canonical order-independent hash of a set of failed checklist IDs (`#54`).
+pub const failedIdSetHash = aparse.failedIdSetHash;
 
-    var h = std.hash.Wyhash.init(0x54_54_0001);
-    var prev: ?[]const u8 = null;
-    for (sorted) |id| {
-        if (prev) |p| {
-            if (std.mem.eql(u8, p, id)) continue;
-        }
-        h.update(id);
-        h.update("\x00");
-        prev = id;
-    }
-    const out = h.final();
-    return if (out == 0) 1 else out;
-}
+/// Parses raw auditor LLM JSON output into a canonical `OwnedAudit` with per-verdict salvage (`#54`, `#72.1`).
+pub const parseAuditResponse = aparse.parseAuditResponse;
 
-/// Parses raw auditor LLM JSON output into a canonical `OwnedAudit`, filtering out any
-/// checklist IDs listed in `left_ids` and deriving `failed_ids` deterministically.
-pub fn parseAuditResponse(
-    gpa: Allocator,
-    iter_n: u32,
-    raw_reply: []const u8,
-    left_ids: []const []const u8,
-) (Allocator.Error || error{MalformedAudit})!OwnedAudit {
-    const trimmed = stripCodeFences(raw_reply);
-    if (trimmed.len == 0 or trimmed[0] != '{') return error.MalformedAudit;
-
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    errdefer arena.deinit();
-    const a = arena.allocator();
-
-    const RawVerdict = struct {
-        id: []const u8,
-        pass: bool,
-        note: []const u8 = "",
-        bbox: ?[4]u32 = null,
-    };
-    const RawAudit = struct {
-        accepted: ?bool = null,
-        verdicts: ?[]const RawVerdict = null,
-        summary: []const u8 = "",
-        recommended_op: []const u8 = "edit",
-    };
-
-    const parsed = std.json.parseFromSlice(RawAudit, a, trimmed, .{
-        .ignore_unknown_fields = true,
-        .allocate = .alloc_always,
-    }) catch return error.MalformedAudit;
-    const rec = try buildCanonicalAudit(a, iter_n, parsed.value, left_ids);
-    return .{ .arena = arena, .record = rec };
-}
-
-/// Parses a pairwise comparison auditor reply (`{"winner":"A"|"B","reason":...,"a":...,"b":...}`)
-/// into canonical `AuditRecord`s for both `iter_a` and `iter_b` (`#57.3`).
-pub fn parsePairwiseAuditResponse(
-    gpa: Allocator,
-    iter_a: u32,
-    iter_b: u32,
-    raw_reply: []const u8,
-    left_ids: []const []const u8,
-) (Allocator.Error || error{MalformedAudit})!OwnedPairwiseAudit {
-    const trimmed = stripCodeFences(raw_reply);
-    if (trimmed.len == 0 or trimmed[0] != '{') return error.MalformedAudit;
-
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    errdefer arena.deinit();
-    const a = arena.allocator();
-
-    const RawPairwise = struct {
-        winner: ?[]const u8 = null,
-        reason: []const u8 = "",
-        a: ?RawAuditShape = null,
-        b: ?RawAuditShape = null,
-    };
-    const parsed = std.json.parseFromSlice(RawPairwise, a, trimmed, .{
-        .ignore_unknown_fields = true,
-        .allocate = .alloc_always,
-    }) catch return error.MalformedAudit;
-    const w_str = parsed.value.winner orelse return error.MalformedAudit;
-    const raw_a = parsed.value.a orelse return error.MalformedAudit;
-    const raw_b = parsed.value.b orelse return error.MalformedAudit;
-
-    const a_wins = if (std.ascii.eqlIgnoreCase(w_str, "A"))
-        true
-    else if (std.ascii.eqlIgnoreCase(w_str, "B"))
-        false
-    else
-        return error.MalformedAudit;
-
-    const winner_n: u32 = if (a_wins) iter_a else iter_b;
-    const loser_n: u32 = if (a_wins) iter_b else iter_a;
-
-    var rec_a = try buildCanonicalAudit(a, iter_a, raw_a, left_ids);
-    var rec_b = try buildCanonicalAudit(a, iter_b, raw_b, left_ids);
-    rec_a.compared_with = iter_b;
-    rec_a.winner = winner_n;
-    rec_b.compared_with = iter_a;
-    rec_b.winner = winner_n;
-
-    return .{
-        .arena = arena,
-        .winner_n = winner_n,
-        .loser_n = loser_n,
-        .reason = parsed.value.reason,
-        .a = rec_a,
-        .b = rec_b,
-    };
-}
-
-const RawVerdictShape = struct {
-    id: []const u8,
-    pass: bool,
-    note: []const u8 = "",
-    bbox: ?[4]u32 = null,
-};
-
-const RawAuditShape = struct {
-    accepted: ?bool = null,
-    verdicts: ?[]const RawVerdictShape = null,
-    summary: []const u8 = "",
-    recommended_op: []const u8 = "edit",
-};
-
-fn buildCanonicalAudit(
-    a: Allocator,
-    iter_n: u32,
-    raw: anytype,
-    left_ids: []const []const u8,
-) (Allocator.Error || error{MalformedAudit})!AuditRecord {
-    const accepted_raw = raw.accepted orelse return error.MalformedAudit;
-    const raw_verdicts = raw.verdicts orelse return error.MalformedAudit;
-
-    var verdicts: std.ArrayList(AuditVerdict) = .empty;
-    errdefer verdicts.deinit(a);
-    var failed: std.ArrayList([]const u8) = .empty;
-    errdefer failed.deinit(a);
-
-    for (raw_verdicts) |rv| {
-        const clean_id = std.mem.trim(u8, rv.id, " \t\r\n");
-        if (clean_id.len == 0) continue;
-        if (isInList(left_ids, clean_id)) continue;
-        const clean_bbox: ?[4]u32 = if (rv.bbox) |b|
-            if (b[0] < b[2] and b[1] < b[3] and b[2] <= 1000 and b[3] <= 1000) b else null
-        else
-            null;
-        try verdicts.append(a, .{
-            .id = clean_id,
-            .pass = rv.pass,
-            .note = rv.note,
-            .bbox = clean_bbox,
-        });
-        if (!rv.pass) try failed.append(a, clean_id);
-    }
-
-    std.mem.sort([]const u8, failed.items, {}, struct {
-        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.order(u8, x, y) == .lt;
-        }
-    }.lessThan);
-    var unique_len: usize = 0;
-    for (failed.items) |id| {
-        if (unique_len == 0 or !std.mem.eql(u8, failed.items[unique_len - 1], id)) {
-            failed.items[unique_len] = id;
-            unique_len += 1;
-        }
-    }
-    failed.shrinkRetainingCapacity(unique_len);
-
-    const effective_accepted = if (verdicts.items.len > 0)
-        (failed.items.len == 0)
-    else
-        accepted_raw;
-
-    return .{
-        .v = 1,
-        .n = iter_n,
-        .accepted = effective_accepted,
-        .verdicts = try verdicts.toOwnedSlice(a),
-        .failed_ids = try failed.toOwnedSlice(a),
-        .summary = raw.summary,
-        .recommended_op = raw.recommended_op,
-    };
-}
+/// Parses a pairwise comparison auditor reply into canonical `AuditRecord`s (`#57.3`, `#72.1`).
+pub const parsePairwiseAuditResponse = aparse.parsePairwiseAuditResponse;
 
 /// Replaces `image` preferences in `plan.json` (preserving `limits` and `checklist`)
 /// and updates `tracker` BEFORE the first tool runs (`#60`).
@@ -609,6 +424,7 @@ pub fn applyTurnLimits(
     const lim = user_limits.normalized();
     tracker.user_limits = lim;
     tracker.limits = lim;
+    tracker.user_drafts_explicit = true;
 
     if (try loadPlan(gpa, backend, sid)) |plan_val| {
         var plan = plan_val;
@@ -632,16 +448,22 @@ pub fn applyTurnLimits(
     }
 }
 
-/// Formats a concise per-turn directive telling the model the user's hard limits
-/// at the start of the turn without mutating the position-0 system prompt (`#57.4`, `#68`).
+/// Formats a concise per-turn directive telling the model the user's limits
+/// at the start of the turn without mutating the position-0 system prompt (`#57.4`, `#68`, `#72.2`).
+/// `drafts` is exact on the first round (`drafts=1` draws 1 full-size picture directly); `rounds` is a ceiling.
 pub fn formatLimitsDirective(gpa: Allocator, lim: PlanLimits) Allocator.Error![]u8 {
     const n = lim.normalized();
     const check_note: []const u8 = if (!n.check) "; check=false: do NOT call audit_image" else "";
+    const drafts_note: []const u8 = if (n.drafts == 1)
+        " (1 full-size picture directly, not a draft)"
+    else
+        " (exact count for the first round)";
     if (n.rounds) |r| {
         return gpa.print(
-            "\n[USER LIMITS (hard ceiling — you may use less, never more): drafts<={d}, check={}, rounds<={d}{s}{s}]",
+            "\n[USER LIMITS (omit drafts/check/rounds in set_plan — already set by user): drafts={d}{s}, check={}, rounds<={d}{s}{s}]",
             .{
                 n.drafts,
+                drafts_note,
                 n.check,
                 r,
                 check_note,
@@ -650,9 +472,10 @@ pub fn formatLimitsDirective(gpa: Allocator, lim: PlanLimits) Allocator.Error![]
         );
     }
     return gpa.print(
-        "\n[USER LIMITS (hard ceiling — you may use less, never more): drafts<={d}, check={}, rounds=unlimited (no round limit: retouch until the audit accepts, or until another try would not make it better; stop if the same defects repeat twice in a row){s}]",
+        "\n[USER LIMITS (omit drafts/check/rounds in set_plan — already set by user): drafts={d}{s}, check={}, rounds=unlimited (no round limit: retouch until the audit accepts, or until another try would not make it better; stop if the same defects repeat twice in a row){s}]",
         .{
             n.drafts,
+            drafts_note,
             n.check,
             check_note,
         },
@@ -685,6 +508,37 @@ pub fn loadPlan(gpa: Allocator, backend: dc.Backend, sid: []const u8) Allocator.
         return null;
     };
     return .{ .arena = arena, .record = parsed.value };
+}
+
+/// Arena-owned parsed `VersionRecord`.
+pub const OwnedVersion = struct {
+    arena: std.heap.ArenaAllocator,
+    record: VersionRecord,
+
+    /// Releases all owned strings and slices.
+    pub fn deinit(self: *OwnedVersion) void {
+        self.arena.deinit();
+    }
+};
+
+/// Loads `iters/iter_NN.json` if present (returns `null` when absent or unreadable, `#72.5`).
+pub fn loadVersionRecord(gpa: Allocator, backend: dc.Backend, sid: []const u8, iter_n: u32) Allocator.Error!?OwnedVersion {
+    if (iter_n == 0) return null;
+    const rel = try gpa.print("iters/iter_{d:0>2}.json", .{iter_n});
+    defer gpa.free(rel);
+    const raw = backend.getArtifact(gpa, sid, rel) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer gpa.free(raw);
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const rec = parseVersionFlexible(arena.allocator(), iter_n, raw) orelse {
+        arena.deinit();
+        return null;
+    };
+    return .{ .arena = arena, .record = rec };
 }
 
 /// Saves a full `VersionRecord` into `iters/iter_NN.json`.
@@ -790,6 +644,7 @@ pub fn rebuildTrackerFromArtifacts(
         const u_lim = (plan.record.user_limits orelse plan.record.limits).normalized();
         tracker.user_limits = u_lim;
         tracker.limits = PlanLimits.clampToCeiling(plan.record.limits, u_lim);
+        tracker.user_drafts_explicit = plan.record.user_limits != null;
         try tracker.setImagePrefs(gpa, plan.record.image);
     }
 
@@ -964,26 +819,4 @@ fn parseVersionFlexible(a: Allocator, fallback_n: u32, raw_json: []const u8) ?Ve
         .status = f.status,
         .stop_reason = f.stop_reason,
     };
-}
-
-fn stripCodeFences(raw: []const u8) []const u8 {
-    var s = std.mem.trim(u8, raw, " \t\r\n");
-    if (std.mem.startsWith(u8, s, "```")) {
-        if (std.mem.findScalar(u8, s, '\n')) |nl| {
-            s = s[nl + 1 ..];
-        }
-        if (std.mem.endsWith(u8, std.mem.trimEnd(u8, s, " \t\r\n"), "```")) {
-            s = std.mem.trimEnd(u8, s, " \t\r\n");
-            s = s[0 .. s.len - 3];
-        }
-        s = std.mem.trim(u8, s, " \t\r\n");
-    }
-    return s;
-}
-
-fn isInList(list: []const []const u8, needle: []const u8) bool {
-    for (list) |item| {
-        if (std.ascii.eqlIgnoreCase(item, needle)) return true;
-    }
-    return false;
 }

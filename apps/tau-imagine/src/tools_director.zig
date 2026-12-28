@@ -11,7 +11,7 @@ const art = @import("artifacts.zig");
 const v1 = @import("tools_v1.zig");
 const dstore = @import("director_store.zig");
 const iprefs = @import("image_prefs.zig");
-const guides = @import("guides.zig");
+const plan_helpers = @import("tools_director_plan.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -23,7 +23,7 @@ pub fn execute(
     arguments_json: []const u8,
 ) Allocator.Error!art.ToolOutput {
     if (std.mem.eql(u8, name, "set_plan")) {
-        return execSetPlan(gpa, ctx, arguments_json);
+        return plan_helpers.execSetPlan(gpa, ctx, arguments_json);
     }
     if (std.mem.eql(u8, name, "leave_defect")) {
         return execLeaveDefect(gpa, ctx, arguments_json);
@@ -41,70 +41,6 @@ pub fn execute(
         return execFinishImagine(gpa, ctx, arguments_json);
     }
     return .{ .output = try gpa.print("error: unknown director tool '{s}'", .{name}), .exit_code = 1 };
-}
-
-fn execSetPlan(
-    gpa: Allocator,
-    ctx: *v1.ToolContext,
-    arguments_json: []const u8,
-) Allocator.Error!art.ToolOutput {
-    const Args = struct {
-        request: []const u8,
-        checklist: []const dstore.ChecklistItem,
-        drafts: ?u32 = null,
-        check: ?bool = null,
-        rounds: ?u32 = null,
-    };
-    const parsed = std.json.parseFromSlice(Args, gpa, arguments_json, .{ .ignore_unknown_fields = true }) catch {
-        return .{ .output = try gpa.dupe(u8, "error: invalid arguments for set_plan"), .exit_code = 2 };
-    };
-    defer parsed.deinit();
-    const args = parsed.value;
-    if (args.checklist.len == 0 or args.checklist.len > 6) {
-        return .{ .output = try gpa.dupe(u8, "error: checklist must have 1 to 6 atomic items"), .exit_code = 2 };
-    }
-
-    const model_req: dstore.PlanLimits = .{
-        .drafts = args.drafts orelse ctx.tracker.user_limits.drafts,
-        .check = args.check orelse ctx.tracker.user_limits.check,
-        .rounds = args.rounds orelse ctx.tracker.user_limits.rounds,
-    };
-    // User limits are a hard ceiling: model may do less, never more (`#57.4`).
-    const limits = dstore.PlanLimits.clampToCeiling(model_req, ctx.tracker.user_limits);
-    ctx.tracker.limits = limits;
-
-    const user_img = ctx.tracker.imagePrefs();
-    const eff_model = if (iprefs.isExplicit(user_img.model)) user_img.model else iprefs.pickAutoModelForPrefs(ctx.caps, user_img);
-    var resolved_guide = try guides.resolveGuideForModel(gpa, ctx.io, ctx.guides_dir, ctx.caps, eff_model, false);
-    defer resolved_guide.deinit();
-    const plan_guide: ?[]const u8 = if (resolved_guide.doc.fallback) "generic" else null;
-
-    dstore.savePlan(gpa, ctx.backend, ctx.session_id, .{
-        .v = 1,
-        .request = args.request,
-        .checklist = args.checklist,
-        .limits = limits,
-        .user_limits = ctx.tracker.user_limits,
-        .image = user_img,
-        .guide = plan_guide,
-    }) catch |err| {
-        return .{ .output = try gpa.print("error: failed to save plan.json: {t}", .{err}), .exit_code = 1 };
-    };
-    var rounds_buf: [24]u8 = undefined;
-    const rounds_str: []const u8 = if (limits.rounds) |r|
-        (std.mem.print(&rounds_buf, "{d}", .{r}) catch "0")
-    else
-        "unlimited";
-    return .{
-        .output = try gpa.print("saved plan.json ({d} checklist items, limits: drafts={d}, check={}, rounds={s}{s})", .{
-            args.checklist.len,
-            limits.drafts,
-            limits.check,
-            rounds_str,
-            if (plan_guide != null) ", guide=generic (no dedicated prompt guide for this model)" else "",
-        }),
-        .exit_code = 0,
-    };
 }
 
 fn execLeaveDefect(
@@ -263,7 +199,7 @@ fn execAuditImage(
         .prompt = brief.items,
         .images = imgs_const,
         .reasoning_effort = "low",
-        .max_tokens = if (pairwise) 1536 else 1024,
+        .max_tokens = if (pairwise) 2560 else 2048,
         .response_format_json = if (pairwise) dstore.pairwise_audit_schema_json else dstore.auditor_response_format_json,
     }) catch |err| {
         return .{ .output = try gpa.print("error: blind auditor call failed: {t}", .{err}), .exit_code = 1 };
@@ -736,11 +672,95 @@ fn execFinishImagine(
     else
         (ctx.tracker.stop_reason orelse "accepted");
 
+    const win_num = std.fmt.parseInt(u32, parsed.value.source, 10) catch null;
+    var win_ver_opt: ?dstore.OwnedVersion = if (win_num) |wn| try dstore.loadVersionRecord(gpa, ctx.backend, ctx.session_id, wn) else null;
+    defer if (win_ver_opt) |*wv| wv.deinit();
+
+    // `#72.5`: When the user chose a larger final size (`megapixels` or full tier) than the accepted draft,
+    // automatically promote the winning draft to the chosen size preserving the exact scene/seed/LoRAs.
+    // If the card cannot hold that size, keep the draft and tell the user explicitly (never silent!).
+    const user_img = ctx.tracker.imagePrefs();
+    const want_full_promote = user_img.megapixels != null or
+        (if (win_ver_opt) |wv| (wv.record.tier != null and std.ascii.eqlIgnoreCase(wv.record.tier.?, "draft") and !(iprefs.isExplicit(user_img.tier) and std.ascii.eqlIgnoreCase(user_img.tier.?, "draft"))) else false);
+
+    if (want_full_promote) {
+        var cur_w: u32 = 0;
+        var cur_h: u32 = 0;
+        if (win_ver_opt) |wv| {
+            cur_w = wv.record.w;
+            cur_h = wv.record.h;
+        }
+        if (art.png.readPngDimensions(bytes)) |dims| {
+            if (cur_w == 0 or cur_h == 0 or dims.width > 16) {
+                cur_w = dims.width;
+                cur_h = dims.height;
+            }
+        }
+        const eff_aspect: []const u8 = if (iprefs.isExplicit(user_img.aspect))
+            user_img.aspect.?
+        else if (win_ver_opt) |wv|
+            (wv.record.aspect orelse "1:1")
+        else
+            "1:1";
+        const eff_model: ?[]const u8 = if (iprefs.isExplicit(user_img.model))
+            user_img.model
+        else if (win_ver_opt) |wv|
+            (if (!std.mem.eql(u8, wv.record.model, "unknown")) wv.record.model else ctx.caps.default_image_model)
+        else
+            ctx.caps.default_image_model;
+
+        if (iprefs.resolveTargetSize(ctx.caps, eff_model, eff_aspect, user_img.tier, user_img.megapixels, false)) |target_sz| {
+            const cur_px = @as(u64, cur_w) * cur_h;
+            const tgt_px = @as(u64, target_sz.width) * target_sz.height;
+            if (cur_px > 0 and cur_px * 100 < tgt_px * 85) {
+                const prom = try plan_helpers.promoteDraftToTargetSize(
+                    gpa,
+                    ctx,
+                    parsed.value.source,
+                    bytes,
+                    if (win_ver_opt) |wv| wv.record else null,
+                    eff_model,
+                    eff_aspect,
+                    target_sz.width,
+                    target_sz.height,
+                    eff_reason,
+                );
+                switch (prom) {
+                    .promoted => |p| {
+                        return .{
+                            .output = try gpa.print(
+                                "finished: promoted draft '{s}' ({d}x{d}) -> final.png at chosen size {d}x{d} (iteration {d})\nstop_reason: {s}\nsummary: {s}",
+                                .{ parsed.value.source, cur_w, cur_h, p.w, p.h, p.iter_n, eff_reason, parsed.value.summary },
+                            ),
+                            .exit_code = 0,
+                        };
+                    },
+                    .failed => |reason_msg| {
+                        defer gpa.free(reason_msg);
+                        ctx.backend.putArtifact(gpa, ctx.session_id, "final.png", bytes) catch |err| {
+                            return .{ .output = try gpa.print("error: failed to save final.png: {t}", .{err}), .exit_code = 1 };
+                        };
+                        if (win_num) |wn| {
+                            try dstore.updateVersionStatusWithReason(gpa, ctx.backend, ctx.session_id, wn, "final", eff_reason);
+                        }
+                        return .{
+                            .output = try gpa.print(
+                                "finished (kept {d}x{d} draft as final.png — tell the user): could not render chosen size {d}x{d} ({s})\nstop_reason: {s}\nsummary: {s}",
+                                .{ cur_w, cur_h, target_sz.width, target_sz.height, reason_msg, eff_reason, parsed.value.summary },
+                            ),
+                            .exit_code = 0,
+                        };
+                    },
+                }
+            }
+        }
+    }
+
     ctx.backend.putArtifact(gpa, ctx.session_id, "final.png", bytes) catch |err| {
         return .{ .output = try gpa.print("error: failed to save final.png: {t}", .{err}), .exit_code = 1 };
     };
-    if (std.fmt.parseInt(u32, parsed.value.source, 10) catch null) |win_n| {
-        try dstore.updateVersionStatusWithReason(gpa, ctx.backend, ctx.session_id, win_n, "final", eff_reason);
+    if (win_num) |wn| {
+        try dstore.updateVersionStatusWithReason(gpa, ctx.backend, ctx.session_id, wn, "final", eff_reason);
     }
 
     return .{

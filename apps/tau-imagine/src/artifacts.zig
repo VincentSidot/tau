@@ -29,9 +29,9 @@ pub const ToolOutput = struct {
 pub const client_tool_defs = [_]protocol.ClientToolDef{
     .{
         .name = "set_plan",
-        .description = "Persist the durable session Plan (plan.json) with the user request, a 3-6 item atomic checklist with stable IDs (\"c1\"..\"c6\"), and autonomous limits (drafts, check, rounds). Call this first before generating.",
+        .description = "Persist the durable session Plan (plan.json) with the user request and a 1-6 item atomic checklist with stable IDs (\"c1\"..\"c6\"). Omit drafts/check/rounds when the turn already gives user limits. Call this first before generating.",
         .parameters_json =
-        \\{"type":"object","properties":{"request":{"type":"string","description":"Canonical user brief"},"checklist":{"type":"array","minItems":1,"maxItems":6,"items":{"type":"object","properties":{"id":{"type":"string","description":"Short stable ID e.g. c1, c2"},"text":{"type":"string","description":"Atomic Yes/No requirement"}},"required":["id","text"]}},"drafts":{"type":"integer","minimum":1,"maximum":8},"check":{"type":"boolean"},"rounds":{"anyOf":[{"type":"null"},{"type":"integer","minimum":0,"maximum":50}]}},"required":["request","checklist"]}
+        \\{"type":"object","properties":{"request":{"type":"string","description":"Canonical user brief"},"checklist":{"type":"array","minItems":1,"maxItems":6,"items":{"type":"object","properties":{"id":{"type":"string","description":"Short stable ID e.g. c1, c2"},"text":{"type":"string","description":"Atomic Yes/No requirement"}},"required":["id","text"]}},"drafts":{"type":"integer","minimum":1,"maximum":8},"check":{"type":"boolean"},"rounds":{"anyOf":[{"type":"null"},{"type":"integer","minimum":0,"maximum":50},{"type":"string","enum":["null","unlimited"]}]}},"required":["request","checklist"]}
         ,
         .timeout_ms = 0,
     },

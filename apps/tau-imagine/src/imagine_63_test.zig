@@ -232,11 +232,11 @@ test "#63.3, #63.4 & #63.5: drafts always 1 MP, refine preserves model/LoRA/seed
     try std.testing.expect(std.mem.find(u8, ref_req, "\"id\":\"qwen21/grainscape_qwen21\"") != null);
     try std.testing.expect(std.mem.find(u8, ref_req, "grainscape_look") != null);
 
-    const v2_raw = try mock.backend().getArtifact(gpa, "s-63", "iters/iter_02.json");
-    defer gpa.free(v2_raw);
-    const v2_p = try std.json.parseFromSlice(dstore.VersionRecord, gpa, v2_raw, .{ .ignore_unknown_fields = true });
-    defer v2_p.deinit();
-    const vr = v2_p.value;
+    const v4_raw = try mock.backend().getArtifact(gpa, "s-63", "iters/iter_04.json");
+    defer gpa.free(v4_raw);
+    const v4_p = try std.json.parseFromSlice(dstore.VersionRecord, gpa, v4_raw, .{ .ignore_unknown_fields = true });
+    defer v4_p.deinit();
+    const vr = v4_p.value;
     try std.testing.expectEqualStrings("qwen-image-2.1-turbo", vr.model);
     try std.testing.expectEqual(@as(i64, 777), vr.seed);
     try std.testing.expectEqual(@as(?bool, true), vr.rgba);

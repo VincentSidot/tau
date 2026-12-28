@@ -10,6 +10,8 @@ const art = @import("artifacts.zig");
 const dstore = @import("director_store.zig");
 const iprefs = @import("image_prefs.zig");
 const pwriter = @import("prompt_writer.zig");
+const ierr = @import("image_errors.zig");
+const plan_helpers = @import("tools_director_plan.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -45,8 +47,14 @@ pub const DirectorTracker = struct {
     limits: dstore.PlanLimits = .{},
     /// Hard ceiling chosen by the user (`#57.4`); model may choose less, never more.
     user_limits: dstore.PlanLimits = .{},
+    /// True when the user explicitly provided `limits` (so `drafts` is exact on round 1; when false, director chooses `n`, `#72.2`).
+    user_drafts_explicit: bool = false,
     /// Latest stop reason determined by audit/stop-rule (`accepted|no_progress|round_limit`, `#68`).
     stop_reason: ?[]const u8 = null,
+    /// Consecutive identical tool-error tracking to block 3rd repeat retries (`#74.4`).
+    last_error_op_hash: u64 = 0,
+    last_error_cause_hash: u64 = 0,
+    same_error_streak: u32 = 0,
     /// User-chosen image orders (`#60`) persisted in `plan.json`.
     image_prefs_owned: ?iprefs.OwnedImagePrefs = null,
 
@@ -64,11 +72,48 @@ pub const DirectorTracker = struct {
         self.audit_rounds = 0;
         self.limits = .{};
         self.user_limits = .{};
+        self.user_drafts_explicit = false;
         self.stop_reason = null;
+        self.last_error_op_hash = 0;
+        self.last_error_cause_hash = 0;
+        self.same_error_streak = 0;
         if (self.image_prefs_owned) |*p| {
             p.deinit();
             self.image_prefs_owned = null;
         }
+    }
+
+    /// Looks up recorded `(width, height)` for iteration `n`, if present.
+    pub fn iterDims(self: *const DirectorTracker, n: u32) ?struct { w: u32, h: u32 } {
+        for (self.iters.items) |it| {
+            if (it.n == n and it.width > 0 and it.height > 0) return .{ .w = it.width, .h = it.height };
+        }
+        return null;
+    }
+
+    /// Resets consecutive identical tool-error tracking after a successful draw (`#74.4`).
+    pub fn clearErrorStreak(self: *DirectorTracker) void {
+        self.last_error_op_hash = 0;
+        self.last_error_cause_hash = 0;
+        self.same_error_streak = 0;
+    }
+
+    /// True if `op_hash` already failed twice in a row for the same cause (blocks 3rd call, `#74.4`).
+    pub fn isErrorLoopBlocked(self: *const DirectorTracker, op_hash: u64) bool {
+        return self.same_error_streak >= 2 and self.last_error_op_hash == op_hash;
+    }
+
+    /// Records a tool failure cause; returns `true` when the same cause has now repeated twice (`#74.4`).
+    pub fn recordToolError(self: *DirectorTracker, op_hash: u64, cause_key: []const u8) bool {
+        const ch = std.hash.Wyhash.hash(0x74_74, cause_key);
+        if (self.last_error_op_hash == op_hash and self.last_error_cause_hash == ch) {
+            self.same_error_streak += 1;
+        } else {
+            self.last_error_op_hash = op_hash;
+            self.last_error_cause_hash = ch;
+            self.same_error_streak = 1;
+        }
+        return self.same_error_streak >= 2;
     }
 
     /// Returns the active user `ImagePrefs` (all-null/auto when unset).
@@ -393,10 +438,27 @@ fn execGenerateOrEdit(
         }
     }
 
-    // Resolve aspect & size ("drafts are ALWAYS small ~1 MP", whatever final size was asked, `#63.3`).
-    const is_draft_call = (args.n orelse 1) > 1 or
-        (if (args.tier) |t| std.ascii.eqlIgnoreCase(t, "draft") else false) or
-        (if (args.acceleration) |a| std.ascii.eqlIgnoreCase(a, "draft") else false);
+    // First round honours `user_limits.drafts` EXACTLY when explicitly chosen by the user (`#72.2`).
+    // When absent, the director chooses `n`. When `drafts == 1`, draw ONE full-size picture, NOT a draft (`#72.5`).
+    const is_first_round = !is_edit and ctx.tracker.iters.items.len == 0;
+    var eff_n: u32 = if (is_first_round and ctx.tracker.user_drafts_explicit) ctx.tracker.user_limits.drafts else (args.n orelse 1);
+    if (eff_n > ctx.tracker.limits.drafts and !(is_first_round and ctx.tracker.user_drafts_explicit)) eff_n = ctx.tracker.limits.drafts;
+    if (eff_n == 0) eff_n = 1;
+    if (is_first_round and ctx.tracker.user_drafts_explicit) {
+        if (args.n) |an| {
+            if (an != eff_n) {
+                try user_notes.print(gpa, " (drew {d} draft(s) as requested by the user instead of {d})", .{ eff_n, an });
+            }
+        }
+    }
+
+    // Resolve aspect & size ("drafts are ALWAYS small ~1 MP", EXCEPT `drafts: 1` = 1 full-size picture, `#63.3`, `#72.5`).
+    const is_draft_call = if (is_first_round and ctx.tracker.user_drafts_explicit and ctx.tracker.user_limits.drafts == 1)
+        false
+    else
+        (eff_n > 1 or
+            (if (args.tier) |t| std.ascii.eqlIgnoreCase(t, "draft") else false) or
+            (if (args.acceleration) |a| std.ascii.eqlIgnoreCase(a, "draft") else false));
     const eff_tier: []const u8 = if (is_draft_call)
         "draft"
     else if (iprefs.isExplicit(user_img.tier))
@@ -406,20 +468,23 @@ fn execGenerateOrEdit(
     else
         "full";
 
+    var eff_parent_iter = primary_parent_iter;
     const parent_aspect: ?[]const u8 = if (is_edit) blk: {
-        if (primary_parent_iter) |pid| break :blk ctx.tracker.aspectForIter(pid);
+        if (eff_parent_iter) |pid| break :blk ctx.tracker.aspectForIter(pid);
         break :blk null;
     } else null;
 
     var eff_aspect: ?[]const u8 = null;
     if (iprefs.isExplicit(user_img.aspect)) {
         eff_aspect = user_img.aspect.?;
-        if (args.aspect) |aa| {
-            if (!std.mem.eql(u8, aa, eff_aspect.?)) {
+        if (args.region == null) {
+            if (args.aspect) |aa| {
+                if (!std.mem.eql(u8, aa, eff_aspect.?)) {
+                    try user_notes.print(gpa, " (format {s} chosen by the user)", .{eff_aspect.?});
+                }
+            } else if (args.width != null or args.height != null) {
                 try user_notes.print(gpa, " (format {s} chosen by the user)", .{eff_aspect.?});
             }
-        } else if (args.width != null or args.height != null) {
-            try user_notes.print(gpa, " (format {s} chosen by the user)", .{eff_aspect.?});
         }
     } else if (iprefs.isExplicit(args.aspect)) {
         eff_aspect = args.aspect.?;
@@ -446,6 +511,8 @@ fn execGenerateOrEdit(
         for (ref_uris.items) |u| gpa.free(u);
         ref_uris.deinit(gpa);
     }
+    var primary_src_bytes: ?[]u8 = null;
+    defer if (primary_src_bytes) |pb| gpa.free(pb);
     if (is_edit) {
         const srcs = args.sources orelse {
             return .{ .output = try gpa.dupe(u8, "error: edit_image requires at least one entry in 'sources'"), .exit_code = 2 };
@@ -453,12 +520,52 @@ fn execGenerateOrEdit(
         if (srcs.len == 0) {
             return .{ .output = try gpa.dupe(u8, "error: edit_image requires non-empty 'sources'"), .exit_code = 2 };
         }
-        for (srcs) |s| {
+        for (srcs, 0..) |s, si| {
             const raw = art.readSourceBytes(gpa, ctx.io, ctx.backend, ctx.session_id, s) catch |err| {
                 return .{ .output = try gpa.print("error: cannot read source '{s}': {t}", .{ s, err }), .exit_code = 2 };
             };
-            defer gpa.free(raw);
+            if (si == 0) {
+                primary_src_bytes = raw;
+            } else {
+                defer gpa.free(raw);
+            }
             try ref_uris.append(gpa, try art.encodePngDataUri(gpa, raw));
+        }
+    }
+
+    // `#74.1` & `#74.2`: Region edit MUST match the exact source pixel dimensions (fitting non-16-multiple sources first).
+    // `aspect`, `tier`, and `megapixels` do NOT apply to region edits; final upscaling happens at `finish_imagine`.
+    var region_matched_source = false;
+    var fitted_parent_str: ?[]u8 = null;
+    defer if (fitted_parent_str) |fp| gpa.free(fp);
+    if (is_edit and args.region != null and primary_src_bytes != null) {
+        var src_w: u32 = 0;
+        var src_h: u32 = 0;
+        if (art.png.readPngDimensions(primary_src_bytes.?)) |dims| {
+            src_w = dims.width;
+            src_h = dims.height;
+        } else if (eff_parent_iter) |pid| {
+            if (ctx.tracker.iterDims(pid)) |dims| {
+                src_w = dims.w;
+                src_h = dims.h;
+            }
+        }
+        if (src_w > 0 and src_h > 0) {
+            if (src_w >= 16 and src_h >= 16 and ((src_w % 16 != 0) or (src_h % 16 != 0))) {
+                if (try plan_helpers.fitSourceToMultiple16(gpa, ctx, primary_src_bytes.?, args.sources.?[0], eff_parent_iter, eff_model, eff_aspect)) |fit| {
+                    if (fit.saved_iter) |sn| eff_parent_iter = sn;
+                    fitted_parent_str = fit.parent_label;
+                    gpa.free(ref_uris.items[0]);
+                    ref_uris.items[0] = fit.data_uri;
+                    src_w = fit.width;
+                    src_h = fit.height;
+                    try user_notes.print(gpa, " (fitted non-16-multiple source to {d}x{d})", .{ src_w, src_h });
+                }
+            }
+            req_w = src_w;
+            req_h = src_h;
+            region_matched_source = true;
+            try user_notes.print(gpa, " (region edit kept source size {d}x{d}; chosen final size applies at finish)", .{ req_w, req_h });
         }
     }
 
@@ -504,8 +611,8 @@ fn execGenerateOrEdit(
                 }
             }
         }
-        // User aspect always wins; writer's suggested aspect applies only if user & model left it auto.
-        if (!iprefs.isExplicit(user_img.aspect) and !iprefs.isExplicit(args.aspect) and parent_aspect == null) {
+        // User aspect always wins; writer's suggested aspect applies only if user & model left it auto (never overrides region size).
+        if (!region_matched_source and !iprefs.isExplicit(user_img.aspect) and !iprefs.isExplicit(args.aspect) and parent_aspect == null) {
             if (written_opt.?.aspect) |wa| {
                 if (iprefs.resolveTargetSize(ctx.caps, eff_model, wa, eff_tier, user_img.megapixels, is_draft_call)) |sz| {
                     eff_aspect = wa;
@@ -538,7 +645,7 @@ fn execGenerateOrEdit(
     const prompt = prompt_owned;
 
     if (eff_seed) |sd| {
-        if ((args.n orelse 1) == 1) {
+        if (eff_n == 1) {
             if (ctx.tracker.findDuplicate(prompt, sd, req_w, req_h)) |dup_n| {
                 return .{
                     .output = try gpa.print("error: identical (prompt, seed={d}, {d}x{d}) already rendered as iteration {d}; change prompt or seed.", .{ sd, req_w, req_h, dup_n }),
@@ -554,6 +661,16 @@ fn execGenerateOrEdit(
         }
     }
 
+    // `#74.4`: Block 3rd identical attempt after 2 consecutive failures for the same cause (0 GPU spent).
+    const op_tag: []const u8 = if (is_edit) (if (args.region != null) "region_edit" else "edit") else "generate";
+    const call_op_hash = std.hash.Wyhash.hash(0x74_01, op_tag);
+    if (ctx.tracker.isErrorLoopBlocked(call_op_hash)) {
+        return .{
+            .output = try gpa.dupe(u8, "error: this operation already failed twice in a row for the same reason; stop retrying and explain the issue directly to the user (do NOT silently replace a region edit with a full redraw)."),
+            .exit_code = 2,
+        };
+    }
+
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(gpa);
     try body.appendSlice(gpa, "{\"prompt\":");
@@ -566,7 +683,7 @@ fn execGenerateOrEdit(
     }
     try body.print(gpa, ",\"width\":{d},\"height\":{d}", .{ req_w, req_h });
     if (eff_seed) |sd| try body.print(gpa, ",\"seed\":{d}", .{sd});
-    if (args.n) |n_cnt| try body.print(gpa, ",\"n\":{d}", .{@min(n_cnt, ctx.tracker.limits.drafts)});
+    if (eff_n > 1) try body.print(gpa, ",\"n\":{d}", .{eff_n});
     if (eff_steps) |st| try body.print(gpa, ",\"steps\":{d}", .{st});
     if (args.denoise) |dn| try body.print(gpa, ",\"denoise\":{d:.3}", .{dn});
     if (eff_rgba) |rg| try body.print(gpa, ",\"rgba\":{}", .{rg});
@@ -608,7 +725,16 @@ fn execGenerateOrEdit(
     try body.append(gpa, '}');
 
     const resp_json = ctx.backend.postImage(gpa, is_edit, body.items) catch |err| {
-        return .{ .output = try gpa.print("error: tau daemon /v1/images request failed: {t}", .{err}), .exit_code = 1 };
+        var tr = try ierr.translateImageError(gpa, @errorName(err));
+        defer tr.deinit(gpa);
+        const twice = ctx.tracker.recordToolError(call_op_hash, tr.cause_key);
+        return .{
+            .output = try gpa.print("error: {s}{s}", .{
+                tr.message,
+                if (twice) " This failed twice in a row — stop retrying and tell the user directly." else "",
+            }),
+            .exit_code = 1,
+        };
     };
     defer gpa.free(resp_json);
 
@@ -621,25 +747,41 @@ fn execGenerateOrEdit(
     }
     const ro = resp_parsed.value.object;
     const data_val = ro.get("data") orelse {
-        if (ro.get("error")) |ev| {
-            if (ev == .string and ev.string.len > 0) {
-                return .{ .output = try gpa.print("error: {s}", .{ev.string}), .exit_code = 1 };
-            }
-            if (ev == .object) {
-                if (ev.object.get("message")) |mv| {
-                    if (mv == .string and mv.string.len > 0) {
-                        return .{ .output = try gpa.print("error: {s}", .{mv.string}), .exit_code = 1 };
-                    }
-                }
-            }
-        }
-        return .{ .output = try gpa.print("error: image generation error: {s}", .{resp_json[0..@min(resp_json.len, 512)]}), .exit_code = 1 };
+        const raw_err: []const u8 = if (ro.get("error")) |ev|
+            (if (ev == .string and ev.string.len > 0)
+                ev.string
+            else if (ev == .object)
+                (if (ev.object.get("message")) |mv| (if (mv == .string) mv.string else resp_json) else resp_json)
+            else
+                resp_json)
+        else if (ro.get("message")) |mv|
+            (if (mv == .string and mv.string.len > 0) mv.string else resp_json)
+        else
+            resp_json;
+        var tr = try ierr.translateImageError(gpa, raw_err);
+        defer tr.deinit(gpa);
+        const twice = ctx.tracker.recordToolError(call_op_hash, tr.cause_key);
+        return .{
+            .output = try gpa.print("error: {s}{s}", .{
+                tr.message,
+                if (twice) " This failed twice in a row for the same reason — stop retrying and report it to the user (never silently replace a region edit with a full redraw)." else "",
+            }),
+            .exit_code = 1,
+        };
     };
     if (data_val != .array or data_val.array.items.len == 0) {
         return .{ .output = try gpa.dupe(u8, "error: empty data array from /v1/images"), .exit_code = 1 };
     }
+    ctx.tracker.clearErrorStreak();
 
-    const model_used = if (ro.get("model")) |v| (if (v == .string) v.string else "unknown") else "unknown";
+    // `#72.3`: Never record `"unknown"` when the streamed response omits `model`: fall back to the requested/default model.
+    const resp_model = if (ro.get("model")) |v| (if (v == .string and v.string.len > 0) v.string else "") else "";
+    const model_used: []const u8 = if (resp_model.len > 0)
+        resp_model
+    else if (eff_model) |em|
+        (if (em.len > 0) em else (ctx.caps.default_image_model orelse "unknown"))
+    else
+        (ctx.caps.default_image_model orelse "unknown");
     const out_w: i64 = if (ro.get("width")) |v| (if (v == .integer) v.integer else 0) else 0;
     const out_h: i64 = if (ro.get("height")) |v| (if (v == .integer) v.integer else 0) else 0;
     const top_seed: i64 = if (ro.get("seed")) |v| (if (v == .integer) v.integer else 0) else 0;
@@ -660,9 +802,13 @@ fn execGenerateOrEdit(
         const png_bytes = art.decodeBase64OrDataUri(gpa, b64_v.string) catch continue;
         defer gpa.free(png_bytes);
         const item_seed: i64 = if (item.object.get("seed")) |sv| (if (sv == .integer) sv.integer else top_seed) else top_seed;
-        const depth = ctx.tracker.nextEditDepth(primary_parent_iter);
+        const depth = ctx.tracker.nextEditDepth(eff_parent_iter);
         const op_name: []const u8 = if (is_edit) (if (region_applied) "region" else "edit") else "generate";
-        const parents_slice: []const []const u8 = args.sources orelse &.{};
+        var fitted_parents_buf: [1][]const u8 = undefined;
+        const parents_slice: []const []const u8 = if (fitted_parent_str) |fp| blk: {
+            fitted_parents_buf[0] = fp;
+            break :blk &fitted_parents_buf;
+        } else (args.sources orelse &.{});
         var ver_loras: std.ArrayList(iprefs.VersionLora) = .empty;
         defer ver_loras.deinit(gpa);
         for (eff_loras) |lr| {
@@ -845,136 +991,5 @@ fn execCompareImages(
     };
 }
 
-/// In-memory mock `Backend` shared by unit tests across `tools_v1`, `tools_director`, and `tools_v2`.
-pub const MockBackend = struct {
-    gpa: Allocator,
-    png_b64: []const u8 = "",
-    complete_reply: []const u8 = "{\"accepted\":true,\"verdicts\":[{\"id\":\"c1\",\"pass\":true,\"note\":\"ok\",\"bbox\":null}],\"summary\":\"good\",\"recommended_op\":\"accept\"}",
-    complete_calls: u32 = 0,
-    image_calls: u32 = 0,
-    last_image_body: ?[]u8 = null,
-    files: std.StringHashMapUnmanaged([]u8) = .empty,
-
-    /// Releases all stored in-memory artifacts.
-    pub fn deinit(self: *MockBackend) void {
-        if (self.last_image_body) |b| self.gpa.free(b);
-        var it = self.files.iterator();
-        while (it.next()) |e| {
-            self.gpa.free(e.key_ptr.*);
-            self.gpa.free(e.value_ptr.*);
-        }
-        self.files.deinit(self.gpa);
-    }
-
-    /// Returns a `dc.Backend` handle backed by this mock.
-    pub fn backend(self: *MockBackend) dc.Backend {
-        return .{
-            .ctx = self,
-            .postImageFn = postImageImpl,
-            .postVisionScoreFn = postVisionScoreImpl,
-            .completeFn = completeImpl,
-            .putArtifactFn = putArtifactImpl,
-            .getArtifactFn = getArtifactImpl,
-            .listArtifactsFn = listArtifactsImpl,
-        };
-    }
-
-    fn postImageImpl(ctx: *anyopaque, gpa: Allocator, _: bool, body: []const u8) dc.BackendError![]u8 {
-        const self: *MockBackend = @ptrCast(@alignCast(ctx));
-        self.image_calls += 1;
-        if (self.last_image_body) |old| self.gpa.free(old);
-        self.last_image_body = try self.gpa.dupe(u8, body);
-        var echo_seed: i64 = 42;
-        if (std.json.parseFromSlice(struct { seed: ?i64 = null }, gpa, body, .{ .ignore_unknown_fields = true }) catch null) |p| {
-            defer p.deinit();
-            if (p.value.seed) |sd| echo_seed = sd;
-        }
-        return try gpa.print(
-            "{{\"model\":\"qwen-image-2.1-turbo\",\"width\":4,\"height\":4,\"seed\":{d},\"data\":[{{\"b64_json\":\"{s}\",\"seed\":{d}}}]}}",
-            .{ echo_seed, self.png_b64, echo_seed },
-        );
-    }
-
-    fn postVisionScoreImpl(_: *anyopaque, gpa: Allocator, _: []const u8) dc.BackendError![]u8 {
-        return try gpa.dupe(u8, "{\"scores\":[0.98]}");
-    }
-
-    fn completeImpl(ctx: *anyopaque, gpa: Allocator, _: protocol.CompleteRequest) dc.BackendError![]u8 {
-        const self: *MockBackend = @ptrCast(@alignCast(ctx));
-        self.complete_calls += 1;
-        return try gpa.dupe(u8, self.complete_reply);
-    }
-
-    fn putArtifactImpl(ctx: *anyopaque, _: Allocator, _: []const u8, rel: []const u8, bytes: []const u8) dc.BackendError!void {
-        const self: *MockBackend = @ptrCast(@alignCast(ctx));
-        const val = try self.gpa.dupe(u8, bytes);
-        errdefer self.gpa.free(val);
-        if (self.files.getPtr(rel)) |existing| {
-            self.gpa.free(existing.*);
-            existing.* = val;
-            return;
-        }
-        const key = try self.gpa.dupe(u8, rel);
-        errdefer self.gpa.free(key);
-        try self.files.put(self.gpa, key, val);
-    }
-
-    fn getArtifactImpl(ctx: *anyopaque, gpa: Allocator, _: []const u8, rel: []const u8) dc.BackendError![]u8 {
-        const self: *MockBackend = @ptrCast(@alignCast(ctx));
-        const data = self.files.get(rel) orelse return error.NotFound;
-        return try gpa.dupe(u8, data);
-    }
-
-    fn listArtifactsImpl(ctx: *anyopaque, gpa: Allocator, _: []const u8) dc.BackendError![]u8 {
-        const self: *MockBackend = @ptrCast(@alignCast(ctx));
-        var iters: u32 = 0;
-        var crops: u32 = 0;
-        var ver_keys: std.ArrayList([]const u8) = .empty;
-        defer ver_keys.deinit(gpa);
-        var aud_keys: std.ArrayList([]const u8) = .empty;
-        defer aud_keys.deinit(gpa);
-        var it = self.files.keyIterator();
-        while (it.next()) |k| {
-            if (std.mem.startsWith(u8, k.*, "iters/") and std.mem.endsWith(u8, k.*, ".png")) iters += 1;
-            if (std.mem.startsWith(u8, k.*, "crops/") and std.mem.endsWith(u8, k.*, ".png")) crops += 1;
-            if (std.mem.startsWith(u8, k.*, "iters/") and std.mem.endsWith(u8, k.*, ".json")) try ver_keys.append(gpa, k.*);
-            if (std.mem.startsWith(u8, k.*, "audits/") and std.mem.endsWith(u8, k.*, ".json")) try aud_keys.append(gpa, k.*);
-        }
-        const sort_asc = struct {
-            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
-            }
-        };
-        std.mem.sort([]const u8, ver_keys.items, {}, sort_asc.lessThan);
-        std.mem.sort([]const u8, aud_keys.items, {}, sort_asc.lessThan);
-
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(gpa);
-        try out.appendSlice(gpa, "{\"iters\":[");
-        for (0..iters) |i| {
-            if (i > 0) try out.append(gpa, ',');
-            try out.print(gpa, "{{\"n\":{d}}}", .{i + 1});
-        }
-        try out.appendSlice(gpa, "],\"crops\":[");
-        for (0..crops) |i| {
-            if (i > 0) try out.append(gpa, ',');
-            try out.print(gpa, "\"c{d}.png\"", .{i + 1});
-        }
-        try out.appendSlice(gpa, "],\"refs\":[],\"plan\":");
-        try out.appendSlice(gpa, self.files.get("plan.json") orelse "null");
-        try out.appendSlice(gpa, ",\"left_defects\":");
-        try out.appendSlice(gpa, self.files.get("left_defects.json") orelse "{\"v\":1,\"ids\":[]}");
-        try out.appendSlice(gpa, ",\"versions\":[");
-        for (ver_keys.items, 0..) |k, i| {
-            if (i > 0) try out.append(gpa, ',');
-            try out.appendSlice(gpa, self.files.get(k).?);
-        }
-        try out.appendSlice(gpa, "],\"audits\":[");
-        for (aud_keys.items, 0..) |k, i| {
-            if (i > 0) try out.append(gpa, ',');
-            try out.appendSlice(gpa, self.files.get(k).?);
-        }
-        try out.appendSlice(gpa, "]}");
-        return out.toOwnedSlice(gpa);
-    }
-};
+/// In-memory mock `Backend` shared by unit tests across `tau-imagine`.
+pub const MockBackend = @import("tools_v1_mock.zig").MockBackend;

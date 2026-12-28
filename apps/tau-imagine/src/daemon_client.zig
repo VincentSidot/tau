@@ -663,6 +663,16 @@ pub fn extractImageResponseJson(gpa: Allocator, raw_body: []const u8) Allocator.
     }
 
     if (done_json) |dj| {
+        // If Neutrino's `done` event omitted `"model"` while an earlier `image` event had it, preserve `"model"` (`#72.3`).
+        if (model_s != null and std.mem.find(u8, dj, "\"model\"") == null and dj.len >= 2 and dj[dj.len - 1] == '}') {
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(gpa);
+            try out.appendSlice(gpa, dj[0 .. dj.len - 1]);
+            try out.appendSlice(gpa, ",\"model\":");
+            try protocol.appendJsonString(gpa, &out, model_s.?);
+            try out.append(gpa, '}');
+            return out.toOwnedSlice(gpa);
+        }
         const ret = dj;
         done_json = null;
         return ret;

@@ -159,7 +159,7 @@ test "tools_director #57.4: user limits are a ceiling over set_plan, check=false
     // Verify turn body informs model of limits from the start (without touching position-0 prompt).
     const fwd = try studio_mod.prepareTurnBody(gpa, "{\"content\":\"draw a cat\"}", ctx.tracker.user_limits);
     defer gpa.free(fwd);
-    try std.testing.expect(std.mem.find(u8, fwd, "drafts<=2") != null);
+    try std.testing.expect(std.mem.find(u8, fwd, "drafts=2") != null);
     try std.testing.expect(std.mem.find(u8, fwd, "check=false") != null);
     try std.testing.expect(std.mem.find(u8, fwd, "rounds<=0") != null);
 

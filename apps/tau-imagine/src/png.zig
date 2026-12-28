@@ -29,6 +29,26 @@ pub const Error = error{
 
 const png_sig = protocol.png_meta.signature;
 
+/// Reads `(width, height)` directly from a PNG's IHDR header without decompressing pixels (`#74`).
+pub fn readPngDimensions(data: []const u8) ?struct { width: u32, height: u32 } {
+    if (data.len < 24 or !protocol.png_meta.hasSignature(data)) return null;
+    if (!std.mem.eql(u8, data[12..16], "IHDR")) return null;
+    const w = std.mem.readInt(u32, data[16..20], .big);
+    const h = std.mem.readInt(u32, data[20..24], .big);
+    if (w == 0 or h == 0 or w > 16384 or h > 16384) return null;
+    return .{ .width = w, .height = h };
+}
+
+/// Resizes `src` to the nearest dimensions that are multiples of 16 (minimum 16x16, `#74.2`).
+pub fn resizeToMultiple16(gpa: Allocator, src: RgbImage) Error!RgbImage {
+    const out_w: u32 = @max(@as(u32, 16), ((src.width + 8) / 16) * 16);
+    const out_h: u32 = @max(@as(u32, 16), ((src.height + 8) / 16) * 16);
+    const pixels = try gpa.alloc(u8, @as(usize, out_w) * out_h * 3);
+    errdefer gpa.free(pixels);
+    blitScaled(pixels, out_w, 0, out_w, out_h, src);
+    return .{ .width = out_w, .height = out_h, .pixels = pixels };
+}
+
 /// Decodes an 8-bit RGB or RGBA (or grayscale) PNG into an `RgbImage`.
 pub fn decodePngRgb(gpa: Allocator, data: []const u8) Error!RgbImage {
     if (data.len < 33 or !protocol.png_meta.hasSignature(data)) return error.InvalidPng;

@@ -1,0 +1,359 @@
+//! Plan validation (`set_plan`, `#72.4`) and draft-to-final size promotion (`finish_imagine`, `#72.5`)
+//! helpers for `tools_director.zig` (split out to stay well under the 1000-line file budget).
+
+const std = @import("std");
+const protocol = @import("protocol");
+const dc = @import("daemon_client.zig");
+const art = @import("artifacts.zig");
+const v1 = @import("tools_v1.zig");
+const dstore = @import("director_store.zig");
+const iprefs = @import("image_prefs.zig");
+const guides = @import("guides.zig");
+const ierr = @import("image_errors.zig");
+
+const Allocator = std.mem.Allocator;
+
+/// Outcome of attempting to promote an accepted draft up to the user's chosen final size (`#72.5`).
+pub const PromoteOutcome = union(enum) {
+    promoted: struct { iter_n: u32, w: u32, h: u32 },
+    failed: []u8,
+};
+
+/// Executes `set_plan` with tolerant `rounds` parsing (`null`, `"null"`, `"unlimited"`, `"none"`,
+/// or `0..50`) and explicit per-field error messages naming the bad field (`#72.4`).
+pub fn execSetPlan(
+    gpa: Allocator,
+    ctx: *v1.ToolContext,
+    arguments_json: []const u8,
+) Allocator.Error!art.ToolOutput {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var parsed = std.json.parseFromSlice(std.json.Value, a, arguments_json, .{}) catch {
+        return .{ .output = try gpa.dupe(u8, "error: set_plan arguments must be a valid JSON object"), .exit_code = 2 };
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        return .{ .output = try gpa.dupe(u8, "error: set_plan arguments must be a JSON object"), .exit_code = 2 };
+    }
+    const obj = parsed.value.object;
+
+    const req_val = obj.get("request") orelse {
+        return .{ .output = try gpa.dupe(u8, "error: set_plan missing required field 'request' (string)"), .exit_code = 2 };
+    };
+    if (req_val != .string or std.mem.trim(u8, req_val.string, " \t\r\n").len == 0) {
+        return .{ .output = try gpa.dupe(u8, "error: set_plan field 'request' must be a non-empty string"), .exit_code = 2 };
+    }
+
+    const cl_val = obj.get("checklist") orelse {
+        return .{ .output = try gpa.dupe(u8, "error: set_plan missing required field 'checklist' (array of 1..6 items)"), .exit_code = 2 };
+    };
+    if (cl_val != .array or cl_val.array.items.len == 0 or cl_val.array.items.len > 6) {
+        return .{ .output = try gpa.dupe(u8, "error: set_plan field 'checklist' must be an array with 1 to 6 atomic items"), .exit_code = 2 };
+    }
+    var cl_items: std.ArrayList(dstore.ChecklistItem) = .empty;
+    defer cl_items.deinit(a);
+    for (cl_val.array.items, 0..) |item, idx| {
+        if (item != .object) {
+            return .{ .output = try gpa.print("error: set_plan field 'checklist[{d}]' must be an object with 'id' and 'text'", .{idx}), .exit_code = 2 };
+        }
+        const id_v = item.object.get("id") orelse {
+            return .{ .output = try gpa.print("error: set_plan field 'checklist[{d}].id' is required (string)", .{idx}), .exit_code = 2 };
+        };
+        const txt_v = item.object.get("text") orelse {
+            return .{ .output = try gpa.print("error: set_plan field 'checklist[{d}].text' is required (string)", .{idx}), .exit_code = 2 };
+        };
+        if (id_v != .string or txt_v != .string) {
+            return .{ .output = try gpa.print("error: set_plan field 'checklist[{d}]' must have string 'id' and 'text'", .{idx}), .exit_code = 2 };
+        }
+        try cl_items.append(a, .{ .id = id_v.string, .text = txt_v.string });
+    }
+
+    var req_drafts: u32 = ctx.tracker.user_limits.drafts;
+    if (obj.get("drafts")) |dv| switch (dv) {
+        .null => {},
+        .integer => |n| {
+            if (n < 1 or n > dstore.max_drafts) {
+                return .{ .output = try gpa.print("error: set_plan field 'drafts' must be an integer between 1 and {d}", .{dstore.max_drafts}), .exit_code = 2 };
+            }
+            req_drafts = @intCast(n);
+        },
+        else => {
+            return .{ .output = try gpa.print("error: set_plan field 'drafts' must be an integer between 1 and {d} (or omitted)", .{dstore.max_drafts}), .exit_code = 2 };
+        },
+    };
+
+    var req_check: bool = ctx.tracker.user_limits.check;
+    if (obj.get("check")) |cv| switch (cv) {
+        .null => {},
+        .bool => |b| req_check = b,
+        else => {
+            return .{ .output = try gpa.dupe(u8, "error: set_plan field 'check' must be a boolean (or omitted)"), .exit_code = 2 };
+        },
+    };
+
+    var req_rounds: ?u32 = ctx.tracker.user_limits.rounds;
+    if (obj.get("rounds")) |rv| switch (rv) {
+        .null => req_rounds = null,
+        .integer => |n| {
+            if (n < 0 or n > dstore.max_rounds) {
+                return .{ .output = try gpa.print("error: set_plan field 'rounds' must be null or an integer between 0 and {d}", .{dstore.max_rounds}), .exit_code = 2 };
+            }
+            req_rounds = @intCast(n);
+        },
+        .string => |s| {
+            const tr = std.mem.trim(u8, s, " \t\r\n");
+            if (std.ascii.eqlIgnoreCase(tr, "null") or std.ascii.eqlIgnoreCase(tr, "unlimited") or std.ascii.eqlIgnoreCase(tr, "none")) {
+                req_rounds = null;
+            } else if (std.fmt.parseInt(u32, tr, 10) catch null) |n| {
+                if (n > dstore.max_rounds) {
+                    return .{ .output = try gpa.print("error: set_plan field 'rounds' must be null, \"unlimited\", or an integer 0..{d}", .{dstore.max_rounds}), .exit_code = 2 };
+                }
+                req_rounds = n;
+            } else {
+                return .{ .output = try gpa.print("error: set_plan field 'rounds' has invalid value '{s}' (expected null, \"unlimited\", or integer 0..{d})", .{ tr, dstore.max_rounds }), .exit_code = 2 };
+            }
+        },
+        else => {
+            return .{ .output = try gpa.print("error: set_plan field 'rounds' must be null, \"unlimited\", or an integer 0..{d}", .{dstore.max_rounds}), .exit_code = 2 };
+        },
+    };
+
+    const model_req: dstore.PlanLimits = .{
+        .drafts = req_drafts,
+        .check = req_check,
+        .rounds = req_rounds,
+    };
+    const limits = dstore.PlanLimits.clampToCeiling(model_req, ctx.tracker.user_limits);
+    ctx.tracker.limits = limits;
+
+    const user_img = ctx.tracker.imagePrefs();
+    const eff_model = if (iprefs.isExplicit(user_img.model)) user_img.model else iprefs.pickAutoModelForPrefs(ctx.caps, user_img);
+    var resolved_guide = try guides.resolveGuideForModel(gpa, ctx.io, ctx.guides_dir, ctx.caps, eff_model, false);
+    defer resolved_guide.deinit();
+    const plan_guide: ?[]const u8 = if (resolved_guide.doc.fallback) "generic" else null;
+
+    dstore.savePlan(gpa, ctx.backend, ctx.session_id, .{
+        .v = 1,
+        .request = req_val.string,
+        .checklist = cl_items.items,
+        .limits = limits,
+        .user_limits = ctx.tracker.user_limits,
+        .image = user_img,
+        .guide = plan_guide,
+    }) catch |err| {
+        return .{ .output = try gpa.print("error: failed to save plan.json: {t}", .{err}), .exit_code = 1 };
+    };
+    var rounds_buf: [24]u8 = undefined;
+    const rounds_str: []const u8 = if (limits.rounds) |r|
+        (std.mem.print(&rounds_buf, "{d}", .{r}) catch "0")
+    else
+        "unlimited";
+    return .{
+        .output = try gpa.print("saved plan.json ({d} checklist items, limits: drafts={d}, check={}, rounds={s}{s})", .{
+            cl_items.items.len,
+            limits.drafts,
+            limits.check,
+            rounds_str,
+            if (plan_guide != null) ", guide=generic (no dedicated prompt guide for this model)" else "",
+        }),
+        .exit_code = 0,
+    };
+}
+
+/// Promotes an accepted smaller draft up to `(target_w, target_h)` via low-denoise img2img
+/// preserving the winning version's exact prompt, seed, model, LoRAs, and transparency (`#72.5`).
+pub fn promoteDraftToTargetSize(
+    gpa: Allocator,
+    ctx: *v1.ToolContext,
+    source_id: []const u8,
+    src_bytes: []const u8,
+    win_ver_opt: ?dstore.VersionRecord,
+    eff_model: ?[]const u8,
+    eff_aspect: []const u8,
+    target_w: u32,
+    target_h: u32,
+    eff_reason: []const u8,
+) Allocator.Error!PromoteOutcome {
+    const src_uri = try art.encodePngDataUri(gpa, src_bytes);
+    defer gpa.free(src_uri);
+
+    const user_img = ctx.tracker.imagePrefs();
+    const eff_loras: []const iprefs.LoraRef = user_img.loras orelse &.{};
+    const eff_rgba: ?bool = user_img.transparent orelse (if (win_ver_opt) |wv| wv.rgba else null);
+    const base_prompt: []const u8 = if (win_ver_opt) |wv|
+        (if (wv.prompt.len > 0) wv.prompt else "high-detail photograph preserving the exact scene")
+    else
+        "high-detail photograph preserving the exact scene";
+    const ref_prompt = try iprefs.injectLoraTriggerWords(gpa, base_prompt, ctx.caps, eff_loras);
+    defer gpa.free(ref_prompt);
+
+    const win_seed: ?i64 = if (user_img.seed) |sd|
+        @intCast(sd)
+    else if (win_ver_opt) |wv|
+        (if (wv.seed > 0) wv.seed else null)
+    else
+        null;
+
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(gpa);
+    try body.appendSlice(gpa, "{\"prompt\":");
+    try protocol.appendJsonString(gpa, &body, ref_prompt);
+    if (eff_model) |m| {
+        if (m.len > 0) {
+            try body.appendSlice(gpa, ",\"model\":");
+            try protocol.appendJsonString(gpa, &body, m);
+        }
+    }
+    try body.print(gpa, ",\"width\":{d},\"height\":{d}", .{ target_w, target_h });
+    if (win_seed) |sd| try body.print(gpa, ",\"seed\":{d}", .{sd});
+    if (eff_rgba) |rg| try body.print(gpa, ",\"rgba\":{}", .{rg});
+    if (eff_loras.len > 0) {
+        try body.appendSlice(gpa, ",\"loras\":[");
+        for (eff_loras, 0..) |lr, li| {
+            if (li > 0) try body.append(gpa, ',');
+            try body.appendSlice(gpa, "{\"id\":");
+            try protocol.appendJsonString(gpa, &body, lr.id);
+            try body.print(gpa, ",\"strength\":{d:.2}}}", .{lr.effectiveStrength(ctx.caps)});
+        }
+        try body.append(gpa, ']');
+    }
+    try body.appendSlice(gpa, ",\"denoise\":0.300,\"images\":[");
+    try protocol.appendJsonString(gpa, &body, src_uri);
+    try body.append(gpa, ']');
+    try dc.appendImageStreamFields(gpa, &body, ctx.caps, ctx.session_id, ctx.call_id);
+    try body.append(gpa, '}');
+
+    const resp = ctx.backend.postImage(gpa, true, body.items) catch |err| {
+        const tr = try ierr.translateImageError(gpa, @errorName(err));
+        return .{ .failed = tr.message };
+    };
+    defer gpa.free(resp);
+
+    const out_png = art.extractFirstPngFromResp(gpa, resp) orelse {
+        const tr = try ierr.translateImageError(gpa, resp);
+        return .{ .failed = tr.message };
+    };
+    defer gpa.free(out_png);
+
+    const next_n = try art.nextArtifactIndex(gpa, ctx.backend, ctx.session_id, "iters");
+    const parents = [_][]const u8{source_id};
+    const out_dims = art.png.readPngDimensions(out_png);
+    const out_w: u32 = if (out_dims) |d| (if (d.width > 16) d.width else target_w) else target_w;
+    const out_h: u32 = if (out_dims) |d| (if (d.height > 16) d.height else target_h) else target_h;
+
+    var ver_loras: std.ArrayList(iprefs.VersionLora) = .empty;
+    defer ver_loras.deinit(gpa);
+    for (eff_loras) |lr| {
+        const title: []const u8 = if (ctx.caps.findAnyLora(lr.id)) |li| li.title else lr.id;
+        try ver_loras.append(gpa, .{ .id = lr.id, .title = title, .strength = lr.effectiveStrength(ctx.caps) });
+    }
+    var trig_arena = std.heap.ArenaAllocator.init(gpa);
+    defer trig_arena.deinit();
+    const ver_triggers = try iprefs.collectActiveTriggers(trig_arena.allocator(), ctx.caps, eff_loras);
+
+    const ref_meta = try std.json.Stringify.valueAlloc(gpa, dstore.VersionRecord{
+        .v = 1,
+        .n = next_n,
+        .op = "refine",
+        .parents = &parents,
+        .prompt = ref_prompt,
+        .model = eff_model orelse (ctx.caps.default_image_model orelse "unknown"),
+        .aspect = eff_aspect,
+        .tier = "full",
+        .w = out_w,
+        .h = out_h,
+        .seed = win_seed orelse 0,
+        .rgba = eff_rgba,
+        .loras = ver_loras.items,
+        .triggers = ver_triggers,
+        .depth = ctx.tracker.nextEditDepth(std.fmt.parseInt(u32, source_id, 10) catch null),
+        .status = "final",
+        .stop_reason = eff_reason,
+    }, .{ .emit_null_optional_fields = false });
+    defer gpa.free(ref_meta);
+
+    const saved_n = art.saveIteration(gpa, ctx.backend, ctx.session_id, next_n, out_png, ref_meta) catch |err| {
+        return .{ .failed = try gpa.print("failed to save promoted iteration: {t}", .{err}) };
+    };
+    ctx.backend.putArtifact(gpa, ctx.session_id, "final.png", out_png) catch |err| {
+        return .{ .failed = try gpa.print("failed to save final.png: {t}", .{err}) };
+    };
+    return .{ .promoted = .{ .iter_n = saved_n, .w = out_w, .h = out_h } };
+}
+
+/// Fitted source PNG outcome when a region edit's source dimensions are not multiples of 16 (`#74.2`).
+pub const FittedSource = struct {
+    width: u32,
+    height: u32,
+    data_uri: []u8,
+    saved_iter: ?u32 = null,
+    parent_label: ?[]u8 = null,
+};
+
+/// Resizes a non-multiple-of-16 PNG to the nearest multiple of 16, saves it as a fitted iteration,
+/// and returns its encoded PNG data URI (`#74.2`). Returns `null` if decoding/encoding fails.
+pub fn fitSourceToMultiple16(
+    gpa: Allocator,
+    ctx: *v1.ToolContext,
+    raw_png: []const u8,
+    orig_source: []const u8,
+    parent_iter: ?u32,
+    eff_model: ?[]const u8,
+    eff_aspect: ?[]const u8,
+) Allocator.Error!?FittedSource {
+    var dec = art.png.decodePngRgb(gpa, raw_png) catch |err| {
+        std.log.scoped(.imagine).debug("fitSourceToMultiple16 decode skipped: {t}", .{err});
+        return null;
+    };
+    defer dec.deinit(gpa);
+    var fit = art.png.resizeToMultiple16(gpa, dec) catch |err| {
+        std.log.scoped(.imagine).debug("fitSourceToMultiple16 resize skipped: {t}", .{err});
+        return null;
+    };
+    defer fit.deinit(gpa);
+    const fit_png = art.png.encodePngRgb(gpa, fit) catch |err| {
+        std.log.scoped(.imagine).debug("fitSourceToMultiple16 encode skipped: {t}", .{err});
+        return null;
+    };
+    defer gpa.free(fit_png);
+
+    const fit_iter = try art.nextArtifactIndex(gpa, ctx.backend, ctx.session_id, "iters");
+    const fit_parents = [_][]const u8{orig_source};
+    const fit_meta = try std.json.Stringify.valueAlloc(gpa, dstore.VersionRecord{
+        .v = 1,
+        .n = fit_iter,
+        .op = "fit",
+        .parents = &fit_parents,
+        .prompt = "fitted to multiple of 16 for local region edit",
+        .model = eff_model orelse (ctx.caps.default_image_model orelse "fit"),
+        .aspect = eff_aspect,
+        .tier = "draft",
+        .w = fit.width,
+        .h = fit.height,
+        .depth = ctx.tracker.nextEditDepth(parent_iter),
+        .status = "candidate",
+    }, .{ .emit_null_optional_fields = false });
+    defer gpa.free(fit_meta);
+
+    var saved_n_opt: ?u32 = null;
+    var parent_lbl: ?[]u8 = null;
+    errdefer if (parent_lbl) |p| gpa.free(p);
+    if (art.saveIteration(gpa, ctx.backend, ctx.session_id, fit_iter, fit_png, fit_meta)) |saved_n| {
+        try ctx.tracker.recordWithMeta(gpa, saved_n, "fit", 0, fit.width, fit.height, parent_iter, ctx.tracker.nextEditDepth(parent_iter), eff_aspect);
+        saved_n_opt = saved_n;
+        parent_lbl = try gpa.print("{d}", .{saved_n});
+    } else |err| {
+        std.log.scoped(.imagine).debug("fitSourceToMultiple16 save skipped: {t}", .{err});
+    }
+
+    const uri = try art.encodePngDataUri(gpa, fit_png);
+    return .{
+        .width = fit.width,
+        .height = fit.height,
+        .data_uri = uri,
+        .saved_iter = saved_n_opt,
+        .parent_label = parent_lbl,
+    };
+}

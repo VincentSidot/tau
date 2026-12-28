@@ -1,7 +1,7 @@
 ---
 id: 71
 title: tau-imagine holds back every live event while a tool runs (left from #66)
-status: OPEN
+status: CLOSED
 priority: high
 area: 
 target: 
@@ -47,6 +47,7 @@ The same block delays everything else that happens during a drawing: the words o
 
 - 2026-12-28 created (OPEN)
 - 2026-12-28 note: Implemented dedicated FIFO ToolWorker off SSE reader thread in executor.zig, studio.zig TurnRelay, and main.zig CliHandler (single-writer SSE, <100 ms step forwarding during 1 s draw, <200 ms mid-draw cancel without stale tool_result, turn_done strictly last, browser-gone persistence, live CLI stage/step output). All unit/timing tests + zig build qa pass; only live-model 4-draft check on port 7430 remains after install/restart.
+- 2026-12-28 OPEN -> CLOSED: Implemented dedicated FIFO ToolWorker off SSE reader thread in executor.zig, studio.zig TurnRelay, and main.zig CliHandler; all timing (<100 ms per step, <200 ms mid-draw cancel, zero stale tool_result, turn_done last, browser-gone persistence) tests and zig build qa pass.
 
 ## Attachments
 

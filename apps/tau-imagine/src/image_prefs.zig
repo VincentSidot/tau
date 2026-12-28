@@ -152,7 +152,7 @@ pub fn computeSizeForMegapixels(
         for (m.sizes) |sz| {
             if (std.mem.eql(u8, sz.aspect, clean_aspect) and std.ascii.eqlIgnoreCase(sz.tier, "full")) {
                 const full_px: f64 = @floatFromInt(@as(u64, sz.width) * @as(u64, sz.height));
-                if (req_px >= full_px * 0.95 or req_px >= @as(f64, @floatFromInt(c.max_pixels)) * 0.95) {
+                if (req_px >= full_px * 0.92 or req_px >= @as(f64, @floatFromInt(c.max_pixels)) * 0.92) {
                     return .{
                         .aspect = sz.aspect,
                         .tier = "full",
