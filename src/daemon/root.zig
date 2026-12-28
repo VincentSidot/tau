@@ -639,7 +639,11 @@ test {
     _ = @import("mode_routes.zig");
     _ = image_loras_mod;
     _ = voice_ws_mod;
+    _ = @import("voice_turn_settings.zig");
+    _ = @import("voice_playback.zig");
     _ = @import("voice_ws_test.zig");
+    _ = @import("voice_ws_79_test.zig");
+    _ = @import("voice_ws_80_test.zig");
     _ = @import("media_routes.zig");
     _ = @import("vault_routes.zig");
     _ = grants_mod;

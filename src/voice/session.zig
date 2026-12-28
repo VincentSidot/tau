@@ -786,16 +786,21 @@ pub const VoiceSession = struct {
         self.mu.lockUncancelable(self.io);
         const done_streaming = self.turn_stream_done;
         const cur_state = self.state;
+        const wait_epoch = self.epoch.load(.acquire);
         self.mu.unlock(self.io);
 
         if (done_streaming and (cur_state == .speaking or cur_state == .thinking)) {
             if (self.sink.onSpeechDoneFn) |done_fn| {
-                if (!self.transport_detached.load(.acquire)) done_fn(self.sink.ctx);
+                if (!self.transport_detached.load(.acquire) and !self.speech_cancel.load(.acquire)) {
+                    done_fn(self.sink.ctx);
+                }
             }
             var became_idle = false;
             var snap_metrics: backend_mod.TurnMetrics = .{};
             self.mu.lockUncancelable(self.io);
-            if (self.state == .speaking or (self.state == .thinking and self.turn_stream_done)) {
+            if (self.epoch.load(.acquire) == wait_epoch and !self.speech_cancel.load(.acquire) and
+                (self.state == .speaking or (self.state == .thinking and self.turn_stream_done)))
+            {
                 self.state = .idle;
                 became_idle = true;
                 snap_metrics = self.active_metrics;

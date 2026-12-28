@@ -358,7 +358,11 @@ pub const Engine = struct {
             _ = client.setVramFreeMib(gpa, vm, false);
         }
 
-        const schemas = try tool_dispatch.buildToolSchemasForTurn(self, gpa, &cfg, &mcp_bridge, owned_refs.refs.client_tools, eff.allowed_tools);
+        const is_tool_mode_none = if (eff.tool_mode) |tm| std.ascii.eqlIgnoreCase(tm, "none") else false;
+        const schemas = if (is_tool_mode_none)
+            try gpa.alloc(llm.ToolSchema, 0)
+        else
+            try tool_dispatch.buildToolSchemasForTurn(self, gpa, &cfg, &mcp_bridge, owned_refs.refs.client_tools, eff.allowed_tools);
         defer gpa.free(schemas);
 
         const max_steps: ?u32 = if (req.max_steps) |m| (if (m > 0) m else null) else null;
@@ -531,7 +535,7 @@ pub const Engine = struct {
             const ct_batch_started_ms: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(self.store.io).nanoseconds, std.time.ns_per_ms));
             const ct_batch_t0_ns = std.Io.Clock.awake.now(self.store.io).nanoseconds;
             for (completion.tool_calls) |tc| {
-                if (!isToolAllowed(req.tool_mode, req.allowed_tools, tc.name)) continue;
+                if (!isToolAllowed(eff.tool_mode, eff.allowed_tools, tc.name)) continue;
                 if (tool_dispatch.findClientTool(owned_refs.refs.client_tools, tc.name)) |ct_def| {
                     if (client_bridge) |cb| {
                         try cb.registerFn(cb.ctx, tc.id, ct_def.timeout_ms);
@@ -557,13 +561,13 @@ pub const Engine = struct {
             var cancelled_mid_batch = false;
             var delegate_ok_count: usize = 0;
             for (completion.tool_calls, 0..) |tc, tc_idx| {
-                if (!isToolAllowed(req.tool_mode, req.allowed_tools, tc.name)) {
+                if (!isToolAllowed(eff.tool_mode, eff.allowed_tools, tc.name)) {
                     const denied_msg = try gpa.print("error: tool '{s}' is not allowed in this turn", .{tc.name});
                     defer gpa.free(denied_msg);
                     log.warn("blocked disallowed tool call '{s}' (session={s}, tool_mode={s})", .{
                         tc.name,
                         session_id,
-                        req.tool_mode orelse "auto",
+                        eff.tool_mode orelse "auto",
                     });
                     const tool_node_id = try self.store.appendNodeOnBranch(session_id, target_branch, null, .{
                         .id = "",

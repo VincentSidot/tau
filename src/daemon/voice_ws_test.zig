@@ -19,20 +19,24 @@ const test_http = @import("test_http.zig");
 
 const Allocator = std.mem.Allocator;
 
-const WsFrame = struct {
+/// One decoded RFC 6455 WebSocket frame used by voice WS integration tests.
+pub const WsFrame = struct {
     opcode: u4,
     payload: []u8,
 
-    fn deinit(self: *WsFrame, gpa: Allocator) void {
+    /// Frees the frame payload.
+    pub fn deinit(self: *WsFrame, gpa: Allocator) void {
         gpa.free(self.payload);
     }
 };
 
-const WsTestClient = struct {
+/// Minimal RFC 6455 client for end-to-end voice WebSocket tests.
+pub const WsTestClient = struct {
     io: std.Io,
     stream: std.Io.net.Stream,
 
-    fn connect(io: std.Io, port: u16, path: []const u8) !WsTestClient {
+    /// Connects and completes the HTTP 101 WebSocket upgrade handshake.
+    pub fn connect(io: std.Io, port: u16, path: []const u8) anyerror!WsTestClient {
         const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
         const stream = try addr.connect(io, .{ .mode = .stream });
         errdefer stream.close(io);
@@ -59,11 +63,13 @@ const WsTestClient = struct {
         return .{ .io = io, .stream = stream };
     }
 
-    fn close(self: *WsTestClient) void {
+    /// Closes the underlying TCP socket.
+    pub fn close(self: *WsTestClient) void {
         self.stream.close(self.io);
     }
 
-    fn sendFrame(self: *WsTestClient, opcode: u4, payload: []const u8) !void {
+    /// Writes one client-masked RFC 6455 frame.
+    pub fn sendFrame(self: *WsTestClient, opcode: u4, payload: []const u8) error{WriteFailed}!void {
         const fd = self.stream.socket.handle;
         const mask = [4]u8{ 0x37, 0xFA, 0x21, 0x3D };
         var hdr: [14]u8 = undefined;
@@ -96,15 +102,18 @@ const WsTestClient = struct {
         }
     }
 
-    fn sendText(self: *WsTestClient, text: []const u8) !void {
+    /// Sends a JSON/UTF-8 text frame.
+    pub fn sendText(self: *WsTestClient, text: []const u8) error{WriteFailed}!void {
         try self.sendFrame(0x1, text);
     }
 
-    fn sendBinary(self: *WsTestClient, data: []const u8) !void {
+    /// Sends a binary PCM frame.
+    pub fn sendBinary(self: *WsTestClient, data: []const u8) error{WriteFailed}!void {
         try self.sendFrame(0x2, data);
     }
 
-    fn readFrame(self: *WsTestClient, gpa: Allocator) !WsFrame {
+    /// Reads the next server-to-client WebSocket frame.
+    pub fn readFrame(self: *WsTestClient, gpa: Allocator) (Allocator.Error || error{EndOfStream})!WsFrame {
         const fd = self.stream.socket.handle;
         var h2: [2]u8 = undefined;
         if (!protocol.wire.readExactRawFd(fd, &h2)) return error.EndOfStream;
@@ -130,7 +139,8 @@ const WsTestClient = struct {
     }
 };
 
-const MockNeutrinoAudio = struct {
+/// Loopback mock Neutrino audio server (`/health`, `/v1/audio/*`) for WS tests.
+pub const MockNeutrinoAudio = struct {
     io: std.Io,
     srv: std.Io.net.Server,
     stop: std.atomic.Value(bool) = .init(false),
@@ -139,13 +149,16 @@ const MockNeutrinoAudio = struct {
     eou_calls: usize = 0,
     barge_calls: usize = 0,
     stt_calls: usize = 0,
+    stt_text: []const u8 = "Bonjour tau, donne-moi un résumé.",
     barge_probs: []const f32 = &.{ 0.85, 0.10 },
     barge_idx: usize = 0,
     models_cold: bool = true,
     warm_oom: bool = false,
     hold_tts_ms: u64 = 0,
+    tts_duration_ms: u64 = 1000,
 
-    fn start(io: std.Io) !*MockNeutrinoAudio {
+    /// Binds a loopback listener on an ephemeral port.
+    pub fn start(io: std.Io) anyerror!*MockNeutrinoAudio {
         const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
         const srv = try addr.listen(io, .{ .reuse_address = true });
         const self = try std.testing.allocator.create(MockNeutrinoAudio);
@@ -153,11 +166,13 @@ const MockNeutrinoAudio = struct {
         return self;
     }
 
-    fn port(self: *const MockNeutrinoAudio) u16 {
+    /// Returns the bound ephemeral TCP port.
+    pub fn port(self: *const MockNeutrinoAudio) u16 {
         return self.srv.socket.address.getPort();
     }
 
-    fn runLoop(self: *MockNeutrinoAudio) void {
+    /// Runs the blocking accept loop (spawn on a background thread).
+    pub fn runLoop(self: *MockNeutrinoAudio) void {
         while (!self.stop.load(.acquire)) {
             const conn = self.srv.accept(self.io) catch break;
             if (self.stop.load(.acquire)) {
@@ -179,7 +194,8 @@ const MockNeutrinoAudio = struct {
         self.handleOne(conn);
     }
 
-    fn stopAndDestroy(self: *MockNeutrinoAudio, th: std.Thread) void {
+    /// Signals stop, joins the accept loop, drains worker threads, and frees `self`.
+    pub fn stopAndDestroy(self: *MockNeutrinoAudio, th: std.Thread) void {
         self.stop.store(true, .release);
         if (std.Io.net.IpAddress.parse("127.0.0.1", self.port())) |addr| {
             if (addr.connect(self.io, .{ .mode = .stream })) |s| {
@@ -252,8 +268,15 @@ const MockNeutrinoAudio = struct {
         } else if (std.mem.find(u8, req_line, "/v1/audio/transcriptions") != null) {
             self.mu.lockUncancelable(self.io);
             self.stt_calls += 1;
+            const txt = self.stt_text;
             self.mu.unlock(self.io);
-            sendHttpResp(fd, "200 OK", "application/json", "{\"text\":\"Bonjour tau, donne-moi un résumé.\",\"mood\":{\"label\":\"neutral\",\"coarse\":\"neutral\",\"confidence\":0.9}}");
+            var stt_buf: [512]u8 = undefined;
+            const body = std.mem.print(
+                &stt_buf,
+                "{{\"text\":\"{s}\",\"mood\":{{\"label\":\"neutral\",\"coarse\":\"neutral\",\"confidence\":0.9}}}}",
+                .{txt},
+            ) catch "{\"text\":\"run ls\"}";
+            sendHttpResp(fd, "200 OK", "application/json", body);
         } else if (std.mem.find(u8, req_line, "/v1/audio/decide") != null) {
             var body_buf: [128]u8 = undefined;
             self.mu.lockUncancelable(self.io);
@@ -273,14 +296,25 @@ const MockNeutrinoAudio = struct {
         } else if (std.mem.find(u8, req_line, "/v1/audio/speech") != null) {
             self.mu.lockUncancelable(self.io);
             const hold_ms = self.hold_tts_ms;
+            const dur_ms = self.tts_duration_ms;
             self.mu.unlock(self.io);
-            // Send 1000 ms of 24 kHz PCM16 audio (48000 bytes) in 4 slices so client gets audio immediately.
-            const hdr = "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nContent-Length: 48000\r\nConnection: close\r\n\r\n";
+            // Send `dur_ms` of 24 kHz PCM16 audio (`48` bytes/ms) in chunks.
+            const total_bytes: usize = @intCast(dur_ms * 48);
+            var hbuf: [256]u8 = undefined;
+            const hdr = std.mem.print(
+                &hbuf,
+                "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+                .{total_bytes},
+            ) catch return;
             _ = protocol.wire.writeAllRawFd(fd, hdr);
             var pcm_chunk: [12000]u8 = @splat(0x22);
-            for (0..4) |idx| {
-                if (!protocol.wire.writeAllRawFd(fd, &pcm_chunk)) break;
-                if (hold_ms > 0 and idx == 1) {
+            var sent: usize = 0;
+            var chunk_idx: usize = 0;
+            while (sent < total_bytes) : (chunk_idx += 1) {
+                const n = @min(pcm_chunk.len, total_bytes - sent);
+                if (!protocol.wire.writeAllRawFd(fd, pcm_chunk[0..n])) break;
+                sent += n;
+                if (hold_ms > 0 and chunk_idx == 1) {
                     var slept: u64 = 0;
                     while (slept < hold_ms and !self.stop.load(.acquire)) : (slept += 20) {
                         self.io.sleep(.fromMilliseconds(20), .awake) catch break;
@@ -304,7 +338,8 @@ fn sendHttpResp(fd: std.posix.fd_t, status: []const u8, ct: []const u8, body: []
     if (body.len > 0) _ = protocol.wire.writeAllRawFd(fd, body);
 }
 
-fn makeVoicedBytes() [640]u8 {
+/// Generates one 20 ms 16 kHz PCM16 frame of synthetic voiced audio.
+pub fn makeVoicedBytes() [640]u8 {
     var out: [640]u8 = undefined;
     for (0..320) |i| {
         const s: i16 = if ((i / 16) % 2 == 0) 4000 else -4000;
@@ -313,7 +348,8 @@ fn makeVoicedBytes() [640]u8 {
     return out;
 }
 
-fn makeQuietBytes() [640]u8 {
+/// Generates one 20 ms 16 kHz PCM16 frame of near-silence.
+pub fn makeQuietBytes() [640]u8 {
     var out: [640]u8 = undefined;
     for (0..320) |i| {
         std.mem.writeInt(i16, out[i * 2 .. i * 2 + 2][0..2], 20, .little);
@@ -321,7 +357,8 @@ fn makeQuietBytes() [640]u8 {
     return out;
 }
 
-fn sendHttpSimple(gpa: Allocator, io: std.Io, port: u16, raw_req: []const u8) ![]u8 {
+/// Sends a one-shot HTTP/1.1 request to `127.0.0.1:port` and returns the raw response.
+pub fn sendHttpSimple(gpa: Allocator, io: std.Io, port: u16, raw_req: []const u8) anyerror![]u8 {
     const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
     const s = try addr.connect(io, .{ .mode = .stream });
     defer s.close(io);

@@ -14,11 +14,12 @@ const std = @import("std");
 const builtin = @import("builtin");
 const protocol = @import("protocol");
 const llm = @import("llm");
-const core = @import("core");
 const voice = @import("voice");
 const daemon_mod = @import("root.zig");
 const routes = @import("routes.zig");
 const turn_routes = @import("turn_routes.zig");
+const voice_ts = @import("voice_turn_settings.zig");
+const voice_playback = @import("voice_playback.zig");
 
 const log = std.log.scoped(.voice);
 const Allocator = std.mem.Allocator;
@@ -168,18 +169,6 @@ fn shutdownSocket(fd: std.posix.fd_t) void {
     }
 }
 
-const ClientMsg = struct {
-    type: []const u8 = "",
-    lang: ?[]const u8 = null,
-    voice: ?[]const u8 = null,
-    hands_free: ?bool = null,
-    approvals: ?[]const u8 = null,
-    speed: ?f32 = null,
-    thinking: ?[]const u8 = null,
-    on: ?bool = null,
-    ms: ?u64 = null,
-};
-
 /// Handles `GET /sessions/:id/voice` WebSocket upgrade and conversation loop (`#77`).
 pub fn handleVoiceWs(
     d: *daemon_mod.Daemon,
@@ -229,12 +218,17 @@ pub fn handleVoiceWs(
         .daemon = d,
         .sid = sid_copy,
     };
+    defer backend_ctx.deinit();
     var sink_ctx: WsHostSink = .{
         .gpa = d.gpa,
         .conn = &active_conn,
+        .backend = &backend_ctx,
+        .playback = .{ .io = d.io },
     };
     var sess_opt: ?*voice.VoiceSession = null;
+    var start_rejected = false;
     defer {
+        sink_ctx.playback.abort();
         if (sess_opt) |s| {
             // Connection dropped: stop speaking while letting any active run finish as a written turn.
             s.detachTransport();
@@ -260,6 +254,7 @@ pub fn handleVoiceWs(
             .ping => active_conn.sendPong(msg.data),
             .binary => {
                 if (sess_opt == null) {
+                    if (start_rejected) continue;
                     sess_opt = startSession(d, &backend_ctx, &sink_ctx, .{}) catch {
                         _ = active_conn.sendText("{\"type\":\"error\",\"code\":\"init_failed\",\"message\":\"failed to start voice session\"}");
                         break;
@@ -276,14 +271,36 @@ pub fn handleVoiceWs(
                 }
             },
             .text => {
-                const parsed = std.json.parseFromSlice(ClientMsg, d.gpa, msg.data, .{ .ignore_unknown_fields = true }) catch {
+                const parsed = std.json.parseFromSlice(std.json.Value, d.gpa, msg.data, .{}) catch {
                     _ = active_conn.sendText("{\"type\":\"error\",\"code\":\"bad_json\",\"message\":\"invalid JSON control message\"}");
                     continue;
                 };
                 defer parsed.deinit();
-                const cm = parsed.value;
+                if (parsed.value != .object) {
+                    _ = active_conn.sendText("{\"type\":\"error\",\"code\":\"bad_json\",\"message\":\"control message must be a JSON object\"}");
+                    continue;
+                }
+                const obj = parsed.value.object;
+                const cm = voice_ts.extractControlMsg(obj);
 
                 if (std.mem.eql(u8, cm.type, "start")) {
+                    var ts = voice_ts.parseFromControlObject(d.gpa, obj, false) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.BadTurnSettings => {
+                            if (sess_opt == null) start_rejected = true;
+                            _ = active_conn.sendText("{\"type\":\"error\",\"code\":\"bad_turn_settings\",\"message\":\"invalid turn settings\"}");
+                            continue;
+                        },
+                    };
+                    if (ts.reasoning_effort == null) {
+                        if (cm.thinking) |th| {
+                            if (th.len > 0 and voice_ts.isValidReasoningEffort(th)) {
+                                ts.reasoning_effort = try d.gpa.dupe(u8, th);
+                            }
+                        }
+                    }
+                    start_rejected = false;
+                    backend_ctx.replaceTurnSettings(ts);
                     if (sess_opt == null) {
                         sess_opt = startSession(d, &backend_ctx, &sink_ctx, cm) catch {
                             _ = active_conn.sendText("{\"type\":\"error\",\"code\":\"init_failed\",\"message\":\"failed to start voice session\"}");
@@ -293,14 +310,31 @@ pub fn handleVoiceWs(
                         applyStartUpdates(s, cm);
                         _ = s.warmSync();
                     }
+                } else if (std.mem.eql(u8, cm.type, "turn_settings")) {
+                    const ts = voice_ts.parseFromControlObject(d.gpa, obj, true) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.BadTurnSettings => {
+                            _ = active_conn.sendText("{\"type\":\"error\",\"code\":\"bad_turn_settings\",\"message\":\"invalid turn settings\"}");
+                            continue;
+                        },
+                    };
+                    backend_ctx.replaceTurnSettings(ts);
+                    if (sess_opt) |s| {
+                        s.setThinking("");
+                        sink_ctx.sendReadyFrame(null);
+                    }
                 } else if (std.mem.eql(u8, cm.type, "talk")) {
                     if (sess_opt == null) {
+                        if (start_rejected) continue;
                         sess_opt = startSession(d, &backend_ctx, &sink_ctx, .{ .hands_free = false }) catch break;
                     }
                     if (sess_opt) |s| s.setPtt(cm.on orelse false);
                 } else if (std.mem.eql(u8, cm.type, "played")) {
                     if (sess_opt) |s| {
-                        if (cm.ms) |ms| s.setPlayedMs(ms);
+                        if (cm.ms) |ms| {
+                            s.setPlayedMs(ms);
+                            sink_ctx.playback.notePlayed(ms);
+                        }
                     }
                 } else if (std.mem.eql(u8, cm.type, "stop")) {
                     if (sess_opt) |s| s.stop();
@@ -327,7 +361,7 @@ fn startSession(
     d: *daemon_mod.Daemon,
     backend_ctx: *DaemonVoiceBackend,
     sink_ctx: *WsHostSink,
-    cm: ClientMsg,
+    cm: voice_ts.ControlMsg,
 ) (Allocator.Error || error{ThreadSpawnFailed})!*voice.VoiceSession {
     const sess = try d.gpa.create(voice.VoiceSession);
     errdefer d.gpa.destroy(sess);
@@ -344,7 +378,7 @@ fn startSession(
             .voice = vname,
             .lang = lang,
             .speed = cm.speed orelse 1.0,
-            .thinking = cm.thinking orelse "off",
+            .thinking = "",
             .hands_free = hf,
             .approvals = approvals,
             .detach_on_disconnect = true,
@@ -361,13 +395,12 @@ fn startSession(
     return sess;
 }
 
-fn applyStartUpdates(sess: *voice.VoiceSession, cm: ClientMsg) void {
+fn applyStartUpdates(sess: *voice.VoiceSession, cm: voice_ts.ControlMsg) void {
     if (cm.lang) |l| if (l.len > 0) sess.setLang(l);
     if (cm.voice) |v| if (v.len > 0) sess.setVoice(v);
     if (cm.hands_free) |hf| sess.setHandsFree(hf);
     if (cm.approvals) |ap| sess.setApprovals(sanitizeApprovals(ap));
     if (cm.speed) |sp| sess.setSpeed(sp);
-    if (cm.thinking) |th| if (th.len > 0) sess.setThinking(th);
 }
 
 // ---- WebSocket HostSink -----------------------------------------------------
@@ -375,18 +408,59 @@ fn applyStartUpdates(sess: *voice.VoiceSession, cm: ClientMsg) void {
 const WsHostSink = struct {
     gpa: Allocator,
     conn: *ActiveVoiceConn,
+    backend: *DaemonVoiceBackend,
+    playback: voice_playback.PlaybackTracker,
+    voice_mu: std.Io.Mutex = .init,
+    last_voice_buf: [64]u8 = @splat(0),
+    last_voice_len: usize = 0,
 
     fn asSink(self: *@This()) voice.HostSink {
         return .{
             .ctx = self,
             .onPcmFn = onPcm,
             .onEventFn = onEvent,
+            .onSpeechDoneFn = onSpeechDone,
         };
+    }
+
+    fn onSpeechDone(raw: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (self.conn.closed.load(.acquire)) return;
+        self.playback.waitUntilDone();
+    }
+
+    fn sendReadyFrame(self: *@This(), voice_override: ?[]const u8) void {
+        var vbuf: [64]u8 = undefined;
+        self.voice_mu.lockUncancelable(self.conn.io);
+        if (voice_override) |v| {
+            const n = @min(v.len, self.last_voice_buf.len);
+            @memcpy(self.last_voice_buf[0..n], v[0..n]);
+            self.last_voice_len = n;
+        }
+        const vlen = self.last_voice_len;
+        if (vlen > 0) @memcpy(vbuf[0..vlen], self.last_voice_buf[0..vlen]);
+        self.voice_mu.unlock(self.conn.io);
+        const eff_voice: []const u8 = if (vlen > 0) vbuf[0..vlen] else voice.voices.default_voice;
+
+        var stack_buf: [2048]u8 = undefined;
+        var bfa = std.heap.BufferFirstAllocator.init(&stack_buf, self.gpa);
+        const a = bfa.allocator();
+        var snap = self.backend.snapshotTurnSettings(a) catch return;
+        defer snap.deinit(a);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(a);
+        voice_ts.appendReadyFrameJson(self.backend.daemon, a, &out, self.backend.sid, eff_voice, &snap) catch return;
+        _ = self.conn.sendText(out.items);
     }
 
     fn onPcm(raw: *anyopaque, bytes: []const u8) bool {
         const self: *@This() = @ptrCast(@alignCast(raw));
-        return self.conn.sendBinary(bytes);
+        self.playback.noteAudioSent(bytes.len);
+        if (!self.conn.sendBinary(bytes)) {
+            self.playback.abort();
+            return false;
+        }
+        return true;
     }
 
     fn onEvent(raw: *anyopaque, ev: voice.VoiceEvent) void {
@@ -402,16 +476,10 @@ const WsHostSink = struct {
                 _ = self.conn.sendText("{\"type\":\"warming\"}");
             },
             .ready => |r| {
-                out.appendSlice(a, "{\"type\":\"ready\",\"voices\":") catch return;
-                const voices_json = std.json.Stringify.valueAlloc(a, voice.voices.catalog, .{}) catch return;
-                defer a.free(voices_json);
-                out.appendSlice(a, voices_json) catch return;
-                out.appendSlice(a, ",\"voice\":") catch return;
-                protocol.appendJsonString(a, &out, r.voice) catch return;
-                out.append(a, '}') catch return;
-                _ = self.conn.sendText(out.items);
+                self.sendReadyFrame(r.voice);
             },
             .state => |st| {
+                if (st == .transcribing or st == .thinking) self.playback.beginTurn();
                 out.print(a, "{{\"type\":\"state\",\"state\":\"{s}\"}}", .{st.wireName()}) catch return;
                 _ = self.conn.sendText(out.items);
             },
@@ -426,9 +494,11 @@ const WsHostSink = struct {
                 _ = self.conn.sendText(out.items);
             },
             .cut => {
+                self.playback.abort();
                 _ = self.conn.sendText("{\"type\":\"cut\"}");
             },
             .turn_started => |t| {
+                self.playback.beginTurn();
                 out.appendSlice(a, "{\"type\":\"turn\",\"run\":") catch return;
                 protocol.appendJsonString(a, &out, t.run_id) catch return;
                 out.append(a, '}') catch return;
@@ -618,57 +688,31 @@ const DirectTtsStream = struct {
     }
 };
 
-/// Refcounted tap bridging a detached `SessionRun` worker thread to `VoiceSession`
-/// so dropping the WebSocket detaches speech cleanly while the run finishes writing (`#77`).
-const VoiceTap = struct {
-    gpa: Allocator,
-    io: std.Io,
-    mu: std.Io.Mutex = .init,
-    cond: std.Io.Condition = .init,
-    ref_count: std.atomic.Value(u32) = .init(2),
-    detached: bool = false,
-    finished: bool = false,
-    cb: voice.backend.TurnCallback,
-
-    fn create(gpa: Allocator, io: std.Io, cb: voice.backend.TurnCallback) Allocator.Error!*VoiceTap {
-        const self = try gpa.create(VoiceTap);
-        self.* = .{ .gpa = gpa, .io = io, .cb = cb };
-        return self;
-    }
-
-    fn release(self: *VoiceTap) void {
-        if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
-            self.gpa.destroy(self);
-        }
-    }
-
-    fn asEventSink(self: *VoiceTap) core.EventSink {
-        return .{ .ctx = self, .emitFn = onEvent };
-    }
-
-    fn onEvent(raw: *anyopaque, ev: protocol.TurnEvent) void {
-        const self: *VoiceTap = @ptrCast(@alignCast(raw));
-        self.mu.lockUncancelable(self.io);
-        const active = !self.detached;
-        if (active) {
-            self.cb.onEventFn(self.cb.ctx, ev);
-        }
-        self.mu.unlock(self.io);
-    }
-
-    fn onRunDone(raw: *anyopaque) void {
-        const self: *VoiceTap = @ptrCast(@alignCast(raw));
-        self.mu.lockUncancelable(self.io);
-        self.finished = true;
-        self.cond.broadcast(self.io);
-        self.mu.unlock(self.io);
-        self.release();
-    }
-};
-
 const DaemonVoiceBackend = struct {
     daemon: *daemon_mod.Daemon,
     sid: []const u8,
+    settings_mu: std.Io.Mutex = .init,
+    turn_settings: voice_ts.TurnSettings = .{},
+
+    fn deinit(self: *@This()) void {
+        self.settings_mu.lockUncancelable(self.daemon.io);
+        self.turn_settings.deinit(self.daemon.gpa);
+        self.settings_mu.unlock(self.daemon.io);
+    }
+
+    fn replaceTurnSettings(self: *@This(), next: voice_ts.TurnSettings) void {
+        self.settings_mu.lockUncancelable(self.daemon.io);
+        var old = self.turn_settings;
+        self.turn_settings = next;
+        self.settings_mu.unlock(self.daemon.io);
+        old.deinit(self.daemon.gpa);
+    }
+
+    fn snapshotTurnSettings(self: *@This(), gpa: Allocator) Allocator.Error!voice_ts.TurnSettings {
+        self.settings_mu.lockUncancelable(self.daemon.io);
+        defer self.settings_mu.unlock(self.daemon.io);
+        return self.turn_settings.clone(gpa);
+    }
 
     fn asBackend(self: *@This()) voice.Backend {
         return .{
@@ -855,14 +899,22 @@ const DaemonVoiceBackend = struct {
         const self: *@This() = @ptrCast(@alignCast(raw));
         const d = self.daemon;
 
-        const tap = try VoiceTap.create(gpa, d.io, cb);
+        const tap = try voice_ts.VoiceTap.create(gpa, d.io, cb);
         var tap_released = false;
         defer if (!tap_released) tap.release();
 
+        var ts = try self.snapshotTurnSettings(gpa);
+        defer ts.deinit(gpa);
+        const eff_reasoning: ?[]const u8 = ts.reasoning_effort orelse
+            (if (params.reasoning_effort.len > 0) params.reasoning_effort else null);
+
         const turn_req: protocol.TurnRequest = .{
             .content = params.content,
+            .branch = ts.branch,
             .images = params.images,
-            .reasoning_effort = if (params.reasoning_effort.len > 0) params.reasoning_effort else null,
+            .tool_mode = ts.tool_mode,
+            .allowed_tools = ts.allowedToolsSlice(),
+            .reasoning_effort = eff_reasoning,
             .approvals = if (params.approvals.len > 0) params.approvals else "ask",
             .source = params.source,
             .task_id = params.task_id,
@@ -875,7 +927,7 @@ const DaemonVoiceBackend = struct {
             turn_req,
             tap.asEventSink(),
             tap,
-            VoiceTap.onRunDone,
+            voice_ts.VoiceTap.onRunDone,
         ) catch |err| {
             // Worker was never started -> release the worker's ref too.
             tap.release();
