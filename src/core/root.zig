@@ -517,7 +517,7 @@ pub const Engine = struct {
             defer if (pending_compact) |*pc| pc.deinit(gpa);
             var batch_added_imgs: usize = 0;
             var cancelled_mid_batch = false;
-            var only_delegate_ok = completion.tool_calls.len > 0;
+            var delegate_ok_count: usize = 0;
             for (completion.tool_calls, 0..) |tc, tc_idx| {
                 if (!isToolAllowed(req.tool_mode, req.allowed_tools, tc.name)) {
                     const denied_msg = try gpa.print("error: tool '{s}' is not allowed in this turn", .{tc.name});
@@ -670,8 +670,8 @@ pub const Engine = struct {
                     break :blk try self.executeToolGuarded(gpa, &cfg, session_id, owned_refs.refs.cwd, tc.name, tc.arguments, client);
                 } else try self.executeToolGuarded(gpa, &cfg, session_id, owned_refs.refs.cwd, tc.name, tc.arguments, client);
                 defer tr.deinit(gpa);
-                if (!std.mem.eql(u8, tc.name, "delegate_async") or tr.exit_code != 0) {
-                    only_delegate_ok = false;
+                if (std.mem.eql(u8, tc.name, "delegate_async") and tr.exit_code == 0) {
+                    delegate_ok_count += 1;
                 }
 
                 const tr_imgs: []const []const u8 = @ptrCast(tr.images);
@@ -735,8 +735,9 @@ pub const Engine = struct {
                     log.warn("92% safety-net auto-compact skipped: {t}", .{err});
                 }
             }
-            // Avoid a redundant second acknowledgement turn when the assistant already spoke
-            // its launch announcement alongside `delegate_async`.
+            // Avoid a redundant second acknowledgement turn ONLY when EVERY call in the
+            // batch was a `delegate_async` that succeeded and the assistant already spoke (`#59`).
+            const only_delegate_ok = completion.tool_calls.len > 0 and delegate_ok_count == completion.tool_calls.len;
             if (only_delegate_ok and std.mem.trim(u8, completion.content, " \t\r\n").len > 0) {
                 stop_tracker.broke_cleanly = true;
                 steps += 1;

@@ -395,3 +395,138 @@ test "Engine persists stop_reason/loop_metrics/thinking_budget_hit, recovers tru
         try std.testing.expect(out.max_steps_reached);
     }
 }
+
+test "Engine #59: text + client tool / disallowed tool / mixed delegate continues turn; text + delegate_async alone ends early" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_path);
+
+    var eng = try Engine.init(gpa, io, root_path, null);
+    defer eng.deinit();
+
+    const ct_defs = [_]protocol.ClientToolDef{.{
+        .name = "audit_image",
+        .description = "audit",
+        .parameters_json = "{}",
+    }};
+    const sid = try eng.store.createSessionWithMode(root_path, "qwen4", "sys", &ct_defs, .plain);
+    defer gpa.free(sid);
+
+    const DummyBridge = struct {
+        calls: u32 = 0,
+        fn reg(_: *anyopaque, _: []const u8, _: u32) std.mem.Allocator.Error!void {
+            // No-op mock registration for synchronous client tool bridge test.
+        }
+        fn awaitFn(ctx: *anyopaque, a: std.mem.Allocator, cid: []const u8, _: u32, _: *const std.atomic.Value(bool)) std.mem.Allocator.Error!core.ClientToolOutput {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            return .{ .output = try a.print("audit_ok:{s}", .{cid}), .exit_code = 0 };
+        }
+    };
+
+    // 1. Text + one client tool: model is called again with the result, stop_reason is last answer's (`eos`).
+    {
+        const calls = [_]protocol.ToolCall{.{ .id = "ct1", .name = "audit_image", .arguments = "{}" }};
+        const replies = [_]llm.MockReply{
+            .{ .content = "I check the draft now.", .tool_calls = &calls, .stop_reason = .tool_calls },
+            .{ .content = "All checks passed.", .stop_reason = .eos },
+        };
+        var mock: llm.MockClient = .{ .io = io, .replies = &replies };
+        var bridge: DummyBridge = .{};
+        var cancel = std.atomic.Value(bool).init(false);
+        var out = try eng.runTurnWithClientBridge(gpa, sid, .{ .content = "Draw" }, mock.client(), null, &cancel, .{
+            .ctx = &bridge,
+            .registerFn = DummyBridge.reg,
+            .awaitFn = DummyBridge.awaitFn,
+        });
+        defer out.deinit(gpa);
+        try std.testing.expectEqual(@as(u32, 1), bridge.calls);
+        try std.testing.expectEqual(@as(u32, 2), out.steps);
+        try std.testing.expectEqual(protocol.StopReason.eos, out.stop_reason.?);
+    }
+
+    // 2. Text + two client tools: model is called again after both complete.
+    {
+        const calls = [_]protocol.ToolCall{
+            .{ .id = "ct2a", .name = "audit_image", .arguments = "{}" },
+            .{ .id = "ct2b", .name = "audit_image", .arguments = "{}" },
+        };
+        const replies = [_]llm.MockReply{
+            .{ .content = "I check the two best.", .tool_calls = &calls, .stop_reason = .tool_calls },
+            .{ .content = "Draft 2 wins.", .stop_reason = .eos },
+        };
+        var mock: llm.MockClient = .{ .io = io, .replies = &replies };
+        var bridge: DummyBridge = .{};
+        var cancel = std.atomic.Value(bool).init(false);
+        var out = try eng.runTurnWithClientBridge(gpa, sid, .{ .content = "Compare" }, mock.client(), null, &cancel, .{
+            .ctx = &bridge,
+            .registerFn = DummyBridge.reg,
+            .awaitFn = DummyBridge.awaitFn,
+        });
+        defer out.deinit(gpa);
+        try std.testing.expectEqual(@as(u32, 2), bridge.calls);
+        try std.testing.expectEqual(@as(u32, 2), out.steps);
+        try std.testing.expectEqual(protocol.StopReason.eos, out.stop_reason.?);
+    }
+
+    // 3. Text + one disallowed tool: model is called again with the refusal.
+    {
+        const calls = [_]protocol.ToolCall{.{ .id = "bad1", .name = "bash", .arguments = "{\"cmd\":\"ls\"}" }};
+        const replies = [_]llm.MockReply{
+            .{ .content = "Let me check.", .tool_calls = &calls, .stop_reason = .tool_calls },
+            .{ .content = "Understood, bash is disallowed.", .stop_reason = .eos },
+        };
+        var mock: llm.MockClient = .{ .io = io, .replies = &replies };
+        var cancel = std.atomic.Value(bool).init(false);
+        const allow = [_][]const u8{"read"};
+        var out = try eng.runTurn(gpa, sid, .{ .content = "Check", .allowed_tools = &allow }, mock.client(), null, &cancel);
+        defer out.deinit(gpa);
+        try std.testing.expectEqual(@as(u32, 2), out.steps);
+        try std.testing.expectEqual(protocol.StopReason.eos, out.stop_reason.?);
+    }
+
+    // 4. Text + one `delegate_async` that succeeds + one client tool: model is called again.
+    {
+        const calls = [_]protocol.ToolCall{
+            .{ .id = "d_mix", .name = "delegate_async", .arguments = "{\"goal\":\"bg work\"}" },
+            .{ .id = "ct_mix", .name = "audit_image", .arguments = "{}" },
+        };
+        const replies = [_]llm.MockReply{
+            .{ .content = "Starting background work and auditing.", .tool_calls = &calls, .stop_reason = .tool_calls, .match_reasoning = "off" },
+            .{ .content = "Audit finished while background task runs.", .stop_reason = .eos, .match_reasoning = "off" },
+            .{ .content = "bg summary", .match_reasoning = "high" },
+        };
+        var mock: llm.MockClient = .{ .io = io, .replies = &replies };
+        var bridge: DummyBridge = .{};
+        var cancel = std.atomic.Value(bool).init(false);
+        var out = try eng.runTurnWithClientBridge(gpa, sid, .{ .content = "Mixed", .reasoning_effort = "off" }, mock.client(), null, &cancel, .{
+            .ctx = &bridge,
+            .registerFn = DummyBridge.reg,
+            .awaitFn = DummyBridge.awaitFn,
+        });
+        defer out.deinit(gpa);
+        try std.testing.expectEqual(@as(u32, 1), bridge.calls);
+        try std.testing.expectEqual(@as(u32, 2), out.steps);
+        try std.testing.expectEqual(protocol.StopReason.eos, out.stop_reason.?);
+    }
+
+    // 5. Text + one `delegate_async` that succeeds alone: turn ends early (1 step), as today.
+    {
+        const calls = [_]protocol.ToolCall{
+            .{ .id = "d_only", .name = "delegate_async", .arguments = "{\"goal\":\"solo bg\"}" },
+        };
+        const replies = [_]llm.MockReply{
+            .{ .content = "Launched background task.", .tool_calls = &calls, .stop_reason = .tool_calls, .match_reasoning = "off" },
+            .{ .content = "solo summary", .match_reasoning = "high" },
+        };
+        var mock: llm.MockClient = .{ .io = io, .replies = &replies };
+        var cancel = std.atomic.Value(bool).init(false);
+        var out = try eng.runTurn(gpa, sid, .{ .content = "Delegate", .reasoning_effort = "off" }, mock.client(), null, &cancel);
+        defer out.deinit(gpa);
+        try std.testing.expectEqual(@as(u32, 1), out.steps);
+    }
+}
