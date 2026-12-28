@@ -25,7 +25,7 @@ test "bash elevation #26: guard=auto judge ALLOW, DENY + 1-max escalation, stric
     var cancel = std.atomic.Value(bool).init(false);
 
     // 1. guard=auto + judge ALLOW -> executes command under elevated policy.
-    try eng.perms.updateSettings(sid, root_path, false, .auto, null);
+    try eng.perms.updateSettings(sid, root_path, false, .auto, null, null, false);
     var mock_allow: llm.MockClient = .{
         .replies = &.{},
         .judge_response_json = "{\"verdict\":\"ALLOW\",\"confidence\":0.91,\"reason\":\"benign echo\",\"human_only\":false,\"obfuscated\":false}",
@@ -68,7 +68,7 @@ test "bash elevation #26: guard=auto judge ALLOW, DENY + 1-max escalation, stric
     try std.testing.expect(std.mem.find(u8, r_deny.output, "suspicious upload") != null);
 
     // 3. AFK mode -> structured :afk refusal (including human_only sandbox:off in auto mode).
-    try eng.perms.updateSettings(sid, root_path, true, .auto, null);
+    try eng.perms.updateSettings(sid, root_path, true, .auto, null, null, false);
     var r_afk = try judge.executeSandboxedBash(
         &eng,
         gpa,
@@ -87,7 +87,7 @@ test "bash elevation #26: guard=auto judge ALLOW, DENY + 1-max escalation, stric
     try std.testing.expectEqual(@as(u32, 1), mock_allow.judge_calls_seen.load(.acquire));
 
     // 4. guard=strict -> structured :policy refusal.
-    try eng.perms.updateSettings(sid, root_path, false, .strict, null);
+    try eng.perms.updateSettings(sid, root_path, false, .strict, null, null, false);
     var r_strict = try judge.executeSandboxedBash(
         &eng,
         gpa,
@@ -116,7 +116,7 @@ test "bash elevation #26: interactive approval_required SSE -> allow_session & d
     defer eng.deinit();
     const sid = try eng.store.createSession(root_path, "qwen4-35b-a3b", "sys");
     defer gpa.free(sid);
-    try eng.perms.updateSettings(sid, root_path, false, .ask, null);
+    try eng.perms.updateSettings(sid, root_path, false, .ask, null, null, false);
 
     var mock: llm.MockClient = .{ .replies = &.{} };
     var cancel = std.atomic.Value(bool).init(false);
@@ -195,7 +195,7 @@ test "file_guard #26: confines host read/edit to workspace and protects control-
     defer eng.deinit();
     const sid = try eng.store.createSession(root_path, "qwen4-35b-a3b", "sys");
     defer gpa.free(sid);
-    try eng.perms.updateSettings(sid, root_path, true, .ask, null);
+    try eng.perms.updateSettings(sid, root_path, true, .ask, null, null, false);
 
     var mock: llm.MockClient = .{ .replies = &.{} };
     var cancel = std.atomic.Value(bool).init(false);
@@ -221,7 +221,7 @@ test "file_guard #26: confines host read/edit to workspace and protects control-
     try std.testing.expect(std.mem.find(u8, deny_home.output, "denied by :afk") != null);
 
     // 5. guard=disabled bypasses checks & emits append-only transition notices on disabled <-> active.
-    try eng.perms.updateSettings(sid, root_path, null, .disabled, null);
+    try eng.perms.updateSettings(sid, root_path, null, .disabled, null, null, false);
     const ok_dis = try core.file_guard_mod.checkHostFileAccess(&eng, gpa, sid, root_path, "edit", "edit", "{\"path\":\".tau/permissions.zon\"}", mock.client(), null, &cancel);
     try std.testing.expect(ok_dis == null);
 
@@ -232,7 +232,7 @@ test "file_guard #26: confines host read/edit to workspace and protects control-
     try std.testing.expect((try eng.perms.consumeGuardTransitionNoticeAlloc(gpa, sid, root_path)) == null);
 
     // Re-enabling guard emits RE-ENABLED notice once.
-    try eng.perms.updateSettings(sid, root_path, null, .ask, null);
+    try eng.perms.updateSettings(sid, root_path, null, .ask, null, null, false);
     const n_off = (try eng.perms.consumeGuardTransitionNoticeAlloc(gpa, sid, root_path)).?;
     defer gpa.free(n_off);
     try std.testing.expect(std.mem.find(u8, n_off, "RE-ENABLED") != null);

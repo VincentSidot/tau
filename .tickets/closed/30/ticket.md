@@ -1,7 +1,7 @@
 ---
 id: 30
 title: Raise default max_tokens (16k-32k) + handle Neutrino stop_reason (max_tokens / repetition_loop) & thinking_budget_hit warnings
-status: OPEN
+status: CLOSED
 priority: medium
 area: core
 target: neutrino-contract
@@ -67,6 +67,8 @@ Prevent silent mid-`<tool_call>` truncations on large edits/SVG/code generations
 ## Log
 
 - 2026-12-19 created (OPEN)
+- 2026-12-28 note: Shipped in 3a3be6a (32k default max_tokens, stop_reason / repetition_loop / thinking_budget_hit diagnostics).
+- 2026-12-28 OPEN -> CLOSED
 
 ## Attachments
 

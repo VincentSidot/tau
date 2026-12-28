@@ -331,7 +331,7 @@ pub const SessionPermPool = struct {
         return .{ .profile = e.set.profile, .guard = e.set.guard, .afk = e.set.afk };
     }
 
-    /// Updates `afk`, `guard`, or revokes a session grant for `session_id`.
+    /// Updates `afk`, `guard`, grants, or revokes a session capability for `session_id` (`#26`, `#40`).
     pub fn updateSettings(
         self: *SessionPermPool,
         session_id: []const u8,
@@ -339,6 +339,8 @@ pub const SessionPermPool = struct {
         afk_opt: ?bool,
         guard_opt: ?perms.GuardMode,
         revoke_opt: ?[]const u8,
+        grant_opt: ?[]const u8,
+        grant_project: bool,
     ) Allocator.Error!void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
@@ -346,6 +348,15 @@ pub const SessionPermPool = struct {
         if (afk_opt) |af| e.set.afk = af;
         if (guard_opt) |g| e.set.guard = g;
         if (revoke_opt) |rev| _ = e.set.revokeSession(self.gpa, rev);
+        if (grant_opt) |gr| {
+            const trimmed = std.mem.trim(u8, gr, " \t\r\n");
+            if (trimmed.len > 0 and !perms.isControlPlaneTarget(trimmed)) {
+                try e.set.grantSession(self.gpa, trimmed);
+                if (grant_project) {
+                    _ = try e.set.grantProject(self.gpa, self.io, cwd, trimmed);
+                }
+            }
+        }
     }
 
     /// Returns a 1-line append-only system notice when `guard == .disabled` transitioned
@@ -374,7 +385,8 @@ pub const SessionPermPool = struct {
         );
     }
 
-    /// Records a session or project grant for `needs` after user approval.
+    /// Records a session or project grant for `needs` after user approval (broadening
+    /// nested single-file `fs:ro/rw` paths to their parent directory to eliminate nagging, `#40`).
     pub fn recordGrant(
         self: *SessionPermPool,
         session_id: []const u8,
@@ -386,9 +398,11 @@ pub const SessionPermPool = struct {
         defer self.mu.unlock(self.io);
         const e = try self.ensureLocked(session_id, cwd);
         for (needs) |n| {
-            try e.set.grantSession(self.gpa, n);
+            const broadened = try perms.broadenNeedForGrant(self.gpa, n);
+            defer self.gpa.free(broadened);
+            try e.set.grantSession(self.gpa, broadened);
             if (persist_project) {
-                _ = try e.set.grantProject(self.gpa, self.io, cwd, n);
+                _ = try e.set.grantProject(self.gpa, self.io, cwd, broadened);
             }
         }
     }

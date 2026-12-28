@@ -1,7 +1,7 @@
 ---
 id: 16
 title: "tau imagine V2: RGBA layered composition, Reverse Layout (Ref-to-JSON), Progressive Seed Pruning, Contact-Sheet Merge, Asset Lock & Taste Memory"
-status: OPEN
+status: CLOSED
 priority: low
 area: core
 target: tau-imagine-v2
@@ -32,3 +32,9 @@ Post-V1 high-leverage extensions identified during the 2024-2026 agentic image g
 
 ## Exit Criteria
 - Each sub-feature promoted into an executable implementation ticket with measurable latency/quality metrics once V1 (`tau#12..15` + `neutrino#111..113`) is proven in daily use.
+
+
+## Log
+
+- 2026-12-28 note: Superseded: tau-imagine frontend work is replaced by tau-studio (V2 Asset Lock, Taste Memory & Contact-Sheet already landed in cbfc315).
+- 2026-12-28 OPEN -> CLOSED

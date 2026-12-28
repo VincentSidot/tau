@@ -145,6 +145,20 @@ pub fn execPermissionsSlash(
                         method = "POST";
                         body_owned = try std.json.Stringify.valueAlloc(gpa, protocol.PermissionsUpdateRequest{ .revoke = cap }, .{ .emit_null_optional_fields = false });
                     }
+                } else if (std.mem.startsWith(u8, trimmed, "grant ")) {
+                    var rest = std.mem.trim(u8, trimmed["grant ".len..], " \t");
+                    var persist_proj = false;
+                    if (std.mem.startsWith(u8, rest, "--project ")) {
+                        persist_proj = true;
+                        rest = std.mem.trim(u8, rest["--project ".len..], " \t");
+                    }
+                    if (rest.len > 0) {
+                        method = "POST";
+                        body_owned = try std.json.Stringify.valueAlloc(gpa, protocol.PermissionsUpdateRequest{
+                            .grant = rest,
+                            .grant_project = persist_proj,
+                        }, .{ .emit_null_optional_fields = false });
+                    }
                 }
             }
         },

@@ -287,10 +287,18 @@ pub const PermissionSet = struct {
     }
 };
 
-/// Returns true if `grant` satisfies `need` (exact match, `net` -> `net:<dom>`, or prefix `fs:rw/ro`).
+/// Returns true if `grant` satisfies `need` (exact match, `net` -> `net:<dom>`,
+/// wildcard subdomain `net:*.example.com` -> `net:api.example.com`, or prefix `fs:rw/ro`).
 pub fn matchCapability(grant: []const u8, need: []const u8) bool {
     if (std.mem.eql(u8, grant, need)) return true;
     if (std.mem.eql(u8, grant, "net") and std.mem.startsWith(u8, need, "net:")) return true;
+    if (std.mem.startsWith(u8, grant, "net:*.") and std.mem.startsWith(u8, need, "net:")) {
+        const suffix = grant["net:*".len..]; // e.g. ".github.com"
+        const bare = grant["net:*.".len..]; // e.g. "github.com"
+        const target = need["net:".len..];
+        if (std.ascii.eqlIgnoreCase(target, bare)) return true;
+        if (target.len > suffix.len and std.ascii.eqlIgnoreCase(target[target.len - suffix.len ..], suffix)) return true;
+    }
     if (std.mem.startsWith(u8, grant, "fs:rw:")) {
         const gpath = grant["fs:rw:".len..];
         if (std.mem.startsWith(u8, need, "fs:rw:")) return pathWithin(gpath, need["fs:rw:".len..]);
@@ -300,6 +308,37 @@ pub fn matchCapability(grant: []const u8, need: []const u8) bool {
         return pathWithin(grant["fs:ro:".len..], need["fs:ro:".len..]);
     }
     return false;
+}
+
+/// Broadens a single nested file capability (`fs:ro:/a/b/c/file.zig` -> `fs:ro:/a/b/c`)
+/// for session/project grants so sibling file reads/edits do not repeatedly prompt (`#40`).
+/// Never broadens control-plane, sensitive secret targets, or shallow root/home directories.
+pub fn broadenNeedForGrant(gpa: Allocator, need: []const u8) Allocator.Error![]u8 {
+    if (isControlPlaneTarget(need) or isSensitiveSecretTarget(need)) return gpa.dupe(u8, need);
+    const prefix: []const u8 = if (std.mem.startsWith(u8, need, "fs:ro:"))
+        "fs:ro:"
+    else if (std.mem.startsWith(u8, need, "fs:rw:"))
+        "fs:rw:"
+    else
+        return gpa.dupe(u8, need);
+
+    const raw_path = std.mem.trimEnd(u8, need[prefix.len..], "/");
+    if (raw_path.len == 0 or raw_path[0] != '/') return gpa.dupe(u8, need);
+    const slash = std.mem.findScalarLast(u8, raw_path, '/') orelse return gpa.dupe(u8, need);
+    if (slash == 0) return gpa.dupe(u8, need);
+    const base = raw_path[slash + 1 ..];
+    const parent = raw_path[0..slash];
+    // Only broaden when the leaf looks like a filename (has an extension) and parent is >= 3 segments deep
+    // (e.g. `/home/user/project/...`, never `/`, `/etc`, `/home`, or `/home/user`).
+    if (std.mem.findScalar(u8, base, '.') == null) return gpa.dupe(u8, need);
+    var depth: usize = 0;
+    var seg_it = std.mem.splitScalar(u8, parent, '/');
+    while (seg_it.next()) |seg| {
+        if (seg.len > 0) depth += 1;
+    }
+    if (depth < 3) return gpa.dupe(u8, need);
+    if (isControlPlaneTarget(parent) or isSensitiveSecretTarget(parent)) return gpa.dupe(u8, need);
+    return gpa.print("{s}{s}", .{ prefix, parent });
 }
 
 /// Returns true if `raw` references immutable control-plane files or git hooks.
@@ -507,4 +546,37 @@ test "PermissionSet loads 3 scopes, matches capabilities, protects control plane
     const logged = try std.Io.Dir.cwd().readFileAlloc(io, log_path, gpa, .limited(4096));
     defer gpa.free(logged);
     try std.testing.expect(std.mem.find(u8, logged, "\"decider\":\"judge\"") != null);
+}
+
+test "matchCapability supports wildcard subdomains and broadenNeedForGrant safely broadens nested files (#40)" {
+    const gpa = std.testing.allocator;
+
+    // Wildcard subdomain matching
+    try std.testing.expect(matchCapability("net:*.github.com", "net:api.github.com"));
+    try std.testing.expect(matchCapability("net:*.github.com", "net:github.com"));
+    try std.testing.expect(!matchCapability("net:*.github.com", "net:evilgithub.com"));
+    try std.testing.expect(!matchCapability("net:*.github.com", "net:example.com"));
+
+    // Nested file path broadens to parent dir
+    const b1 = try broadenNeedForGrant(gpa, "fs:ro:/home/vsidot/dev/neutrino/src/config.zig");
+    defer gpa.free(b1);
+    try std.testing.expectEqualStrings("fs:ro:/home/vsidot/dev/neutrino/src", b1);
+
+    // Directory without extension stays unchanged
+    const b2 = try broadenNeedForGrant(gpa, "fs:rw:/home/vsidot/dev/neutrino/src");
+    defer gpa.free(b2);
+    try std.testing.expectEqualStrings("fs:rw:/home/vsidot/dev/neutrino/src", b2);
+
+    // Shallow home/system paths and sensitive secret targets NEVER broaden
+    const b3 = try broadenNeedForGrant(gpa, "fs:ro:/home/vsidot/secret.txt");
+    defer gpa.free(b3);
+    try std.testing.expectEqualStrings("fs:ro:/home/vsidot/secret.txt", b3);
+
+    const b4 = try broadenNeedForGrant(gpa, "fs:ro:/home/vsidot/.ssh/id_ed25519");
+    defer gpa.free(b4);
+    try std.testing.expectEqualStrings("fs:ro:/home/vsidot/.ssh/id_ed25519", b4);
+
+    const b5 = try broadenNeedForGrant(gpa, "fs:ro:/etc/hosts.allow");
+    defer gpa.free(b5);
+    try std.testing.expectEqualStrings("fs:ro:/etc/hosts.allow", b5);
 }

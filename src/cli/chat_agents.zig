@@ -399,9 +399,12 @@ pub fn parseTasksSnapshot(gpa: Allocator, body: []const u8) ?OwnedTasksSnapshot 
     return .{ .arena = arena, .tasks = parsed.tasks };
 }
 
-/// Fetches `GET /tasks?session_id=<sid>` once and returns an arena-owned snapshot.
+/// Fetches `GET /tasks` (or `GET /tasks?session_id=<sid>` when non-empty) and returns an arena-owned snapshot.
 pub fn fetchTasksOnce(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, session_id: []const u8) ?OwnedTasksSnapshot {
-    const path = gpa.print("/tasks?session_id={s}", .{session_id}) catch return null;
+    const path = if (session_id.len > 0)
+        (gpa.print("/tasks?session_id={s}", .{session_id}) catch return null)
+    else
+        (gpa.dupe(u8, "/tasks") catch return null);
     defer gpa.free(path);
     var resp = http.requestJson(gpa, io, endpoint, "GET", path, null) catch return null;
     defer resp.deinit(gpa);

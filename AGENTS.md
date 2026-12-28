@@ -35,7 +35,7 @@ current milestone status. For quick agent setup/operation see
   - `src/core/` — pure agent loop + `TaskManager` + `thinking=auto` router (`Store` + `Llm` + `Tools` -> `Events`); knows neither HTTP nor terminal.
   - `src/daemon/` — HTTP/1.1 + SSE server over Unix socket (or TCP), `client_tools`, `/complete`, `/v1/audio/*`, `/v1/images/*`, `/v1/vision/score`, `/sessions/:id/artifacts*`.
   - `src/tui/` — shared pure-Zig `comptime` + `std.Io` TUI engine (128-bit cell diff, 2-pass intrinsic layout, Kitty keyboard & graphics, widgets) used by `tau chat` and `apps/tau-assistant`.
-  - `src/cli/` — stateless CLI client, `tau chat`, and reusable `http` daemon client; never auto-starts the daemon.
+  - `src/cli/` — stateless CLI client, `tau chat`, `tau watch`, and reusable `http` daemon client; never auto-starts the daemon.
   - `apps/tau-assistant/` — standalone voice & hands-free assistant binary (imports only `protocol`, `http`, `tui`).
   - `apps/tau-imagine/` — standalone Art-Director CLI & Studio Web UI binary (imports only `protocol`, `http`) + CPU System-1 MCP sidecar (`sidecars/image_verifier/`).
   - `apps/tau-lang/` — standalone non-LLM `tau-lang` CLI & interactive REPL binary (imports only `protocol`, `lisp`, `voidfs`, `tui`, zero duplicated runtime logic).

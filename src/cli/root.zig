@@ -9,6 +9,7 @@ const render = @import("render.zig");
 const chat = @import("chat.zig");
 const chat_models = @import("chat_models.zig");
 const vault_cmd = @import("vault_cmd.zig");
+const watch_tui = @import("watch_tui.zig");
 /// Pure CLI argument parser and command definitions.
 pub const args_mod = @import("args.zig");
 
@@ -77,6 +78,7 @@ pub fn run(
         .send => |opt| runSend(gpa, io, environ_map, opt),
         .chat => |opt| runChat(gpa, io, environ_map, opt),
         .vault => |opt| runVault(gpa, io, environ_map, opt.conn, opt.opts),
+        .watch => |opt| runWatch(gpa, io, environ_map, opt.conn, opt.session_id, opt.interval_ms),
     };
 }
 
@@ -768,6 +770,7 @@ fn commandLogLevel(cmd: args_mod.Command) ?[]const u8 {
         .send => |o| o.conn.log_level,
         .chat => |o| o.conn.log_level,
         .vault => |o| o.conn.log_level,
+        .watch => |o| o.conn.log_level,
     };
 }
 
@@ -816,6 +819,19 @@ fn runChat(
     });
 }
 
+fn runWatch(
+    gpa: Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    conn: ConnOpts,
+    session_id: ?[]const u8,
+    interval_ms: u64,
+) u8 {
+    var ep = resolveEndpoint(gpa, io, environ_map, conn) orelse return 1;
+    defer ep.deinit(gpa);
+    return watch_tui.runInteractive(gpa, io, ep.endpoint, session_id, interval_ms);
+}
+
 const usage_text =
     \\tau - minimal neutrino-first agent harness (single static binary)
     \\
@@ -830,6 +846,7 @@ const usage_text =
     \\  tau ls       [--json]
     \\  tau send     -s <id> [-b <branch>] [--image <file>] [--tool-mode <m>] [--allowed-tools <a,b>] [--reasoning <lvl>] [--json] [<msg>]
     \\  tau chat     [-s <id>] [--cwd <dir>] [-b <branch>] [--private|-p] [--plain] [--reasoning <lvl>] [--tool-mode <m>] [--allowed-tools <a,b>] [--thoughts]
+    \\  tau watch    [-s <id>] [--interval <ms>] [--socket <path> | --host <host:port>]
     \\  tau vault    status|init|unlock|lock|migrate|add-slot|rm-slot|export-session [--json]
     \\
     \\Standalone (in-process, no external daemon):
@@ -863,6 +880,7 @@ test {
     _ = chat_models;
     _ = @import("chat_autonomy.zig");
     _ = @import("chat_agents.zig");
+    _ = watch_tui;
     _ = @import("chat_render.zig");
     _ = @import("qa_test.zig");
 }

@@ -534,11 +534,13 @@ pub const ApproveRequest = struct {
     reason: ?[]const u8 = null,
 };
 
-/// Request body for `POST /sessions/:id/permissions` (`#26`).
+/// Request body for `POST /sessions/:id/permissions` (`#26`, `#40`).
 pub const PermissionsUpdateRequest = struct {
     afk: ?bool = null,
     guard: ?[]const u8 = null,
     revoke: ?[]const u8 = null,
+    grant: ?[]const u8 = null,
+    grant_project: bool = false,
 };
 
 /// Residency state of one configured model preset on Neutrino Unified AI Daemon (`#27`).

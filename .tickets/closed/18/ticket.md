@@ -1,7 +1,7 @@
 ---
 id: 18
 title: Pure-Zig comptime TUI library (std.Io async-ready, 2-pass intrinsic layout, Kitty graphics) & migration of tau chat + tau-assistant
-status: IN_PROGRESS
+status: CLOSED
 priority: high
 area: tui
 target: tui-v2
@@ -42,6 +42,8 @@ Build a zero-dependency, pure-Zig (`0.17.1`), `std.Io` async-ready TUI library u
 - 2026-12-18 note: Implemented Option C hybrid math-to-PNG engine (pure-Zig anti-aliased vector math_font.zig + math_pixel.zig + optional typst/latex+dvipng upgrade & LRU cache in math_png.zig) + 3-layer copy/paste (z=1 hidden LaTeX, hover [LaTeX]/[PNG]/[Unicode] + double-click + OSC 52/PNG clipboard write, Alt+M cycle), verified with mock-only E2E + fuzz tests
 - 2026-12-18 note: Fixed AZERTY/Kitty CSI-u Shift+: -> '/' & PUA modifier filtering (flags 31), added live model/ctx/tok-s/agents bottom StatusBar, and added /usage centered UsageModal popup with cumulative token/cache-miss stats & dynamic VRAM/RAM StackedBars
 - 2026-12-18 note: Added live agent phase (IDLE/THINKING/GENERATING/TOOL CALL) + 4KiB live_trace streaming in daemon/TaskManager + POST /tasks/:id/message steer route + LiveAgentStrip ticker + Alt+A / /agents adaptive AgentInspector (side-by-side >=116 cols, stacked above main chat <116 cols, zoom, steer, cancel); created ticket #19 for tau watch
+- 2026-12-28 note: Shipped in e1929ac and 713aa22 (pure-Zig comptime TUI v2 + tau chat & tau-assistant migration).
+- 2026-12-28 IN_PROGRESS -> CLOSED
 
 ## Attachments
 

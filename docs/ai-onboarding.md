@@ -58,6 +58,7 @@ tau send --no-daemon --neutrino http://127.0.0.1:13703 -s scratch "Hi"
 
 Interactive & suite apps:
 - `tau chat` — interactive streaming terminal REPL.
+- `tau watch` — standalone live multi-agent & dynamic VRAM/RAM terminal dashboard.
 - `tau-assistant --hands-free --voice amy` — standalone voice assistant (needs `pw-cat`/`pacat` on Linux or `sox` on macOS, plus `neutrino-serve` built with `voice-1m`).
 - `tau-imagine "<request>"` / `tau-imagine studio --listen 127.0.0.1:7430` — standalone multimodal Art-Director CLI & Studio Web UI (talks only to `tau daemon`).
 

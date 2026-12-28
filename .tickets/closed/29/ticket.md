@@ -1,7 +1,7 @@
 ---
 id: 29
 title: Programmable self-modifying cron/* scheduler in eval with persistent daemon jobs
-status: OPEN
+status: CLOSED
 priority: high
 area: core
 target: autonomy
@@ -43,6 +43,8 @@ Add a programmable, self-modifying `cron/*` scheduler exposed inside Lisp `eval`
 ## Log
 
 - 2026-12-19 created (OPEN)
+- 2026-12-28 note: Shipped in 5243f84 (programmable self-modifying cron/* scheduler with persistent daemon jobs).
+- 2026-12-28 OPEN -> CLOSED
 
 ## Attachments
 

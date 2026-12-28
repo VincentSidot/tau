@@ -160,6 +160,11 @@ pub const Command = union(enum) {
         conn: ConnOpts = .{},
         opts: vault_cmd.VaultOptions = .{},
     },
+    watch: struct {
+        conn: ConnOpts = .{},
+        session_id: ?[]const u8 = null,
+        interval_ms: u64 = 800,
+    },
 };
 
 /// Errors returned while parsing CLI arguments.
@@ -203,6 +208,7 @@ pub fn parseArgs(args: []const []const u8) ParseError!Command {
     if (std.mem.eql(u8, sub, "send")) return parseSendArgs(args[1..]);
     if (std.mem.eql(u8, sub, "chat")) return parseChatArgs(args[1..]);
     if (std.mem.eql(u8, sub, "vault")) return parseVaultArgs(args[1..]);
+    if (std.mem.eql(u8, sub, "watch")) return parseWatchArgs(args[1..]);
 
     return error.UnknownCommand;
 }
@@ -863,6 +869,24 @@ fn parseVaultArgs(rest: []const []const u8) ParseError!Command {
     return .{ .vault = .{ .conn = conn, .opts = opts } };
 }
 
+fn parseWatchArgs(rest: []const []const u8) ParseError!Command {
+    var conn: ConnOpts = .{};
+    var sid: ?[]const u8 = null;
+    var interval_ms: u64 = 800;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        if (try tryParseConnFlag(rest, &i, &conn)) continue;
+        const f = rest[i];
+        if (std.mem.eql(u8, f, "--help") or std.mem.eql(u8, f, "-h")) return .help;
+        if (std.mem.eql(u8, f, "-s") or std.mem.eql(u8, f, "--session")) {
+            sid = try nextVal(rest, &i);
+        } else if (std.mem.eql(u8, f, "--interval")) {
+            interval_ms = std.fmt.parseInt(u64, try nextVal(rest, &i), 10) catch return error.InvalidNumber;
+        } else return error.UnknownFlag;
+    }
+    return .{ .watch = .{ .conn = conn, .session_id = sid, .interval_ms = interval_ms } };
+}
+
 fn parseDurationSeconds(raw: []const u8) ?u64 {
     if (raw.len == 0) return null;
     const last = raw[raw.len - 1];
@@ -895,6 +919,10 @@ test "parseArgs covers fork, distill, compact, and --image" {
 
     const c5 = try parseArgs(&.{ "show", "-s", "s-1", "n4" });
     try std.testing.expectEqualStrings("n4", c5.show.node_id);
+
+    const cw = try parseArgs(&.{ "watch", "-s", "s-1", "--interval", "500" });
+    try std.testing.expectEqualStrings("s-1", cw.watch.session_id.?);
+    try std.testing.expectEqual(@as(u64, 500), cw.watch.interval_ms);
 
     const c6 = try parseArgs(&.{ "vram", "--free", "4096", "--no-auto" });
     try std.testing.expectEqual(@as(u64, 4096), c6.vram.free_mib.?);

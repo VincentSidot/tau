@@ -1,7 +1,7 @@
 ---
 id: 19
 title: Standalone tau watch live multi-agent & VRAM dashboard
-status: OPEN
+status: CLOSED
 priority: low
 area: tui
 target: Reuse src/tui/widgets/agent_inspector.zig + usage_modal.zig over tau daemon Unix socket to display all running/completed agents, live thinking/tool trace, steer/cancel actions, and dynamic VRAM/RAM bars in a dedicated terminal pane
@@ -15,6 +15,8 @@ Standalone tau watch live multi-agent & VRAM dashboard
 ## Log
 
 - 2026-12-18 created (OPEN)
+- 2026-12-28 note: Implemented #19: standalone tau watch [-s <id>] [--interval <ms>] live multi-agent & dynamic VRAM/RAM dashboard (src/cli/watch_tui.zig) reusing AgentInspector + StackedBar + StatusBar over tau daemon HTTP/Unix socket with live steering (s), cancel (x), zoom (z), VRAM pane toggle (v), and responsive wide/compact layouts. Verified with TestHarness unit test, doc_drift --strict, and zig build qa.
+- 2026-12-28 OPEN -> CLOSED
 
 ## Attachments
 

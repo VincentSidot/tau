@@ -1,7 +1,7 @@
 ---
 id: 28
 title: User-triggered /loop autonomous goal loop with (loop/done) and optional --verify
-status: OPEN
+status: CLOSED
 priority: high
 area: core
 target: autonomy
@@ -35,6 +35,8 @@ Add user-triggered `/loop` autonomous goal execution in `tau daemon` and `tau ch
 ## Log
 
 - 2026-12-19 created (OPEN)
+- 2026-12-28 note: Shipped in 5243f84 and hardened in 4797e3f (/loop autonomous goal loop + (loop/done) + --verify).
+- 2026-12-28 OPEN -> CLOSED
 
 ## Attachments
 

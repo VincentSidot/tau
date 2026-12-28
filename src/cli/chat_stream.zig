@@ -36,7 +36,7 @@ pub const slash_catalog = [_]tui.widgets.select.Item{
     .{ .label = "/loop ", .detail = "autonomous goal loop (--max N --verify \"cmd\" <goal> | stop | status)" },
     .{ .label = "/cron", .detail = "list, pause, resume, or cancel persistent cron jobs" },
     .{ .label = "/void", .detail = "inspect /void/ workspace or '/void promote <path> [name]'" },
-    .{ .label = "/perms", .detail = "inspect shell sandbox permissions (or '/perms revoke <cap>')" },
+    .{ .label = "/perms", .detail = "inspect, grant (/perms grant [--project] <cap>), or revoke capabilities" },
     .{ .label = "/afk ", .detail = "toggle AFK mode (on|off) — denies interactive elevations" },
     .{ .label = "/guard ", .detail = "set elevation guard policy: ask|auto|strict|disabled (Shift+Tab)" },
     .{ .label = "/usage", .detail = "session tokens, cache & dynamic VRAM popup" },

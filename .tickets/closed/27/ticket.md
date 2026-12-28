@@ -1,7 +1,7 @@
 ---
 id: 27
 title: Multi-model discovery, selection & live hot-swap against Neutrino Unified AI Daemon (:13703)
-status: OPEN
+status: CLOSED
 priority: high
 area: core
 target: neutrino-daemon
@@ -55,6 +55,8 @@ Support model discovery, per-session/CLI selection, and live hot-swapping agains
 ## Log
 
 - 2026-12-19 created (OPEN)
+- 2026-12-28 note: Shipped in 3a3be6a (Neutrino :13703 multi-model discovery, /model picker & live hot-swap).
+- 2026-12-28 OPEN -> CLOSED
 
 ## Attachments
 

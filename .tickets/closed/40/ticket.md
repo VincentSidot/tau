@@ -1,7 +1,7 @@
 ---
 id: 40
 title: Improve sandbox privilege elevation UX & approval flow in tau
-status: OPEN
+status: CLOSED
 priority: low
 area: core
 target: elevation-ux
@@ -20,6 +20,8 @@ Separate follow-up to streamline sandbox privilege elevation ergonomics in `tau`
 ## Log
 
 - 2026-12-27 created (OPEN)
+- 2026-12-28 note: Implemented #40: wildcard subdomain matching (net:*.domain) and safe parent-directory broadening (broadenNeedForGrant) on session/project grants (never broadening control-plane, secret dirs, or shallow home/root paths); added /perms grant [--project] <cap> across protocol/daemon/core/cli; upgraded ApprovalModal with arrow/j/k + Enter navigation, y/s/p/n shortcuts, and red HUMAN ONLY badge for sensitive targets. Verified with deterministic unit tests and zig build qa.
+- 2026-12-28 OPEN -> CLOSED
 
 ## Attachments
 

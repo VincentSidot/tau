@@ -796,7 +796,15 @@ pub fn handlePermissions(
                 return;
             };
         }
-        try d.engine.perms.updateSettings(sid, owned_refs.refs.cwd, parsed.value.afk, guard_opt, parsed.value.revoke);
+        try d.engine.perms.updateSettings(
+            sid,
+            owned_refs.refs.cwd,
+            parsed.value.afk,
+            guard_opt,
+            parsed.value.revoke,
+            parsed.value.grant,
+            parsed.value.grant_project,
+        );
     }
 
     try core.judge_mod.syncVoidPermissions(&d.engine, d.gpa, sid, owned_refs.refs.cwd);

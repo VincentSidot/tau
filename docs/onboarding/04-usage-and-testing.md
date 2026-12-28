@@ -55,6 +55,7 @@ tau vault revoke <grant_id>
 ### Interactive TUI, Background Tasks, Events & Standalone
 ```sh
 tau chat [-s "$SID"] [--private|-p] [--plain] [--reasoning auto|off|low|high] [--thoughts]
+tau watch [-s "$SID"] [--interval 800]
 tau tasks [-s "$SID"]
 tau task <task_id>
 tau task-cancel <task_id>
