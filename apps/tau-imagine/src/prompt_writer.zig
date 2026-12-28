@@ -206,30 +206,73 @@ pub fn writePrompt(
     };
 }
 
-/// Extracts every non-empty `"..."` literal string from `text` (preserving exact spelling/case).
+/// Extracts every non-empty quoted literal string from `text` across straight `"..."`,
+/// French guillemets `« ... »`, and typographic curly quotes `“...”` / `‘...’` (`#61`, `#65`).
 pub fn extractQuotedTexts(gpa: Allocator, text: []const u8, out: *std.ArrayList([]const u8)) Allocator.Error!void {
+    const QuotePair = struct {
+        open: []const u8,
+        close: []const u8,
+        trim_french_space: bool = false,
+    };
+    const pairs = [_]QuotePair{
+        .{ .open = "\"", .close = "\"" },
+        .{ .open = "\xC2\xAB", .close = "\xC2\xBB", .trim_french_space = true }, // « »
+        .{ .open = "\xE2\x80\x9C", .close = "\xE2\x80\x9D" }, // “ ”
+        .{ .open = "\xE2\x80\x98", .close = "\xE2\x80\x99" }, // ‘ ’
+    };
+
     var i: usize = 0;
     while (i < text.len) {
-        if (text[i] == '"') {
-            const start = i + 1;
-            var j = start;
-            while (j < text.len and text[j] != '"') : (j += 1) {}
-            if (j < text.len and j > start) {
-                const slice = text[start..j];
-                var dup = false;
-                for (out.items) |existing| {
-                    if (std.mem.eql(u8, existing, slice)) {
-                        dup = true;
-                        break;
+        var matched = false;
+        for (pairs) |pair| {
+            if (std.mem.startsWith(u8, text[i..], pair.open)) {
+                const start = i + pair.open.len;
+                if (std.mem.findPos(u8, text, start, pair.close)) |end_idx| {
+                    var slice = text[start..end_idx];
+                    if (pair.trim_french_space) {
+                        slice = trimFrenchQuoteSpaces(slice);
                     }
+                    if (slice.len > 0) {
+                        var dup = false;
+                        for (out.items) |existing| {
+                            if (std.mem.eql(u8, existing, slice)) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) try out.append(gpa, slice);
+                    }
+                    i = end_idx + pair.close.len;
+                    matched = true;
+                    break;
                 }
-                if (!dup) try out.append(gpa, slice);
-                i = j + 1;
-                continue;
             }
         }
-        i += 1;
+        if (!matched) i += 1;
     }
+}
+
+fn trimFrenchQuoteSpaces(raw: []const u8) []const u8 {
+    var s = raw;
+    while (s.len > 0) {
+        if (s[0] == ' ' or s[0] == '\t') {
+            s = s[1..];
+        } else if (std.mem.startsWith(u8, s, "\xC2\xA0")) { // NBSP
+            s = s[2..];
+        } else if (std.mem.startsWith(u8, s, "\xE2\x80\xAF")) { // NNBSP
+            s = s[3..];
+        } else break;
+    }
+    while (s.len > 0) {
+        if (s[s.len - 1] == ' ' or s[s.len - 1] == '\t') {
+            s = s[0 .. s.len - 1];
+        } else if (std.mem.endsWith(u8, s, "\xC2\xA0")) {
+            s = s[0 .. s.len - 2];
+        } else if (std.mem.endsWith(u8, s, "\xE2\x80\xAF")) {
+            s = s[0 .. s.len - 3];
+        } else break;
+    }
+    return s;
 }
 
 fn buildWriterUserPrompt(
@@ -459,4 +502,65 @@ test "prompt_writer #61: quoted text preserved via retry/fallback, cache hit, an
     try std.testing.expect(std.mem.find(u8, v2_raw, "\"brief\":\"ceramic teapot") != null);
     try std.testing.expect(std.mem.find(u8, v2_raw, "\"id\":\"qwen-image-2.1.draw\"") != null);
     try std.testing.expect(std.mem.find(u8, v2_raw, "\"version\":\"1.0.0\"") != null);
+}
+
+test "prompt_writer #65: French guillemets, curly quotes & generic fallback announced in plan and image_version" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. `#65.2`: extractQuotedTexts handles straight `"..."`, French `« ... »` (with space/NBSP), `“...”` and `‘...’`.
+    var quotes: std.ArrayList([]const u8) = .empty;
+    defer quotes.deinit(gpa);
+    const fr = "Une affiche avec «\xC2\xA0CAFÉ DE FLORE\xC2\xA0», “PARIS 1924”, ‘OUVERT’ et \"BISTRO\".";
+    try extractQuotedTexts(gpa, fr, &quotes);
+    try std.testing.expectEqual(@as(usize, 4), quotes.items.len);
+    try std.testing.expectEqualStrings("CAFÉ DE FLORE", quotes.items[0]);
+    try std.testing.expectEqualStrings("PARIS 1924", quotes.items[1]);
+    try std.testing.expectEqualStrings("OUVERT", quotes.items[2]);
+    try std.testing.expectEqualStrings("BISTRO", quotes.items[3]);
+
+    // 2. `#65.1`: unknown model without a family guide records `guide:"generic"` in BOTH `plan.json` and `iters/iter_01.json`!
+    var caps = try dc.parseCapabilities(gpa,
+        \\{"image":{"enabled":true,"default_model":"mystery-flux-9","models":[
+        \\  {"id":"mystery-flux-9","family":"Mystery-Flux","prompt_format":"natural_text"}
+        \\]}}
+    );
+    defer caps.deinit(gpa);
+
+    const v1 = @import("tools_v1.zig");
+    const art = @import("artifacts.zig");
+    const director = @import("tools_director.zig");
+    const pix = try gpa.alloc(u8, 4 * 4 * 3);
+    defer gpa.free(pix);
+    @memset(pix, 90);
+    const png_bytes = try art.png.encodePngRgb(gpa, .{ .width = 4, .height = 4, .pixels = pix });
+    defer gpa.free(png_bytes);
+    const enc_len = std.base64.standard.Encoder.calcSize(png_bytes.len);
+    const png_b64 = try gpa.alloc(u8, enc_len);
+    defer gpa.free(png_b64);
+    _ = std.base64.standard.Encoder.encode(png_b64, png_bytes);
+
+    var mock: v1.MockBackend = .{
+        .gpa = gpa,
+        .png_b64 = png_b64,
+        .complete_reply = "{\"prompt\":\"A poster reading \\\"CAFÉ DE FLORE\\\" in warm gold letters.\"}",
+    };
+    defer mock.deinit();
+    var tctx: v1.ToolContext = .{ .io = io, .session_id = "s-65", .taste_dir = "/tmp", .caps = &caps, .backend = mock.backend() };
+    defer tctx.deinit(gpa);
+
+    var r_plan = try director.execute(gpa, &tctx, "set_plan", "{\"request\":\"poster\",\"checklist\":[{\"id\":\"c1\",\"text\":\"says « CAFÉ DE FLORE »\"}]}");
+    defer r_plan.deinit(gpa);
+    try std.testing.expect(std.mem.find(u8, r_plan.output, "guide=generic") != null);
+    const plan_raw = try mock.backend().getArtifact(gpa, "s-65", "plan.json");
+    defer gpa.free(plan_raw);
+    try std.testing.expect(std.mem.find(u8, plan_raw, "\"guide\":\"generic\"") != null);
+
+    var r_gen = try v1.execute(gpa, &tctx, "generate_image", "{\"brief\":\"poster « CAFÉ DE FLORE »\"}");
+    defer r_gen.deinit(gpa);
+    try std.testing.expectEqual(@as(i32, 0), r_gen.exit_code);
+    try std.testing.expect(std.mem.find(u8, r_gen.output, "generic prompt guide") != null);
+    const v1_raw = try mock.backend().getArtifact(gpa, "s-65", "iters/iter_01.json");
+    defer gpa.free(v1_raw);
+    try std.testing.expect(std.mem.find(u8, v1_raw, "\"guide\":\"generic\"") != null);
 }

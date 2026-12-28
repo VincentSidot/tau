@@ -52,6 +52,17 @@ pub const LoraInfo = struct {
     }
 };
 
+/// Model-announced resolution constraints (`neutrino#177` / `#63`).
+pub const SizeConstraints = struct {
+    multiple: u32 = 16,
+    min_side: u32 = 256,
+    max_side: u32 = 2048,
+    max_pixels: u64 = 4_194_304,
+    max_ratio: f64 = 6.0,
+    default_w: u32 = 1024,
+    default_h: u32 = 1024,
+};
+
 /// Metadata for one image generation model advertised by `GET /capabilities`.
 pub const ImageModelInfo = struct {
     id: []u8,
@@ -62,6 +73,8 @@ pub const ImageModelInfo = struct {
     supports_region: bool = false,
     supports_lora: bool = false,
     default_steps: u32 = 6,
+    has_sizes: bool = false,
+    constraints: SizeConstraints = .{},
     sizes: []SizePreset = &.{},
 
     /// Releases all owned strings and size presets.
@@ -79,6 +92,9 @@ pub const CapabilitiesInfo = struct {
     vision: bool = false,
     vision_vqa_score: bool = false,
     image_enabled: bool = false,
+    image_step_events: bool = false,
+    image_previews: bool = false,
+    image_region_edit: bool = false,
     loras_configured: bool = false,
     default_image_model: ?[]u8 = null,
     image_models: []ImageModelInfo = &.{},
@@ -126,8 +142,9 @@ pub const CapabilitiesInfo = struct {
         return false;
     }
 
-    /// Returns `true` if `requested_model` (or default when null) advertises `supports_region` (`neutrino#172`).
+    /// Returns `true` if `image.region_edit` (global capability) or the model advertises region edit (`#63`).
     pub fn supportsRegionEdit(self: *const CapabilitiesInfo, requested_model: ?[]const u8) bool {
+        if (self.image_region_edit) return true;
         const im = self.findModel(requested_model) orelse return false;
         return im.supports_region;
     }
@@ -167,6 +184,15 @@ pub fn parseCapabilities(gpa: Allocator, raw_json: []const u8) Allocator.Error!C
         if (iv == .object) {
             if (iv.object.get("enabled")) |ev| {
                 if (ev == .bool) out.image_enabled = ev.bool;
+            }
+            if (iv.object.get("step_events")) |sev| {
+                if (sev == .bool) out.image_step_events = sev.bool;
+            }
+            if (iv.object.get("previews")) |pv| {
+                if (pv == .bool) out.image_previews = pv.bool;
+            }
+            if (iv.object.get("region_edit")) |rv| {
+                if (rv == .bool) out.image_region_edit = rv.bool;
             }
             if (iv.object.get("loras_configured")) |lcv| {
                 if (lcv == .bool) out.loras_configured = lcv.bool;
@@ -209,10 +235,23 @@ pub fn parseCapabilities(gpa: Allocator, raw_json: []const u8) Allocator.Error!C
                         errdefer gpa.free(fam_dup);
                         const pf_dup = try gpa.dupe(u8, pf_s);
                         errdefer gpa.free(pf_dup);
-                        const sizes: []SizePreset = if (eo.get("sizes")) |szv|
-                            (if (szv == .array) try parseSizesArray(gpa, szv.array.items) else &.{})
-                        else
-                            &.{};
+                        var has_sizes = false;
+                        var constraints: SizeConstraints = .{};
+                        const sizes: []SizePreset = if (eo.get("sizes")) |szv| switch (szv) {
+                            .object => |so| blk: {
+                                has_sizes = true;
+                                constraints = parseSizeConstraints(so);
+                                if (so.get("presets")) |pv| {
+                                    if (pv == .array) break :blk try parseSizesArray(gpa, pv.array.items);
+                                }
+                                break :blk &.{};
+                            },
+                            .array => |arr| blk: {
+                                has_sizes = arr.items.len > 0;
+                                break :blk try parseSizesArray(gpa, arr.items);
+                            },
+                            else => &.{},
+                        } else &.{};
                         errdefer {
                             for (sizes) |*sz| sz.deinit(gpa);
                             if (sizes.len > 0) gpa.free(sizes);
@@ -226,6 +265,8 @@ pub fn parseCapabilities(gpa: Allocator, raw_json: []const u8) Allocator.Error!C
                             .supports_region = region,
                             .supports_lora = sup_lora,
                             .default_steps = steps,
+                            .has_sizes = has_sizes,
+                            .constraints = constraints,
                             .sizes = sizes,
                         });
                     }
@@ -235,6 +276,28 @@ pub fn parseCapabilities(gpa: Allocator, raw_json: []const u8) Allocator.Error!C
         }
     }
     return out;
+}
+
+/// Parses a `GET /v1/images/loras` JSON payload (`{"loras":[...]}`) into an owned `[]LoraInfo` (`#63`).
+pub fn parseLorasJson(gpa: Allocator, raw_json: []const u8) Allocator.Error![]LoraInfo {
+    var parsed = std.json.parseFromSlice(std.json.Value, gpa, raw_json, .{}) catch return &.{};
+    defer parsed.deinit();
+    if (parsed.value == .array) return parseLoraArray(gpa, parsed.value.array.items);
+    if (parsed.value != .object) return &.{};
+    if (parsed.value.object.get("loras")) |lv| {
+        if (lv == .array) return parseLoraArray(gpa, lv.array.items);
+    }
+    return &.{};
+}
+
+/// Replaces `caps.loras` with the detailed catalogue returned by `GET /v1/images/loras` when non-empty (`#63`).
+pub fn mergeLorasCatalogue(gpa: Allocator, caps: *CapabilitiesInfo, raw_loras_json: []const u8) Allocator.Error!void {
+    const detailed = try parseLorasJson(gpa, raw_loras_json);
+    if (detailed.len == 0) return;
+    for (caps.loras) |*old| old.deinit(gpa);
+    if (caps.loras.len > 0) gpa.free(caps.loras);
+    caps.loras = detailed;
+    caps.loras_configured = true;
 }
 
 fn parseLoraArray(gpa: Allocator, items: []const std.json.Value) Allocator.Error![]LoraInfo {
@@ -257,11 +320,28 @@ fn parseLoraArray(gpa: Allocator, items: []const std.json.Value) Allocator.Error
             const title_s = if (eo.get("title")) |v| (if (v == .string and v.string.len > 0) v.string else id_s) else id_s;
             const fam_s = if (eo.get("family")) |v| (if (v == .string) v.string else "") else "";
             const note_s = if (eo.get("note")) |v| (if (v == .string) v.string else "") else "";
-            const def_str: f32 = if (eo.get("default_strength")) |v| switch (v) {
-                .float => |f| @floatCast(f),
-                .integer => |n| @floatFromInt(n),
-                else => 1.0,
-            } else 1.0;
+            var def_str: f32 = 1.0;
+            if (eo.get("strength")) |sv| {
+                if (sv == .object) {
+                    if (sv.object.get("default")) |dv| {
+                        def_str = switch (dv) {
+                            .float => |f| @floatCast(f),
+                            .integer => |n| @floatFromInt(n),
+                            else => 1.0,
+                        };
+                    }
+                } else if (sv == .float) {
+                    def_str = @floatCast(sv.float);
+                } else if (sv == .integer) {
+                    def_str = @floatFromInt(sv.integer);
+                }
+            } else if (eo.get("default_strength")) |v| {
+                def_str = switch (v) {
+                    .float => |f| @floatCast(f),
+                    .integer => |n| @floatFromInt(n),
+                    else => 1.0,
+                };
+            }
 
             var info: LoraInfo = .{
                 .id = try gpa.dupe(u8, id_s),
@@ -274,13 +354,49 @@ fn parseLoraArray(gpa: Allocator, items: []const std.json.Value) Allocator.Error
             if (eo.get("models")) |mv| {
                 if (mv == .array) info.models = try dupStringArray(gpa, mv.array.items);
             }
-            if (eo.get("trigger_words")) |tv| {
+            if (eo.get("triggers")) |tv| {
+                if (tv == .array) info.trigger_words = try dupStringArray(gpa, tv.array.items);
+            } else if (eo.get("trigger_words")) |tv| {
                 if (tv == .array) info.trigger_words = try dupStringArray(gpa, tv.array.items);
             }
             try list.append(gpa, info);
         }
     }
     return list.toOwnedSlice(gpa);
+}
+
+fn parseSizeConstraints(so: std.json.ObjectMap) SizeConstraints {
+    var c: SizeConstraints = .{};
+    if (so.get("multiple")) |v| if (v == .integer and v.integer > 0) {
+        c.multiple = @intCast(v.integer);
+    };
+    if (so.get("min_side")) |v| if (v == .integer and v.integer > 0) {
+        c.min_side = @intCast(v.integer);
+    };
+    if (so.get("max_side")) |v| if (v == .integer and v.integer > 0) {
+        c.max_side = @intCast(v.integer);
+    };
+    if (so.get("max_pixels")) |v| if (v == .integer and v.integer > 0) {
+        c.max_pixels = @intCast(v.integer);
+    };
+    if (so.get("max_ratio")) |v| switch (v) {
+        .float => |f| if (f > 0) {
+            c.max_ratio = f;
+        },
+        .integer => |n| if (n > 0) {
+            c.max_ratio = @floatFromInt(n);
+        },
+        else => {},
+    };
+    if (so.get("default")) |dv| if (dv == .object) {
+        if (dv.object.get("w") orelse dv.object.get("width")) |wv| if (wv == .integer and wv.integer > 0) {
+            c.default_w = @intCast(wv.integer);
+        };
+        if (dv.object.get("h") orelse dv.object.get("height")) |hv| if (hv == .integer and hv.integer > 0) {
+            c.default_h = @intCast(hv.integer);
+        };
+    };
+    return c;
 }
 
 fn parseSizesArray(gpa: Allocator, items: []const std.json.Value) Allocator.Error![]SizePreset {
@@ -294,8 +410,10 @@ fn parseSizesArray(gpa: Allocator, items: []const std.json.Value) Allocator.Erro
         const eo = entry.object;
         const asp = if (eo.get("aspect")) |v| (if (v == .string) v.string else "") else "";
         const tier = if (eo.get("tier")) |v| (if (v == .string) v.string else "full") else "full";
-        const w: u32 = if (eo.get("width")) |v| (if (v == .integer and v.integer > 0) @intCast(v.integer) else 0) else 0;
-        const h: u32 = if (eo.get("height")) |v| (if (v == .integer and v.integer > 0) @intCast(v.integer) else 0) else 0;
+        const w_val = eo.get("w") orelse eo.get("width");
+        const h_val = eo.get("h") orelse eo.get("height");
+        const w: u32 = if (w_val) |v| (if (v == .integer and v.integer > 0) @intCast(v.integer) else 0) else 0;
+        const h: u32 = if (h_val) |v| (if (v == .integer and v.integer > 0) @intCast(v.integer) else 0) else 0;
         if (asp.len == 0 or w == 0 or h == 0) continue;
         const steps: ?u32 = if (eo.get("steps")) |v| (if (v == .integer and v.integer > 0) @intCast(v.integer) else null) else null;
         const asp_dup = try gpa.dupe(u8, asp);
@@ -370,6 +488,143 @@ pub const Backend = struct {
     }
 };
 
+/// Appends `"stream":true`, optional `"preview":"auto"`, `"session_id"`, and `"call_id"`
+/// onto an outgoing `/v1/images/*` JSON request object when the daemon advertises `step_events` (`#66`).
+pub fn appendImageStreamFields(
+    gpa: Allocator,
+    body: *std.ArrayList(u8),
+    caps: *const CapabilitiesInfo,
+    sid: []const u8,
+    call_id_opt: ?[]const u8,
+) Allocator.Error!void {
+    if (!caps.image_step_events) return;
+    try body.appendSlice(gpa, ",\"stream\":true");
+    if (caps.image_previews) {
+        try body.appendSlice(gpa, ",\"preview\":\"auto\"");
+    }
+    if (sid.len > 0) {
+        try body.appendSlice(gpa, ",\"session_id\":");
+        try protocol.appendJsonString(gpa, body, sid);
+    }
+    if (call_id_opt) |cid| {
+        if (cid.len > 0) {
+            try body.appendSlice(gpa, ",\"call_id\":");
+            try protocol.appendJsonString(gpa, body, cid);
+        }
+    }
+}
+
+/// Normalizes either a plain JSON `/v1/images/*` response or a streamed Neutrino SSE response
+/// (`stage`, `step`, `image`, `done`) into a single OpenAI/Neutrino JSON response object (`#66`).
+pub fn extractImageResponseJson(gpa: Allocator, raw_body: []const u8) Allocator.Error![]u8 {
+    const trimmed = std.mem.trim(u8, raw_body, " \t\r\n");
+    if (trimmed.len == 0 or trimmed[0] == '{') return gpa.dupe(u8, raw_body);
+
+    var collected_images: std.ArrayList([]u8) = .empty;
+    defer {
+        for (collected_images.items) |s| gpa.free(s);
+        collected_images.deinit(gpa);
+    }
+    var done_json: ?[]u8 = null;
+    defer if (done_json) |dj| gpa.free(dj);
+    var err_json: ?[]u8 = null;
+    defer if (err_json) |ej| gpa.free(ej);
+    var model_s: ?[]u8 = null;
+    defer if (model_s) |m| gpa.free(m);
+    var width_v: i64 = 0;
+    var height_v: i64 = 0;
+    var seed_v: i64 = 0;
+
+    var lines = std.mem.splitScalar(u8, raw_body, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (!std.mem.startsWith(u8, line, "data:")) continue;
+        const data = std.mem.trim(u8, line["data:".len..], " \t");
+        if (data.len == 0 or std.mem.eql(u8, data, "[DONE]")) continue;
+
+        var parsed = std.json.parseFromSlice(std.json.Value, gpa, data, .{}) catch continue;
+        defer parsed.deinit();
+        if (parsed.value != .object) continue;
+        const o = parsed.value.object;
+        const ev_type = if (o.get("type")) |v| (if (v == .string) v.string else "") else "";
+
+        if (std.mem.eql(u8, ev_type, "error")) {
+            if (err_json) |old| gpa.free(old);
+            err_json = try gpa.dupe(u8, data);
+            continue;
+        }
+        if (std.mem.eql(u8, ev_type, "image")) {
+            if (o.get("model")) |v| if (v == .string and model_s == null) {
+                model_s = try gpa.dupe(u8, v.string);
+            };
+            if (o.get("width")) |v| if (v == .integer and width_v == 0) {
+                width_v = v.integer;
+            };
+            if (o.get("height")) |v| if (v == .integer and height_v == 0) {
+                height_v = v.integer;
+            };
+            if (o.get("seed")) |v| if (v == .integer and seed_v == 0) {
+                seed_v = v.integer;
+            };
+            if (o.get("b64_json")) |bv| if (bv == .string and bv.string.len > 0) {
+                try collected_images.append(gpa, try gpa.dupe(u8, data));
+            };
+            continue;
+        }
+        if (std.mem.eql(u8, ev_type, "done")) {
+            if (o.get("model")) |v| if (v == .string and model_s == null) {
+                model_s = try gpa.dupe(u8, v.string);
+            };
+            if (o.get("width")) |v| if (v == .integer and width_v == 0) {
+                width_v = v.integer;
+            };
+            if (o.get("height")) |v| if (v == .integer and height_v == 0) {
+                height_v = v.integer;
+            };
+            if (o.get("seed")) |v| if (v == .integer and seed_v == 0) {
+                seed_v = v.integer;
+            };
+            if (o.get("data")) |dv| {
+                if (dv == .array and dv.array.items.len > 0) {
+                    if (done_json) |old| gpa.free(old);
+                    done_json = try gpa.dupe(u8, data);
+                }
+            }
+        }
+    }
+
+    if (done_json) |dj| {
+        const ret = dj;
+        done_json = null;
+        return ret;
+    }
+    if (collected_images.items.len > 0) {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(gpa);
+        try out.appendSlice(gpa, "{\"data\":[");
+        for (collected_images.items, 0..) |item, idx| {
+            if (idx > 0) try out.append(gpa, ',');
+            try out.appendSlice(gpa, item);
+        }
+        try out.append(gpa, ']');
+        if (model_s) |m| {
+            try out.appendSlice(gpa, ",\"model\":");
+            try protocol.appendJsonString(gpa, &out, m);
+        }
+        if (width_v > 0) try out.print(gpa, ",\"width\":{d}", .{width_v});
+        if (height_v > 0) try out.print(gpa, ",\"height\":{d}", .{height_v});
+        if (seed_v != 0) try out.print(gpa, ",\"seed\":{d}", .{seed_v});
+        try out.append(gpa, '}');
+        return out.toOwnedSlice(gpa);
+    }
+    if (err_json) |ej| {
+        const ret = ej;
+        err_json = null;
+        return ret;
+    }
+    return gpa.dupe(u8, raw_body);
+}
+
 /// Production HTTP/1.1 backend talking to `tau daemon` over Unix socket or TCP.
 pub const HttpBackend = struct {
     io: std.Io,
@@ -388,12 +643,25 @@ pub const HttpBackend = struct {
         };
     }
 
-    /// Fetches and parses `GET /capabilities` from `tau daemon`.
+    /// Fetches and parses `GET /capabilities` (and enriches `loras` from `GET /v1/images/loras`, `#63`).
     pub fn fetchCapabilities(self: *const HttpBackend, gpa: Allocator) Allocator.Error!CapabilitiesInfo {
         var resp = http.requestJson(gpa, self.io, self.endpoint, "GET", "/capabilities", null) catch return .{};
         defer resp.deinit(gpa);
         if (resp.status >= 400) return .{};
-        return parseCapabilities(gpa, resp.body);
+        var caps = try parseCapabilities(gpa, resp.body);
+        errdefer caps.deinit(gpa);
+        if (caps.loras_configured or caps.image_enabled) {
+            if (http.requestJson(gpa, self.io, self.endpoint, "GET", "/v1/images/loras", null)) |lresp_val| {
+                var lresp = lresp_val;
+                defer lresp.deinit(gpa);
+                if (lresp.status >= 200 and lresp.status < 300) {
+                    try mergeLorasCatalogue(gpa, &caps, lresp.body);
+                }
+            } else |err| {
+                std.log.scoped(.imagine).debug("GET /v1/images/loras skipped: {t}", .{err});
+            }
+        }
+        return caps;
     }
 
     /// Submits a `client_tool` result back to `POST /sessions/:id/tool_result`.
@@ -418,13 +686,13 @@ pub const HttpBackend = struct {
         var resp = http.requestJsonLimited(gpa, self.io, self.endpoint, "POST", path, json_body, max_image_response_bytes) catch |err| {
             return if (err == error.OutOfMemory) error.OutOfMemory else error.DaemonError;
         };
+        defer resp.deinit(gpa);
         if (resp.status >= 400) {
             const trimmed = std.mem.trim(u8, resp.body, " \t\r\n");
-            if (trimmed.len > 0 and trimmed[0] == '{') return resp.body;
-            resp.deinit(gpa);
+            if (trimmed.len > 0 and trimmed[0] == '{') return gpa.dupe(u8, resp.body);
             return error.DaemonError;
         }
-        return resp.body;
+        return extractImageResponseJson(gpa, resp.body);
     }
 
     fn postVisionScoreImpl(ctx: *anyopaque, gpa: Allocator, json_body: []const u8) BackendError![]u8 {

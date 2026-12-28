@@ -136,6 +136,17 @@ fn dispatch(
         return;
     }
 
+    // Serve `GET /sessions/:id/plan` directly from durable `plan.json` (`#68`).
+    if (method == .GET and std.mem.startsWith(u8, path, "/sessions/") and std.mem.endsWith(u8, path, "/plan")) {
+        const mid = path["/sessions/".len .. path.len - "/plan".len];
+        if (mid.len > 0 and std.mem.findScalar(u8, mid, '/') == null) {
+            const art_path = try gpa.print("/sessions/{s}/artifacts/plan.json", .{mid});
+            defer gpa.free(art_path);
+            try handleGenericProxy(gpa, io, cfg, req, art_path);
+            return;
+        }
+    }
+
     // Intercept `POST /sessions/:id/turns` to bridge SSE events + execute `tool_call_request`.
     if (method == .POST and std.mem.startsWith(u8, path, "/sessions/") and std.mem.endsWith(u8, path, "/turns")) {
         const mid = path["/sessions/".len .. path.len - "/turns".len];
@@ -225,36 +236,50 @@ fn handleTurnProxy(
     // from the daemon's Artifact Store before starting the turn (`#54`).
     try dstore.rebuildTrackerFromArtifacts(gpa, http_be.backend(), sid, &tool_ctx.tracker);
 
-    // Parse optional `limits` and `image` orders from the turn request (`#57.4`, `#60`).
+    // Parse optional `limits` and `image` orders from the turn request (`#57.4`, `#60`, `#68`).
     var req_content: []const u8 = "";
-    var parsed_turn = std.json.parseFromSlice(std.json.Value, gpa, body, .{}) catch null;
-    defer if (parsed_turn) |*pt| pt.deinit();
-    if (parsed_turn) |pt| {
-        if (pt.value == .object) {
-            if (pt.value.object.get("content")) |cv| {
-                if (cv == .string) req_content = cv.string;
-            }
-            if (pt.value.object.get("image")) |img_val| {
-                var merged = try iprefs.mergeImagePrefsFromJson(gpa, tool_ctx.tracker.imagePrefs(), img_val);
-                defer merged.deinit();
-                // Validate BEFORE any model call: impossible choice -> clear 400 (`#60`).
-                if (try iprefs.validateImagePrefs(gpa, &caps, merged.prefs)) |err_msg| {
-                    defer gpa.free(err_msg);
-                    const err_json = try std.json.Stringify.valueAlloc(gpa, .{ .@"error" = err_msg }, .{});
-                    defer gpa.free(err_json);
-                    try req.respond(err_json, .{ .status = .bad_request, .extra_headers = &json_headers });
-                    return;
-                }
-                try dstore.applyTurnImagePrefs(gpa, http_be.backend(), sid, &tool_ctx.tracker, merged.prefs, req_content);
-            }
-            if (pt.value.object.get("limits")) |lim_val| {
-                const lim_raw = try std.json.Stringify.valueAlloc(gpa, lim_val, .{});
-                defer gpa.free(lim_raw);
-                if (std.json.parseFromSlice(dstore.PlanLimits, gpa, lim_raw, .{ .ignore_unknown_fields = true }) catch null) |lp| {
-                    defer lp.deinit();
-                    try dstore.applyTurnLimits(gpa, http_be.backend(), sid, &tool_ctx.tracker, lp.value, req_content);
-                }
-            }
+    var parsed_turn = std.json.parseFromSlice(std.json.Value, gpa, body, .{}) catch {
+        try req.respond("{\"error\":\"invalid JSON turn request\"}", .{ .status = .bad_request, .extra_headers = &json_headers });
+        return;
+    };
+    defer parsed_turn.deinit();
+    if (parsed_turn.value != .object) {
+        try req.respond("{\"error\":\"turn request body must be a JSON object\"}", .{ .status = .bad_request, .extra_headers = &json_headers });
+        return;
+    }
+    const req_obj = parsed_turn.value.object;
+    if (req_obj.get("content")) |cv| {
+        if (cv == .string) req_content = cv.string;
+    }
+    if (req_obj.get("image")) |img_val| {
+        // Reject unknown fields in `image` with 400 (never silent ignore, `#63.2`).
+        if (try iprefs.validateImageJsonKeys(gpa, img_val)) |key_err| {
+            defer gpa.free(key_err);
+            const err_json = try std.json.Stringify.valueAlloc(gpa, .{ .@"error" = key_err }, .{});
+            defer gpa.free(err_json);
+            try req.respond(err_json, .{ .status = .bad_request, .extra_headers = &json_headers });
+            return;
+        }
+        var merged = try iprefs.mergeImagePrefsFromJson(gpa, tool_ctx.tracker.imagePrefs(), img_val);
+        defer merged.deinit();
+        // Validate BEFORE any model call: impossible choice -> clear 400 (`#60`).
+        if (try iprefs.validateImagePrefs(gpa, &caps, merged.prefs)) |err_msg| {
+            defer gpa.free(err_msg);
+            const err_json = try std.json.Stringify.valueAlloc(gpa, .{ .@"error" = err_msg }, .{});
+            defer gpa.free(err_json);
+            try req.respond(err_json, .{ .status = .bad_request, .extra_headers = &json_headers });
+            return;
+        }
+        try dstore.applyTurnImagePrefs(gpa, http_be.backend(), sid, &tool_ctx.tracker, merged.prefs, req_content);
+    }
+    if (req_obj.get("limits")) |lim_val| {
+        // Strictly validate `limits` (never silently drop or clamp out-of-range numbers, `#68`).
+        if (try applyTurnLimitsFromJson(gpa, http_be.backend(), sid, &tool_ctx.tracker, lim_val, req_content)) |err_msg| {
+            defer gpa.free(err_msg);
+            const err_json = try std.json.Stringify.valueAlloc(gpa, .{ .@"error" = err_msg }, .{});
+            defer gpa.free(err_json);
+            try req.respond(err_json, .{ .status = .bad_request, .extra_headers = &json_headers });
+            return;
         }
     }
 
@@ -293,6 +318,26 @@ fn handleTurnProxy(
     }
 }
 
+/// Validates and applies a `limits` JSON value from `POST /sessions/:id/turns` (`#68`).
+/// Returns a caller-owned error message for HTTP 400 if unreadable, unknown key, or out-of-range;
+/// returns `null` on success after persisting `plan.json`.
+pub fn applyTurnLimitsFromJson(
+    gpa: Allocator,
+    backend: dc.Backend,
+    sid: []const u8,
+    tracker: *v1.DirectorTracker,
+    lim_val: std.json.Value,
+    req_content: []const u8,
+) Allocator.Error!?[]u8 {
+    switch (try dstore.parseAndValidateLimits(gpa, tracker.user_limits, lim_val)) {
+        .ok => |valid| {
+            try dstore.applyTurnLimits(gpa, backend, sid, tracker, valid, req_content);
+            return null;
+        },
+        .err_msg => |msg| return msg,
+    }
+}
+
 /// SSE relay that forwards events to the browser when connected AND keeps executing
 /// `tool_call_request`s even after the browser disconnects (`#54`).
 pub const TurnRelay = struct {
@@ -305,25 +350,56 @@ pub const TurnRelay = struct {
     submitToolResultFn: *const fn (ctx: *anyopaque, gpa: Allocator, sid: []const u8, req: protocol.ToolResultRequest) bool,
     browser_gone: bool = false,
     tools_executed: u32 = 0,
+    saw_image_kept: bool = false,
+    last_stop_reason: ?[]const u8 = null,
 
     /// Handles one SSE JSON line from `tau daemon`.
     pub fn onLine(ctx_ptr: *anyopaque, json_line: []const u8) void {
         const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+        const parsed = std.json.parseFromSlice(protocol.TurnEvent, self.gpa, json_line, .{
+            .ignore_unknown_fields = true,
+        }) catch {
+            if (!self.browser_gone) self.forwardSse(json_line);
+            return;
+        };
+        defer parsed.deinit();
+        const ev = parsed.value;
+
+        if (ev.type == .image_kept) {
+            self.saw_image_kept = true;
+            if (ev.reason) |r| {
+                if (dstore.isValidStopReason(r)) self.last_stop_reason = r;
+            }
+        } else if (ev.type == .turn_done and (ev.max_steps_reached orelse false)) {
+            self.last_stop_reason = "step_limit";
+            if (!self.saw_image_kept and !self.browser_gone) {
+                self.forwardSse("{\"type\":\"image_kept\",\"status\":\"stopped\",\"reason\":\"step_limit\"}");
+                self.saw_image_kept = true;
+            }
+        } else if (ev.type == .@"error") {
+            const is_cancelled = (if (ev.reason) |r| std.mem.eql(u8, r, "cancelled") else false) or
+                (if (ev.message) |m| std.mem.find(u8, m, "cancelled") != null else false);
+            if (is_cancelled) {
+                self.last_stop_reason = "cancelled";
+                if (!self.saw_image_kept and !self.browser_gone) {
+                    self.forwardSse("{\"type\":\"image_kept\",\"status\":\"stopped\",\"reason\":\"cancelled\"}");
+                    self.saw_image_kept = true;
+                }
+            }
+        }
+
         // Best-effort browser streaming; NEVER abort tool execution when browser leaves (`#54`).
         if (!self.browser_gone) {
             self.forwardSse(json_line);
         }
 
-        const parsed = std.json.parseFromSlice(protocol.TurnEvent, self.gpa, json_line, .{
-            .ignore_unknown_fields = true,
-        }) catch return;
-        defer parsed.deinit();
-        const ev = parsed.value;
         if (ev.type == .tool_call_request) {
             const cid = ev.call_id orelse return;
             const name = ev.name orelse return;
             const args_json = ev.arguments orelse "{}";
             self.tools_executed += 1;
+            self.tool_ctx.call_id = cid;
+            defer self.tool_ctx.call_id = null;
             var out = executor.dispatchTool(self.gpa, self.tool_ctx, name, args_json) catch |err| {
                 log.warn("studio client_tool '{s}' error: {t}", .{ name, err });
                 _ = self.submitToolResultFn(self.submit_ctx, self.gpa, self.sid, .{
@@ -394,6 +470,19 @@ pub fn prepareTurnBodyWithImage(
     const obj = &parsed.value.object;
     if (obj.get("detach") == null) {
         try obj.put(a, "detach", .{ .bool = true });
+    }
+    // Scale or clear `max_steps` from user `limits.rounds` (`#68`):
+    // - `rounds == null` -> unlimited (`max_steps` omitted so daemon never cuts the turn).
+    // - `rounds == N` -> ensure `max_steps` is at least `stepBudgetForLimits(active_limits)` (never cut at 16).
+    if (dstore.stepBudgetForLimits(active_limits)) |needed| {
+        const existing_steps: i64 = if (obj.get("max_steps")) |ms|
+            (if (ms == .integer and ms.integer > 0) ms.integer else 0)
+        else
+            0;
+        const eff_steps: i64 = @max(existing_steps, @as(i64, @intCast(needed)));
+        try obj.put(a, "max_steps", .{ .integer = eff_steps });
+    } else {
+        _ = obj.swapRemove("max_steps");
     }
     if (obj.get("content")) |cv| {
         if (cv == .string) {

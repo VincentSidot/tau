@@ -31,7 +31,7 @@ pub const client_tool_defs = [_]protocol.ClientToolDef{
         .name = "set_plan",
         .description = "Persist the durable session Plan (plan.json) with the user request, a 3-6 item atomic checklist with stable IDs (\"c1\"..\"c6\"), and autonomous limits (drafts, check, rounds). Call this first before generating.",
         .parameters_json =
-        \\{"type":"object","properties":{"request":{"type":"string","description":"Canonical user brief"},"checklist":{"type":"array","minItems":1,"maxItems":6,"items":{"type":"object","properties":{"id":{"type":"string","description":"Short stable ID e.g. c1, c2"},"text":{"type":"string","description":"Atomic Yes/No requirement"}},"required":["id","text"]}},"drafts":{"type":"integer","minimum":1,"maximum":8},"check":{"type":"boolean"},"rounds":{"type":"integer","minimum":0,"maximum":8}},"required":["request","checklist"]}
+        \\{"type":"object","properties":{"request":{"type":"string","description":"Canonical user brief"},"checklist":{"type":"array","minItems":1,"maxItems":6,"items":{"type":"object","properties":{"id":{"type":"string","description":"Short stable ID e.g. c1, c2"},"text":{"type":"string","description":"Atomic Yes/No requirement"}},"required":["id","text"]}},"drafts":{"type":"integer","minimum":1,"maximum":8},"check":{"type":"boolean"},"rounds":{"anyOf":[{"type":"null"},{"type":"integer","minimum":0,"maximum":50}]}},"required":["request","checklist"]}
         ,
         .timeout_ms = 0,
     },
@@ -103,7 +103,7 @@ pub const client_tool_defs = [_]protocol.ClientToolDef{
         .name = "finish_imagine",
         .description = "Mark the winning iteration as final.png in the session Artifact Store and conclude the run.",
         .parameters_json =
-        \\{"type":"object","properties":{"source":{"type":"string","description":"Winning iteration ID (e.g. \"2\")"},"summary":{"type":"string","description":"Concise summary of the final image"}},"required":["source","summary"]}
+        \\{"type":"object","properties":{"source":{"type":"string","description":"Winning iteration ID (e.g. \"2\")"},"summary":{"type":"string","description":"Concise summary of the final image"},"reason":{"type":"string","enum":["accepted","no_progress","round_limit","step_limit","cancelled"],"description":"Optional turn stop reason (defaults to tracked audit outcome)"}},"required":["source","summary"]}
         ,
         .timeout_ms = 0,
     },
@@ -172,7 +172,7 @@ pub fn buildSystemPrompt(gpa: Allocator, mode: []const u8, model_hint: ?[]const 
         \\3. MACRO-BATCH DRAFT -> POLISH: Prefer generating fast drafts (`acceleration: "draft"`, `tier: "draft"`, `n` within plan `limits.drafts`) before rendering the final at `tier: "full"` of the same `aspect`. Never resubmit an identical `(prompt, seed, width, height)`.
         \\4. PROMPT WRITER & IDEOGRAM JSON: Prefer passing a concise `brief` to `generate_image`/`edit_image` so the dedicated per-model prompt writer expands it with the official model guide (pass `prompt` directly only when supplying a ready-to-draw prompt). For `ideogram-4.6`, JSON keys MUST be in order `high_level_description`, `style_description`, `compositional_deconstruction` (no `aspect_ratio` key, uppercase `#RRGGBB` colors, 0-1000 `[y0,x0,y1,x1]` bboxes).
         \\5. BLIND AUDIT: When plan `limits.check` is true, call `audit_image` on your best candidate(s) (returns structured verdicts per checklist ID with optional 0-1000 defect `bbox`). Use `edit_image(..., region=[y0,x0,y1,x1])` for targeted local retouches and `inspect_region` before claiming subtle text/hand/face defects.
-        \\6. ANTI-DRIFT & STOP RULE: Never chain more than 2 edits linearly (`depth <= 2`); restart from clean ancestor if drift occurs. Respect plan `limits.rounds` (default 3); if 2 consecutive audits reject the exact same set of failed checklist IDs, pick the best iteration or ask the user.
+        \\6. ANTI-DRIFT & STOP RULE: Never chain more than 2 edits linearly (`depth <= 2`); restart from clean ancestor if drift occurs. Respect plan `limits.rounds` (default 3; `null` means unlimited — retouch until the audit accepts or another try would not make it better); if 2 consecutive audits reject the exact same set of failed checklist IDs, stop with `no_progress` and pick the best iteration or ask the user.
         \\7. SELF-ENHANCEMENT & FINISH: Optionally call `refine_image` (factual `thinking=off` re-description + low-denoise pass), then call `finish_imagine` with the winning iteration. Always write image prompts in ENGLISH; reply to the user in their language.
     ,
         .{ mode_note, model_note },
@@ -356,25 +356,6 @@ test "lintIdeogramJson validates bboxes and catches invalid bounds and text over
     var r_inv = try lintIdeogramJson(gpa, bad_bounds);
     defer r_inv.deinit(gpa);
     try std.testing.expect(!r_inv.valid);
-}
-
-/// Saves the denoising preview strip for iteration `iter_n` (`iters/iter_NN.steps.png`)
-/// through the vault-aware daemon artifact store (`#53`, `#55`).
-/// Explicitly disabled for `--private` (`p-*`) sessions so previews are never persisted.
-pub fn saveStepsStrip(
-    gpa: Allocator,
-    io: std.Io,
-    endpoint: protocol.Endpoint,
-    session_id: []const u8,
-    iter_n: u32,
-    strip_png: []const u8,
-) Allocator.Error!bool {
-    if (strip_png.len == 0 or protocol.isPrivateSessionId(session_id)) return false;
-    const path = try gpa.print("/sessions/{s}/artifacts/iters/iter_{d:0>2}.steps.png", .{ session_id, iter_n });
-    defer gpa.free(path);
-    var resp = @import("http").requestRaw(gpa, io, endpoint, "PUT", path, "image/png", strip_png, 32 << 20) catch return false;
-    defer resp.deinit(gpa);
-    return resp.status >= 200 and resp.status < 300;
 }
 
 test "sourceToRelArtifact resolves base, iterations, refs, and ignores raw file paths" {

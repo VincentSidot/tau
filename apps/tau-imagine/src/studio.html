@@ -330,7 +330,7 @@ async function runTurn(text) {
   $('#feed').prepend(box);
   const res = await fetch(`/sessions/${sid}/turns`, {
     method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({content: text, max_steps: 16})
+    body: JSON.stringify({content: text})
   });
   const reader = res.body.getReader(), dec = new TextDecoder();
   let buf = '';

@@ -53,9 +53,10 @@ pub const Command = union(enum) {
         edit_image: ?[]const u8 = null,
         ref_image: ?[]const u8 = null,
         model: ?[]const u8 = null,
-        max_steps: u32 = 16,
+        max_steps: ?u32 = null,
         drafts: ?u32 = null,
         check: ?bool = null,
+        rounds_set: bool = false,
         rounds: ?u32 = null,
         json: bool = false,
     },
@@ -66,6 +67,7 @@ pub const ParseError = error{
     UnknownFlag,
     MissingValue,
     InvalidNumber,
+    OutOfRange,
 };
 
 /// Parses `argv` (excluding `argv[0]`) into a `Command`.
@@ -128,9 +130,10 @@ pub fn parseArgs(args: []const []const u8) ParseError!Command {
     var edit_image: ?[]const u8 = null;
     var ref_image: ?[]const u8 = null;
     var model: ?[]const u8 = null;
-    var max_steps: u32 = 16;
+    var max_steps: ?u32 = null;
     var drafts: ?u32 = null;
     var check: ?bool = null;
+    var rounds_set = false;
     var rounds: ?u32 = null;
     var json = false;
 
@@ -176,11 +179,20 @@ pub fn parseArgs(args: []const []const u8) ParseError!Command {
         } else if (std.mem.eql(u8, f, "--drafts")) {
             i += 1;
             if (i >= args.len) return error.MissingValue;
-            drafts = std.fmt.parseInt(u32, args[i], 10) catch return error.InvalidNumber;
+            const d_val = std.fmt.parseInt(u32, args[i], 10) catch return error.InvalidNumber;
+            if (d_val < 1 or d_val > dstore.max_drafts) return error.OutOfRange;
+            drafts = d_val;
         } else if (std.mem.eql(u8, f, "--rounds")) {
             i += 1;
             if (i >= args.len) return error.MissingValue;
-            rounds = std.fmt.parseInt(u32, args[i], 10) catch return error.InvalidNumber;
+            rounds_set = true;
+            if (std.ascii.eqlIgnoreCase(args[i], "none")) {
+                rounds = null;
+            } else {
+                const r_val = std.fmt.parseInt(u32, args[i], 10) catch return error.InvalidNumber;
+                if (r_val > dstore.max_rounds) return error.OutOfRange;
+                rounds = r_val;
+            }
         } else if (std.mem.eql(u8, f, "--no-check")) {
             check = false;
         } else if (std.mem.eql(u8, f, "--json")) {
@@ -208,6 +220,7 @@ pub fn parseArgs(args: []const []const u8) ParseError!Command {
         .max_steps = max_steps,
         .drafts = drafts,
         .check = check,
+        .rounds_set = rounds_set,
         .rounds = rounds,
         .json = json,
     } };
@@ -224,7 +237,8 @@ pub fn main(init: std.process.Init) u8 {
         writeStderr(init.io, switch (err) {
             error.UnknownFlag => "tau-imagine: unknown flag (try: tau-imagine --help)\n",
             error.MissingValue => "tau-imagine: missing value or prompt (try: tau-imagine --help)\n",
-            error.InvalidNumber => "tau-imagine: invalid numeric flag value\n",
+            error.InvalidNumber => "tau-imagine: invalid numeric flag value (use integer, or --rounds none)\n",
+            error.OutOfRange => "tau-imagine: flag value out of allowed range (--drafts 1..8, --rounds 0..50 or none)\n",
         });
         return 2;
     };
@@ -311,10 +325,15 @@ fn runGuidesCmd(gpa: Allocator, io: std.Io, guides_dir: []const u8, do_check: bo
     }
     var buf: [512]u8 = undefined;
     for (entries) |e| {
-        const line = std.mem.print(&buf, "[{s}] {s} <- {s} ({d} bytes; read-only, nothing auto-applied)\n", .{
-            @tagName(e.status), e.guide_id, e.url, e.bytes,
+        const rec_short = if (e.recorded_sha256.len >= 8) e.recorded_sha256[0..8] else "none";
+        const live_short = if (e.live_sha256.len >= 8) e.live_sha256[0..8] else "none";
+        const line = std.mem.print(&buf, "[{s}] {s} <- {s} (checked={s}, recorded={s}, live={s}, {d} bytes; read-only)\n", .{
+            @tagName(e.status), e.guide_id, e.url, e.checked_date, rec_short, live_short, e.bytes,
         }) catch continue;
         writeStdout(io, line);
+        if (e.diff.len > 0 and e.status == .changed) {
+            writeStdout(io, e.diff);
+        }
     }
     return 0;
 }
@@ -408,11 +427,11 @@ fn runCliTurn(
     dstore.rebuildTrackerFromArtifacts(gpa, http_be.backend(), sid, &tool_ctx.tracker) catch |err| {
         std.log.scoped(.imagine).debug("tracker rebuild failed: {t}", .{err});
     };
-    if (opt.drafts != null or opt.check != null or opt.rounds != null) {
+    if (opt.drafts != null or opt.check != null or opt.rounds_set) {
         var next_lim = tool_ctx.tracker.user_limits;
         if (opt.drafts) |dr| next_lim.drafts = dr;
         if (opt.check) |ck| next_lim.check = ck;
-        if (opt.rounds) |rd| next_lim.rounds = rd;
+        if (opt.rounds_set) next_lim.rounds = opt.rounds;
         dstore.applyTurnLimits(gpa, http_be.backend(), sid, &tool_ctx.tracker, next_lim, opt.request) catch |err| {
             std.log.scoped(.imagine).debug("applyTurnLimits failed: {t}", .{err});
         };
@@ -422,11 +441,12 @@ fn runCliTurn(
         prompt_buf.appendSlice(gpa, dir) catch return 1;
     }
 
+    const eff_max_steps: ?u32 = opt.max_steps orelse dstore.stepBudgetForLimits(tool_ctx.tracker.user_limits);
     const imgs_const: []const []const u8 = @ptrCast(attached_uris.items);
     const turn_body = std.json.Stringify.valueAlloc(gpa, .{
         .content = prompt_buf.items,
         .images = imgs_const,
-        .max_steps = opt.max_steps,
+        .max_steps = eff_max_steps,
         .detach = true,
     }, .{ .emit_null_optional_fields = false }) catch return 1;
     defer gpa.free(turn_body);
@@ -469,6 +489,8 @@ fn runCliTurn(
                         const msg = std.mem.print(&buf, "\n[tool] {s}\n", .{name}) catch "";
                         writeStderr(self.io, msg);
                     }
+                    self.tool_ctx.call_id = cid;
+                    defer self.tool_ctx.call_id = null;
                     var out = executor.dispatchTool(self.gpa, self.tool_ctx, name, args_json) catch {
                         _ = self.http_be.submitToolResult(self.gpa, self.sid, .{
                             .call_id = cid,
@@ -496,12 +518,31 @@ fn runCliTurn(
                         writeStderr(self.io, msg);
                     }
                 },
+                .image_kept => {
+                    if (!self.json) {
+                        if (ev.reason) |r| {
+                            var buf: [96]u8 = undefined;
+                            const msg = std.mem.print(&buf, "[kept] stop_reason={s}\n", .{r}) catch "";
+                            writeStderr(self.io, msg);
+                        }
+                    }
+                },
                 .turn_done => {
-                    if (!self.json) writeStdout(self.io, "\n");
+                    if (!self.json) {
+                        if (ev.max_steps_reached orelse false) {
+                            writeStderr(self.io, "[stop_reason=step_limit]\n");
+                        }
+                        writeStdout(self.io, "\n");
+                    }
                 },
                 .@"error" => {
                     self.had_error = true;
                     if (!self.json) {
+                        if (ev.reason) |r| {
+                            var buf: [96]u8 = undefined;
+                            const msg = std.mem.print(&buf, "[stop_reason={s}]\n", .{r}) catch "";
+                            writeStderr(self.io, msg);
+                        }
                         writeStderr(self.io, "tau-imagine error: ");
                         writeStderr(self.io, ev.message orelse "unknown");
                         writeStderr(self.io, "\n");
@@ -564,7 +605,10 @@ const usage_text =
     \\  --edit <img.png>       Stage base.png (source "0") for edit mode
     \\  --ref <img.png>        Stage ref_r01.png for ref-to-image conditioning
     \\  --model <id>           Preferred image model (auto|qwen-image-2.1-turbo|ideogram-4.6)
-    \\  --steps <N>            Max agent steps (default: 16)
+    \\  --drafts <1..8>        Draft batch size ceiling (default: 3)
+    \\  --rounds <0..50|none>  Max autonomous retouch rounds (`none` = unlimited, default: 3)
+    \\  --no-check             Disable automatic blind auditor checks
+    \\  --steps <N>            Max agent steps (default: auto-scaled from --rounds; unlimited with --rounds none)
     \\  --json                 Emit raw NDJSON SSE events to stdout
     \\  --log-level <spec>     Log filter (e.g. warn,imagine_studio=debug)
     \\  -V, --version          Print version
@@ -582,7 +626,7 @@ test "tau-imagine parseArgs covers studio server and CLI image generation flags"
     try std.testing.expectEqualStrings("ideogram-4.6", c2.run.model.?);
     try std.testing.expectEqualStrings("base.png", c2.run.edit_image.?);
     try std.testing.expectEqualStrings("r.png", c2.run.ref_image.?);
-    try std.testing.expectEqual(@as(u32, 12), c2.run.max_steps);
+    try std.testing.expectEqual(@as(?u32, 12), c2.run.max_steps);
     try std.testing.expect(c2.run.json);
 
     try std.testing.expectError(error.UnknownFlag, parseArgs(&.{"--bogus"}));
@@ -601,4 +645,6 @@ test {
     _ = v2;
     _ = executor;
     _ = studio;
+    _ = @import("imagine_63_test.zig");
+    _ = @import("imagine_68_test.zig");
 }

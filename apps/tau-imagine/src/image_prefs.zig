@@ -21,12 +21,13 @@ pub const VersionLora = struct {
     strength: f32 = 1.0,
 };
 
-/// User-chosen image orders persisted in `plan.json` (`#60`).
+/// User-chosen image orders persisted in `plan.json` (`#60`, `#63`).
 /// Absent or `"auto"` fields let the director choose; explicit values are hard orders.
 pub const ImagePrefs = struct {
     model: ?[]const u8 = null,
     aspect: ?[]const u8 = null,
     tier: ?[]const u8 = null,
+    megapixels: ?f64 = null,
     quality: ?[]const u8 = null,
     transparent: ?bool = null,
     seed: ?u64 = null,
@@ -37,6 +38,7 @@ pub const ImagePrefs = struct {
         return !isExplicit(self.model) and
             !isExplicit(self.aspect) and
             !isExplicit(self.tier) and
+            self.megapixels == null and
             !isExplicit(self.quality) and
             self.transparent == null and
             self.seed == null and
@@ -101,8 +103,92 @@ pub fn findBuiltinAspect(aspect: []const u8) ?BuiltinAspect {
     return null;
 }
 
-/// Resolves `(width, height, steps)` for `(model_id, aspect, tier)` preferring Neutrino's
-/// advertised `sizes` presets (`neutrino#177`) and falling back to `builtin_aspects`.
+/// Parses an `"W:H"` aspect string into positive `(rw, rh)` floats.
+pub fn parseAspectRatio(aspect: []const u8) ?struct { rw: f64, rh: f64 } {
+    const clean = std.mem.trim(u8, aspect, " \t\r\n");
+    const colon = std.mem.findScalar(u8, clean, ':') orelse return null;
+    const rw = std.fmt.parseFloat(f64, clean[0..colon]) catch return null;
+    const rh = std.fmt.parseFloat(f64, clean[colon + 1 ..]) catch return null;
+    if (rw <= 0.0 or rh <= 0.0 or !std.math.isFinite(rw) or !std.math.isFinite(rh)) return null;
+    return .{ .rw = rw, .rh = rh };
+}
+
+fn roundToMultiple(val: f64, mult: u32, min_side: u32, max_side: u32) u32 {
+    const m: f64 = @floatFromInt(@max(mult, 1));
+    const rounded = @round(val / m) * m;
+    const clamped = std.math.clamp(rounded, @as(f64, @floatFromInt(min_side)), @as(f64, @floatFromInt(max_side)));
+    const as_u32: u32 = @intFromFloat(clamped);
+    return (as_u32 / @max(mult, 1)) * @max(mult, 1);
+}
+
+/// Computes `(width, height)` for `(aspect, megapixels)` respecting model constraints
+/// (`multiple`, `min_side`, `max_side`, `max_pixels`, `max_ratio`). At the top of the
+/// range, snaps to the model's official `"full"` preset (`#63`).
+pub fn computeSizeForMegapixels(
+    caps: *const dc.CapabilitiesInfo,
+    model_id: ?[]const u8,
+    aspect: []const u8,
+    megapixels: f64,
+) ?ResolvedSize {
+    const clean_aspect = std.mem.trim(u8, aspect, " \t\r\n");
+    const ratio = parseAspectRatio(clean_aspect) orelse return null;
+    const model_opt = caps.findModel(model_id);
+    const c: dc.SizeConstraints = if (model_opt) |m| m.constraints else .{};
+
+    const aspect_f = @max(ratio.rw / ratio.rh, ratio.rh / ratio.rw);
+    if (aspect_f > c.max_ratio) return null;
+
+    const req_px = megapixels * 1_000_000.0;
+    // At the top of the range, snap to the model's official `"full"` preset.
+    if (model_opt) |m| {
+        for (m.sizes) |sz| {
+            if (std.mem.eql(u8, sz.aspect, clean_aspect) and std.ascii.eqlIgnoreCase(sz.tier, "full")) {
+                const full_px: f64 = @floatFromInt(@as(u64, sz.width) * @as(u64, sz.height));
+                if (req_px >= full_px * 0.95 or req_px >= @as(f64, @floatFromInt(c.max_pixels)) * 0.95) {
+                    return .{
+                        .aspect = sz.aspect,
+                        .tier = "full",
+                        .width = sz.width,
+                        .height = sz.height,
+                        .steps = sz.steps,
+                    };
+                }
+            }
+        }
+    }
+
+    const target_px = @min(req_px, @as(f64, @floatFromInt(c.max_pixels)));
+    const ideal_w = @sqrt(target_px * ratio.rw / ratio.rh);
+    const ideal_h = @sqrt(target_px * ratio.rh / ratio.rw);
+    const mult = @max(c.multiple, 1);
+    var w = roundToMultiple(ideal_w, mult, c.min_side, c.max_side);
+    var h = roundToMultiple(ideal_h, mult, c.min_side, c.max_side);
+
+    // Ensure w * h <= max_pixels by stepping down the larger side by `multiple`.
+    while (@as(u64, w) * @as(u64, h) > c.max_pixels) {
+        if (w >= h and w > c.min_side + mult) {
+            w -= mult;
+        } else if (h > c.min_side + mult) {
+            h -= mult;
+        } else {
+            break;
+        }
+    }
+    if (w == 0 or h == 0) return null;
+    const tier_lbl: []const u8 = if (megapixels <= 1.15) "draft" else "full";
+    return .{
+        .aspect = clean_aspect,
+        .tier = tier_lbl,
+        .width = w,
+        .height = h,
+        .steps = null,
+    };
+}
+
+/// Resolves `(width, height, steps)` for `(model_id, aspect, tier)`:
+/// - When the model announces `sizes` (`neutrino#177`), uses ONLY the model's presets and
+///   constraints (NEVER the built-in fallback table, `#63`).
+/// - Falls back to `builtin_aspects` only for older Neutrino without `sizes`.
 pub fn resolveSize(
     caps: *const dc.CapabilitiesInfo,
     model_id: ?[]const u8,
@@ -125,6 +211,11 @@ pub fn resolveSize(
                 };
             }
         }
+        if (m.has_sizes) {
+            // Model announced its own constraints: compute from constraints instead of builtin table!
+            const mp: f64 = if (want_draft) 1.0 else @as(f64, @floatFromInt(m.constraints.max_pixels)) / 1_000_000.0;
+            return computeSizeForMegapixels(caps, model_id, clean_aspect, mp);
+        }
     }
     if (findBuiltinAspect(clean_aspect)) |b| {
         return .{
@@ -134,6 +225,53 @@ pub fn resolveSize(
             .height = if (want_draft) b.draft_h else b.full_h,
             .steps = null,
         };
+    }
+    return null;
+}
+
+/// Resolves the target render dimensions for a draft or final pass (`#63`):
+/// - Drafts (`is_draft == true`) are ALWAYS small (~1 MP / `"draft"` preset), even if
+///   the user requested `tier: "full"` or `megapixels: 4.0`.
+/// - Final passes (`is_draft == false`) honor `megapixels` when set, else `tier`.
+pub fn resolveTargetSize(
+    caps: *const dc.CapabilitiesInfo,
+    model_id: ?[]const u8,
+    aspect: []const u8,
+    tier_opt: ?[]const u8,
+    megapixels_opt: ?f64,
+    is_draft: bool,
+) ?ResolvedSize {
+    if (is_draft) {
+        return resolveSize(caps, model_id, aspect, "draft");
+    }
+    if (megapixels_opt) |mp| {
+        return computeSizeForMegapixels(caps, model_id, aspect, mp);
+    }
+    const eff_tier = if (isExplicit(tier_opt)) tier_opt.? else "full";
+    return resolveSize(caps, model_id, aspect, eff_tier);
+}
+
+/// Validates that a JSON `"image"` object contains ONLY known fields (rejecting typos /
+/// unknown fields with a clear `400` error instead of ignoring them silently, `#63`).
+pub fn validateImageJsonKeys(gpa: Allocator, raw_image_val: std.json.Value) Allocator.Error!?[]u8 {
+    if (raw_image_val != .object) {
+        return try gpa.dupe(u8, "invalid 'image' field: expected JSON object");
+    }
+    const allowed = [_][]const u8{
+        "model", "aspect", "tier", "megapixels", "quality", "transparent", "seed", "loras",
+    };
+    var it = raw_image_val.object.iterator();
+    while (it.next()) |kv| {
+        var ok = false;
+        for (allowed) |k| {
+            if (std.mem.eql(u8, kv.key_ptr.*, k)) {
+                ok = true;
+                break;
+            }
+        }
+        if (!ok) {
+            return try gpa.print("unknown field '{s}' in image object", .{kv.key_ptr.*});
+        }
     }
     return null;
 }
@@ -195,6 +333,11 @@ pub fn validateImagePrefs(gpa: Allocator, caps: *const dc.CapabilitiesInfo, pref
     if (prefs.tier) |t| {
         if (isExplicit(t) and !std.ascii.eqlIgnoreCase(t, "draft") and !std.ascii.eqlIgnoreCase(t, "full")) {
             return try gpa.print("invalid image tier '{s}' (expected auto|draft|full)", .{t});
+        }
+    }
+    if (prefs.megapixels) |mp| {
+        if (!std.math.isFinite(mp) or mp < 0.25 or mp > 4.3) {
+            return try gpa.print("invalid image.megapixels {d:.2} (expected between 0.25 and 4.3)", .{mp});
         }
     }
     if (prefs.quality) |q| {
@@ -327,6 +470,12 @@ pub fn mergeImagePrefsFromJson(
         .string => |s| try a.dupe(u8, s),
         else => next.tier,
     };
+    if (obj.get("megapixels")) |v| next.megapixels = switch (v) {
+        .null => null,
+        .float => |f| f,
+        .integer => |n| @floatFromInt(n),
+        else => next.megapixels,
+    };
     if (obj.get("quality")) |v| next.quality = switch (v) {
         .null => null,
         .string => |s| try a.dupe(u8, s),
@@ -385,11 +534,38 @@ pub fn clonePrefs(a: Allocator, src: ImagePrefs) Allocator.Error!ImagePrefs {
         .model = if (src.model) |s| try a.dupe(u8, s) else null,
         .aspect = if (src.aspect) |s| try a.dupe(u8, s) else null,
         .tier = if (src.tier) |s| try a.dupe(u8, s) else null,
+        .megapixels = src.megapixels,
         .quality = if (src.quality) |s| try a.dupe(u8, s) else null,
         .transparent = src.transparent,
         .seed = src.seed,
         .loras = loras_copy,
     };
+}
+
+/// Collects unique trigger words from `caps` for `active_loras` (for `VersionRecord.triggers`, `#63`).
+pub fn collectActiveTriggers(
+    a: Allocator,
+    caps: *const dc.CapabilitiesInfo,
+    active_loras: []const LoraRef,
+) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(a);
+    for (active_loras) |lr| {
+        const info = caps.findLora(lr.id) orelse continue;
+        for (info.trigger_words) |tw| {
+            const clean = std.mem.trim(u8, tw, " \t\r\n");
+            if (clean.len == 0) continue;
+            var dup = false;
+            for (out.items) |ex| {
+                if (std.ascii.eqlIgnoreCase(ex, clean)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) try out.append(a, try a.dupe(u8, clean));
+        }
+    }
+    return out.toOwnedSlice(a);
 }
 
 /// Appends any missing trigger words of `active_loras` to `prompt` (`#60`).
@@ -439,6 +615,7 @@ pub fn formatImageDirective(
         if (isExplicit(prefs.model)) try out.print(gpa, " model={s}", .{prefs.model.?});
         if (isExplicit(prefs.aspect)) try out.print(gpa, " aspect={s}", .{prefs.aspect.?});
         if (isExplicit(prefs.tier)) try out.print(gpa, " tier={s}", .{prefs.tier.?});
+        if (prefs.megapixels) |mp| try out.print(gpa, " megapixels={d:.2}", .{mp});
         if (isExplicit(prefs.quality)) try out.print(gpa, " quality={s}", .{prefs.quality.?});
         if (prefs.transparent) |tr| try out.print(gpa, " transparent={}", .{tr});
         if (prefs.seed) |sd| try out.print(gpa, " seed={d}", .{sd});

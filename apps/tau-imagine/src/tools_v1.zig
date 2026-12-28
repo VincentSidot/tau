@@ -45,6 +45,8 @@ pub const DirectorTracker = struct {
     limits: dstore.PlanLimits = .{},
     /// Hard ceiling chosen by the user (`#57.4`); model may choose less, never more.
     user_limits: dstore.PlanLimits = .{},
+    /// Latest stop reason determined by audit/stop-rule (`accepted|no_progress|round_limit`, `#68`).
+    stop_reason: ?[]const u8 = null,
     /// User-chosen image orders (`#60`) persisted in `plan.json`.
     image_prefs_owned: ?iprefs.OwnedImagePrefs = null,
 
@@ -62,6 +64,7 @@ pub const DirectorTracker = struct {
         self.audit_rounds = 0;
         self.limits = .{};
         self.user_limits = .{};
+        self.stop_reason = null;
         if (self.image_prefs_owned) |*p| {
             p.deinit();
             self.image_prefs_owned = null;
@@ -208,6 +211,26 @@ pub const DirectorTracker = struct {
         return self.stale_reject_streak >= 2;
     }
 
+    /// True if `self.limits.rounds` is finite and has been reached on a rejected audit (`#68`).
+    pub fn roundsLimitReached(self: *const DirectorTracker, accepted: bool) bool {
+        if (accepted) return false;
+        const lim_r = self.limits.rounds orelse return false;
+        return lim_r == 0 or self.audit_rounds >= lim_r;
+    }
+
+    /// Updates `self.stop_reason` after recording an audit verdict (`#68`).
+    pub fn updateStopReason(self: *DirectorTracker, accepted: bool, stop_triggered: bool) void {
+        if (accepted) {
+            self.stop_reason = "accepted";
+        } else if (stop_triggered) {
+            self.stop_reason = "no_progress";
+        } else if (self.roundsLimitReached(accepted)) {
+            self.stop_reason = "round_limit";
+        } else {
+            self.stop_reason = null;
+        }
+    }
+
     /// Convenience wrapper hashing raw text (kept for legacy tests).
     pub fn recordAudit(self: *DirectorTracker, iter_n: u32, accepted: bool, issues_text: []const u8) bool {
         const h = if (issues_text.len > 0) std.hash.Wyhash.hash(0, issues_text) else 0;
@@ -230,6 +253,7 @@ pub const InspectRecord = struct {
 pub const ToolContext = struct {
     io: std.Io,
     session_id: []const u8,
+    call_id: ?[]const u8 = null,
     taste_dir: []const u8,
     guides_dir: ?[]const u8 = null,
     caps: *const dc.CapabilitiesInfo,
@@ -356,15 +380,16 @@ fn execGenerateOrEdit(
         }
     }
 
-    // Resolve aspect & tier ("draft small, finish large"; edits inherit parent ratio unless specified).
+    // Resolve aspect & size ("drafts are ALWAYS small ~1 MP", whatever final size was asked, `#63.3`).
     const is_draft_call = (args.n orelse 1) > 1 or
-        (if (eff_accel) |a| std.ascii.eqlIgnoreCase(a, "draft") else false);
-    const eff_tier: []const u8 = if (iprefs.isExplicit(user_img.tier))
+        (if (args.tier) |t| std.ascii.eqlIgnoreCase(t, "draft") else false) or
+        (if (args.acceleration) |a| std.ascii.eqlIgnoreCase(a, "draft") else false);
+    const eff_tier: []const u8 = if (is_draft_call)
+        "draft"
+    else if (iprefs.isExplicit(user_img.tier))
         user_img.tier.?
     else if (iprefs.isExplicit(args.tier))
         args.tier.?
-    else if (is_draft_call)
-        "draft"
     else
         "full";
 
@@ -395,7 +420,7 @@ fn execGenerateOrEdit(
     var req_h: u32 = args.height orelse 1024;
     var preset_steps: ?u32 = null;
     if (eff_aspect) |asp| {
-        if (iprefs.resolveSize(ctx.caps, eff_model, asp, eff_tier)) |sz| {
+        if (iprefs.resolveTargetSize(ctx.caps, eff_model, asp, eff_tier, user_img.megapixels, is_draft_call)) |sz| {
             req_w = sz.width;
             req_h = sz.height;
             preset_steps = sz.steps;
@@ -448,11 +473,28 @@ fn execGenerateOrEdit(
             .edit_images = if (is_edit) edit_imgs_const else &.{},
         });
         active_text = written_opt.?.prompt;
-        used_guide = .{ .id = written_opt.?.guide_id, .version = written_opt.?.guide_version };
+        const is_generic_fb = std.mem.startsWith(u8, written_opt.?.guide_id, "generic");
+        used_guide = .{
+            .id = if (is_generic_fb) "generic" else written_opt.?.guide_id,
+            .version = written_opt.?.guide_version,
+            .fallback = is_generic_fb,
+        };
+        if (is_generic_fb) {
+            try user_notes.appendSlice(gpa, " (using generic prompt guide)");
+            if (plan_opt) |p| {
+                if (p.record.guide == null) {
+                    var updated_plan = p.record;
+                    updated_plan.guide = "generic";
+                    dstore.savePlan(gpa, ctx.backend, ctx.session_id, updated_plan) catch |err| {
+                        std.log.scoped(.imagine).debug("plan generic guide update skipped: {t}", .{err});
+                    };
+                }
+            }
+        }
         // User aspect always wins; writer's suggested aspect applies only if user & model left it auto.
         if (!iprefs.isExplicit(user_img.aspect) and !iprefs.isExplicit(args.aspect) and parent_aspect == null) {
             if (written_opt.?.aspect) |wa| {
-                if (iprefs.resolveSize(ctx.caps, eff_model, wa, eff_tier)) |sz| {
+                if (iprefs.resolveTargetSize(ctx.caps, eff_model, wa, eff_tier, user_img.megapixels, is_draft_call)) |sz| {
                     eff_aspect = wa;
                     req_w = sz.width;
                     req_h = sz.height;
@@ -525,10 +567,14 @@ fn execGenerateOrEdit(
         }
         try body.append(gpa, ']');
     }
+    var region_applied = false;
     if (is_edit) {
         if (args.region) |reg| {
             if (ctx.caps.supportsRegionEdit(eff_model)) {
                 try body.print(gpa, ",\"region\":[{d},{d},{d},{d}]", .{ reg[0], reg[1], reg[2], reg[3] });
+                region_applied = true;
+            } else {
+                try user_notes.appendSlice(gpa, " (note: region edit is not supported by this backend; performed a full-image edit instead)");
             }
         }
     }
@@ -545,6 +591,7 @@ fn execGenerateOrEdit(
         }
         try body.append(gpa, ']');
     }
+    try dc.appendImageStreamFields(gpa, &body, ctx.caps, ctx.session_id, ctx.call_id);
     try body.append(gpa, '}');
 
     const resp_json = ctx.backend.postImage(gpa, is_edit, body.items) catch |err| {
@@ -601,7 +648,7 @@ fn execGenerateOrEdit(
         defer gpa.free(png_bytes);
         const item_seed: i64 = if (item.object.get("seed")) |sv| (if (sv == .integer) sv.integer else top_seed) else top_seed;
         const depth = ctx.tracker.nextEditDepth(primary_parent_iter);
-        const op_name: []const u8 = if (is_edit) (if (args.region != null) "region" else "edit") else "generate";
+        const op_name: []const u8 = if (is_edit) (if (region_applied) "region" else "edit") else "generate";
         const parents_slice: []const []const u8 = args.sources orelse &.{};
         var ver_loras: std.ArrayList(iprefs.VersionLora) = .empty;
         defer ver_loras.deinit(gpa);
@@ -609,6 +656,9 @@ fn execGenerateOrEdit(
             const title: []const u8 = if (ctx.caps.findLora(lr.id)) |li| li.title else lr.id;
             try ver_loras.append(gpa, .{ .id = lr.id, .title = title, .strength = lr.strength });
         }
+        var trig_arena = std.heap.ArenaAllocator.init(gpa);
+        defer trig_arena.deinit();
+        const ver_triggers = try iprefs.collectActiveTriggers(trig_arena.allocator(), ctx.caps, eff_loras);
 
         const rec: dstore.VersionRecord = .{
             .v = 1,
@@ -627,7 +677,8 @@ fn execGenerateOrEdit(
             .steps = eff_steps,
             .rgba = eff_rgba,
             .loras = ver_loras.items,
-            .region = if (is_edit) args.region else null,
+            .triggers = ver_triggers,
+            .region = if (region_applied) args.region else null,
             .depth = depth,
             .status = "candidate",
         };
@@ -820,9 +871,14 @@ pub const MockBackend = struct {
         self.image_calls += 1;
         if (self.last_image_body) |old| self.gpa.free(old);
         self.last_image_body = try self.gpa.dupe(u8, body);
+        var echo_seed: i64 = 42;
+        if (std.json.parseFromSlice(struct { seed: ?i64 = null }, gpa, body, .{ .ignore_unknown_fields = true }) catch null) |p| {
+            defer p.deinit();
+            if (p.value.seed) |sd| echo_seed = sd;
+        }
         return try gpa.print(
-            "{{\"model\":\"qwen-image-2.1-turbo\",\"width\":4,\"height\":4,\"seed\":42,\"data\":[{{\"b64_json\":\"{s}\",\"seed\":42}}]}}",
-            .{self.png_b64},
+            "{{\"model\":\"qwen-image-2.1-turbo\",\"width\":4,\"height\":4,\"seed\":{d},\"data\":[{{\"b64_json\":\"{s}\",\"seed\":{d}}}]}}",
+            .{ echo_seed, self.png_b64, echo_seed },
         );
     }
 
@@ -909,80 +965,3 @@ pub const MockBackend = struct {
         return out.toOwnedSlice(gpa);
     }
 };
-
-test "tools_v1 generate_image, Ideogram lint, inspect_region anti-re-zoom, and compare_images" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    const pix = try gpa.alloc(u8, 4 * 4 * 3);
-    defer gpa.free(pix);
-    @memset(pix, 180);
-    const png_bytes = try art.png.encodePngRgb(gpa, .{ .width = 4, .height = 4, .pixels = pix });
-    defer gpa.free(png_bytes);
-    const enc_len = std.base64.standard.Encoder.calcSize(png_bytes.len);
-    const png_b64 = try gpa.alloc(u8, enc_len);
-    defer gpa.free(png_b64);
-    _ = std.base64.standard.Encoder.encode(png_b64, png_bytes);
-
-    var mock: MockBackend = .{ .gpa = gpa, .png_b64 = png_b64 };
-    defer mock.deinit();
-
-    var caps = try dc.parseCapabilities(gpa,
-        \\{"image":{"enabled":true,"default_model":"qwen-image-2.1-turbo","models":[
-        \\{"id":"qwen-image-2.1-turbo","family":"Qwen-Image-2.1","prompt_format":"natural_text","supports_rgba":true},
-        \\{"id":"ideogram-4.6","family":"Ideogram-4.6","prompt_format":"json_bbox","supports_rgba":false}
-        \\]}}
-    );
-    defer caps.deinit(gpa);
-
-    var ctx: ToolContext = .{ .io = io, .session_id = "s-img", .taste_dir = "/tmp", .caps = &caps, .backend = mock.backend() };
-    defer ctx.deinit(gpa);
-
-    var r1 = try execute(gpa, &ctx, "generate_image", "{\"prompt\":\"a red mug\"}");
-    defer r1.deinit(gpa);
-    try std.testing.expectEqual(@as(i32, 0), r1.exit_code);
-    try std.testing.expectEqual(@as(usize, 1), r1.images.len);
-    try std.testing.expectEqual(@as(u32, 1), mock.image_calls);
-
-    var r_bad = try execute(gpa, &ctx, "generate_image",
-        \\{"model":"ideogram-4.6","prompt":"{\"compositional_deconstruction\":{\"elements\":[{\"type\":\"text\",\"bbox\":[500,100,400,900],\"text\":\"BAD\"}]}}"}
-    );
-    defer r_bad.deinit(gpa);
-    try std.testing.expectEqual(@as(i32, 2), r_bad.exit_code);
-    try std.testing.expectEqual(@as(u32, 1), mock.image_calls);
-
-    var r_ins1 = try execute(gpa, &ctx, "inspect_region", "{\"source\":\"1\",\"bbox\":[0,0,500,500]}");
-    defer r_ins1.deinit(gpa);
-    try std.testing.expectEqual(@as(i32, 0), r_ins1.exit_code);
-    try std.testing.expectEqual(@as(usize, 1), r_ins1.images.len);
-
-    var r_ins2 = try execute(gpa, &ctx, "inspect_region", "{\"source\":\"1\",\"bbox\":[10,10,490,490]}");
-    defer r_ins2.deinit(gpa);
-    try std.testing.expectEqual(@as(usize, 0), r_ins2.images.len);
-    try std.testing.expect(std.mem.find(u8, r_ins2.output, "already zoomed") != null);
-
-    var r_cmp = try execute(gpa, &ctx, "compare_images", "{\"sources\":[\"1\",\"1\"]}");
-    defer r_cmp.deinit(gpa);
-    try std.testing.expectEqual(@as(i32, 0), r_cmp.exit_code);
-    try std.testing.expectEqual(@as(usize, 1), r_cmp.images.len);
-}
-
-test "DirectorTracker detects duplicates, enforces max edit depth <= 2, and triggers stop rule" {
-    const gpa = std.testing.allocator;
-    var tr: DirectorTracker = .{};
-    defer tr.deinit(gpa);
-
-    try tr.record(gpa, 1, "a red mug", 42, 1024, 1024, null);
-    try std.testing.expectEqual(@as(?u32, 1), tr.findDuplicate("a red mug", 42, 1024, 1024));
-    try std.testing.expectEqual(@as(?u32, null), tr.findDuplicate("a red mug", 43, 1024, 1024));
-
-    try std.testing.expect(!tr.exceedsEditDepth(0));
-    try tr.record(gpa, 2, "make warmer", 1, 1024, 1024, 0);
-    try std.testing.expect(!tr.exceedsEditDepth(2));
-    try tr.record(gpa, 3, "add steam", 2, 1024, 1024, 2);
-    try std.testing.expect(tr.exceedsEditDepth(3));
-
-    try std.testing.expect(!tr.recordAudit(2, false, "extra finger"));
-    try std.testing.expect(tr.recordAudit(3, false, "extra finger"));
-    try std.testing.expect(!tr.recordAudit(3, true, ""));
-}

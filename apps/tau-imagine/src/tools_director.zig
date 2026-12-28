@@ -11,6 +11,7 @@ const art = @import("artifacts.zig");
 const v1 = @import("tools_v1.zig");
 const dstore = @import("director_store.zig");
 const iprefs = @import("image_prefs.zig");
+const guides = @import("guides.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -72,18 +73,35 @@ fn execSetPlan(
     const limits = dstore.PlanLimits.clampToCeiling(model_req, ctx.tracker.user_limits);
     ctx.tracker.limits = limits;
 
+    const user_img = ctx.tracker.imagePrefs();
+    const eff_model = if (iprefs.isExplicit(user_img.model)) user_img.model else iprefs.pickAutoModelForPrefs(ctx.caps, user_img);
+    var resolved_guide = try guides.resolveGuideForModel(gpa, ctx.io, ctx.guides_dir, ctx.caps, eff_model, false);
+    defer resolved_guide.deinit();
+    const plan_guide: ?[]const u8 = if (resolved_guide.doc.fallback) "generic" else null;
+
     dstore.savePlan(gpa, ctx.backend, ctx.session_id, .{
         .v = 1,
         .request = args.request,
         .checklist = args.checklist,
         .limits = limits,
-        .image = ctx.tracker.imagePrefs(),
+        .user_limits = ctx.tracker.user_limits,
+        .image = user_img,
+        .guide = plan_guide,
     }) catch |err| {
         return .{ .output = try gpa.print("error: failed to save plan.json: {t}", .{err}), .exit_code = 1 };
     };
+    var rounds_buf: [24]u8 = undefined;
+    const rounds_str: []const u8 = if (limits.rounds) |r|
+        (std.mem.print(&rounds_buf, "{d}", .{r}) catch "0")
+    else
+        "unlimited";
     return .{
-        .output = try gpa.print("saved plan.json ({d} checklist items, limits: drafts={d}, check={}, rounds={d})", .{
-            args.checklist.len, limits.drafts, limits.check, limits.rounds,
+        .output = try gpa.print("saved plan.json ({d} checklist items, limits: drafts={d}, check={}, rounds={s}{s})", .{
+            args.checklist.len,
+            limits.drafts,
+            limits.check,
+            rounds_str,
+            if (plan_guide != null) ", guide=generic (no dedicated prompt guide for this model)" else "",
         }),
         .exit_code = 0,
     };
@@ -281,13 +299,14 @@ fn execAuditImage(
         }
         const winner_rec = if (pw.winner_n == iter_n) pw.a else pw.b;
         if (pw.winner_n > 0 and winner_rec.accepted) {
-            try dstore.updateVersionStatus(gpa, ctx.backend, ctx.session_id, pw.winner_n, "kept");
+            try dstore.updateVersionStatusWithReason(gpa, ctx.backend, ctx.session_id, pw.winner_n, "kept", "accepted");
         }
 
-        // One comparison counts as ONE round; stop rule uses the winner's failed_ids (`#57.3`).
+        // One comparison counts as ONE round; stop rule uses the winner's failed_ids (`#57.3`, `#68`).
         const failed_hash = try dstore.failedIdSetHash(gpa, winner_rec.failed_ids);
         const stop_triggered = ctx.tracker.recordAuditHash(pw.winner_n, winner_rec.accepted, failed_hash);
-        const rounds_reached = !winner_rec.accepted and (ctx.tracker.limits.rounds == 0 or ctx.tracker.audit_rounds >= ctx.tracker.limits.rounds);
+        const rounds_reached = ctx.tracker.roundsLimitReached(winner_rec.accepted);
+        ctx.tracker.updateStopReason(winner_rec.accepted, stop_triggered);
 
         const resp_payload: dstore.PairwiseToolResponse = .{
             .v = pw.a.v,
@@ -307,13 +326,13 @@ fn execAuditImage(
 
         if (stop_triggered) {
             return .{
-                .output = try gpa.print("{s}\n\n[STOP RULE TRIGGERED: 2 consecutive rejects on the same failed checklist IDs — call finish_imagine with your best iteration or ask the user.]", .{canonical}),
+                .output = try gpa.print("{s}\n\n[STOP RULE TRIGGERED (stop_reason=no_progress): 2 consecutive rejects on the same failed checklist IDs — call finish_imagine with your best iteration or ask the user.]", .{canonical}),
                 .exit_code = 0,
             };
         }
         if (rounds_reached) {
             return .{
-                .output = try gpa.print("{s}\n\n[ROUND LIMIT REACHED ({d}/{d}) — call finish_imagine with your best iteration or ask the user.]", .{ canonical, ctx.tracker.audit_rounds, ctx.tracker.limits.rounds }),
+                .output = try gpa.print("{s}\n\n[ROUND LIMIT REACHED (stop_reason=round_limit, {d}/{d}) — call finish_imagine with your best iteration or ask the user.]", .{ canonical, ctx.tracker.audit_rounds, ctx.tracker.limits.rounds orelse 0 }),
                 .exit_code = 0,
             };
         }
@@ -333,26 +352,27 @@ fn execAuditImage(
             std.log.scoped(.imagine).debug("saveAuditRecord failed: {t}", .{err});
         };
         if (owned_audit.record.accepted) {
-            try dstore.updateVersionStatus(gpa, ctx.backend, ctx.session_id, iter_n, "kept");
+            try dstore.updateVersionStatusWithReason(gpa, ctx.backend, ctx.session_id, iter_n, "kept", "accepted");
         }
     }
 
     const failed_hash = try dstore.failedIdSetHash(gpa, owned_audit.record.failed_ids);
     const stop_triggered = ctx.tracker.recordAuditHash(iter_n, owned_audit.record.accepted, failed_hash);
-    const rounds_reached = !owned_audit.record.accepted and (ctx.tracker.limits.rounds == 0 or ctx.tracker.audit_rounds >= ctx.tracker.limits.rounds);
+    const rounds_reached = ctx.tracker.roundsLimitReached(owned_audit.record.accepted);
+    ctx.tracker.updateStopReason(owned_audit.record.accepted, stop_triggered);
 
     const canonical = try std.json.Stringify.valueAlloc(gpa, owned_audit.record, .{ .emit_null_optional_fields = false });
     defer gpa.free(canonical);
 
     if (stop_triggered) {
         return .{
-            .output = try gpa.print("{s}\n\n[STOP RULE TRIGGERED: 2 consecutive rejects on the same failed checklist IDs — call finish_imagine with your best iteration or ask the user.]", .{canonical}),
+            .output = try gpa.print("{s}\n\n[STOP RULE TRIGGERED (stop_reason=no_progress): 2 consecutive rejects on the same failed checklist IDs — call finish_imagine with your best iteration or ask the user.]", .{canonical}),
             .exit_code = 0,
         };
     }
     if (rounds_reached) {
         return .{
-            .output = try gpa.print("{s}\n\n[ROUND LIMIT REACHED ({d}/{d}) — call finish_imagine with your best iteration or ask the user.]", .{ canonical, ctx.tracker.audit_rounds, ctx.tracker.limits.rounds }),
+            .output = try gpa.print("{s}\n\n[ROUND LIMIT REACHED (stop_reason=round_limit, {d}/{d}) — call finish_imagine with your best iteration or ask the user.]", .{ canonical, ctx.tracker.audit_rounds, ctx.tracker.limits.rounds orelse 0 }),
             .exit_code = 0,
         };
     }
@@ -411,22 +431,61 @@ fn execRefineImage(
         (ctx.tracker.aspectForIter(pn) orelse "1:1")
     else
         "1:1";
-    const full_sz = iprefs.resolveSize(ctx.caps, args.model, eff_aspect, "full");
-    const out_w: u32 = args.width orelse (if (full_sz) |sz| sz.width else 1328);
-    const out_h: u32 = args.height orelse (if (full_sz) |sz| sz.height else 1328);
+    // Preserve ALL user choices (`model`, `loras`, `seed`, `transparent`, `megapixels`/`tier`) in final refine pass (`#63.4`).
+    const eff_loras: []const iprefs.LoraRef = user_img.loras orelse &.{};
+    const eff_rgba: ?bool = user_img.transparent;
+    const eff_seed: ?u64 = user_img.seed;
+    const eff_model: ?[]const u8 = if (iprefs.isExplicit(user_img.model))
+        user_img.model
+    else if (args.model) |am|
+        am
+    else if (eff_loras.len > 0 or (eff_rgba orelse false))
+        iprefs.pickAutoModelForPrefs(ctx.caps, user_img)
+    else
+        ctx.caps.default_image_model;
+
+    const target_sz = iprefs.resolveTargetSize(ctx.caps, eff_model, eff_aspect, user_img.tier, user_img.megapixels, false);
+    const out_w: u32 = if (user_img.megapixels != null or iprefs.isExplicit(user_img.aspect))
+        (if (target_sz) |sz| sz.width else (args.width orelse 1328))
+    else
+        (args.width orelse (if (target_sz) |sz| sz.width else 1328));
+    const out_h: u32 = if (user_img.megapixels != null or iprefs.isExplicit(user_img.aspect))
+        (if (target_sz) |sz| sz.height else (args.height orelse 1328))
+    else
+        (args.height orelse (if (target_sz) |sz| sz.height else 1328));
+
+    const base_desc = if (desc.len > 0) desc else "high-detail photograph preserving all existing details";
+    const ref_prompt = try iprefs.injectLoraTriggerWords(gpa, base_desc, ctx.caps, eff_loras);
+    defer gpa.free(ref_prompt);
 
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(gpa);
     try body.appendSlice(gpa, "{\"prompt\":");
-    try protocol.appendJsonString(gpa, &body, if (desc.len > 0) desc else "high-detail photograph preserving all existing details");
-    if (args.model) |m| {
-        try body.appendSlice(gpa, ",\"model\":");
-        try protocol.appendJsonString(gpa, &body, m);
+    try protocol.appendJsonString(gpa, &body, ref_prompt);
+    if (eff_model) |m| {
+        if (m.len > 0) {
+            try body.appendSlice(gpa, ",\"model\":");
+            try protocol.appendJsonString(gpa, &body, m);
+        }
     }
     try body.print(gpa, ",\"width\":{d},\"height\":{d}", .{ out_w, out_h });
+    if (eff_seed) |sd| try body.print(gpa, ",\"seed\":{d}", .{sd});
+    if (eff_rgba) |rg| try body.print(gpa, ",\"rgba\":{}", .{rg});
+    if (eff_loras.len > 0) {
+        try body.appendSlice(gpa, ",\"loras\":[");
+        for (eff_loras, 0..) |lr, li| {
+            if (li > 0) try body.append(gpa, ',');
+            try body.appendSlice(gpa, "{\"id\":");
+            try protocol.appendJsonString(gpa, &body, lr.id);
+            try body.print(gpa, ",\"strength\":{d:.2}}}", .{lr.strength});
+        }
+        try body.append(gpa, ']');
+    }
     try body.print(gpa, ",\"denoise\":{d:.3},\"images\":[", .{denoise});
     try protocol.appendJsonString(gpa, &body, src_uri);
-    try body.appendSlice(gpa, "]}");
+    try body.append(gpa, ']');
+    try dc.appendImageStreamFields(gpa, &body, ctx.caps, ctx.session_id, ctx.call_id);
+    try body.append(gpa, '}');
 
     const resp = ctx.backend.postImage(gpa, true, body.items) catch |err| {
         return .{ .output = try gpa.print("error: refine image pass failed: {t}", .{err}), .exit_code = 1 };
@@ -438,6 +497,46 @@ fn execRefineImage(
     };
     defer gpa.free(out_png);
 
+    // Extract actual model/seed/dimensions from response when present so record reproduces the exact picture.
+    var rec_model: []const u8 = eff_model orelse "qwen-image-2.1-turbo";
+    var rec_seed: i64 = if (eff_seed) |sd| @intCast(sd) else 0;
+    var rec_w: u32 = out_w;
+    var rec_h: u32 = out_h;
+    var resp_parsed = std.json.parseFromSlice(std.json.Value, gpa, resp, .{}) catch null;
+    defer if (resp_parsed) |*rp| rp.deinit();
+    if (resp_parsed) |rp| {
+        if (rp.value == .object) {
+            const ro = rp.value.object;
+            if (ro.get("model")) |v| if (v == .string and v.string.len > 0) {
+                rec_model = v.string;
+            };
+            if (ro.get("width")) |v| if (v == .integer and v.integer > 0) {
+                rec_w = @intCast(v.integer);
+            };
+            if (ro.get("height")) |v| if (v == .integer and v.integer > 0) {
+                rec_h = @intCast(v.integer);
+            };
+            if (ro.get("seed")) |v| if (v == .integer and v.integer != 0) {
+                rec_seed = v.integer;
+            };
+            if (ro.get("data")) |dv| if (dv == .array and dv.array.items.len > 0 and dv.array.items[0] == .object) {
+                if (dv.array.items[0].object.get("seed")) |sv| if (sv == .integer and sv.integer != 0) {
+                    rec_seed = sv.integer;
+                };
+            };
+        }
+    }
+
+    var ver_loras: std.ArrayList(iprefs.VersionLora) = .empty;
+    defer ver_loras.deinit(gpa);
+    for (eff_loras) |lr| {
+        const title: []const u8 = if (ctx.caps.findLora(lr.id)) |li| li.title else lr.id;
+        try ver_loras.append(gpa, .{ .id = lr.id, .title = title, .strength = lr.strength });
+    }
+    var trig_arena = std.heap.ArenaAllocator.init(gpa);
+    defer trig_arena.deinit();
+    const ver_triggers = try iprefs.collectActiveTriggers(trig_arena.allocator(), ctx.caps, eff_loras);
+
     const next_n = try art.nextArtifactIndex(gpa, ctx.backend, ctx.session_id, "iters");
     const parents = [_][]const u8{args.source};
     const ref_meta = try std.json.Stringify.valueAlloc(gpa, dstore.VersionRecord{
@@ -445,21 +544,25 @@ fn execRefineImage(
         .n = next_n,
         .op = "refine",
         .parents = &parents,
-        .prompt = desc,
-        .model = args.model orelse "qwen-image-2.1-turbo",
+        .prompt = ref_prompt,
+        .model = rec_model,
         .aspect = eff_aspect,
-        .tier = "full",
-        .w = out_w,
-        .h = out_h,
-        .seed = 0,
+        .tier = if (iprefs.isExplicit(user_img.tier)) user_img.tier.? else "full",
+        .w = rec_w,
+        .h = rec_h,
+        .seed = rec_seed,
+        .rgba = eff_rgba,
+        .loras = ver_loras.items,
+        .triggers = ver_triggers,
         .depth = ctx.tracker.nextEditDepth(parent_num),
         .status = "final",
+        .stop_reason = ctx.tracker.stop_reason orelse "accepted",
     }, .{ .emit_null_optional_fields = false });
     defer gpa.free(ref_meta);
     const iter_n = art.saveIteration(gpa, ctx.backend, ctx.session_id, next_n, out_png, ref_meta) catch |err| {
         return .{ .output = try gpa.print("error: failed to save refined iteration: {t}", .{err}), .exit_code = 1 };
     };
-    try ctx.tracker.recordWithMeta(gpa, iter_n, desc, 0, out_w, out_h, parent_num, ctx.tracker.nextEditDepth(parent_num), eff_aspect);
+    try ctx.tracker.recordWithMeta(gpa, iter_n, ref_prompt, if (rec_seed >= 0) @intCast(rec_seed) else 0, rec_w, rec_h, parent_num, ctx.tracker.nextEditDepth(parent_num), eff_aspect);
     ctx.backend.putArtifact(gpa, ctx.session_id, "final.png", out_png) catch |err| {
         std.log.scoped(.imagine).debug("non-fatal final.png upload failed: {t}", .{err});
     };
@@ -616,6 +719,7 @@ fn execFinishImagine(
     const Args = struct {
         source: []const u8,
         summary: []const u8,
+        reason: ?[]const u8 = null,
     };
     const parsed = std.json.parseFromSlice(Args, gpa, arguments_json, .{ .ignore_unknown_fields = true }) catch {
         return .{ .output = try gpa.dupe(u8, "error: invalid arguments for finish_imagine"), .exit_code = 2 };
@@ -627,16 +731,21 @@ fn execFinishImagine(
     };
     defer gpa.free(bytes);
 
+    const eff_reason: []const u8 = if (parsed.value.reason) |r|
+        (if (dstore.isValidStopReason(r)) r else (ctx.tracker.stop_reason orelse "accepted"))
+    else
+        (ctx.tracker.stop_reason orelse "accepted");
+
     ctx.backend.putArtifact(gpa, ctx.session_id, "final.png", bytes) catch |err| {
         return .{ .output = try gpa.print("error: failed to save final.png: {t}", .{err}), .exit_code = 1 };
     };
     if (std.fmt.parseInt(u32, parsed.value.source, 10) catch null) |win_n| {
-        try dstore.updateVersionStatus(gpa, ctx.backend, ctx.session_id, win_n, "final");
+        try dstore.updateVersionStatusWithReason(gpa, ctx.backend, ctx.session_id, win_n, "final", eff_reason);
     }
 
     return .{
-        .output = try gpa.print("finished: saved source '{s}' -> final.png\nsummary: {s}", .{
-            parsed.value.source, parsed.value.summary,
+        .output = try gpa.print("finished: saved source '{s}' -> final.png\nstop_reason: {s}\nsummary: {s}", .{
+            parsed.value.source, eff_reason, parsed.value.summary,
         }),
         .exit_code = 0,
     };
@@ -686,200 +795,6 @@ fn runPythonWithStdin(
     return .{ .output = try out.toOwnedSlice(gpa), .exit_code = code };
 }
 
-test "tools_director audit_image uses VQAScore + ephemeral complete and finish_imagine writes final.png" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    const pix = try gpa.alloc(u8, 4 * 4 * 3);
-    defer gpa.free(pix);
-    @memset(pix, 120);
-    const png_bytes = try art.png.encodePngRgb(gpa, .{ .width = 4, .height = 4, .pixels = pix });
-    defer gpa.free(png_bytes);
-
-    var mock: v1.MockBackend = .{ .gpa = gpa };
-    defer mock.deinit();
-    try mock.backend().putArtifact(gpa, "s-dir", "iters/iter_01.png", png_bytes);
-
-    var caps: dc.CapabilitiesInfo = .{ .vision = true, .vision_vqa_score = true, .image_enabled = true };
-    var ctx: v1.ToolContext = .{ .io = io, .session_id = "s-dir", .taste_dir = "/tmp", .caps = &caps, .backend = mock.backend() };
-    defer ctx.deinit(gpa);
-
-    var r_aud = try execute(gpa, &ctx, "audit_image",
-        \\{"source":"1","request":"a red mug","checklist":["red mug visible"]}
-    );
-    defer r_aud.deinit(gpa);
-    try std.testing.expectEqual(@as(i32, 0), r_aud.exit_code);
-    try std.testing.expect(std.mem.find(u8, r_aud.output, "accepted") != null);
-
-    var r_fin = try execute(gpa, &ctx, "finish_imagine",
-        \\{"source":"1","summary":"clean red mug"}
-    );
-    defer r_fin.deinit(gpa);
-    try std.testing.expectEqual(@as(i32, 0), r_fin.exit_code);
-    const final_bytes = try mock.backend().getArtifact(gpa, "s-dir", "final.png");
-    defer gpa.free(final_bytes);
-    try std.testing.expectEqualSlices(u8, png_bytes, final_bytes);
-}
-
-test "tools_director #57.3: pairwise audit_image saves both files, marks loser dropped & winner kept, counts 1 round, rebuilds identically" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    const pix = try gpa.alloc(u8, 4 * 4 * 3);
-    defer gpa.free(pix);
-    @memset(pix, 140);
-    const png_bytes = try art.png.encodePngRgb(gpa, .{ .width = 4, .height = 4, .pixels = pix });
-    defer gpa.free(png_bytes);
-
-    // Pairwise reply: B (iter 2) wins cleanly; only A (iter 1) fails c2.
-    const pw_reply =
-        \\{"winner":"B","reason":"B spells CAFE correctly while A misspells it","a":{"accepted":false,"verdicts":[{"id":"c1","pass":true,"note":"cup ok","bbox":null},{"id":"c2","pass":false,"note":"misspelled title","bbox":[10,20,100,400]}],"summary":"A has bad text","recommended_op":"edit"},"b":{"accepted":true,"verdicts":[{"id":"c1","pass":true,"note":"cup ok","bbox":null},{"id":"c2","pass":true,"note":"sharp CAFE text","bbox":null}],"summary":"B passes all","recommended_op":"accept"}}
-    ;
-
-    var mock: v1.MockBackend = .{ .gpa = gpa, .complete_reply = pw_reply };
-    defer mock.deinit();
-    try mock.backend().putArtifact(gpa, "s-pw", "iters/iter_01.png", png_bytes);
-    try mock.backend().putArtifact(gpa, "s-pw", "iters/iter_02.png", png_bytes);
-    try dstore.saveVersionRecord(gpa, mock.backend(), "s-pw", .{
-        .n = 1,
-        .op = "generate",
-        .prompt = "cafe poster",
-        .model = "ideogram-4.6",
-        .seed = 10,
-    });
-    try dstore.saveVersionRecord(gpa, mock.backend(), "s-pw", .{
-        .n = 2,
-        .op = "generate",
-        .prompt = "cafe poster",
-        .model = "ideogram-4.6",
-        .seed = 11,
-    });
-
-    var caps: dc.CapabilitiesInfo = .{ .vision = true, .image_enabled = true };
-    var ctx: v1.ToolContext = .{ .io = io, .session_id = "s-pw", .taste_dir = "/tmp", .caps = &caps, .backend = mock.backend() };
-    defer ctx.deinit(gpa);
-    try dstore.rebuildTrackerFromArtifacts(gpa, mock.backend(), "s-pw", &ctx.tracker);
-
-    var r_pw = try execute(gpa, &ctx, "audit_image",
-        \\{"source":"1","compare_with":"2","request":"cafe poster","checklist":["steaming cup","title says CAFE"]}
-    );
-    defer r_pw.deinit(gpa);
-    try std.testing.expectEqual(@as(i32, 0), r_pw.exit_code);
-
-    // 1. Check tool response: top-level is source (iter 1) + compared_with=2, winner=2, reason, other (iter 2).
-    const resp_parsed = try std.json.parseFromSlice(dstore.PairwiseToolResponse, gpa, r_pw.output, .{ .ignore_unknown_fields = true });
-    defer resp_parsed.deinit();
-    try std.testing.expectEqual(@as(u32, 1), resp_parsed.value.n);
-    try std.testing.expect(!resp_parsed.value.accepted);
-    try std.testing.expectEqual(@as(u32, 2), resp_parsed.value.compared_with);
-    try std.testing.expectEqual(@as(u32, 2), resp_parsed.value.winner);
-    try std.testing.expect(std.mem.find(u8, resp_parsed.value.reason, "CAFE") != null);
-    try std.testing.expectEqual(@as(u32, 2), resp_parsed.value.other.n);
-    try std.testing.expect(resp_parsed.value.other.accepted);
-    try std.testing.expectEqual(@as(usize, 1), resp_parsed.value.failed_ids.len);
-    try std.testing.expectEqualStrings("c2", resp_parsed.value.failed_ids[0]);
-    try std.testing.expectEqual(@as(usize, 0), resp_parsed.value.other.failed_ids.len);
-
-    // 2. Check both persisted audit files (`audits/iter_01.json` and `audits/iter_02.json`).
-    const aud1_raw = try mock.backend().getArtifact(gpa, "s-pw", "audits/iter_01.json");
-    defer gpa.free(aud1_raw);
-    const aud2_raw = try mock.backend().getArtifact(gpa, "s-pw", "audits/iter_02.json");
-    defer gpa.free(aud2_raw);
-    try std.testing.expect(std.mem.find(u8, aud1_raw, "\"compared_with\":2") != null);
-    try std.testing.expect(std.mem.find(u8, aud1_raw, "\"winner\":2") != null);
-    try std.testing.expect(std.mem.find(u8, aud2_raw, "\"compared_with\":1") != null);
-    try std.testing.expect(std.mem.find(u8, aud2_raw, "\"winner\":2") != null);
-
-    // 3. Loser (iter 1) is `"dropped"`; accepted winner (iter 2) is `"kept"`.
-    const v1_raw = try mock.backend().getArtifact(gpa, "s-pw", "iters/iter_01.json");
-    defer gpa.free(v1_raw);
-    const v2_raw = try mock.backend().getArtifact(gpa, "s-pw", "iters/iter_02.json");
-    defer gpa.free(v2_raw);
-    try std.testing.expect(std.mem.find(u8, v1_raw, "\"status\":\"dropped\"") != null);
-    try std.testing.expect(std.mem.find(u8, v2_raw, "\"status\":\"kept\"") != null);
-
-    // 4. One comparison counts as ONE round (not two) and rebuild after restart equals live tracker!
-    try std.testing.expectEqual(@as(u32, 1), ctx.tracker.audit_rounds);
-    try std.testing.expectEqual(@as(u32, 0), ctx.tracker.stale_reject_streak);
-
-    var rebuilt: v1.DirectorTracker = .{};
-    defer rebuilt.deinit(gpa);
-    try dstore.rebuildTrackerFromArtifacts(gpa, mock.backend(), "s-pw", &rebuilt);
-    try std.testing.expectEqual(ctx.tracker.audit_rounds, rebuilt.audit_rounds);
-    try std.testing.expectEqual(ctx.tracker.stale_reject_streak, rebuilt.stale_reject_streak);
-    try std.testing.expectEqual(ctx.tracker.last_issue_hash, rebuilt.last_issue_hash);
-}
-
-test "tools_director #57.4: user limits are a ceiling over set_plan, check=false calls nobody, second turn updates limits, rounds=0 stops on 1st reject" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const studio_mod = @import("studio.zig");
-
-    const pix = try gpa.alloc(u8, 4 * 4 * 3);
-    defer gpa.free(pix);
-    @memset(pix, 90);
-    const png_bytes = try art.png.encodePngRgb(gpa, .{ .width = 4, .height = 4, .pixels = pix });
-    defer gpa.free(png_bytes);
-
-    var mock: v1.MockBackend = .{
-        .gpa = gpa,
-        .complete_reply = "{\"accepted\":false,\"verdicts\":[{\"id\":\"c1\",\"pass\":false,\"note\":\"missing hat\",\"bbox\":null}],\"summary\":\"no hat\",\"recommended_op\":\"edit\"}",
-    };
-    defer mock.deinit();
-    try mock.backend().putArtifact(gpa, "s-lim", "iters/iter_01.png", png_bytes);
-
-    var caps: dc.CapabilitiesInfo = .{ .vision = true, .image_enabled = true };
-    var ctx: v1.ToolContext = .{ .io = io, .session_id = "s-lim", .taste_dir = "/tmp", .caps = &caps, .backend = mock.backend() };
-    defer ctx.deinit(gpa);
-
-    // Turn 1: user specifies `{drafts: 2, check: false, rounds: 0}` BEFORE the first tool runs.
-    try dstore.applyTurnLimits(gpa, mock.backend(), "s-lim", &ctx.tracker, .{ .drafts = 2, .check = false, .rounds = 0 }, "draw a cat");
-
-    // Verify turn body informs model of limits from the start (without touching position-0 prompt).
-    const fwd = try studio_mod.prepareTurnBody(gpa, "{\"content\":\"draw a cat\"}", ctx.tracker.user_limits);
-    defer gpa.free(fwd);
-    try std.testing.expect(std.mem.find(u8, fwd, "drafts<=2") != null);
-    try std.testing.expect(std.mem.find(u8, fwd, "check=false") != null);
-    try std.testing.expect(std.mem.find(u8, fwd, "rounds<=0") != null);
-
-    // Model tries to override with `{drafts: 8, check: true, rounds: 5}` -> clamped to `{2, false, 0}`!
-    var r_plan = try execute(gpa, &ctx, "set_plan",
-        \\{"request":"draw a cat","checklist":[{"id":"c1","text":"cat wears hat"}],"drafts":8,"check":true,"rounds":5}
-    );
-    defer r_plan.deinit(gpa);
-    try std.testing.expectEqual(@as(i32, 0), r_plan.exit_code);
-    try std.testing.expectEqual(@as(u32, 2), ctx.tracker.limits.drafts);
-    try std.testing.expect(!ctx.tracker.limits.check);
-    try std.testing.expectEqual(@as(u32, 0), ctx.tracker.limits.rounds);
-
-    var p1 = (try dstore.loadPlan(gpa, mock.backend(), "s-lim")).?;
-    defer p1.deinit();
-    try std.testing.expectEqual(@as(u32, 2), p1.record.limits.drafts);
-    try std.testing.expect(!p1.record.limits.check);
-    try std.testing.expectEqual(@as(u32, 0), p1.record.limits.rounds);
-
-    // With check=false, audit_image calls NOBODY (complete_calls stays 0)!
-    var r_skip = try execute(gpa, &ctx, "audit_image",
-        \\{"source":"1","request":"draw a cat"}
-    );
-    defer r_skip.deinit(gpa);
-    try std.testing.expectEqual(@as(u32, 0), mock.complete_calls);
-    try std.testing.expect(std.mem.find(u8, r_skip.output, "check=false") != null);
-
-    // Turn 2: user passes new limits `{drafts: 4, check: true, rounds: 0}` -> replaces plan.json before any tool runs!
-    try dstore.rebuildTrackerFromArtifacts(gpa, mock.backend(), "s-lim", &ctx.tracker);
-    try dstore.applyTurnLimits(gpa, mock.backend(), "s-lim", &ctx.tracker, .{ .drafts = 4, .check = true, .rounds = 0 }, "check it");
-    var p2 = (try dstore.loadPlan(gpa, mock.backend(), "s-lim")).?;
-    defer p2.deinit();
-    try std.testing.expectEqual(@as(u32, 4), p2.record.limits.drafts);
-    try std.testing.expect(p2.record.limits.check);
-    try std.testing.expectEqual(@as(u32, 0), p2.record.limits.rounds);
-
-    // First rejected audit with `rounds: 0` immediately triggers ROUND LIMIT REACHED!
-    var r_r0 = try execute(gpa, &ctx, "audit_image",
-        \\{"source":"1","request":"draw a cat"}
-    );
-    defer r_r0.deinit(gpa);
-    try std.testing.expectEqual(@as(u32, 1), mock.complete_calls);
-    try std.testing.expect(std.mem.find(u8, r_r0.output, "ROUND LIMIT REACHED") != null);
+test {
+    _ = @import("tools_director_test.zig");
 }

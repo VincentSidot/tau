@@ -9,36 +9,138 @@ const iprefs = @import("image_prefs.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// User-configured autonomous budget limits passed from request/CLI/Studio (`#54`).
+/// Allowed upper bound for user-configured `limits.drafts` (`1..8`, `#68`).
+pub const max_drafts: u32 = 8;
+/// Allowed upper bound for user-configured numeric `limits.rounds` (`0..50`, `#68`).
+pub const max_rounds: u32 = 50;
+/// Default draft count when omitted.
+pub const default_drafts: u32 = 3;
+/// Default retouch round limit when omitted (`null` = unlimited).
+pub const default_rounds: u32 = 3;
+
+/// Result of strictly parsing and validating a user-supplied `limits` JSON object (`#68`).
+pub const LimitsParseResult = union(enum) {
+    ok: PlanLimits,
+    err_msg: []u8,
+};
+
+/// User-configured autonomous budget limits passed from request/CLI/Studio (`#54`, `#68`).
 pub const PlanLimits = struct {
-    /// Draft count per macro-batch (default 3, clamped 1..8).
-    drafts: u32 = 3,
+    /// Draft count per macro-batch (default 3, allowed 1..8).
+    drafts: u32 = default_drafts,
     /// Whether the blind auditor runs automatically (default true).
     check: bool = true,
-    /// Maximum autonomous refinement rounds (default 3, clamped 0..8).
-    rounds: u32 = 3,
+    /// Maximum autonomous refinement rounds (`null` = no limit, `0` = never, `1..50`, default `3`).
+    rounds: ?u32 = default_rounds,
 
-    /// Returns a clamped copy with safe upper bounds.
+    /// Custom JSON serializer so `rounds: null` is ALWAYS emitted explicitly as `"rounds":null`
+    /// (never omitted even when `emit_null_optional_fields = false` and never turned into a sentinel, `#68`).
+    pub fn jsonStringify(self: PlanLimits, jw: *std.json.Stringify) std.Io.Writer.Error!void {
+        try jw.beginObject();
+        try jw.objectField("drafts");
+        try jw.write(self.drafts);
+        try jw.objectField("check");
+        try jw.write(self.check);
+        try jw.objectField("rounds");
+        if (self.rounds) |r| {
+            try jw.write(r);
+        } else {
+            try jw.write(null);
+        }
+        try jw.endObject();
+    }
+
+    /// Returns a defensively bounded copy (`drafts` 1..8, `rounds` `null` or `0..50`).
     pub fn normalized(self: PlanLimits) PlanLimits {
         return .{
-            .drafts = std.math.clamp(self.drafts, 1, 8),
+            .drafts = std.math.clamp(self.drafts, 1, max_drafts),
             .check = self.check,
-            .rounds = @min(self.rounds, 8),
+            .rounds = if (self.rounds) |r| @min(r, max_rounds) else null,
         };
     }
 
-    /// Clamps a model-requested `PlanLimits` so user limits are a strict ceiling (`#57.4`):
-    /// `drafts = min(user, model)`, `rounds = min(user, model)`, `check = user and model`.
+    /// Clamps a model-requested `PlanLimits` so user limits are a strict ceiling (`#57.4`, `#68`):
+    /// - `drafts = min(user, model)`, `check = user and model`.
+    /// - If user chose unlimited (`ceiling.rounds == null`), model may ask for less (numeric `0..50`) or keep `null`.
+    /// - If user chose numeric `U`, model's `null` becomes `U`, and numeric `M` becomes `min(U, M)`.
     pub fn clampToCeiling(model_req: PlanLimits, ceiling: PlanLimits) PlanLimits {
         const m = model_req.normalized();
         const u = ceiling.normalized();
+        const eff_rounds: ?u32 = if (u.rounds) |ur|
+            if (m.rounds) |mr| @min(ur, mr) else ur
+        else
+            m.rounds;
         return .{
             .drafts = @min(u.drafts, m.drafts),
             .check = u.check and m.check,
-            .rounds = @min(u.rounds, m.rounds),
+            .rounds = eff_rounds,
         };
     }
 };
+
+/// Strictly parses and validates a `limits` JSON value against allowed ranges (`drafts` 1..8,
+/// `check` boolean, `rounds` `null` or 0..50), inheriting omitted keys from `base` (`#68`).
+/// Returns `.err_msg` (caller-owned) for any non-object, unknown key, wrong type, or out-of-range
+/// number — NEVER silently clamps or drops `limits`.
+pub fn parseAndValidateLimits(
+    gpa: Allocator,
+    base: PlanLimits,
+    raw_val: std.json.Value,
+) Allocator.Error!LimitsParseResult {
+    if (raw_val != .object) {
+        return .{ .err_msg = try gpa.dupe(u8, "invalid limits: expected JSON object with optional drafts (1..8), check (bool), rounds (null or 0..50)") };
+    }
+    var out = base;
+    var it = raw_val.object.iterator();
+    while (it.next()) |entry| {
+        const k = entry.key_ptr.*;
+        const v = entry.value_ptr.*;
+        if (std.mem.eql(u8, k, "drafts")) {
+            if (v != .integer or v.integer < 1 or v.integer > max_drafts) {
+                return .{ .err_msg = try gpa.print("invalid limits.drafts: allowed range is 1..{d}", .{max_drafts}) };
+            }
+            out.drafts = @intCast(v.integer);
+        } else if (std.mem.eql(u8, k, "check")) {
+            if (v != .bool) {
+                return .{ .err_msg = try gpa.dupe(u8, "invalid limits.check: expected boolean") };
+            }
+            out.check = v.bool;
+        } else if (std.mem.eql(u8, k, "rounds")) {
+            switch (v) {
+                .null => out.rounds = null,
+                .integer => |n| {
+                    if (n < 0 or n > max_rounds) {
+                        return .{ .err_msg = try gpa.print("invalid limits.rounds: allowed range is 0..{d} (or null for no limit)", .{max_rounds}) };
+                    }
+                    out.rounds = @intCast(n);
+                },
+                else => {
+                    return .{ .err_msg = try gpa.print("invalid limits.rounds: expected null or integer in 0..{d}", .{max_rounds}) };
+                },
+            }
+        } else {
+            return .{ .err_msg = try gpa.print("unknown field in limits: '{s}' (allowed: drafts, check, rounds)", .{k}) };
+        }
+    }
+    return .{ .ok = out };
+}
+
+/// Computes the daemon agent `max_steps` budget for `lim` (`#68`):
+/// - `rounds == null` (no limit) -> `null` (unlimited steps; `max_steps` never cuts the turn).
+/// - `rounds == N` -> scales cleanly with `N` (`max(16, 8 + N * 3)` so e.g. 12 rounds get 44 steps).
+pub fn stepBudgetForLimits(lim: PlanLimits) ?u32 {
+    const r = lim.rounds orelse return null;
+    return @max(@as(u32, 16), 8 + r * 3);
+}
+
+/// Returns `true` when `reason` is one of the canonical `#68` turn stop reasons.
+pub fn isValidStopReason(reason: []const u8) bool {
+    return std.mem.eql(u8, reason, "accepted") or
+        std.mem.eql(u8, reason, "no_progress") or
+        std.mem.eql(u8, reason, "round_limit") or
+        std.mem.eql(u8, reason, "step_limit") or
+        std.mem.eql(u8, reason, "cancelled");
+}
 
 /// Single atomic checklist requirement with a stable short ID (`"c1"`, `"c2"`, ...).
 pub const ChecklistItem = struct {
@@ -51,14 +153,73 @@ pub const PlanRecord = struct {
     v: u32 = 1,
     request: []const u8,
     checklist: []const ChecklistItem = &.{},
+    /// Active plan limits chosen by the model (clamped to `user_limits`).
     limits: PlanLimits = .{},
+    /// Separate hard ceiling chosen by the user (`#63.7`: never shrunk by model `set_plan`).
+    user_limits: ?PlanLimits = null,
     image: iprefs.ImagePrefs = .{},
+    /// Optional prompt-guide provenance recorded when fallback `"generic"` is used (`#65`).
+    guide: ?[]const u8 = null,
 };
 
-/// Guide provenance recorded on `VersionRecord` when the prompt writer ran (`#61`).
+/// Guide provenance recorded on `VersionRecord` when the prompt writer ran (`#61`, `#65`).
+/// When `fallback == true` (no model-specific guide matched), serializes as `"generic"`.
 pub const GuideRef = struct {
     id: []const u8,
-    version: []const u8,
+    version: []const u8 = "",
+    fallback: bool = false,
+
+    /// Serializes as `"generic"` when `fallback == true`, else `{"id":...,"version":...}`.
+    pub fn jsonStringify(self: GuideRef, jw: *std.json.Stringify) std.Io.Writer.Error!void {
+        if (self.fallback or std.mem.eql(u8, self.id, "generic")) {
+            try jw.write("generic");
+            return;
+        }
+        try jw.beginObject();
+        try jw.objectField("id");
+        try jw.write(self.id);
+        try jw.objectField("version");
+        try jw.write(self.version);
+        try jw.endObject();
+    }
+
+    /// Parses either `"generic"` string or `{"id":...,"version":...}` object.
+    pub fn jsonParse(a: Allocator, source: anytype, options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!GuideRef {
+        const tok = try source.nextAlloc(a, options.allocate orelse .alloc_if_needed);
+        switch (tok) {
+            .string, .allocated_string => |s| return .{ .id = s, .version = "", .fallback = std.mem.eql(u8, s, "generic") },
+            .object_begin => {
+                var id: []const u8 = "";
+                var ver: []const u8 = "";
+                while (true) {
+                    const ktok = try source.nextAlloc(a, options.allocate orelse .alloc_if_needed);
+                    switch (ktok) {
+                        .object_end => break,
+                        .string, .allocated_string => |k| {
+                            if (std.mem.eql(u8, k, "id")) {
+                                const vt = try source.nextAlloc(a, options.allocate orelse .alloc_if_needed);
+                                id = switch (vt) {
+                                    .string, .allocated_string => |s| s,
+                                    else => return error.UnexpectedToken,
+                                };
+                            } else if (std.mem.eql(u8, k, "version")) {
+                                const vt = try source.nextAlloc(a, options.allocate orelse .alloc_if_needed);
+                                ver = switch (vt) {
+                                    .string, .allocated_string => |s| s,
+                                    else => return error.UnexpectedToken,
+                                };
+                            } else {
+                                try source.skipValue();
+                            }
+                        },
+                        else => return error.UnexpectedToken,
+                    }
+                }
+                return .{ .id = id, .version = ver, .fallback = std.mem.eql(u8, id, "generic") };
+            },
+            else => return error.UnexpectedToken,
+        }
+    }
 };
 
 /// Durable per-version lineage metadata stored at `iters/iter_NN.json`.
@@ -83,12 +244,16 @@ pub const VersionRecord = struct {
     steps: ?u32 = null,
     rgba: ?bool = null,
     loras: []const iprefs.VersionLora = &.{},
+    /// Trigger words injected for active LoRAs (`#63.5`).
+    triggers: []const []const u8 = &.{},
     /// Optional 0..1000 `[y0, x0, y1, x1]` local retouch region.
     region: ?[4]u32 = null,
     /// Linear edit depth (must stay `<= 2`).
     depth: u32 = 0,
     /// Lifecycle status: `"candidate" | "kept" | "dropped" | "final"`.
     status: []const u8 = "candidate",
+    /// Optional turn stop reason recorded on kept/final versions (`accepted|no_progress|round_limit|step_limit|cancelled`, `#68`).
+    stop_reason: ?[]const u8 = null,
 };
 
 /// One checklist item verdict emitted by the blind structured auditor.
@@ -422,7 +587,8 @@ pub fn applyTurnImagePrefs(
             .v = 1,
             .request = fallback_request,
             .checklist = &.{},
-            .limits = tracker.user_limits,
+            .limits = tracker.limits,
+            .user_limits = tracker.user_limits,
             .image = merged_prefs,
         }) catch |err| {
             std.log.scoped(.imagine).debug("applyTurnImagePrefs initial plan save failed: {t}", .{err});
@@ -430,8 +596,8 @@ pub fn applyTurnImagePrefs(
     }
 }
 
-/// Replaces `limits` in `plan.json` (creating a minimal plan stub if none exists yet)
-/// BEFORE the first tool runs when a turn specifies user `limits` (`#57.4`).
+/// Replaces `user_limits` and `limits` in `plan.json` (creating a minimal plan stub if none exists yet)
+/// BEFORE the first tool runs when a turn specifies user `limits` (`#57.4`, `#63.7`).
 pub fn applyTurnLimits(
     gpa: Allocator,
     backend: dc.Backend,
@@ -449,6 +615,7 @@ pub fn applyTurnLimits(
         defer plan.deinit();
         var updated = plan.record;
         updated.limits = lim;
+        updated.user_limits = lim;
         savePlan(gpa, backend, sid, updated) catch |err| {
             std.log.scoped(.imagine).debug("applyTurnLimits savePlan failed: {t}", .{err});
         };
@@ -458,6 +625,7 @@ pub fn applyTurnLimits(
             .request = fallback_request,
             .checklist = &.{},
             .limits = lim,
+            .user_limits = lim,
         }) catch |err| {
             std.log.scoped(.imagine).debug("applyTurnLimits initial plan save failed: {t}", .{err});
         };
@@ -465,17 +633,28 @@ pub fn applyTurnLimits(
 }
 
 /// Formats a concise per-turn directive telling the model the user's hard limits
-/// at the start of the turn without mutating the position-0 system prompt (`#57.4`).
+/// at the start of the turn without mutating the position-0 system prompt (`#57.4`, `#68`).
 pub fn formatLimitsDirective(gpa: Allocator, lim: PlanLimits) Allocator.Error![]u8 {
     const n = lim.normalized();
+    const check_note: []const u8 = if (!n.check) "; check=false: do NOT call audit_image" else "";
+    if (n.rounds) |r| {
+        return gpa.print(
+            "\n[USER LIMITS (hard ceiling — you may use less, never more): drafts<={d}, check={}, rounds<={d}{s}{s}]",
+            .{
+                n.drafts,
+                n.check,
+                r,
+                check_note,
+                if (r == 0) "; rounds=0: never retouch autonomously after an audit" else "",
+            },
+        );
+    }
     return gpa.print(
-        "\n[USER LIMITS (hard ceiling — you may use less, never more): drafts<={d}, check={}, rounds<={d}{s}{s}]",
+        "\n[USER LIMITS (hard ceiling — you may use less, never more): drafts<={d}, check={}, rounds=unlimited (no round limit: retouch until the audit accepts, or until another try would not make it better; stop if the same defects repeat twice in a row){s}]",
         .{
             n.drafts,
             n.check,
-            n.rounds,
-            if (!n.check) "; check=false: do NOT call audit_image" else "",
-            if (n.rounds == 0) "; rounds=0: never retouch autonomously after an audit" else "",
+            check_note,
         },
     );
 }
@@ -519,6 +698,18 @@ pub fn saveVersionRecord(gpa: Allocator, backend: dc.Backend, sid: []const u8, r
 
 /// Updates the `status` field (`"kept" | "dropped" | "final"`) of an existing `iters/iter_NN.json`.
 pub fn updateVersionStatus(gpa: Allocator, backend: dc.Backend, sid: []const u8, iter_n: u32, new_status: []const u8) Allocator.Error!void {
+    return updateVersionStatusWithReason(gpa, backend, sid, iter_n, new_status, null);
+}
+
+/// Updates the `status` and optional `stop_reason` of an existing `iters/iter_NN.json` (`#68`).
+pub fn updateVersionStatusWithReason(
+    gpa: Allocator,
+    backend: dc.Backend,
+    sid: []const u8,
+    iter_n: u32,
+    new_status: []const u8,
+    stop_reason: ?[]const u8,
+) Allocator.Error!void {
     if (iter_n == 0) return;
     const rel = try gpa.print("iters/iter_{d:0>2}.json", .{iter_n});
     defer gpa.free(rel);
@@ -530,6 +721,7 @@ pub fn updateVersionStatus(gpa: Allocator, backend: dc.Backend, sid: []const u8,
     const a = arena.allocator();
     var rec = parseVersionFlexible(a, iter_n, raw) orelse return;
     rec.status = new_status;
+    if (stop_reason) |sr| rec.stop_reason = sr;
     saveVersionRecord(gpa, backend, sid, rec) catch |err| {
         std.log.scoped(.imagine).debug("updateVersionStatus save failed: {t}", .{err});
     };
@@ -595,9 +787,9 @@ pub fn rebuildTrackerFromArtifacts(
     if (try loadPlan(gpa, backend, sid)) |plan_val| {
         var plan = plan_val;
         defer plan.deinit();
-        const lim = plan.record.limits.normalized();
-        tracker.limits = lim;
-        tracker.user_limits = lim;
+        const u_lim = (plan.record.user_limits orelse plan.record.limits).normalized();
+        tracker.user_limits = u_lim;
+        tracker.limits = PlanLimits.clampToCeiling(plan.record.limits, u_lim);
         try tracker.setImagePrefs(gpa, plan.record.image);
     }
 
@@ -681,7 +873,8 @@ pub fn rebuildTrackerFromArtifacts(
                     }
                 }
                 const h = try failedIdSetHash(gpa, rec.value.failed_ids);
-                _ = tracker.recordAuditHash(rec.value.n, rec.value.accepted, h);
+                const stop_triggered = tracker.recordAuditHash(rec.value.n, rec.value.accepted, h);
+                tracker.updateStopReason(rec.value.accepted, stop_triggered);
             }
         }
     }
@@ -700,7 +893,8 @@ pub fn rebuildTrackerFromArtifacts(
                 }
             }
             const h = try failedIdSetHash(gpa, rec.value.failed_ids);
-            _ = tracker.recordAuditHash(rec.value.n, rec.value.accepted, h);
+            const stop_triggered = tracker.recordAuditHash(rec.value.n, rec.value.accepted, h);
+            tracker.updateStopReason(rec.value.accepted, stop_triggered);
         }
     }
 }
@@ -734,9 +928,11 @@ fn parseVersionFlexible(a: Allocator, fallback_n: u32, raw_json: []const u8) ?Ve
         steps: ?u32 = null,
         rgba: ?bool = null,
         loras: []const iprefs.VersionLora = &.{},
+        triggers: []const []const u8 = &.{},
         region: ?[4]u32 = null,
         depth: ?u32 = null,
         status: []const u8 = "candidate",
+        stop_reason: ?[]const u8 = null,
         edit: ?bool = null,
     };
     const parsed = std.json.parseFromSlice(Flex, a, raw_json, .{
@@ -762,9 +958,11 @@ fn parseVersionFlexible(a: Allocator, fallback_n: u32, raw_json: []const u8) ?Ve
         .steps = f.steps,
         .rgba = f.rgba,
         .loras = f.loras,
+        .triggers = f.triggers,
         .region = f.region,
         .depth = f.depth orelse 0,
         .status = f.status,
+        .stop_reason = f.stop_reason,
     };
 }
 
@@ -788,108 +986,4 @@ fn isInList(list: []const []const u8, needle: []const u8) bool {
         if (std.ascii.eqlIgnoreCase(item, needle)) return true;
     }
     return false;
-}
-
-test "director_store #54: rebuild matches live tracker, stop rule on IDs, malformed audit, leave defect & legacy session" {
-    const gpa = std.testing.allocator;
-
-    // 1. Stop rule on failed ID set (two differently worded rejections with same failed IDs).
-    const a1_raw =
-        \\{"accepted":false,"verdicts":[{"id":"c1","pass":true,"note":"ok","bbox":null},{"id":"c2","pass":false,"note":"text misspelled","bbox":[10,20,100,400]}],"summary":"bad text","recommended_op":"edit"}
-    ;
-    const a2_raw =
-        \\{"accepted":false,"verdicts":[{"id":"c2","pass":false,"note":"completely different wording about typography","bbox":[12,22,102,405]},{"id":"c1","pass":true,"note":"looks fine","bbox":null}],"summary":"still wrong letters","recommended_op":"region"}
-    ;
-    var aud1 = try parseAuditResponse(gpa, 1, a1_raw, &.{});
-    defer aud1.deinit();
-    var aud2 = try parseAuditResponse(gpa, 2, a2_raw, &.{});
-    defer aud2.deinit();
-    try std.testing.expect(!aud1.record.accepted);
-    try std.testing.expect(!aud2.record.accepted);
-
-    const h1 = try failedIdSetHash(gpa, aud1.record.failed_ids);
-    const h2 = try failedIdSetHash(gpa, aud2.record.failed_ids);
-    try std.testing.expectEqual(h1, h2);
-
-    var live: v1.DirectorTracker = .{};
-    defer live.deinit(gpa);
-    live.limits = .{ .drafts = 4, .check = true, .rounds = 2 };
-    try live.record(gpa, 1, "poster prompt", 42, 1024, 1024, null);
-    try live.record(gpa, 2, "fix title", 43, 1024, 1024, 1);
-    try std.testing.expect(!live.recordAuditHash(1, aud1.record.accepted, h1));
-    try std.testing.expect(live.recordAuditHash(2, aud2.record.accepted, h2));
-
-    // 2. Persist to MockBackend and rebuild from disk -> must equal live tracker!
-    var mock: v1.MockBackend = .{ .gpa = gpa };
-    defer mock.deinit();
-    try savePlan(gpa, mock.backend(), "s-1", .{
-        .request = "coffee poster",
-        .checklist = &.{
-            .{ .id = "c1", .text = "steaming cup" },
-            .{ .id = "c2", .text = "title says CAFE" },
-        },
-        .limits = live.limits,
-    });
-    try mock.backend().putArtifact(gpa, "s-1", "iters/iter_01.png", "PNG1");
-    try mock.backend().putArtifact(gpa, "s-1", "iters/iter_02.png", "PNG2");
-    try saveVersionRecord(gpa, mock.backend(), "s-1", .{
-        .n = 1,
-        .op = "generate",
-        .parents = &.{},
-        .prompt = "poster prompt",
-        .model = "ideogram-4.6",
-        .w = 1024,
-        .h = 1024,
-        .seed = 42,
-        .depth = 0,
-    });
-    try saveVersionRecord(gpa, mock.backend(), "s-1", .{
-        .n = 2,
-        .op = "region",
-        .parents = &.{"1"},
-        .prompt = "fix title",
-        .model = "qwen-image-2.1-turbo",
-        .w = 1024,
-        .h = 1024,
-        .seed = 43,
-        .region = .{ 10, 20, 100, 400 },
-        .depth = 1,
-    });
-    try saveAuditRecord(gpa, mock.backend(), "s-1", aud1.record);
-    try saveAuditRecord(gpa, mock.backend(), "s-1", aud2.record);
-
-    var rebuilt: v1.DirectorTracker = .{};
-    defer rebuilt.deinit(gpa);
-    try rebuildTrackerFromArtifacts(gpa, mock.backend(), "s-1", &rebuilt);
-
-    try std.testing.expectEqual(live.limits.drafts, rebuilt.limits.drafts);
-    try std.testing.expectEqual(live.limits.rounds, rebuilt.limits.rounds);
-    try std.testing.expectEqual(live.iters.items.len, rebuilt.iters.items.len);
-    try std.testing.expectEqual(live.iters.items[1].edit_depth, rebuilt.iters.items[1].edit_depth);
-    try std.testing.expectEqual(live.findDuplicate("poster prompt", 42, 1024, 1024), rebuilt.findDuplicate("poster prompt", 42, 1024, 1024));
-    try std.testing.expectEqual(live.stale_reject_streak, rebuilt.stale_reject_streak);
-    try std.testing.expectEqual(live.last_issue_hash, rebuilt.last_issue_hash);
-
-    // 3. `leave` defect excludes `c2` from audit -> becomes accepted!
-    try addLeftDefect(gpa, mock.backend(), "s-1", "c2");
-    var left = try loadLeftDefects(gpa, mock.backend(), "s-1");
-    defer left.deinit();
-    try std.testing.expect(left.contains("c2"));
-    var aud_left = try parseAuditResponse(gpa, 2, a2_raw, left.ids);
-    defer aud_left.deinit();
-    try std.testing.expect(aud_left.record.accepted);
-    try std.testing.expectEqual(@as(usize, 0), aud_left.record.failed_ids.len);
-
-    // 4. Malformed audit returns error.MalformedAudit cleanly.
-    try std.testing.expectError(error.MalformedAudit, parseAuditResponse(gpa, 1, "not json at all", &.{}));
-    try std.testing.expectError(error.MalformedAudit, parseAuditResponse(gpa, 1, "{\"summary\":\"missing fields\"}", &.{}));
-
-    // 5. Legacy session without any JSON records still rebuilds safely.
-    var legacy_mock: v1.MockBackend = .{ .gpa = gpa };
-    defer legacy_mock.deinit();
-    try legacy_mock.backend().putArtifact(gpa, "s-old", "iters/iter_01.png", "PNG");
-    var legacy_tr: v1.DirectorTracker = .{};
-    defer legacy_tr.deinit(gpa);
-    try rebuildTrackerFromArtifacts(gpa, legacy_mock.backend(), "s-old", &legacy_tr);
-    try std.testing.expectEqual(@as(usize, 1), legacy_tr.iters.items.len);
 }
