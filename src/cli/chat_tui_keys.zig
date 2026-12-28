@@ -7,6 +7,7 @@ const chat_stream = @import("chat_stream.zig");
 const chat_agents = @import("chat_agents.zig");
 const chat_dictate = @import("chat_dictate.zig");
 const chat_films = @import("chat_films.zig");
+const chat_look = @import("chat_look.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_sessions = @import("chat_sessions.zig");
 const chat_spaces = @import("chat_spaces.zig");
@@ -82,6 +83,7 @@ pub const palette_commands = [_]tui.widgets.command_palette.PaletteItem{
     .{ .id = "dictate", .label = "Dictate", .description = "hold space, or this key, and speak", .keybind = "ctrl+n" },
     .{ .id = "toggle_thoughts", .label = "Open the steps", .description = "thoughts, commands, results", .keybind = "ctrl+t" },
     .{ .id = "toggle_agents", .label = "Agents", .description = "watch them, talk to them", .keybind = "alt+a" },
+    .{ .id = "pick_picture", .label = "Pictures", .description = "go to them, see one large", .keybind = "alt+i" },
     .{ .id = "cycle_reasoning", .label = "How much it thinks", .description = "low, medium, high, off", .keybind = "alt+r" },
     .{ .id = "cycle_guard", .label = "Who decides", .description = "ask, a judge, strict, nobody", .keybind = "ctrl+x g" },
     .{ .id = "toggle_afk", .label = "I am away", .description = "refuses instead of asking", .keybind = "/afk" },
@@ -134,6 +136,7 @@ pub const ChatAction = enum {
     talk,
     toggle_thoughts,
     toggle_agents,
+    pick_picture,
     cycle_math_mode,
     cycle_guard,
     cycle_reasoning,
@@ -154,6 +157,7 @@ pub const chat_keys = tui.keymap.Keymap(ChatAction, &.{
     .{ .chord = "ctrl+n", .action = .dictate, .label = "Dictate" },
     .{ .chord = "ctrl+t", .action = .toggle_thoughts, .label = "Thoughts" },
     .{ .chord = "alt+a", .action = .toggle_agents, .label = "Agents" },
+    .{ .chord = "alt+i", .action = .pick_picture, .label = "Pictures" },
     .{ .chord = "alt+m", .action = .cycle_math_mode, .label = "Math" },
     .{ .chord = "shift+tab", .action = .cycle_guard, .label = "Guard" },
     .{ .chord = "alt+r", .action = .cycle_reasoning, .label = "Think" },
@@ -169,6 +173,7 @@ pub fn handleKey(
     k: tui.input.KeyEvent,
     ctx: *tui.app.Context(chat_tui.ChatAsyncEvent),
 ) Allocator.Error!void {
+    if (chat_look.handleKey(self, k, ctx)) return;
     if (try chat_dictate.first(self, k, ctx)) return;
     if (self.talking.isOn() and try chat_talk.handleKey(self, k, ctx)) return;
     if (k.kind == .release) return;
@@ -387,6 +392,11 @@ pub fn handleKey(
                 ctx.markDirty();
                 return;
             },
+            .pick_picture => {
+                chat_look.pick(self);
+                ctx.markDirty();
+                return;
+            },
             .toggle_agents => {
                 self.toggleAgentsPanel(ctx);
                 ctx.markDirty();
@@ -554,6 +564,8 @@ pub fn executePaletteCommand(
         if (self.streaming) {
             self.cancelActiveTurn(ctx.io, true);
         }
+    } else if (std.mem.eql(u8, cmd_id, "pick_picture")) {
+        chat_look.pick(self);
     } else if (std.mem.eql(u8, cmd_id, "toggle_agents")) {
         self.toggleAgentsPanel(ctx);
     } else if (space_ids.get(cmd_id)) |space| {

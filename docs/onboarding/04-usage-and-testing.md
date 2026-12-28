@@ -81,6 +81,7 @@ In `tau chat`:
 | `Ctrl+X` then `i` / `o` / `l` / `u` | Imagine / sessions / models / usage; the other letters show under the line |
 | Hold `Space` / `Ctrl+N` | Dictates at the cursor until the key is let go / until any key. `Esc` drops it. Nothing is sent before `Enter` |
 | `Ctrl+O` | Starts and ends a spoken conversation in this thread. Meanwhile `Esc` quiets tau, then ends it; `M` mutes the microphone, `T` shows the thread (a wide window shows both), `Tab` changes the voice, the pace, the tools |
+| Click a picture, or `Alt+I`, arrows, `Enter` | Makes it large; a click, `Esc` or `Q` puts it back. Wheel, `+` `-`, double click: nearer; drag, wheel button or arrows: around in it; `0`: all of it; `←` `→`: the others of the group |
 | `Ctrl+T` | Opens the steps of the turns |
 | `Shift+Tab` in a thread / `Alt+R` / `Alt+A` / `Alt+M` | Who decides / how much tau thinks / agents / formulas |
 | `Enter` / `Esc` while tau works | Tells it something / stops it |
@@ -92,7 +93,7 @@ In `tau chat`:
 - Dictation is written down by the daemon (`POST /v1/audio/transcriptions`) from what `pw-cat`, `parec` or `sox` records; no sound is kept. Dictated words are underlined with dots, and typed again once corrected; a message says which ones it has (`dictated`). Over SSH there is none: the microphone is on the other side.
 - A conversation goes through `GET /sessions/:id/voice` of the daemon, which hears, decides and speaks; `tau chat` only records and plays. It needs a voice engine behind the daemon (`tau` says so when there is none).
 - From 150 columns a second panel stands on the right: the film or the cloud, else the agents, the pictures, the step under way with its command and what came out, or tau at rest.
-- Pictures need the Kitty graphics protocol; elsewhere (tmux, plain terminals) they are drawn with quarter blocks.
+- Pictures need the Kitty graphics protocol; elsewhere (tmux, plain terminals) they are drawn with quarter blocks, also when large (a move then draws the cells again, which is heavier over SSH).
 
 ---
 

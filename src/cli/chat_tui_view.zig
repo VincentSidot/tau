@@ -10,6 +10,7 @@ const chat_dictate = @import("chat_dictate.zig");
 const chat_films = @import("chat_films.zig");
 const chat_models = @import("chat_models.zig");
 const chat_entry = @import("chat_entry.zig");
+const chat_look = @import("chat_look.zig");
 const chat_reel = @import("chat_reel.zig");
 const chat_side = @import("chat_side.zig");
 const chat_spaces = @import("chat_spaces.zig");
@@ -58,6 +59,11 @@ pub fn renderView(self: *const Model, surf: Surface, theme: Theme) void {
     m.films.cols = w;
     m.films.rows = h;
     if (m.films.isWhole()) return m.films.render(m.gpa, surf, theme);
+    if (chat_look.isOpen(m)) {
+        reviveImages(m, surf.screen);
+        chat_look.render(m, surf, theme);
+        return uploadImages(m, surf.screen);
+    }
     const beside = m.agents.open and !m.agents.zoomed and w >= agents_from and w < tui.layout.side_from;
     const split = m.agents.computeBodyRects(.{ .x = 0, .y = 0, .w = w, .h = h });
     const page = if (beside) surf.sub(split.chat_rect) else surf;
@@ -96,7 +102,8 @@ pub fn renderView(self: *const Model, surf: Surface, theme: Theme) void {
         p.drawers();
     }
     if (stage) chat_talk_view.cloud(&p) else p.body(!beside);
-    if (surf.screen.kitty_graphics) p.uploadImages();
+    chat_look.mark(m, surf, theme);
+    uploadImages(m, surf.screen);
     p.line();
     if (talks) chat_start.menu(&p);
 }
@@ -548,47 +555,13 @@ pub const Page = struct {
 
     fn thread(p: *Page, rect: tui.buffer.Rect) void {
         p.m.scroll.last_viewport_rows = rect.h;
-        p.reviveImages();
+        reviveImages(p.m, p.surf.screen);
+        chat_look.reach(p.m);
         p.m.scroll.render(p.surf.sub(rect), p.theme);
         const rows = chat_films.band_rows;
         if (!p.isWide() and p.m.films.inBand() and p.m.scroll.lineCount() + 1 + rows <= rect.h and p.edge >= margin_x + chat_films.band_cols) {
             p.m.films.render(p.m.gpa, p.surf.sub(.{ .x = margin_x, .y = rect.y + rect.h - rows, .w = p.edge - margin_x, .h = rows }), p.theme);
         }
-    }
-
-    /// A picture that left the screen may have left the terminal too: it is sent again.
-    fn reviveImages(p: *Page) void {
-        var buf: [32]u32 = undefined;
-        const screen = p.surf.screen;
-        const vanished = screen.drainVanishedImageIds(&buf);
-        if (p.m.pictures_era != screen.era()) {
-            p.m.pictures_era = screen.era();
-            p.m.math_cache.forgetUploads();
-            p.m.image_cache.clear();
-            for (p.m.entries.items) |*e| for (e.images.items) |*img| {
-                img.needs_reupload = true;
-            };
-            if (p.m.editor.activePreviewAttachmentMut()) |att| {
-                _ = tui.widgets.attachments.AttachmentStore.ensureKittyUploaded(att, screen, &p.m.image_cache) catch |err| log.warn("the picture on the line could not be sent again: {t}", .{err});
-            }
-        }
-        if (vanished.len == 0) return;
-        p.m.math_cache.markVanished(vanished);
-        for (p.m.entries.items) |*e| for (e.images.items) |*img| {
-            if (std.mem.findScalar(u32, vanished, img.image_id) != null) img.needs_reupload = true;
-        };
-    }
-
-    fn uploadImages(p: *Page) void {
-        const screen = p.surf.screen;
-        p.m.math_cache.flushUploads(screen) catch |err| log.warn("math PNG upload flush failed: {t}", .{err});
-        for (p.m.entries.items) |*e| for (e.images.items) |*img| {
-            if (!img.needs_reupload or img.png_bytes.len == 0 or !screen.hasBackPlacementForImage(img.image_id)) continue;
-            screen.queueImageUploadDirect(img.image_id, .png, img.px_w, img.px_h, img.png_bytes) catch |err| {
-                log.warn("feed PNG re-upload failed: {t}", .{err});
-            };
-            img.needs_reupload = false;
-        };
     }
 
     // -- the line
@@ -667,15 +640,54 @@ pub const Page = struct {
     fn usualKeys(p: *Page) []const u8 {
         const m = p.m;
         const steps = m.reel.turn.steps.items.len > 0;
+        if (m.look.picked != null) return "enter makes it large   arrows go on   esc leaves";
         if (m.scroll.scroll_from_bottom > 0) return "ctrl+end goes back down";
         if (m.streaming or m.shell_running) return "esc stops it";
         if (m.state.show_thoughts) return "ctrl+t closes the steps";
         // Said after the first answer: the names of the views are not on this page.
         const views = chat_spaces.keys_hint;
         if (m.views_new and m.entries.items.len > 0) return if (steps and p.w >= 76) "ctrl+t opens the steps   " ++ views else views;
+        if (m.places.len > 0) return "alt+i the pictures   ctrl+o talks";
         return if (steps) "ctrl+t opens the steps   ctrl+o talks" else "ctrl+o talks   ctrl+p everything";
     }
 };
+
+/// A picture that left the screen may have left the terminal too: it is sent again.
+fn reviveImages(m: *Model, screen: *tui.buffer.Screen) void {
+    var buf: [32]u32 = undefined;
+    const vanished = screen.drainVanishedImageIds(&buf);
+    if (m.pictures_era != screen.era()) {
+        m.pictures_era = screen.era();
+        m.math_cache.forgetUploads();
+        m.image_cache.clear();
+        m.look.full_sent = false;
+        for (m.entries.items) |*e| for (e.images.items) |*img| {
+            img.needs_reupload = true;
+        };
+        if (m.editor.activePreviewAttachmentMut()) |att| {
+            _ = tui.widgets.attachments.AttachmentStore.ensureKittyUploaded(att, screen, &m.image_cache) catch |err| log.warn("the picture on the line could not be sent again: {t}", .{err});
+        }
+    }
+    if (vanished.len == 0) return;
+    m.math_cache.markVanished(vanished);
+    if (std.mem.findScalar(u32, vanished, m.look.full_id) != null) m.look.full_sent = false;
+    for (m.entries.items) |*e| for (e.images.items) |*img| {
+        if (std.mem.findScalar(u32, vanished, img.image_id) != null) img.needs_reupload = true;
+    };
+}
+
+/// Sends those that are on the screen and that the terminal has no more.
+fn uploadImages(m: *Model, screen: *tui.buffer.Screen) void {
+    if (!screen.kitty_graphics) return;
+    m.math_cache.flushUploads(screen) catch |err| log.warn("math PNG upload flush failed: {t}", .{err});
+    for (m.entries.items) |*e| for (e.images.items) |*img| {
+        if (!img.needs_reupload or img.png_bytes.len == 0 or !screen.hasBackPlacementForImage(img.image_id)) continue;
+        screen.queueImageUploadDirect(img.image_id, .png, img.px_w, img.px_h, img.png_bytes) catch |err| {
+            log.warn("feed PNG re-upload failed: {t}", .{err});
+        };
+        img.needs_reupload = false;
+    };
+}
 
 /// Draws a picture in the cells `at` of `surf`, where a click finds it.
 pub fn drawPicture(p: *Page, surf: Surface, at: tui.buffer.Rect, img: *const chat_entry.EntryImage, placement: u32) void {

@@ -126,7 +126,7 @@ pub fn play(m: *Model, name: Name) void {
         if (urgent and name != .ask and name != .halt) return;
     }
     const writing = m.editor.slice().len > 0 or m.palette.open or m.sessions.open or m.model_ui.list.open;
-    const calm = !writing and (name == .opening or m.now_ms - m.last_key_ms >= calm_ms);
+    const calm = !writing and m.look.at == null and (name == .opening or m.now_ms - m.last_key_ms >= calm_ms);
     const whole = calm and !f.seen.contains(name);
     f.seen.insert(name);
     if (!whole and name == .picture) return m.hear(.land);

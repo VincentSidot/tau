@@ -26,6 +26,7 @@ const chat_start = @import("chat_start.zig");
 const chat_tui_keys = @import("chat_tui_keys.zig");
 const chat_tui_view = @import("chat_tui_view.zig");
 const sound = @import("sound.zig");
+const chat_look = @import("chat_look.zig");
 const chat_reel = @import("chat_reel.zig");
 const chat_imagine = @import("chat_imagine.zig");
 const chat_motion = @import("chat_motion.zig");
@@ -149,6 +150,8 @@ pub const ChatTuiModel = struct {
     side: chat_side.Side = .{},
     /// The pictures of the frame, where a click finds them.
     places: tui.widgets.gallery.Places = .{},
+    /// The one that is looked at alone.
+    look: chat_look.Look = .{},
     dictate: chat_dictate.Dictate = .{},
     talking: chat_talk.Talking = .{},
     speaker: sound.Speaker = .{},
@@ -254,6 +257,7 @@ pub const ChatTuiModel = struct {
         self.sessions.deinit();
         self.films.deinit(self.gpa);
         self.side.deinit(self.gpa);
+        self.look.deinit(self.gpa);
         self.speaker.deinit();
         chat_dictate.close(self);
         if (self.away) |*a| a.deinit(self, io);
@@ -379,7 +383,7 @@ pub const ChatTuiModel = struct {
 
     /// The line moves only for someone who looks, near enough for it to cost nothing.
     pub fn isMoving(self: *const ChatTuiModel) bool {
-        if (self.motion == .off or self.state.term_env.remote or !self.focus) return false;
+        if (self.motion == .off or self.state.term_env.remote or !self.focus or chat_look.isOpen(self)) return false;
         return self.lineState() != .rest or self.now_ms - self.last_key_ms < 60_000;
     }
 
@@ -434,6 +438,7 @@ pub const ChatTuiModel = struct {
                 ctx.markDirty();
             },
             .mouse => |m| {
+                if (chat_look.mouse(self, m, ctx)) return;
                 // Nothing leaves the line while words come into it.
                 if (self.dictate.isOn() and m.kind == .press) return;
                 if (self.approval_modal.open) {
@@ -557,6 +562,7 @@ pub const ChatTuiModel = struct {
             ctx.markDirty();
         }
 
+        chat_look.clock(self, ctx);
         chat_dictate.clock(self, ctx);
         chat_talk.clock(self, ctx);
         const moving = self.isMoving();
@@ -573,7 +579,8 @@ pub const ChatTuiModel = struct {
         const second = @divTrunc(self.now_ms, 1000) != @divTrunc(was, 1000);
         const blinks = moving and self.tick_count % blink_ticks == 0;
         if (self.streaming and (second or blinks)) self.tail_version +%= 1;
-        if (second or blinks) ctx.markDirty();
+        // Behind a large picture there is nothing to draw.
+        if ((second or blinks) and !chat_look.isOpen(self)) ctx.markDirty();
     }
 
     /// The square of the step under way is off, for a moment.
@@ -707,6 +714,7 @@ test {
     _ = @import("chat_start.zig");
     _ = @import("chat_talk_test.zig");
     _ = @import("chat_side_test.zig");
+    _ = @import("chat_look_test.zig");
     _ = @import("lyrics.zig");
     _ = @import("talk.zig");
 }

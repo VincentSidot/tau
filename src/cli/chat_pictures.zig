@@ -13,7 +13,9 @@ const log = std.log.scoped(.chat);
 const Queue = std.Io.Queue(tui.app.AppEvent(chat_stream.ChatAsyncEvent));
 
 /// Longest side sent to the terminal: more is lost in the cells, and slow far away.
-const max_side = 768;
+pub const max_side = 768;
+/// Longest side drawn with characters when one looks at a picture alone.
+const alone_side = 2048;
 /// Longest side of what is drawn with characters when the terminal shows no picture.
 const mosaic_side = 96;
 const max_file = 64 << 20;
@@ -72,6 +74,68 @@ pub const Arrival = struct {
         if (self.picture) |*p| p.deinit(gpa);
     }
 };
+
+/// A picture that someone looks at alone: all of it is wanted.
+pub const Want = struct {
+    ticket: u64,
+    /// Path of the session, and where it keeps the picture. Without them it is `file`.
+    path: []u8 = &.{},
+    src: []u8 = &.{},
+    file: []u8 = &.{},
+    /// Longest side that is of use.
+    most: u32 = std.math.maxInt(u32),
+    /// Its colors are wanted, for a terminal that shows no picture.
+    pixels: bool = false,
+
+    /// Releases what it names.
+    pub fn deinit(self: *Want, gpa: Allocator) void {
+        gpa.free(self.path);
+        gpa.free(self.src);
+        gpa.free(self.file);
+    }
+};
+
+/// All of a picture.
+pub const Full = struct {
+    ticket: u64,
+    png: []u8 = &.{},
+    w: u32 = 0,
+    h: u32 = 0,
+    pixels: ?protocol.png.RgbImage = null,
+
+    /// Releases it.
+    pub fn deinit(self: *Full, gpa: Allocator) void {
+        gpa.free(self.png);
+        if (self.pixels) |*p| p.deinit(gpa);
+    }
+
+    fn of(gpa: Allocator, want: Want, bytes: []const u8) Picture.Error!Full {
+        const info = protocol.png_meta.parsePngInfo(bytes) catch return error.InvalidPng;
+        const large = @max(info.width, info.height) > want.most;
+        if (!want.pixels and !large) return .{ .ticket = want.ticket, .png = try gpa.dupe(u8, bytes), .w = info.width, .h = info.height };
+        var img = try protocol.png.decodeRgb(gpa, bytes);
+        errdefer img.deinit(gpa);
+        const most = @min(want.most, if (want.pixels) @as(u32, alone_side) else want.most);
+        if (@max(img.width, img.height) > most) {
+            const small = try protocol.png.shrink(gpa, img, most);
+            img.deinit(gpa);
+            img = small;
+        }
+        if (want.pixels) return .{ .ticket = want.ticket, .w = info.width, .h = info.height, .pixels = img };
+        const png = try protocol.png.encodeRgb(gpa, img);
+        defer img.deinit(gpa);
+        return .{ .ticket = want.ticket, .png = png, .w = img.width, .h = img.height };
+    }
+};
+
+/// Brings all of a picture. Takes ownership of `want`.
+pub fn fullWorker(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, want: Want, queue: *Queue) void {
+    var own = want;
+    defer own.deinit(gpa);
+    if (own.src.len > 0) own.file = fetchFile(gpa, io, endpoint, own.path, own.src) orelse return;
+    var full = Full.of(gpa, own, own.file) catch |err| return log.debug("a picture stays small: {t}", .{err});
+    queue.putOneUncancelable(io, .{ .custom = .{ .full_picture = full } }) catch full.deinit(gpa);
+}
 
 /// How far the drawing under way is.
 pub const Progress = struct {
@@ -222,6 +286,16 @@ pub fn wanted(gpa: Allocator, entries: []const chat_entry.ChatEntry) Allocator.E
 }
 
 fn fetch(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, session_path: []const u8, src: []const u8) ?Picture {
+    const file = fetchFile(gpa, io, endpoint, session_path, src) orelse return null;
+    defer gpa.free(file);
+    return Picture.fromFile(gpa, file) catch |err| {
+        log.debug("a picture cannot be shown: {t}", .{err});
+        return null;
+    };
+}
+
+/// The file the session keeps under the name `src` (caller frees).
+fn fetchFile(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, session_path: []const u8, src: []const u8) ?[]u8 {
     const path = (if (std.mem.cutPrefix(u8, src, "media:")) |file|
         gpa.print("{s}/media/{s}", .{ session_path, file })
     else if (std.mem.cutPrefix(u8, src, "artifact:")) |file|
@@ -232,10 +306,7 @@ fn fetch(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, session_path: 
     var resp = http.requestJsonLimited(gpa, io, endpoint, "GET", path, null, max_file) catch return null;
     defer resp.deinit(gpa);
     if (resp.status != 200) return null;
-    return Picture.fromFile(gpa, resp.body) catch |err| {
-        log.debug("a picture cannot be shown: {t}", .{err});
-        return null;
-    };
+    return gpa.dupe(u8, resp.body) catch null;
 }
 
 /// Hands `picture` over to the interface; it still belongs to the caller when this fails.
@@ -260,6 +331,24 @@ test "a large picture is shrunk for the terminal, and keeps a small copy for the
     try std.testing.expectEqual(384, p.h);
     try std.testing.expectEqual(96, p.mosaic.?.width);
     try std.testing.expectError(error.InvalidPng, Picture.fromFile(gpa, "not a picture"));
+}
+
+test "all of a picture comes as it is, its size when it is far, its colors when they are wanted" {
+    const gpa = std.testing.allocator;
+    const px = try gpa.alloc(u8, 1000 * 500 * 3);
+    defer gpa.free(px);
+    @memset(px, 90);
+    const file = try protocol.png.encodeRgb(gpa, .{ .width = 1000, .height = 500, .pixels = px });
+    defer gpa.free(file);
+    var whole = try Full.of(gpa, .{ .ticket = 1 }, file);
+    defer whole.deinit(gpa);
+    try std.testing.expectEqualStrings(file, whole.png);
+    var far = try Full.of(gpa, .{ .ticket = 1, .most = 400 }, file);
+    defer far.deinit(gpa);
+    try std.testing.expect(far.w == 400 and far.h == 200 and far.pixels == null);
+    var cells = try Full.of(gpa, .{ .ticket = 1, .pixels = true }, file);
+    defer cells.deinit(gpa);
+    try std.testing.expect(cells.w == 1000 and cells.pixels.?.width == 1000 and cells.png.len == 0);
 }
 
 test "a preview has no mesh" {

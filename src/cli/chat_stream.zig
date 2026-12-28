@@ -226,6 +226,8 @@ pub const ChatAsyncEvent = union(enum) {
     drawing: chat_pictures.Progress,
     painters: chat_imagine.Painters,
     picture: chat_pictures.Arrival,
+    /// All of the picture that is looked at.
+    full_picture: chat_pictures.Full,
     sessions: chat_sessions.Snapshot,
     /// The microphone is open, and gave something.
     listening,
@@ -237,7 +239,7 @@ pub const ChatAsyncEvent = union(enum) {
     /// Comes from the turn that is followed, not from the daemon in general.
     pub fn isOfTurn(self: ChatAsyncEvent) bool {
         return switch (self) {
-            .telemetry, .tasks_snapshot, .models_snapshot, .model_action_done, .shell_done, .picture, .painters, .sessions, .listening, .dictated, .talk => false,
+            .telemetry, .tasks_snapshot, .models_snapshot, .model_action_done, .shell_done, .picture, .full_picture, .painters, .sessions, .listening, .dictated, .talk => false,
             else => true,
         };
     }
@@ -247,7 +249,7 @@ pub const ChatAsyncEvent = union(enum) {
         switch (self.*) {
             inline else => |*v| switch (@TypeOf(v.*)) {
                 []u8 => gpa.free(v.*),
-                chat_entry.ToolCall, ToolEndEvent, chat_perms.ApprovalEvent, chat_perms.ResolvedEvent, chat_shell.ShellResultEvent, chat_pictures.Arrival, dictation.Heard, talk.Told => v.deinit(gpa),
+                chat_entry.ToolCall, ToolEndEvent, chat_perms.ApprovalEvent, chat_perms.ResolvedEvent, chat_shell.ShellResultEvent, chat_pictures.Arrival, chat_pictures.Full, dictation.Heard, talk.Told => v.deinit(gpa),
                 chat_agents.OwnedTasksSnapshot, chat_sessions.Snapshot => v.deinit(),
                 else => {},
             },

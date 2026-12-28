@@ -97,6 +97,12 @@ pub const Places = struct {
         return p.image_id;
     }
 
+    /// The cells of that picture.
+    pub fn rectAt(self: *const Places, col: u16, row: u16) ?Rect {
+        const p = self.placeAt(col, row) orelse return null;
+        return p.rect;
+    }
+
     fn placeAt(self: *const Places, col: u16, row: u16) ?Place {
         for (self.items[0..self.len]) |p| {
             if (col >= p.rect.x and col < p.rect.x + p.rect.w and row >= p.rect.y and row < p.rect.y + p.rect.h) return p;

@@ -661,6 +661,21 @@ pub const ScrollView = struct {
         self.scroll_from_bottom = self.maxScroll();
     }
 
+    /// Scrolls just enough to show the picture `image_id`. Returns `false` when it is not there.
+    pub fn reveal(self: *ScrollView, image_id: u32) bool {
+        const img = for (self.images.items) |i| {
+            if (i.image_id == image_id) break i;
+        } else return false;
+        const vis: usize = self.last_viewport_rows;
+        const total = self.lines.items.len;
+        const first = total -| vis -| self.scroll_from_bottom;
+        const end = img.start_row + img.full_rows;
+        if (img.start_row < first + 1 or img.full_rows + 2 > vis) {
+            self.scroll_from_bottom = @min(self.maxScroll(), total -| vis -| (img.start_row -| 1));
+        } else if (end + 1 > first + vis) self.scroll_from_bottom = total -| (end + 1);
+        return true;
+    }
+
     /// Returns total visual line count.
     pub fn lineCount(self: *const ScrollView) usize {
         return self.lines.items.len;

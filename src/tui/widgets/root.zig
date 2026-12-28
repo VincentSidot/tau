@@ -18,6 +18,8 @@ pub const face = @import("face.zig");
 pub const flow = @import("flow.zig");
 /// Virtualized scrollable viewport with styled runs, scrollbar, and smooth Kitty image scroll cropping.
 pub const scroll_view = @import("scroll_view.zig");
+/// One picture alone, and the gestures on it.
+pub const lens = @import("lens.zig");
 /// Where pictures go, and which are on the screen.
 pub const gallery = @import("gallery.zig");
 /// Streaming-friendly Markdown, fenced code block, and diff renderer into `ScrollView`.

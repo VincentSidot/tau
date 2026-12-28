@@ -9,6 +9,7 @@ const chat_agents = @import("chat_agents.zig");
 const chat_dictate = @import("chat_dictate.zig");
 const chat_films = @import("chat_films.zig");
 const chat_perms = @import("chat_perms.zig");
+const chat_look = @import("chat_look.zig");
 const chat_pictures = @import("chat_pictures.zig");
 const chat_shell = @import("chat_shell.zig");
 const chat_talk = @import("chat_talk.zig");
@@ -224,6 +225,11 @@ pub fn handleAsyncEvent(
             }
             ctx.markDirty();
         },
+        .full_picture => |full| {
+            var own = full;
+            defer own.deinit(self.gpa);
+            chat_look.arrived(self, &own, ctx);
+        },
         .models_snapshot => |snap| {
             self.model_ui.applySnapshot(snap);
             ctx.markDirty();
@@ -269,10 +275,9 @@ fn placePicture(self: *ChatTuiModel, got: *chat_pictures.Arrival, ctx: *tui.app.
     // A new id each time: the terminal drops the places of an image that is sent again.
     const old = img.image_id;
     self.next_picture_id += 1;
-    if (ctx.caps.kitty_graphics) {
-        try ctx.screen.queueImageUploadDirect(self.next_picture_id, .png, p.w, p.h, p.png);
-        if (old != 0) try ctx.screen.queueImageDelete(old);
-    }
+    // It is sent when it is on the screen: see `uploadImages`.
+    img.needs_reupload = true;
+    if (ctx.caps.kitty_graphics and old != 0) try ctx.screen.queueImageDelete(old);
     std.mem.swap([]u8, &img.png_bytes, &p.png);
     std.mem.swap(?protocol.png.RgbImage, &img.mosaic, &p.mosaic);
     img.image_id = self.next_picture_id;
