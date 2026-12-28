@@ -106,8 +106,12 @@ const manual_img =
 ;
 
 const manual_history =
-    \\# /void/manual/history — Compaction Awareness & Past Turn Search
+    \\# /void/manual/history — Compaction Awareness, Context Control & Past Turn Search
     \\Read /void/self/compaction to see context usage and compacted node ranges.
+    \\- (ctx/status)                                        -> {:prompt-tokens :max-ctx :pct :images :turns :compactions}
+    \\- (ctx/compact {:summary "..." :keep-last 1 :keep-images :last-1 :pin-vars ['x]})
+    \\  Stages zero-LLM compaction (commits atomically after tool batch onto a fresh KV cache;
+    \\  :keep-images accepts :none, :last-1, :all, or [ImageRef/path...]).
     \\All past turns remain searchable in /void/self/history/ (streamed from store, 0 extra RAM):
     \\- read "/void/self/history/index" or "/void/self/history/turns/<node_id>"
     \\- (history/search "pattern" {:roles [:user :assistant :tool] :limit 10 :mode :lexical})

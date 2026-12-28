@@ -364,3 +364,197 @@ test "eval first-class (sh ...) auto-spills >32KiB output and (fs/* ...) obeys e
     try std.testing.expect(std.mem.find(u8, r_ro.output, ":edit false") != null);
     try std.testing.expect(std.mem.find(u8, r_ro.output, ":read true") != null);
 }
+
+test "model-aware compaction: (ctx/status), append-only 70% nudge, and (ctx/compact :keep-images :last-1) (#36)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_path);
+
+    var eng = try core.Engine.init(gpa, io, root_path, null);
+    defer eng.deinit();
+    const sid = try eng.store.createSession(root_path, "qwen4-35b-a3b", "System immutable prompt");
+    defer gpa.free(sid);
+
+    // Seed 2 prior images on the session so `:keep-images :last-1` keeps only the newest image.
+    const img_a = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const img_b = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const usr1 = try eng.store.appendNode(sid, .{ .id = "", .kind = .user, .content = "First image", .images = &.{img_a} });
+    defer gpa.free(usr1);
+    const a1 = try eng.store.appendNode(sid, .{ .id = "", .kind = .assistant, .content = "Noted first." });
+    defer gpa.free(a1);
+    const usr2 = try eng.store.appendNode(sid, .{ .id = "", .kind = .user, .content = "Second image", .images = &.{img_b} });
+    defer gpa.free(usr2);
+    const a2 = try eng.store.appendNode(sid, .{ .id = "", .kind = .assistant, .content = "Noted second." });
+    defer gpa.free(a2);
+
+    // Seed max_ctx = 100_000 on tracker so step 0 (75_000 prompt tokens) crosses 70% nudge.
+    eng.ctx_tracker.recordUsage(sid, 0, 100_000);
+
+    var refs_before = try eng.store.loadRefs(sid);
+    defer refs_before.deinit();
+    const ns_before = try gpa.dupe(u8, refs_before.refs.neutrino_ns);
+    defer gpa.free(ns_before);
+
+    const Driver = struct {
+        step: u32 = 0,
+        saw_status_nudge: bool = false,
+        saw_compacted_branch: bool = false,
+        saw_rotated_ns: bool = false,
+        saw_single_kept_img: bool = false,
+        ns_before_ref: []const u8,
+
+        fn client(self: *@This()) llm.Client {
+            return llm.mock.callbackClient(@This(), self, complete);
+        }
+
+        fn complete(
+            self: *@This(),
+            alloc: std.mem.Allocator,
+            req: llm.ChatRequest,
+            _: ?llm.DeltaSink,
+            _: *const std.atomic.Value(bool),
+        ) llm.Error!llm.CompletionResult {
+            defer self.step += 1;
+            if (self.step == 0) {
+                var r = try llm.mock.singleToolCallResult(alloc, "tc_status", "eval", "{\"code\":\"(ctx/status)\"}");
+                r.prompt_tokens = 75_000;
+                return r;
+            }
+            if (self.step == 1) {
+                // Verify the tool output from step 0 contains ctx/status + append-only 70% nudge footer.
+                const last = req.nodes[req.nodes.len - 1];
+                if (last.kind == .tool and last.content != null) {
+                    const c = last.content.?;
+                    if (std.mem.find(u8, c, ":pct 75") != null and
+                        std.mem.find(u8, c, ":images 2") != null and
+                        std.mem.find(u8, c, "[ctx notice: 75% context") != null)
+                    {
+                        self.saw_status_nudge = true;
+                    }
+                }
+                var r = try llm.mock.singleToolCallResult(
+                    alloc,
+                    "tc_compact",
+                    "eval",
+                    "{\"code\":\"(ctx/compact {:summary \\\"Preserved milestone state\\\" :keep-images :last-1 :pin-vars ['state]})\"}",
+                );
+                r.prompt_tokens = 78_000;
+                return r;
+            }
+            // Step 2: should receive fresh compacted branch `[meta, system, compact(+img_b)]` on rotated namespace!
+            if (req.cache_namespace) |ns| {
+                if (!std.mem.eql(u8, ns, self.ns_before_ref)) self.saw_rotated_ns = true;
+            }
+            var non_meta: usize = 0;
+            var compact_node: ?@import("protocol").SessionNode = null;
+            for (req.nodes) |n| {
+                if (n.kind == .meta) continue;
+                non_meta += 1;
+                if (n.kind == .compact) compact_node = n;
+            }
+            if (non_meta == 2 and compact_node != null) {
+                const cn = compact_node.?;
+                const c = cn.content orelse "";
+                if (std.mem.find(u8, c, "Preserved milestone state") != null and
+                    std.mem.find(u8, c, "[pinned eval vars: state]") != null)
+                {
+                    self.saw_compacted_branch = true;
+                }
+                if (cn.images.len == 1 and std.mem.eql(u8, cn.images[0], img_b)) {
+                    self.saw_single_kept_img = true;
+                }
+            }
+            return llm.mock.textResult(alloc, "Continued cleanly on fresh compacted context.");
+        }
+    };
+
+    var driver = Driver{ .ns_before_ref = ns_before };
+    var cancel = std.atomic.Value(bool).init(false);
+    var outcome = try eng.runTurn(gpa, sid, .{ .content = "Check context and compact cleanly" }, driver.client(), null, &cancel);
+    defer outcome.deinit(gpa);
+
+    try std.testing.expect(driver.saw_status_nudge);
+    try std.testing.expect(driver.saw_compacted_branch);
+    try std.testing.expect(driver.saw_rotated_ns);
+    try std.testing.expect(driver.saw_single_kept_img);
+
+    const vfs = eng.workspaces.getExisting(sid).?;
+    const comp_view = try vfs.readAlloc("main", "/void/self/compaction", null, null, 0);
+    defer gpa.free(comp_view);
+    try std.testing.expect(std.mem.find(u8, comp_view, "compactions: 1") != null);
+    try std.testing.expect(std.mem.find(u8, comp_view, "kept_images: 1") != null);
+}
+
+test "hardened runCompact replaces oversized tool outputs and runs cut_off_retry on max_tokens (#36)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_path);
+
+    var eng = try core.Engine.init(gpa, io, root_path, null);
+    defer eng.deinit();
+    const sid = try eng.store.createSession(root_path, "qwen4-35b-a3b", "System prompt");
+    defer gpa.free(sid);
+
+    // Append an oversized 6 KiB tool output so `runCompact` must replace it with a compact placeholder.
+    const big_tool = try gpa.alloc(u8, 6000);
+    defer gpa.free(big_tool);
+    @memset(big_tool, 'X');
+    const usr1 = try eng.store.appendNode(sid, .{ .id = "", .kind = .user, .content = "Run big tool" });
+    defer gpa.free(usr1);
+    const t1 = try eng.store.appendNode(sid, .{ .id = "", .kind = .tool, .call_id = "c1", .tool_name = "bash", .content = big_tool, .exit_code = 0 });
+    defer gpa.free(t1);
+
+    const CompactMock = struct {
+        calls: u32 = 0,
+        saw_placeholder: bool = false,
+        saw_reasoning_off: bool = false,
+
+        fn client(self: *@This()) llm.Client {
+            return llm.mock.callbackClient(@This(), self, complete);
+        }
+
+        fn complete(
+            self: *@This(),
+            alloc: std.mem.Allocator,
+            req: llm.ChatRequest,
+            _: ?llm.DeltaSink,
+            _: *const std.atomic.Value(bool),
+        ) llm.Error!llm.CompletionResult {
+            self.calls += 1;
+            if (req.reasoning_effort) |re| {
+                if (std.mem.eql(u8, re, "off")) self.saw_reasoning_off = true;
+            }
+            for (req.nodes) |n| {
+                if (n.kind == .tool and n.content != null) {
+                    if (std.mem.find(u8, n.content.?, "omitted") != null and n.content.?.len < 2048) {
+                        self.saw_placeholder = true;
+                    }
+                }
+            }
+            if (self.calls == 1) {
+                var cut = try llm.mock.textResult(alloc, "Truncated partial summary...");
+                cut.stop_reason = .max_tokens;
+                return cut;
+            }
+            return llm.mock.textResult(alloc, "- Goal: done\n- Files: clean");
+        }
+    };
+
+    var cmock = CompactMock{};
+    var cancel = std.atomic.Value(bool).init(false);
+    var out = try eng.runCompact(gpa, sid, .{}, cmock.client(), &cancel);
+    defer out.deinit(gpa);
+
+    try std.testing.expectEqual(@as(u32, 2), cmock.calls);
+    try std.testing.expect(cmock.saw_placeholder);
+    try std.testing.expect(cmock.saw_reasoning_off);
+    try std.testing.expectEqualStrings("- Goal: done\n- Files: clean", out.summary);
+}

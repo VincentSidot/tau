@@ -387,13 +387,32 @@ pub const Store = struct {
         return bname;
     }
 
+    /// Owned metadata returned by `commitCompact` and `commitCompactWithImages`.
+    pub const CompactCommit = struct {
+        node_id: []u8,
+        old_ns: []u8,
+        new_ns: []u8,
+    };
+
     /// Surgical compaction pointer update: appends a `.compact` node directly under
     /// `refs.pinned` (`n1`), rotates `neutrino_ns`, and moves `head` to the new node.
     pub fn commitCompact(
         self: *Store,
         session_id: []const u8,
         summary_text: []const u8,
-    ) Error!struct { node_id: []u8, old_ns: []u8, new_ns: []u8 } {
+    ) Error!CompactCommit {
+        return self.commitCompactWithImages(session_id, summary_text, &.{});
+    }
+
+    /// Multimodal surgical compaction (`#36`): appends a `.compact` node (with optional preserved
+    /// `images` externalized to session media) directly under `refs.pinned` (`n1`), rotates
+    /// `neutrino_ns`, and moves `head` to the new node.
+    pub fn commitCompactWithImages(
+        self: *Store,
+        session_id: []const u8,
+        summary_text: []const u8,
+        images: []const []const u8,
+    ) Error!CompactCommit {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         var owned_refs = try self.loadRefsLocked(session_id);
@@ -408,12 +427,16 @@ pub const Store = struct {
         const node_id = self.gpa.print("n{d}", .{owned_refs.refs.next_seq}) catch return error.OutOfMemory;
         errdefer self.gpa.free(node_id);
 
+        var ext_imgs = try media.externalizeImagesLocked(self, session_id, images);
+        defer ext_imgs.deinit();
+
         try self.appendJsonLineLocked(session_id, owned_refs.refs.next_seq, .{
             .id = node_id,
             .parent = owned_refs.refs.pinned,
             .ts = now_s,
             .kind = .compact,
             .content = summary_text,
+            .images = ext_imgs.images,
             .neutrino_ns = new_ns,
         }, false);
 

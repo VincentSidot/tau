@@ -14,6 +14,7 @@ const eval_agents = @import("eval_agents.zig");
 const eval_autonomy = @import("eval_autonomy.zig");
 const eval_media = @import("eval_media.zig");
 const eval_host = @import("eval_host.zig");
+const eval_ctx = @import("eval_ctx.zig");
 
 const McpBridge = core.mcp_bridge_mod.McpBridge;
 const Allocator = std.mem.Allocator;
@@ -46,6 +47,8 @@ pub const EvalContext = struct {
     cron_job_id: ?[]const u8 = null,
     /// Optional wake message accumulator populated by `(cron/wake "...")` (`#29`).
     cron_wake_out: ?*std.ArrayList(u8) = null,
+    /// Optional staged compaction slot populated by `(ctx/compact {...})` and committed post-batch (`#36`).
+    pending_compact: ?*?eval_ctx.PendingCompact = null,
 };
 
 const EvalArgs = struct {
@@ -194,6 +197,7 @@ const BridgeState = struct {
         if (std.mem.startsWith(u8, name, "sys/")) return try eval_agents.handleSys(self.ctx, aa, name, args);
         if (std.mem.startsWith(u8, name, "loop/")) return try eval_autonomy.handleLoop(self.ctx, aa, name, args);
         if (std.mem.startsWith(u8, name, "cron/")) return try eval_autonomy.handleCron(self.ctx, aa, name, args);
+        if (std.mem.startsWith(u8, name, "ctx/")) return try eval_ctx.handleCtx(self.ctx, aa, name, args);
         if (std.mem.eql(u8, name, "vram/workflow")) return try eval_media.handleVramWorkflow(self.ctx, aa, args);
         const w = std.mem.print(err_buf, "unknown host function '{s}'; see (help)", .{name}) catch err_buf[0..0];
         err_len.* = w.len;

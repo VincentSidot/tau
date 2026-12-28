@@ -39,6 +39,7 @@ pub const scheduler_mod = @import("scheduler.zig");
 /// `loop/*` and `cron/*` Lisp `eval` host bindings (`#28` / `#29`).
 pub const eval_autonomy_mod = @import("eval_autonomy.zig");
 const eval_host_mod = @import("eval_host.zig");
+const eval_ctx_mod = @import("eval_ctx.zig");
 
 const log = std.log.scoped(.core);
 const Allocator = std.mem.Allocator;
@@ -162,6 +163,7 @@ pub const Engine = struct {
     approvals: judge_mod.PendingApprovals,
     loops: loop_mod.LoopManager,
     crons: scheduler_mod.CronScheduler,
+    ctx_tracker: eval_ctx_mod.SessionCtxTracker,
     bash_spill_seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
     /// Initializes the engine over a session store directory and optional global config dir.
@@ -183,11 +185,13 @@ pub const Engine = struct {
             .approvals = judge_mod.PendingApprovals.init(gpa, io),
             .loops = loop_mod.LoopManager.init(gpa, io),
             .crons = cr,
+            .ctx_tracker = eval_ctx_mod.SessionCtxTracker.init(gpa, io),
         };
     }
 
     /// Cancels/joins background tasks and releases store, MCP pool, approvals, permissions, and workspace resources.
     pub fn deinit(self: *Engine) void {
+        self.ctx_tracker.deinit();
         self.crons.deinit();
         self.loops.deinit();
         self.approvals.deinit();
@@ -252,6 +256,8 @@ pub const Engine = struct {
     ) Error!TurnOutcome {
         var owned_refs = try self.store.loadRefs(session_id);
         defer owned_refs.deinit();
+        var active_ns = try gpa.dupe(u8, owned_refs.refs.neutrino_ns);
+        defer gpa.free(active_ns);
 
         const target_branch = req.branch orelse owned_refs.refs.active_branch;
 
@@ -322,6 +328,15 @@ pub const Engine = struct {
         var total_completion_toks: u32 = 0;
         var last_cached_toks: u32 = 0;
         var stop_tracker: thinking_mod.TurnStopTracker = .{};
+        var auto_compacted_this_turn = false;
+
+        var session_max_ctx: u64 = self.ctx_tracker.snapshot(session_id).max_ctx;
+        if (session_max_ctx == 0) {
+            if (client.fetchCapabilities(gpa)) |raw_caps| {
+                defer gpa.free(raw_caps);
+                session_max_ctx = llm.parseCapabilities(gpa, raw_caps).max_ctx;
+            }
+        }
 
         var bridge: SinkBridge = .{ .sink = sink };
         const delta_sink: ?llm.DeltaSink = if (sink != null) .{
@@ -385,7 +400,7 @@ pub const Engine = struct {
                 .temperature = req.temperature,
                 .max_tokens = req.max_tokens orelse llm.default_max_tokens,
                 .max_context_images = req.max_context_images,
-                .cache_namespace = owned_refs.refs.neutrino_ns,
+                .cache_namespace = active_ns,
                 .no_disk_cache = is_priv,
                 .kv_key_id = kv_key_id,
             }, delta_sink, cancel_flag);
@@ -405,6 +420,7 @@ pub const Engine = struct {
             last_prompt_toks = completion.prompt_tokens;
             total_completion_toks += completion.completion_tokens;
             last_cached_toks = completion.cached_tokens;
+            self.ctx_tracker.recordUsage(session_id, last_prompt_toks, if (session_max_ctx > 0) session_max_ctx else null);
 
             if (sink) |s| {
                 s.emit(.{
@@ -469,9 +485,13 @@ pub const Engine = struct {
                 }
             }
 
+            const branch_imgs = eval_ctx_mod.countBranchStats(branch.nodes).images;
+            var pending_compact: ?eval_ctx_mod.PendingCompact = null;
+            defer if (pending_compact) |*pc| pc.deinit(gpa);
+            var batch_added_imgs: usize = 0;
             var cancelled_mid_batch = false;
             var only_delegate_ok = completion.tool_calls.len > 0;
-            for (completion.tool_calls) |tc| {
+            for (completion.tool_calls, 0..) |tc, tc_idx| {
                 if (!isToolAllowed(req.tool_mode, req.allowed_tools, tc.name)) {
                     const denied_msg = try gpa.print("error: tool '{s}' is not allowed in this turn", .{tc.name});
                     defer gpa.free(denied_msg);
@@ -594,6 +614,7 @@ pub const Engine = struct {
                         .sink = sink,
                         .client = client,
                         .cancel_flag = cancel_flag,
+                        .pending_compact = &pending_compact,
                     }, tc.arguments);
                 } else if (mcp_bridge.hasTool(tc.name))
                     try mcp_bridge.call(gpa, tc.name, tc.arguments)
@@ -626,6 +647,17 @@ pub const Engine = struct {
                 }
 
                 const tr_imgs: []const []const u8 = @ptrCast(tr.images);
+                batch_added_imgs += tr.images.len;
+                // Append-only compaction threshold nudge on the last tool output of the batch (0 KV invalidation, `#36`).
+                if (tc_idx + 1 == completion.tool_calls.len and pending_compact == null) {
+                    if (self.ctx_tracker.checkAndAdvanceNudge(session_id, last_prompt_toks, session_max_ctx, branch_imgs + batch_added_imgs)) |tier| {
+                        const footer = try eval_ctx_mod.formatNudgeFooterAlloc(gpa, tier, last_prompt_toks, session_max_ctx, branch_imgs + batch_added_imgs);
+                        defer gpa.free(footer);
+                        const merged = try gpa.print("{s}{s}", .{ tr.output, footer });
+                        gpa.free(tr.output);
+                        tr.output = merged;
+                    }
+                }
                 const tool_node_id = try self.store.appendNodeOnBranch(session_id, target_branch, null, .{
                     .id = "",
                     .kind = .tool,
@@ -649,6 +681,32 @@ pub const Engine = struct {
                 }
             }
             if (cancelled_mid_batch) return error.Cancelled;
+
+            // Commit model-driven `(ctx/compact {...})` or 92% safety-net fallback atomically after tool batch (`#36`).
+            if (pending_compact) |*pc| {
+                var cmp = try compact_mod.commitModelCompact(self, gpa, session_id, pc, client);
+                defer cmp.deinit(gpa);
+                gpa.free(last_head);
+                last_head = try gpa.dupe(u8, cmp.head);
+                gpa.free(active_ns);
+                active_ns = try gpa.dupe(u8, cmp.new_namespace);
+                last_prompt_toks = 0;
+                pc.deinit(gpa);
+                pending_compact = null;
+            } else if (!auto_compacted_this_turn and branch.nodes.len > 4 and session_max_ctx > 0 and (@as(u64, last_prompt_toks) * 100) / session_max_ctx >= eval_ctx_mod.auto_fallback_pct) {
+                if (compact_mod.runCompact(self, gpa, session_id, .{}, client, cancel_flag)) |*cmp_val| {
+                    var cmp = cmp_val.*;
+                    defer cmp.deinit(gpa);
+                    gpa.free(last_head);
+                    last_head = try gpa.dupe(u8, cmp.head);
+                    gpa.free(active_ns);
+                    active_ns = try gpa.dupe(u8, cmp.new_namespace);
+                    last_prompt_toks = 0;
+                    auto_compacted_this_turn = true;
+                } else |err| {
+                    log.warn("92% safety-net auto-compact skipped: {t}", .{err});
+                }
+            }
             // Avoid a redundant second acknowledgement turn when the assistant already spoke
             // its launch announcement alongside `delegate_async`.
             if (only_delegate_ok and std.mem.trim(u8, completion.content, " \t\r\n").len > 0) {
@@ -809,6 +867,7 @@ test {
     _ = thinking_mod;
     _ = cron_expr_mod;
     _ = @import("eval_host.zig");
+    _ = @import("eval_ctx.zig");
     _ = @import("tests_turn.zig");
     _ = @import("tests_tools.zig");
     _ = @import("tests_explore.zig");

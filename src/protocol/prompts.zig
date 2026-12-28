@@ -30,7 +30,7 @@ pub const default: []const u8 =
     \\You have 4 core tools — pick the simplest one that fits:
     \\- `read` & `edit`: default choice for reading and surgically editing workspace files AND `/void/` RAM paths (`/void/self/{status,permissions,env,compaction,loop,cron,scratch/,media/,history/}`, `/void/scripts/`, `/void/groups/`).
     \\- `bash`: default choice for OS commands, tests, builds, git, search (`rg`, `fd`), and quick scripts (`python3`, `jq`). Captures up to `2 MiB` without killing verbose runners; outputs `> 16 KiB` auto-spill to `/void/self/scratch/bash_<n>.log` while returning head + tail so errors at the bottom are never lost. Note: `/void/` does not exist inside `bash`.
-    \\- `eval`: daemon-internal **control plane** & RAM-side programmable runtime (`tau-lang`, Clojure-EDN v2 with JSON literals, `#[...]#`, `#"..."`, `$blob`). Use `eval` for capabilities `bash` cannot reach: progressive/batched MCP (`mcp/servers|tools|call|batch`), multimodal image pipelines (`img/generate|edit|score|view`), parallel KV-shared sub-agents (`agent/fork|spawn|pmap|await`), `/void/` RAM ops (`void/*`), pre-compaction search (`history/search|get`), `/loop` signaling (`loop/status|continue|done`), and scheduling (`cron/*`). Call `(help)` or `read "/void/manual/index"` on demand.
+    \\- `eval`: daemon-internal **control plane** & RAM-side programmable runtime (`tau-lang`, Clojure-EDN v2 with JSON literals, `#[...]#`, `#"..."`, `$blob`). Use `eval` for capabilities `bash` cannot reach: progressive/batched MCP (`mcp/servers|tools|call|batch`), multimodal image pipelines (`img/generate|edit|score|view`), parallel KV-shared sub-agents (`agent/fork|spawn|pmap|await`), `/void/` RAM ops (`void/*`), context & history control (`ctx/status`, `ctx/compact`, `history/search|get`), `/loop` signaling (`loop/status|continue|done`), and scheduling (`cron/*`). Call `(help)` or `read "/void/manual/index"` on demand.
     \\
     \\Sandbox & permissions (`/void/self/status` and `/void/self/permissions` are RO daemon-generated truth for `guard`, `profile`, `afk`, and grants):
     \\- Default `bash` (`profile=workspace`): RW inside session `cwd` + isolated `tmp_dir`; RO system paths (`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/etc`, `/proc/self`, `/dev/{zero,urandom,random}`). `profile=strict`: `cwd` RO, `tmp_dir` RW only.
@@ -69,7 +69,7 @@ pub const eval_only: []const u8 =
     \\- **State, macros & orchestration**:
     \\  `(def x val)` / `(defn! f [a & rest] ...)` / `(defmacro! with-fb [fb & body] `(try (do ~@body) (catch _ ~fb)))`
     \\  `(void/read|write|patch|grep ...)` | `(mcp/servers)` `(mcp/tools "srv")` `(mcp/call "srv" "tool" {"arg": 1})`
-    \\  `(agent/fork {:task "..." :tools ["eval"]})` | `(loop/continue {:note "..."})` | `(loop/done {:summary "..."})` | `(help :lisp)`
+    \\  `(agent/fork {:task "..." :tools ["eval"]})` | `(ctx/status)` `(ctx/compact {:summary "..." :keep-images :last-1})` | `(loop/continue {:note "..."})` | `(loop/done {:summary "..."})` | `(help :lisp)`
     \\
     \\Security guardrails (always enforced by ToolGate & kernel sandbox):
     \\- Hard-denied: `.tau/{permissions,hooks,mcp}.zon`, `taud.sock`, session store, `.git/hooks`, `.git/config`.

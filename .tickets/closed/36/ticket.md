@@ -1,7 +1,7 @@
 ---
 id: 36
 title: Model-aware compaction: (ctx/status), (ctx/compact {:summary :keep-last :keep-images}), threshold nudges (zero KV invalidation), and hardened auto-compact fallback
-status: OPEN
+status: CLOSED
 priority: high
 area: core
 target: model-compaction
@@ -26,6 +26,8 @@ Enable model-driven compaction inside `eval` while keeping 100% KV cache hit rat
 ## Log
 
 - 2026-12-26 created (OPEN)
+- 2026-12-28 note: Implemented #36: model-aware compaction with (ctx/status), (ctx/compact {:summary :keep-last :keep-images :pin-vars}) staged and committed atomically post-batch onto a fresh Neutrino KV namespace (zero orphan tools, zero extra LLM call, multimodal .compact node preserving :none/:last-1/:all/[refs...]), append-only 70%/85% (and >=6/>=10 image) threshold nudges with zero KV invalidation, 92% safety-net auto-compact fallback, and hardened runCompact (oversized tool output placeholders, image stripping, reasoning_effort=off, cut_off_retry on max_tokens, /void/self/compaction view). Verified: zig build qa 100% green.
+- 2026-12-28 OPEN -> CLOSED
 
 ## Attachments
 

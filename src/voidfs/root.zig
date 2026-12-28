@@ -234,7 +234,12 @@ pub const VoidFS = struct {
         try self.setAgentSynthText(agent_id, if (is_cron) .cron else .loop, text);
     }
 
-    fn setAgentSynthText(self: *VoidFS, agent_id: []const u8, field: enum { status, permissions, loop, cron }, text: []const u8) Allocator.Error!void {
+    /// Updates `/void/self/compaction` synthetic view for `agent_id` (`#36`).
+    pub fn setAgentCompactionView(self: *VoidFS, agent_id: []const u8, text: []const u8) Allocator.Error!void {
+        try self.setAgentSynthText(agent_id, .compaction, text);
+    }
+
+    fn setAgentSynthText(self: *VoidFS, agent_id: []const u8, field: enum { status, permissions, compaction, loop, cron }, text: []const u8) Allocator.Error!void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         const idx = self.findAgentLocked(agent_id) orelse return;
@@ -242,6 +247,7 @@ pub const VoidFS = struct {
         const slot = switch (field) {
             .status => &self.agents.items[idx].status_text,
             .permissions => &self.agents.items[idx].permissions_text,
+            .compaction => &self.agents.items[idx].compaction_text,
             .loop => &self.agents.items[idx].loop_text,
             .cron => &self.agents.items[idx].cron_text,
         };

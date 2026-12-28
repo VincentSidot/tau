@@ -97,7 +97,7 @@ pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: llm.C
     var total_images: usize = 0;
     if (req.max_context_images != null) {
         for (req.nodes) |node| {
-            if (node.kind == .user or node.kind == .tool) total_images += node.images.len;
+            if (node.kind == .user or node.kind == .tool or node.kind == .compact) total_images += node.images.len;
         }
     }
     const skip_images: usize = if (req.max_context_images) |cap|
@@ -125,7 +125,7 @@ pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: llm.C
             },
             .compact => {
                 try out.appendSlice(gpa, "{\"role\":\"user\",\"content\":");
-                try protocol.appendJsonString(gpa, out, node.content orelse "");
+                try appendMultimodalContent(gpa, out, node.content, node.images, skip_images, &seen_images);
                 try out.append(gpa, '}');
             },
             .assistant => {

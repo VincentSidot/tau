@@ -280,6 +280,7 @@ pub fn handleDeleteSession(
     d.engine.perms.remove(sid);
     d.engine.loops.removeSession(sid);
     d.engine.crons.deleteSession(sid);
+    d.engine.ctx_tracker.remove(sid);
     _ = d.activeLlmClient().evictNamespace(d.gpa, old_ns);
     try routes.respondJson(d.gpa, req, .ok, protocol.OkResponse{});
 }

@@ -792,6 +792,7 @@ fn isHostSymbol(name: []const u8) bool {
         "vram/",
         "loop/",
         "cron/",
+        "ctx/",
     };
     for (prefixes) |p| {
         if (std.mem.startsWith(u8, name, p)) return true;
