@@ -195,7 +195,7 @@ pub fn render(p: *Page) bool {
 
     p.header();
 
-    var y: u16 = if (big) @max(4, p.h * 17 / 100) else if (p.h > 20) 3 else 2;
+    var y: u16 = if (big) @max(4, p.h * @as(u16, if (p.isWide()) 24 else 17) / 100) else if (p.h > 20) 3 else 2;
     const rows: u16 = if (big) 3 else 2;
     const space = chat_spaces.current(m);
     headline.title(&m.horizon.pictures, m.gpa, s, t, text_x, y, rows, if (m.dictate.isOn()) Page.dictating(m) else switch (space) {

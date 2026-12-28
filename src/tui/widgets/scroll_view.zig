@@ -10,6 +10,7 @@ const input = @import("../input.zig");
 const buffer = @import("../buffer.zig");
 const layout = @import("../layout.zig");
 const graphics = @import("../graphics.zig");
+const gallery = @import("gallery.zig");
 const math_png = @import("math_png.zig");
 
 const Allocator = std.mem.Allocator;
@@ -55,6 +56,8 @@ pub const ImageAnchor = struct {
     kitty_graphics: bool = false,
     /// Small copy drawn with characters when the terminal shows no image.
     mosaic: ?protocol.png.RgbImage = null,
+    /// A picture one can open, and not a formula.
+    picture: bool = false,
     /// Kitty z-index (`0` = standard placeholder cells, `1` = overlay preserving underlying text).
     z_index: i32 = 0,
 };
@@ -127,6 +130,8 @@ pub const ScrollView = struct {
     runs: std.ArrayList(RunSpan) = .empty,
     lines: std.ArrayList(LineEntry) = .empty,
     images: std.ArrayList(ImageAnchor) = .empty,
+    /// Where the pictures of a frame are written down.
+    places: ?*gallery.Places = null,
     math_regions: std.ArrayList(MathRegion) = .empty,
     code_regions: std.ArrayList(CodeRegion) = .empty,
 
@@ -755,6 +760,7 @@ pub const ScrollView = struct {
                 .w = clipped.cols,
                 .h = clipped.rows,
             };
+            if (img.picture) if (self.places) |ps| ps.add(content, img_rect, img.image_id);
             if (img.kitty_graphics) {
                 content.drawImage(img_rect, img.image_id, img.placement_id, clipped.crop, img.z_index);
             } else if (img.mosaic) |m| {

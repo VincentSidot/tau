@@ -9,6 +9,7 @@ const chat_steps = @import("chat_steps.zig");
 const Allocator = std.mem.Allocator;
 const ChatEntry = chat_entry.ChatEntry;
 const ScrollView = tui.widgets.ScrollView;
+const gallery = tui.widgets.gallery;
 const Theme = tui.style.Theme;
 
 const text_x = tui.layout.text_x;
@@ -16,6 +17,8 @@ const indent = "      ";
 /// Steps shown one by one while tau works; the older ones become a ribbon.
 const max_live_steps = 8;
 const ribbon_cells = 24;
+/// First placement of what stands beside the page, away from those of the page.
+const side_seq = 30_000;
 
 /// What the drawing depends on besides the conversation.
 pub const Look = struct {
@@ -32,6 +35,15 @@ pub const Look = struct {
     math_mode: tui.widgets.math_png.MathRenderMode = .png_hd,
     cell_metrics: tui.graphics.CellMetrics = .{},
     kitty: bool = false,
+    /// Rows of the window: a picture takes its share of them.
+    tall: u16 = 24,
+    /// The large pictures are beside the page: here they stay small.
+    beside: bool = false,
+    /// The drawing under way, among those of its action.
+    drawing: ?u32 = null,
+    /// Lines of a program and of its output.
+    code_lines: usize = 8,
+    out_lines: usize = 12,
 };
 
 /// Builds the document and remembers where its last entry starts, so that a word that
@@ -87,6 +99,28 @@ pub const Reel = struct {
                 .shell => try p.shell(e),
             }
         }
+    }
+
+    /// Builds in `scroll` the last step of the last answer, with all it holds.
+    pub fn lastStep(
+        self: *Reel,
+        gpa: Allocator,
+        io: std.Io,
+        scroll: *ScrollView,
+        math_cache: *tui.widgets.math_png.MathPngCache,
+        entry: *const ChatEntry,
+        look: Look,
+    ) Allocator.Error!void {
+        scroll.clearRetainingCapacity();
+        scroll.right_edge = look.edge;
+        const steps = self.turn.steps.items;
+        if (steps.len == 0) return;
+        const s = steps[steps.len - 1];
+        if (s.to > entry.blocks.items.len) return;
+        var p: Painter = .{ .reel = self, .gpa = gpa, .io = io, .scroll = scroll, .math_cache = math_cache, .look = look, .seq = side_seq };
+        try p.step(s, null);
+        try p.scroll.pushBlank(gpa);
+        try p.details(s, entry.blocks.items[s.from..s.to]);
     }
 
     /// Time of each step of the last answer, for a strip.
@@ -261,7 +295,7 @@ const Painter = struct {
                 } else if (s.to - s.from > 1 and call.target.len > 0) {
                     try p.line(call.target, theme.muted);
                 }
-                try p.lastLines(b.body.items, 12);
+                try p.lastLines(b.body.items, p.look.out_lines);
                 const code = call.exit_code orelse 0;
                 if (code != 0) {
                     var buf: [32]u8 = undefined;
@@ -275,7 +309,7 @@ const Painter = struct {
     fn program(p: *Painter, call: chat_entry.ToolCall) Allocator.Error!void {
         const theme = p.look.theme;
         const lang: tui.widgets.syntax.Lang = switch (call.lang) {
-            .none, .json => .json,
+            .none, .json, .diff => .json,
             .sh => .sh,
             .lisp => .lisp,
         };
@@ -283,7 +317,11 @@ const Painter = struct {
         var it = std.mem.splitScalar(u8, std.mem.trim(u8, call.code, "\r\n"), '\n');
         var n: usize = 0;
         while (it.next()) |raw| : (n += 1) {
-            if (n == 8) return p.line("…", theme.muted);
+            if (n == p.look.code_lines) return p.line("…", theme.muted);
+            if (call.lang == .diff) {
+                try p.line(raw, theme.ink(if (raw.len > 0 and raw[0] == '-') .bad else .done));
+                continue;
+            }
             _ = try p.scroll.beginLine(p.gpa, .default);
             try p.scroll.pushDecor(p.gpa, indent, .{});
             if (call.lang == .sh) try p.scroll.pushDecor(p.gpa, if (n == 0) "$ " else "  ", theme.muted);
@@ -346,52 +384,58 @@ const Painter = struct {
         } else false;
         const all = if (chosen) try p.kept(e.images.items) else e.images.items;
         defer if (chosen) p.gpa.free(all);
-        var ready: u16 = 0;
+        var shown: [gallery.max]*const chat_entry.EntryImage = undefined;
+        var sizes: [gallery.max]gallery.Item = undefined;
+        var n: usize = 0;
+        var lead: ?usize = null;
         var coming: u16 = 0;
-        for (all) |img| switch (img.state) {
-            .ready => ready += 1,
+        for (all) |*img| switch (img.state) {
+            .ready => {
+                if (img.px_w == 0 or img.px_h == 0 or n == shown.len) continue;
+                shown[n] = img;
+                sizes[n] = .{ .w = img.px_w, .h = img.px_h };
+                if (img.src.len == 0 and img.index == p.look.drawing) lead = n;
+                n += 1;
+            },
             .coming => coming += 1,
             .lost => try p.line("A picture that cannot be shown here", p.look.theme.muted),
         };
         if (coming > 0) try p.line(if (coming == 1) "A picture is on its way" else "Pictures are on their way", p.look.theme.muted);
-        if (ready == 0) return;
-        const per: u16 = std.math.clamp((room + 2) / 16, 1, @min(ready, 4));
-        const box: struct { w: u16, h: u16 } = if (ready == 1) .{ .w = @min(room, 48), .h = 14 } else .{ .w = @min((room + 2) / per - 2, 28), .h = 9 };
+        if (n == 0) return;
 
-        var at = p.scroll.lineCount();
-        var x: u16 = text_x;
-        var tall: u16 = 0;
-        var col: u16 = 0;
-        for (all) |img| {
-            if (img.state != .ready or img.px_w == 0 or img.px_h == 0) continue;
-            const size = tui.graphics.computeAspectCells(img.px_w, img.px_h, box.w, box.h, p.look.cell_metrics, .contain);
-            if (size.cols == 0 or size.rows == 0) continue;
-            if (col == per) {
-                for (0..tall + 1) |_| try p.scroll.pushBlank(p.gpa);
-                at = p.scroll.lineCount();
-                x = text_x;
-                tall = 0;
-                col = 0;
-            }
+        const tall = p.look.tall;
+        var boxes: [gallery.max]gallery.Box = undefined;
+        const alone = n == 1;
+        const most: u16 = if (alone) 48 else 118;
+        const per: u16 = if (alone) 1 else 4;
+        const small: u16 = if (alone) 14 else 9;
+        const pair: u16 = if (n == 4) 2 else 3;
+        const rows = if (p.look.beside)
+            gallery.even(sizes[0..n], @min(room, most), per, small, p.look.cell_metrics, &boxes)
+        else if (alone or (p.look.live and lead != null))
+            gallery.led(sizes[0..n], lead orelse 0, @min(room, 96), std.math.clamp(tall / 2, 10, 34), p.look.cell_metrics, &boxes)
+        else
+            gallery.even(sizes[0..n], room, @intCast(std.math.clamp((room + 2) / 24, 1, @min(n, pair))), std.math.clamp(tall / 3, 8, 22), p.look.cell_metrics, &boxes);
+        const at = p.scroll.lineCount();
+        for (shown[0..n], boxes[0..n]) |img, b| {
+            if (b.cols == 0 or b.rows == 0) continue;
             try p.scroll.attachImageAt(p.gpa, .{
-                .start_row = at,
-                .indent_cols = x,
+                .start_row = at + b.y,
+                .indent_cols = text_x + b.x,
                 .image_id = img.image_id,
                 .placement_id = p.seq,
-                .full_cols = size.cols,
-                .full_rows = size.rows,
+                .full_cols = b.cols,
+                .full_rows = b.rows,
                 .px_w = img.px_w,
                 .px_h = img.px_h,
                 .label = img.label,
                 .kitty_graphics = p.look.kitty,
                 .mosaic = img.mosaic,
+                .picture = true,
             });
             p.seq += 1;
-            x += size.cols + 2;
-            tall = @max(tall, size.rows);
-            col += 1;
         }
-        for (0..tall) |_| try p.scroll.pushBlank(p.gpa);
+        for (0..rows) |_| try p.scroll.pushBlank(p.gpa);
     }
 };
 

@@ -455,7 +455,7 @@ pub fn clock(m: *Model, ctx: *Ctx) void {
         .hear, .rest, .ask, .speak => 2,
         .mute => 5,
     };
-    if (!m.focus or t.face == null or t.thread or m.tick_count % every != 0 or m.now_ms - t.moved_ms < 70) return;
+    if (!m.focus or t.face == null or m.tick_count % every != 0 or m.now_ms - t.moved_ms < 70) return;
     move(m);
     ctx.markDirty();
 }

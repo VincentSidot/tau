@@ -80,7 +80,7 @@ In `tau chat`:
 | `Tab` / `Shift+Tab`, then `Enter`, `Space` or `↓` | On the start screens: goes round the line and the parts of the sentence, one way or the other; opens the list of what a part can be. In the list: `↑` `↓`, `Enter`, `Esc`; type to search a long one, or a number where there is one |
 | `Ctrl+X` then `i` / `o` / `l` / `u` | Imagine / sessions / models / usage; the other letters show under the line |
 | Hold `Space` / `Ctrl+N` | Dictates at the cursor until the key is let go / until any key. `Esc` drops it. Nothing is sent before `Enter` |
-| `Ctrl+O` | Starts and ends a spoken conversation in this thread. Meanwhile `Esc` quiets tau, then ends it; `M` mutes the microphone, `T` shows the thread, `Tab` changes the voice, the pace, the tools |
+| `Ctrl+O` | Starts and ends a spoken conversation in this thread. Meanwhile `Esc` quiets tau, then ends it; `M` mutes the microphone, `T` shows the thread (a wide window shows both), `Tab` changes the voice, the pace, the tools |
 | `Ctrl+T` | Opens the steps of the turns |
 | `Shift+Tab` in a thread / `Alt+R` / `Alt+A` / `Alt+M` | Who decides / how much tau thinks / agents / formulas |
 | `Enter` / `Esc` while tau works | Tells it something / stops it |
@@ -91,6 +91,7 @@ In `tau chat`:
 - `TAU_SOUND=off` keeps it silent. Sounds are baked in the binary (`tools/bake_sounds.mjs`) and played by `pw-cat`, `pacat` or `play`; without them, over SSH or without the focus there is no sound.
 - Dictation is written down by the daemon (`POST /v1/audio/transcriptions`) from what `pw-cat`, `parec` or `sox` records; no sound is kept. Dictated words are underlined with dots, and typed again once corrected; a message says which ones it has (`dictated`). Over SSH there is none: the microphone is on the other side.
 - A conversation goes through `GET /sessions/:id/voice` of the daemon, which hears, decides and speaks; `tau chat` only records and plays. It needs a voice engine behind the daemon (`tau` says so when there is none).
+- From 150 columns a second panel stands on the right: the film or the cloud, else the agents, the pictures, the step under way with its command and what came out, or tau at rest.
 - Pictures need the Kitty graphics protocol; elsewhere (tmux, plain terminals) they are drawn with quarter blocks.
 
 ---

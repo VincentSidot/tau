@@ -20,7 +20,7 @@ const word_rows = 3;
 
 /// Whether the cloud has the page. A small window keeps the thread.
 pub fn isStage(m: *const Model, w: u16, h: u16) bool {
-    return m.talking.isOn() and m.talking.face != null and !m.talking.thread and w >= 44 and h >= 14;
+    return m.talking.isOn() and m.talking.face != null and !m.talking.thread and w >= 44 and w < tui.layout.side_from and h >= 14;
 }
 
 /// The cloud, from under the name of the thread to the first row taken at the bottom.
@@ -136,7 +136,7 @@ pub fn state(p: *Page, y: u16, end: u16) void {
         if (busy) "esc quiets it" else if (talking.hands) "" else if (talking.holding) "let go when done" else "hold space",
         "ctrl+o ends",
         if (talking.muted) "m hears again" else "m mutes",
-        if (talking.thread) "t the cloud" else "t the thread",
+        if (p.isWide()) "" else if (talking.thread) "t the cloud" else "t the thread",
         "tab changes it",
     };
     for (keys) |k| {

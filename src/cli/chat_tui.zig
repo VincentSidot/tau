@@ -21,6 +21,7 @@ const chat_sentence = @import("chat_sentence.zig");
 const chat_talk = @import("chat_talk.zig");
 const chat_sessions = @import("chat_sessions.zig");
 const chat_spaces = @import("chat_spaces.zig");
+const chat_side = @import("chat_side.zig");
 const chat_start = @import("chat_start.zig");
 const chat_tui_keys = @import("chat_tui_keys.zig");
 const chat_tui_view = @import("chat_tui_view.zig");
@@ -144,6 +145,10 @@ pub const ChatTuiModel = struct {
     /// Turns left on their way whose last events are still in the queue.
     left_turns: u32 = 0,
     films: chat_films.Player = .{},
+    /// The panel on the right of a wide window.
+    side: chat_side.Side = .{},
+    /// The pictures of the frame, where a click finds them.
+    places: tui.widgets.gallery.Places = .{},
     dictate: chat_dictate.Dictate = .{},
     talking: chat_talk.Talking = .{},
     speaker: sound.Speaker = .{},
@@ -248,6 +253,7 @@ pub const ChatTuiModel = struct {
         self.agents.deinit();
         self.sessions.deinit();
         self.films.deinit(self.gpa);
+        self.side.deinit(self.gpa);
         self.speaker.deinit();
         chat_dictate.close(self);
         if (self.away) |*a| a.deinit(self, io);
@@ -700,6 +706,7 @@ test {
     _ = @import("chat_spaces.zig");
     _ = @import("chat_start.zig");
     _ = @import("chat_talk_test.zig");
+    _ = @import("chat_side_test.zig");
     _ = @import("lyrics.zig");
     _ = @import("talk.zig");
 }

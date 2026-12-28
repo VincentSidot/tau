@@ -5,6 +5,7 @@
 //! another part of it, about 70 bytes. Without them the line is made of characters.
 
 const std = @import("std");
+const layout = @import("../layout.zig");
 const style = @import("../style.zig");
 const buffer = @import("../buffer.zig");
 const bitmap = @import("../bitmap.zig");
@@ -55,6 +56,8 @@ pub const Line = struct {
     still: bool = false,
     /// Column of the writing cursor and age in frames of the last key, for the pluck of the line.
     pluck: ?struct { col: u16, age: u32 } = null,
+    /// The ball alone, at this many pixels per unit of its field: see `Horizon.alone`.
+    scale: ?f32 = null,
     /// Someone speaks: the line is their voice, from the ball to the left.
     voice: ?Voice = null,
 };
@@ -74,6 +77,7 @@ const packet_cols: u16 = 11;
 const rule_id: u32 = 1;
 const ball_id: u32 = 20;
 const wave_id: u32 = 40;
+const alone_id: u32 = 41;
 
 /// Drawings already in the terminal, and the memory to make new ones.
 pub const Horizon = struct {
@@ -95,6 +99,25 @@ pub const Horizon = struct {
         renderCells(surf, theme, line);
     }
 
+    /// Draws the ball alone and still in the middle of `surf`.
+    pub fn alone(self: *Horizon, gpa: Allocator, surf: buffer.Surface, theme: style.Theme, state: State) void {
+        const fw: f32 = @floatFromInt(surf.screen.cell_metrics.cell_px_w);
+        const fh: f32 = @floatFromInt(surf.screen.cell_metrics.cell_px_h);
+        const w = @as(f32, @floatFromInt(surf.width())) * fw;
+        const h = @as(f32, @floatFromInt(surf.height())) * fh;
+        const k = @min(h * 0.5 / 86, w * 0.5 / 100);
+        const x1 = (w / 2 + 48 * k) / fw;
+        const row = (h / 2 - 13 * k) / fh;
+        if (k < 0.8 or x1 + 1 >= w / fw or row < 0) return;
+        const line: Line = .{ .x0 = 0, .x1 = @intFromFloat(x1), .row = @intFromFloat(row), .state = state, .big = true, .still = true, .scale = k };
+        if (surf.screen.kitty_graphics) {
+            if (self.renderPictures(gpa, surf, theme, line)) return else |err| {
+                log.debug("ball drawn with characters: {t}", .{err});
+            }
+        }
+        ballInCells(surf, theme, line);
+    }
+
     fn renderPictures(self: *Horizon, gpa: Allocator, surf: buffer.Surface, theme: style.Theme, line: Line) bitmap.PngError!void {
         const g = Geometry.of(surf, line);
         const mark = theme.mark.fg.toRgb() orelse .{ 0x50, 0x50, 0x4e };
@@ -109,6 +132,17 @@ pub const Horizon = struct {
             defer b.deinit(gpa);
             break :blk try self.pictures.put(gpa, surf.screen, ball_key, &b, &.{ mark, hue });
         };
+
+        if (line.scale != null) return surf.placeImage(.{
+            .placement_id = alone_id,
+            .image_id = ball,
+            .col = g.col,
+            .row = g.row,
+            .cols = g.cols,
+            .rows = g.shown_rows,
+            .crop = .{ .x = 0, .y = 0, .w = @as(u32, g.cols) * g.cw, .h = @as(u32, g.shown_rows) * g.ch },
+            .z_index = -1,
+        });
 
         const Rule = enum { dots, thin, thick };
         const rule: Rule = switch (line.state) {
@@ -205,7 +239,13 @@ pub fn bigFrom(surf: buffer.Surface, x1: u16) u16 {
 
 /// Dots per unit of the field when the ball is made of characters.
 fn cellScale(surf: buffer.Surface) f32 {
-    return @min(@as(f32, @floatFromInt(surf.height())) * 4 * 0.27 / 80, @as(f32, @floatFromInt(surf.width())) * 2 * 0.00255);
+    return bigScale(surf, @as(f32, @floatFromInt(surf.width())) * 2, @as(f32, @floatFromInt(surf.height())) * 4);
+}
+
+/// The large ball in a window of `w` by `h` points: a wide one has more room for it.
+fn bigScale(surf: buffer.Surface, w: f32, h: f32) f32 {
+    const wide = surf.width() >= layout.side_from;
+    return @min(h * if (wide) @as(f32, 0.42) else 0.27, w * if (wide) @as(f32, 0.25) else 0.19) / 80;
 }
 
 fn keyOf(parts: anytype) u64 {
@@ -245,8 +285,8 @@ const Geometry = struct {
         const fw: f32 = @floatFromInt(cw);
         const fh: f32 = @floatFromInt(ch);
         const x1: f32 = @floatFromInt(line.x1);
-        const k: f32 = if (line.big)
-            @min(@as(f32, @floatFromInt(surf.height())) * fh * 0.27 / 80, @as(f32, @floatFromInt(surf.width())) * fw * 0.00232)
+        const k: f32 = line.scale orelse if (line.big)
+            bigScale(surf, @as(f32, @floatFromInt(surf.width())) * fw, @as(f32, @floatFromInt(surf.height())) * fh)
         else
             fh * 0.5 / 18.2;
         const mid = @floor(fh * 0.5 + 0.5);
@@ -519,7 +559,7 @@ fn stepOf(height: f32) usize {
 
 /// The large ball in braille, eight dots a cell, only where nothing is written.
 fn ballInCells(surf: buffer.Surface, theme: style.Theme, line: Line) void {
-    const k = cellScale(surf);
+    const k = if (line.scale) |s| s * 4 / @as(f32, @floatFromInt(surf.screen.cell_metrics.cell_px_h)) else cellScale(surf);
     const Pen = struct {
         surf: buffer.Surface,
         st: style.Style,

@@ -215,7 +215,7 @@ pub const Face = struct {
         const c = &self.cloud;
         const wide = fl(w * 2);
         const tall = fl(h * 4);
-        const k = @min(1.18 * wide, tall) / 104;
+        const k = @min(0.74 * wide, tall) / 104;
         const ox = wide / 2;
         const oy = tall / 2;
 
@@ -289,7 +289,7 @@ const Ground = struct {
 
     fn of(face: *const Face, k: f32, wide: f32, tall: f32) Ground {
         const c = &face.cloud;
-        const base = std.math.clamp(tall / 3, 16, 40);
+        const base = std.math.clamp(@min(tall / 3, wide / 5), 16, 40);
         var g: Ground = .{ .face = face, .k = k, .ox = wide / 2, .oy = tall / 2, .tops = undefined, .eaten = undefined, .high = tall, .per = letters_h / (base * 0.86) };
         var y = g.oy - face.rows[middle].tall * base / 2;
         for (0..middle) |i| y -= face.rows[i].tall * base;

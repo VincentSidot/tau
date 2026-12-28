@@ -9,7 +9,9 @@ const chat_tui_keys = @import("chat_tui_keys.zig");
 const chat_dictate = @import("chat_dictate.zig");
 const chat_films = @import("chat_films.zig");
 const chat_models = @import("chat_models.zig");
+const chat_entry = @import("chat_entry.zig");
 const chat_reel = @import("chat_reel.zig");
+const chat_side = @import("chat_side.zig");
 const chat_spaces = @import("chat_spaces.zig");
 const chat_start = @import("chat_start.zig");
 const chat_steps = @import("chat_steps.zig");
@@ -33,12 +35,15 @@ pub const Drawn = struct {
     doc: u64 = 0,
     tail: u64 = 0,
     width: u16 = 0,
+    rows: u16 = 0,
+    /// The drawing under way: it is the largest.
+    drawing: ?u32 = null,
     kitty: bool = false,
     ground: tui.style.Color = .default,
 };
 
-/// Window from which the agents stand beside the conversation.
-const side_from = 116;
+/// Window from which the agents stand beside the conversation. A wider one has a panel for them.
+const agents_from = 116;
 
 /// Draws one frame.
 pub fn renderView(self: *const Model, surf: Surface, theme: Theme) void {
@@ -53,12 +58,14 @@ pub fn renderView(self: *const Model, surf: Surface, theme: Theme) void {
     m.films.cols = w;
     m.films.rows = h;
     if (m.films.isWhole()) return m.films.render(m.gpa, surf, theme);
-    const beside = m.agents.open and !m.agents.zoomed and w >= side_from;
+    const beside = m.agents.open and !m.agents.zoomed and w >= agents_from and w < tui.layout.side_from;
     const split = m.agents.computeBodyRects(.{ .x = 0, .y = 0, .w = w, .h = h });
     const page = if (beside) surf.sub(split.chat_rect) else surf;
     if (beside) renderAgents(m, surf.sub(split.panel_rect), theme, true);
 
     m.sessions.now_s = @intCast(@divTrunc(std.Io.Timestamp.now(m.state.io, .real).nanoseconds, std.time.ns_per_s));
+    m.places.clear();
+    m.scroll.places = &m.places;
     var p: Page = .init(m, page, theme);
     const talks = m.talking.isOn();
     const stage = !beside and chat_talk_view.isStage(m, w, h);
@@ -78,20 +85,24 @@ pub fn renderView(self: *const Model, surf: Surface, theme: Theme) void {
     } else if (talks) {
         chat_talk_view.words(&p);
         p.strip();
+        p.floor = p.top;
     } else if (m.slide != null) {
         p.top = h - 3;
     } else {
         p.writing();
         p.strip();
         p.pending();
+        p.floor = p.top;
         p.drawers();
     }
     if (stage) chat_talk_view.cloud(&p) else p.body(!beside);
+    if (surf.screen.kitty_graphics) p.uploadImages();
     p.line();
     if (talks) chat_start.menu(&p);
 }
 
-fn renderAgents(m: *Model, surf: Surface, theme: Theme, side: bool) void {
+/// The agents, on the whole of `surf`. With `side`, a line stands on their left.
+pub fn renderAgents(m: *Model, surf: Surface, theme: Theme, side: bool) void {
     var views_buf: [32]tui.widgets.agent_inspector.AgentView = undefined;
     const insp: tui.widgets.AgentInspector = .{
         .agents = m.agents.collectViews(&views_buf, m.streaming),
@@ -101,7 +112,7 @@ fn renderAgents(m: *Model, surf: Surface, theme: Theme, side: bool) void {
         .side = side,
         .steer_active = m.agents.steer_active,
         .steer_text = m.agents.steer_buf[0..m.agents.steer_len],
-        .aside = if (m.agents.zoomed) "esc makes it small" else "alt+a hides them",
+        .aside = if (m.agents.zoomed) "esc makes it small" else if (m.agents.open) "alt+a hides them" else "alt+a goes there",
     };
     insp.render(surf, theme);
 }
@@ -112,13 +123,19 @@ pub const Page = struct {
     m: *Model,
     surf: Surface,
     theme: Theme,
+    /// Columns of the window, and the one where what crosses it all ends.
     w: u16,
     h: u16,
+    far: u16,
+    /// Columns of the page itself: the panel has the others.
+    cols: u16,
+    /// Where the words of the page end.
     edge: u16,
     /// Enough rows to leave some empty.
     airy: bool,
-    /// First row taken at the bottom.
+    /// First row taken at the bottom, by the page and by what crosses the window.
     top: u16,
+    floor: u16,
     /// Row of the line, when it is not at the bottom: the start screen.
     line_row: ?u16 = null,
     starting: bool = false,
@@ -130,11 +147,17 @@ pub const Page = struct {
     fn init(m: *Model, surf: Surface, theme: Theme) Page {
         const w = surf.width();
         const h = surf.height();
-        return .{ .m = m, .surf = surf, .theme = theme, .w = w, .h = h, .edge = tui.layout.readingEdge(w), .airy = h >= 16, .top = h - 2 };
+        const cols = tui.layout.pageCols(w);
+        return .{ .m = m, .surf = surf, .theme = theme, .w = w, .h = h, .far = w -| 2, .cols = cols, .edge = tui.layout.readingEdge(cols), .airy = h >= 16, .top = h - 2, .floor = h - 2 };
+    }
+
+    /// There is room for a second panel.
+    pub fn isWide(p: *const Page) bool {
+        return p.cols < p.w;
     }
 
     fn row(p: *Page, y: u16, rows: u16) Surface {
-        return p.surf.sub(.{ .x = 0, .y = y, .w = p.w, .h = rows });
+        return p.surf.sub(.{ .x = 0, .y = y, .w = p.cols, .h = rows });
     }
 
     /// Writes `text` so that it ends before `edge`.
@@ -177,9 +200,9 @@ pub const Page = struct {
         const model = p.modelName();
         if (loading.len == 0) states.add(model orelse "no model", if (model == null) t.ink(.run) else t.muted);
 
-        var x = p.edge;
+        var x = p.far;
         if (m.toast_len > 0) {
-            const said = clip(m.toast_buf[0..m.toast_len], p.edge -| (text_x + 2)).slice;
+            const said = clip(m.toast_buf[0..m.toast_len], p.far -| (text_x + 2)).slice;
             const n: u16 = @intCast(width(said));
             const block = t.fill(switch (m.toast_level) {
                 .info, .success => .write,
@@ -193,13 +216,13 @@ pub const Page = struct {
         } else if (named) {
             const words = if (tel.running_tasks > 0) "alt+a shows the agents" else "ctrl+p everything";
             // The keys of the names are worth more than this one.
-            const left = p.edge -| @as(u16, @intCast(words.len + 2));
-            if (chat_spaces.fitsKeys(m, left) or !chat_spaces.fitsKeys(m, p.edge)) {
-                p.right(p.edge, 0, words, t.muted);
+            const left = p.far -| @as(u16, @intCast(words.len + 2));
+            if (chat_spaces.fitsKeys(m, left) or !chat_spaces.fitsKeys(m, p.far)) {
+                p.right(p.far, 0, words, t.muted);
                 x = left;
             }
         } else {
-            x = states.render(p.surf, p.edge, p.edge / 2);
+            x = states.render(p.surf, p.far, p.far / 2);
         }
         if (named) return chat_spaces.render(m, p.surf, t, x);
         var name: [640]u8 = undefined;
@@ -247,7 +270,7 @@ pub const Page = struct {
     }
 
     fn writingRoom(p: *Page) u16 {
-        const ball = if (p.starting) tui.widgets.horizon.bigFrom(p.surf, p.edge) else p.edge -| tui.widgets.horizon.ball_cols;
+        const ball = if (p.starting) tui.widgets.horizon.bigFrom(p.surf, p.far) else p.far -| tui.widgets.horizon.ball_cols;
         return ball -| (text_x + 1);
     }
 
@@ -300,7 +323,7 @@ pub const Page = struct {
     /// The strip of the work under way, on the row `y`.
     pub fn stripAt(p: *Page, y: u16, x: u16) void {
         const m = p.m;
-        const at = p.surf.sub(.{ .x = x, .y = y, .w = p.edge - x, .h = 1 });
+        const at = p.surf.sub(.{ .x = x, .y = y, .w = p.far - x, .h = 1 });
         var buf: [96]u8 = undefined;
         if (!m.streaming) {
             const run = m.shell_running;
@@ -367,11 +390,11 @@ pub const Page = struct {
         p.surf.fill(.{ .x = margin_x, .y = y, .w = 2, .h = 1 }, '▄', .{ .fg = t.text.fg });
         const x = text_x + p.surf.putText(text_x, y, label, t.muted) + 2;
         const key_w: u16 = @intCast(width(keys));
-        const with_keys = p.edge > x + key_w + 14;
+        const with_keys = p.far > x + key_w + 14;
         const first = std.mem.trim(u8, text, " \t\r\n");
         const cut = first[0 .. std.mem.findScalar(u8, first, '\n') orelse first.len];
-        _ = p.surf.putText(x, y, clip(cut, p.edge -| (x + if (with_keys) key_w + 2 else 0)).slice, t.text);
-        if (with_keys) p.right(p.edge, y, keys, t.muted);
+        _ = p.surf.putText(x, y, clip(cut, p.far -| (x + if (with_keys) key_w + 2 else 0)).slice, t.text);
+        if (with_keys) p.right(p.far, y, keys, t.muted);
     }
 
     /// The list that is open, from row `y` to the bottom. Returns whether there is one.
@@ -389,7 +412,7 @@ pub const Page = struct {
         m.usage_modal_rect = .empty;
         const free = if (p.under) |y| p.h -| y else p.top -| 2;
         if (free < 3) return;
-        const avail: SizeLimits = .{ .max_w = p.w, .max_h = free };
+        const avail: SizeLimits = .{ .max_w = p.cols, .max_h = free };
         if (m.leader_pending) {
             const d: Drawer = .{ .title = "ctrl+x, then", .count = chat_tui_keys.leader_keys.len, .name_cols = 6 };
             d.render(p.take(@min(free, d.height(32))), t, Leader{});
@@ -464,7 +487,7 @@ pub const Page = struct {
     /// tau asks before it runs something: nothing else can be done meanwhile.
     fn question(p: *Page) void {
         const m = p.m;
-        const want = m.approval_modal.measure(.{ .max_w = p.w, .max_h = p.h - 3 }).preferred.h;
+        const want = m.approval_modal.measure(.{ .max_w = p.cols, .max_h = p.h - 3 }).preferred.h;
         const rows = @min(want + @intFromBool(p.airy), p.h - 3);
         p.top = p.h - 2 - rows;
         m.approval_modal.render(p.row(p.top, @min(want, rows)), p.theme);
@@ -477,8 +500,12 @@ pub const Page = struct {
         const first: u16 = if (p.airy) 2 else 1;
         const rows = (p.top -| @intFromBool(p.airy)) -| first;
         if (rows == 0) return;
-        var rect: tui.buffer.Rect = .{ .x = 0, .y = first, .w = p.w, .h = rows };
-        if (with_agents and m.agents.open) {
+        var rect: tui.buffer.Rect = .{ .x = 0, .y = first, .w = p.cols, .h = rows };
+        if (p.isWide()) {
+            if (m.agents.open and m.agents.zoomed) return renderAgents(m, p.surf.sub(.{ .x = 0, .y = first, .w = p.w, .h = rows }), p.theme, false);
+            p.thread(rect);
+            chat_side.render(p, .{ .x = p.cols, .y = first, .w = p.w - p.cols, .h = (p.floor -| @intFromBool(p.airy)) -| first });
+        } else if (with_agents and m.agents.open) {
             const split = m.agents.computeBodyRects(rect);
             rect = split.chat_rect;
             if (!rect.isEmpty()) p.thread(rect);
@@ -491,9 +518,9 @@ pub const Page = struct {
         const m = p.m;
         const screen = p.surf.screen;
         const kitty = screen.kitty_graphics;
-        const now: Drawn = .{ .doc = m.doc_version, .tail = m.tail_version, .width = p.w, .kitty = kitty, .ground = p.theme.ground.fg };
+        const now: Drawn = .{ .doc = m.doc_version, .tail = m.tail_version, .width = p.cols, .rows = p.h, .drawing = if (m.drawing) |d| d.image else null, .kitty = kitty, .ground = p.theme.ground.fg };
         if (!std.meta.eql(now, m.drawn)) {
-            const only_tail = now.doc == m.drawn.doc and now.width == m.drawn.width and now.kitty == m.drawn.kitty and now.ground.eql(m.drawn.ground);
+            const only_tail = now.doc == m.drawn.doc and now.width == m.drawn.width and now.rows == m.drawn.rows and now.kitty == m.drawn.kitty and now.ground.eql(m.drawn.ground);
             const before = m.scroll.lineCount();
             m.reel.rebuild(m.gpa, m.state.io, &m.scroll, &m.math_cache, m.entries.items, only_tail, .{
                 .theme = p.theme,
@@ -505,6 +532,9 @@ pub const Page = struct {
                 .math_mode = m.math_mode,
                 .cell_metrics = screen.cell_metrics,
                 .kitty = kitty,
+                .tall = p.h,
+                .beside = p.isWide(),
+                .drawing = now.drawing,
             }) catch |err| log.warn("the thread could not be drawn: {t}", .{err});
             // Who reads the past stays there while the end grows.
             if (only_tail and m.scroll.scroll_from_bottom > 0) m.scroll.scroll_from_bottom += m.scroll.lineCount() -| before;
@@ -520,9 +550,8 @@ pub const Page = struct {
         p.m.scroll.last_viewport_rows = rect.h;
         p.reviveImages();
         p.m.scroll.render(p.surf.sub(rect), p.theme);
-        if (p.surf.screen.kitty_graphics) p.uploadImages();
         const rows = chat_films.band_rows;
-        if (p.m.films.inBand() and p.m.scroll.lineCount() + 1 + rows <= rect.h and p.edge >= margin_x + chat_films.band_cols) {
+        if (!p.isWide() and p.m.films.inBand() and p.m.scroll.lineCount() + 1 + rows <= rect.h and p.edge >= margin_x + chat_films.band_cols) {
             p.m.films.render(p.m.gpa, p.surf.sub(.{ .x = margin_x, .y = rect.y + rect.h - rows, .w = p.edge - margin_x, .h = rows }), p.theme);
         }
     }
@@ -571,12 +600,12 @@ pub const Page = struct {
         if (m.slide) |s| {
             const row_ = s.row(p.h - 2, start orelse p.h - 2);
             _ = p.surf.putText(margin_x, row_ -| 1, "τ", t.text);
-            return m.horizon.render(m.gpa, p.surf, t, .{ .x0 = margin_x, .x1 = p.edge, .row = row_, .state = m.lineState(), .frame = m.frame });
+            return m.horizon.render(m.gpa, p.surf, t, .{ .x0 = margin_x, .x1 = p.far, .row = row_, .state = m.lineState(), .frame = m.frame });
         }
         // Under the first line everything is said by the sentence and what follows it.
         const y = start orelse p.h - 1;
         const state = m.lineState();
-        const end = p.edge -| tui.widgets.horizon.ball_cols;
+        const end = p.far -| tui.widgets.horizon.ball_cols;
         var buf: [48]u8 = undefined;
         if (m.dictate.isOn()) {
             // Said above the line, large.
@@ -602,7 +631,7 @@ pub const Page = struct {
                 if (text_x + s.len + 3 + key_w < end) _ = p.surf.putText(text_x, y, s, if (tight) t.ink(.bad) else t.muted);
             }
         }
-        var ln: tui.widgets.horizon.Line = .{ .x0 = margin_x, .x1 = p.edge, .row = start orelse p.h - 2, .big = start != null and p.top != 0, .state = state, .frame = m.frame, .still = !m.isMoving() };
+        var ln: tui.widgets.horizon.Line = .{ .x0 = margin_x, .x1 = p.far, .row = start orelse p.h - 2, .big = start != null and (p.top != 0 or p.isWide()), .state = state, .frame = m.frame, .still = !m.isMoving() };
         if (p.caret) |col| if (m.pluck_tick) |tick| {
             ln.pluck = .{ .col = col, .age = @intCast(@min(m.tick_count -% tick, 99)) };
         };
@@ -612,7 +641,7 @@ pub const Page = struct {
             ln.voice = .{ .ctx = &said, .height = dictation.Levels.heightOf };
         }
         // Without the cloud, the line is the voice.
-        if (m.talking.isOn() and m.motion != .off and !chat_talk_view.isStage(m, p.w, p.h)) {
+        if (m.talking.isOn() and m.motion != .off and !p.isWide() and !chat_talk_view.isStage(m, p.w, p.h)) {
             ln.voice = .{ .ctx = &m.talking.levels, .height = dictation.Levels.heightOf };
         }
         m.horizon.render(m.gpa, p.surf, t, ln);
@@ -632,7 +661,7 @@ pub const Page = struct {
         }
         var buf: [120]u8 = undefined;
         const now = chat_dictate.status(m, &buf);
-        _ = p.surf.putText(x + 1, y, clip(now.text, p.edge -| (x + 1)).slice, if (now.wrong) t.ink(.ask) else t.muted);
+        _ = p.surf.putText(x + 1, y, clip(now.text, p.far -| (x + 1)).slice, if (now.wrong) t.ink(.ask) else t.muted);
     }
 
     fn usualKeys(p: *Page) []const u8 {
@@ -647,6 +676,16 @@ pub const Page = struct {
         return if (steps) "ctrl+t opens the steps   ctrl+o talks" else "ctrl+o talks   ctrl+p everything";
     }
 };
+
+/// Draws a picture in the cells `at` of `surf`, where a click finds it.
+pub fn drawPicture(p: *Page, surf: Surface, at: tui.buffer.Rect, img: *const chat_entry.EntryImage, placement: u32) void {
+    p.m.places.add(surf, at, img.image_id);
+    if (surf.screen.kitty_graphics) {
+        surf.drawImage(at, img.image_id, placement, .{}, 0);
+    } else if (img.mosaic) |small| {
+        surf.drawMosaic(at, small, at.w, at.h, 0);
+    } else surf.fill(at, ' ', p.theme.code_block);
+}
 
 fn stepsMs(steps: []const chat_steps.Step) u64 {
     var n: u64 = 0;

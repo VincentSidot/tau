@@ -17,6 +17,15 @@ pub fn readingEdge(w: u16) u16 {
     return @min(w -| 2, 118);
 }
 
+/// Window from which a second panel stands on the right of the page.
+pub const side_from: u16 = 150;
+
+/// Columns of the page in a window of `w` columns: all of them, or what the panel leaves.
+pub fn pageCols(w: u16) u16 {
+    if (w < side_from) return w;
+    return @intCast(std.math.clamp(@as(u32, w) * 58 / 100, 98, 122));
+}
+
 /// 2D cell size `(w, h)`.
 pub const Size = struct {
     w: u16 = 0,

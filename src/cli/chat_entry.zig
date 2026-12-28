@@ -109,10 +109,10 @@ pub const ToolCall = struct {
     exit_code: ?i32 = null,
 
     /// How to color `code`.
-    pub const Lang = enum { none, sh, lisp, json };
+    pub const Lang = enum { none, sh, lisp, json, diff };
 
     /// Longest program kept: more than a screen of it says nothing.
-    const max_code = 1200;
+    const max_code = 4000;
 
     /// Reads the arguments once, so that no redraw has to.
     pub fn init(
@@ -132,6 +132,8 @@ pub const ToolCall = struct {
             filename: ?[]const u8 = null,
             url: ?[]const u8 = null,
             query: ?[]const u8 = null,
+            old_text: ?[]const u8 = null,
+            new_text: ?[]const u8 = null,
         };
         const parsed: ?std.json.Parsed(Args) = std.json.parseFromSlice(Args, gpa, args_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -142,8 +144,12 @@ pub const ToolCall = struct {
 
         const cmd = a.cmd orelse a.command;
         const target = cmd orelse a.path orelse a.file orelse a.file_path orelse a.filename orelse a.url orelse a.query orelse "";
+        const change = if (a.new_text) |new| try difference(gpa, a.old_text orelse "", new) else "";
+        defer gpa.free(change);
         const code, const lang: Lang = if (cmd) |c|
             .{ c, .sh }
+        else if (change.len > 0)
+            .{ change, .diff }
         else if (a.code) |c|
             .{ c, .lisp }
         else if (target.len == 0 and args_json.len > 2)
@@ -167,6 +173,19 @@ pub const ToolCall = struct {
             .step = stepOf(name, step),
             .act = act,
         };
+    }
+
+    /// What leaves and what comes, each line after its sign; half the room each.
+    fn difference(gpa: Allocator, old: []const u8, new: []const u8) Allocator.Error![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(gpa);
+        for ([_][]const u8{ old, new }, "-+") |text, sign| {
+            const most = protocol.truncateUtf8(std.mem.trimEnd(u8, text, "\r\n"), max_code / 2 - 200);
+            if (most.len == 0) continue;
+            var it = std.mem.splitScalar(u8, most, '\n');
+            while (it.next()) |line| try out.print(gpa, "{c} {s}\n", .{ sign, line });
+        }
+        return out.toOwnedSlice(gpa);
     }
 
     /// The kind of an action. The daemon does not know every tool of tau-imagine, and an action

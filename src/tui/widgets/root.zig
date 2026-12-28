@@ -18,6 +18,8 @@ pub const face = @import("face.zig");
 pub const flow = @import("flow.zig");
 /// Virtualized scrollable viewport with styled runs, scrollbar, and smooth Kitty image scroll cropping.
 pub const scroll_view = @import("scroll_view.zig");
+/// Where pictures go, and which are on the screen.
+pub const gallery = @import("gallery.zig");
 /// Streaming-friendly Markdown, fenced code block, and diff renderer into `ScrollView`.
 pub const markdown = @import("markdown.zig");
 /// Zero-allocation syntax highlighter (`clojure`/`lisp`/`edn`, `zig`, `python`, `rust`, `js`, `json`, `sh`, `diff`).
