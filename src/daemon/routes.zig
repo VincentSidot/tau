@@ -16,6 +16,7 @@ const autonomy_routes = @import("autonomy_routes.zig");
 const vault_routes = @import("vault_routes.zig");
 const notify_mod = @import("notify.zig");
 const grants = @import("grants.zig");
+const voice_ws = @import("voice_ws.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -74,6 +75,11 @@ pub fn dispatch(
 
     if (method == .GET and std.mem.eql(u8, path, "/capabilities")) {
         try audio_routes.handleCapabilities(d, req);
+        return;
+    }
+
+    if (method == .GET and std.mem.eql(u8, path, "/voices")) {
+        try voice_ws.handleListVoices(d, req);
         return;
     }
 
@@ -453,6 +459,10 @@ pub fn dispatch(
             }
             if (method == .PATCH and std.mem.eql(u8, action, "heard")) {
                 try session_routes.handleHeard(d, req, sid);
+                return;
+            }
+            if (method == .GET and std.mem.eql(u8, action, "voice")) {
+                try voice_ws.handleVoiceWs(d, req, sid, client_fd);
                 return;
             }
             if (method == .GET and std.mem.eql(u8, action, "events")) {

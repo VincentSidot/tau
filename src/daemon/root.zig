@@ -19,6 +19,8 @@ pub const notify_mod = @import("notify.zig");
 pub const vram_relay_mod = @import("vram_relay.zig");
 /// Daemon-owned curated image LoRA choices (`~/.config/tau/image-loras.zon`, `#69`).
 pub const image_loras_mod = @import("image_loras.zig");
+/// WebSocket voice conversation endpoint and per-session connection hub (`#77`).
+pub const voice_ws_mod = @import("voice_ws.zig");
 
 const log = std.log.scoped(.daemon);
 const Allocator = std.mem.Allocator;
@@ -111,6 +113,7 @@ pub const Daemon = struct {
     grants: grants_mod.GrantStore = .{},
     runs: runs_mod.RunRegistry,
     notify: notify_mod.NotificationManager,
+    voice_hub: voice_ws_mod.VoiceHub = .{},
     vram_relay: ?*vram_relay_mod.VramRelay = null,
     hooks_installed: std.atomic.Value(bool) = .init(false),
     stop_flag: std.atomic.Value(bool) = .init(false),
@@ -173,11 +176,13 @@ pub const Daemon = struct {
             self.vram_relay = null;
         }
         self.cancelAllSessions();
+        self.voice_hub.closeAll(self.io);
         self.server.deinit(self.io);
         var waited_ms: u32 = 0;
         while (self.active_workers.load(.acquire) > 0 and waited_ms < 2000) : (waited_ms += 10) {
             self.io.sleep(.fromMilliseconds(10), .awake) catch break;
         }
+        self.voice_hub.deinit(self.gpa);
         self.runs.deinit();
         self.notify.deinit();
         self.pending_calls.deinit(self.gpa);
@@ -536,7 +541,7 @@ pub const Daemon = struct {
 
     fn handleConnection(self: *Daemon, stream: std.Io.net.Stream) void {
         defer stream.close(self.io);
-        var read_buf: [8192]u8 = undefined;
+        var read_buf: [16384]u8 = undefined;
         var write_buf: [8192]u8 = undefined;
         var reader = stream.reader(self.io, &read_buf);
         var writer = stream.writer(self.io, &write_buf);
@@ -633,6 +638,8 @@ test {
     _ = vram_relay_mod;
     _ = @import("mode_routes.zig");
     _ = image_loras_mod;
+    _ = voice_ws_mod;
+    _ = @import("voice_ws_test.zig");
     _ = @import("media_routes.zig");
     _ = @import("vault_routes.zig");
     _ = grants_mod;

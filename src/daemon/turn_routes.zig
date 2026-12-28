@@ -223,15 +223,47 @@ fn parseAfterQuery(query: []const u8) u64 {
 const TurnJob = struct {
     daemon: *daemon_mod.Daemon,
     run: *runs_mod.SessionRun,
-    parsed: std.json.Parsed(protocol.TurnRequest),
-    raw_body: []u8,
+    parsed: ?std.json.Parsed(protocol.TurnRequest) = null,
+    raw_body: ?[]u8 = null,
+    /// Optional owned `TurnRequest` + strings when started in-process (e.g. voice WS `#77`).
+    owned_arena: ?std.heap.ArenaAllocator = null,
+    owned_req: ?protocol.TurnRequest = null,
+    /// Optional secondary event sink mirroring events live (e.g. voice TTS tap, `#77`).
+    tap_sink: ?core.EventSink = null,
+    /// Optional cleanup/completion hook invoked once the turn worker finishes (`#77`).
+    tap_ctx: ?*anyopaque = null,
+    tapDoneFn: ?*const fn (ctx: *anyopaque) void = null,
+
+    fn requestValue(self: *const TurnJob) protocol.TurnRequest {
+        if (self.parsed) |p| return p.value;
+        return self.owned_req.?;
+    }
 
     fn deinit(self: *TurnJob) void {
         const gpa = self.daemon.gpa;
-        self.parsed.deinit();
-        gpa.free(self.raw_body);
+        if (self.tapDoneFn) |done_fn| {
+            if (self.tap_ctx) |tc| done_fn(tc);
+        }
+        if (self.parsed) |p| p.deinit();
+        if (self.raw_body) |b| gpa.free(b);
+        if (self.owned_arena) |*a| a.deinit();
         self.run.release();
         gpa.destroy(self);
+    }
+};
+
+const TeeEventSink = struct {
+    primary: core.EventSink,
+    secondary: core.EventSink,
+
+    fn emit(raw: *anyopaque, ev: protocol.TurnEvent) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        self.primary.emit(ev);
+        self.secondary.emit(ev);
+    }
+
+    fn asSink(self: *@This()) core.EventSink {
+        return .{ .ctx = self, .emitFn = emit };
     }
 };
 
@@ -249,13 +281,19 @@ fn turnRunWorker(job: *TurnJob) void {
     wireRunCallbacks(d, run);
     d.notify.emitRun("run_started", run.session_id, run.run_id, "running", "running");
 
+    var tee: TeeEventSink = .{
+        .primary = run.asEventSink(),
+        .secondary = job.tap_sink orelse run.asEventSink(),
+    };
+    const sink: core.EventSink = if (job.tap_sink != null) tee.asSink() else run.asEventSink();
+
     const client = d.activeLlmClient();
     const res = d.engine.runTurnWithClientBridge(
         d.gpa,
         run.session_id,
-        job.parsed.value,
+        job.requestValue(),
         client,
-        run.asEventSink(),
+        sink,
         &run.cancel_flag,
         ct_bridge.asBridge(),
     );
@@ -394,4 +432,64 @@ pub fn handleTurn(
     run.mu.unlock(d.io);
 
     try attachRunStream(d, req, run, 0, !detach, client_fd);
+}
+
+/// Starts a detached daemon `SessionRun` from an in-process caller (e.g. `voice_ws`, `#77`),
+/// mirroring live `TurnEvent`s to `tap_sink` while persisting every event in `run`'s ring
+/// for `/sessions/:id/run/events`. Caller receives a retained `*SessionRun` (`run.release()`).
+pub fn startDetachedVoiceTurnRun(
+    d: *daemon_mod.Daemon,
+    sid: []const u8,
+    req_in: protocol.TurnRequest,
+    tap_sink: core.EventSink,
+    tap_ctx: *anyopaque,
+    tapDoneFn: *const fn (ctx: *anyopaque) void,
+) error{ OutOfMemory, SessionBusy, ThreadSpawnFailed }!*runs_mod.SessionRun {
+    const is_enc_or_priv = protocol.isPrivateSessionId(sid) or d.engine.store.vaultFlags().initialized;
+    const run = try d.runs.beginRun(sid, .turn, req_in.content, true, is_enc_or_priv);
+    errdefer run.release();
+
+    var arena = std.heap.ArenaAllocator.init(d.gpa);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    var copied = req_in;
+    copied.content = try a.dupe(u8, req_in.content);
+    if (req_in.reasoning_effort) |re| copied.reasoning_effort = try a.dupe(u8, re);
+    if (req_in.approvals) |ap| copied.approvals = try a.dupe(u8, ap);
+    if (req_in.source) |so| copied.source = try a.dupe(u8, so);
+    if (req_in.task_id) |ti| copied.task_id = try a.dupe(u8, ti);
+    if (req_in.images.len > 0) {
+        const imgs = try a.alloc([]const u8, req_in.images.len);
+        for (req_in.images, 0..) |im, i| imgs[i] = try a.dupe(u8, im);
+        copied.images = imgs;
+    } else {
+        copied.images = &.{};
+    }
+    copied.detach = true;
+
+    const job = try d.gpa.create(TurnJob);
+    run.retain(); // worker thread ref
+    job.* = .{
+        .daemon = d,
+        .run = run,
+        .owned_arena = arena,
+        .owned_req = copied,
+        .tap_sink = tap_sink,
+        .tap_ctx = tap_ctx,
+        .tapDoneFn = tapDoneFn,
+    };
+
+    const th = std.Thread.spawn(.{}, turnRunWorker, .{job}) catch {
+        // Prevent double-calling tapDoneFn on spawn failure (caller still owns tap).
+        job.tapDoneFn = null;
+        d.runs.completeRun(run, .failed);
+        job.deinit();
+        return error.ThreadSpawnFailed;
+    };
+    run.mu.lockUncancelable(d.io);
+    run.thread = th;
+    run.mu.unlock(d.io);
+
+    return run;
 }
