@@ -285,6 +285,7 @@ pub fn listModes(gpa: Allocator, io: std.Io, global_config_dir: ?[]const u8) All
             var it = dir.iterate();
             while (it.next(io) catch null) |entry| {
                 if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".zon")) continue;
+                if (std.mem.eql(u8, entry.name, "_default.zon")) continue;
                 const id = entry.name[0 .. entry.name.len - 4];
                 if (findBuiltinMode(id) != null) continue; // Built-ins cannot be shadowed.
                 const fpath = try a.print("{s}/{s}", .{ dir_path, entry.name });
@@ -419,6 +420,7 @@ pub fn listProfiles(gpa: Allocator, io: std.Io, global_config_dir: ?[]const u8, 
             var it = dir.iterate();
             while (it.next(io) catch null) |entry| {
                 if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".zon")) continue;
+                if (std.mem.eql(u8, entry.name, "_default.zon")) continue;
                 const id = entry.name[0 .. entry.name.len - 4];
                 const fpath = try a.print("{s}/{s}", .{ dir_path, entry.name });
                 if (loadProfileFile(a, io, model, id, fpath)) |pr| {
@@ -487,10 +489,10 @@ pub fn putProfile(
         try buf.appendSlice(gpa, ",\n    .reasoning_effort = ");
         try appendZonString(gpa, &buf, re);
     }
-    if (req.temperature) |t| try buf.print(gpa, ",\n    .temperature = {d:.4}", .{t});
-    if (req.top_p) |tp| try buf.print(gpa, ",\n    .top_p = {d:.4}", .{tp});
+    if (req.temperature) |t| try buf.print(gpa, ",\n    .temperature = {d}", .{t});
+    if (req.top_p) |tp| try buf.print(gpa, ",\n    .top_p = {d}", .{tp});
     if (req.top_k) |tk| try buf.print(gpa, ",\n    .top_k = {d}", .{tk});
-    if (req.min_p) |mp| try buf.print(gpa, ",\n    .min_p = {d:.4}", .{mp});
+    if (req.min_p) |mp| try buf.print(gpa, ",\n    .min_p = {d}", .{mp});
     if (req.max_tokens) |mt| try buf.print(gpa, ",\n    .max_tokens = {d}", .{mt});
     if (req.vram_mib) |vm| try buf.print(gpa, ",\n    .vram_mib = {d}", .{vm});
     if (req.guard) |g| {
@@ -502,6 +504,7 @@ pub fn putProfile(
 }
 
 /// Deletes a per-model profile `<global_config_dir>/profiles/<model>/<id>.zon`.
+/// If `id` was the model's default profile, clears the default back to `null` (`#73.6`).
 pub fn deleteProfile(gpa: Allocator, io: std.Io, global_config_dir: ?[]const u8, model: []const u8, id: []const u8) ModeError!void {
     try validateId(model);
     try validateId(id);
@@ -512,6 +515,89 @@ pub fn deleteProfile(gpa: Allocator, io: std.Io, global_config_dir: ?[]const u8,
         error.FileNotFound => return error.NotFound,
         else => return error.IoFailed,
     };
+    if (try getDefaultProfileRaw(gpa, io, global_config_dir, model)) |cur_def| {
+        defer gpa.free(cur_def);
+        if (std.mem.eql(u8, cur_def, id)) {
+            try setDefaultProfile(gpa, io, global_config_dir, model, null);
+        }
+    }
+}
+
+const DefaultProfileZonFile = struct {
+    default: ?[]const u8 = null,
+};
+
+fn getDefaultProfileRaw(gpa: Allocator, io: std.Io, global_config_dir: ?[]const u8, model: []const u8) Allocator.Error!?[]u8 {
+    const gd = global_config_dir orelse return null;
+    const fpath = try gpa.print("{s}/profiles/{s}/_default.zon", .{ gd, model });
+    defer gpa.free(fpath);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const raw = readZonFileZ(a, io, fpath) catch return null;
+    var diag: std.zon.parse.Diagnostics = undefined;
+    const parsed = std.zon.parse.fromSlice(DefaultProfileZonFile, .{
+        .gpa = a,
+        .arena = a,
+        .source = raw,
+        .diagnostics = &diag,
+        .ignore_unknown_fields = true,
+    }) catch return null;
+    const def_id = parsed.default orelse return null;
+    if (def_id.len == 0) return null;
+    return try gpa.dupe(u8, def_id);
+}
+
+/// Returns the default profile ID configured for `model` (`<global_config_dir>/profiles/<model>/_default.zon`),
+/// or `null` if none is set or if the referenced profile file no longer exists (`#73`).
+pub fn getDefaultProfile(gpa: Allocator, io: std.Io, global_config_dir: ?[]const u8, model: []const u8) Allocator.Error!?[]u8 {
+    validateId(model) catch return null;
+    const raw_id = (try getDefaultProfileRaw(gpa, io, global_config_dir, model)) orelse return null;
+    errdefer gpa.free(raw_id);
+    // Verify the referenced profile still exists on disk.
+    var check = getProfile(gpa, io, global_config_dir, model, raw_id) catch {
+        gpa.free(raw_id);
+        return null;
+    };
+    check.deinit();
+    return raw_id;
+}
+
+/// Sets (`default != null`) or clears (`default == null`) the default profile for `model` (`#73.1`).
+/// Returns `error.NotFound` when `default` names a profile that does not exist for `model`.
+pub fn setDefaultProfile(
+    gpa: Allocator,
+    io: std.Io,
+    global_config_dir: ?[]const u8,
+    model: []const u8,
+    default_id: ?[]const u8,
+) ModeError!void {
+    try validateId(model);
+    const gd = global_config_dir orelse return error.IoFailed;
+    const dir_path = try gpa.print("{s}/profiles/{s}", .{ gd, model });
+    defer gpa.free(dir_path);
+    const fpath = try gpa.print("{s}/_default.zon", .{dir_path});
+    defer gpa.free(fpath);
+
+    const id = default_id orelse {
+        std.Io.Dir.cwd().deleteFile(io, fpath) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return error.IoFailed,
+        };
+        return;
+    };
+    try validateId(id);
+    // Verify the profile exists for this model before recording it as default (`#73.1`).
+    var existing = try getProfile(gpa, io, global_config_dir, model, id);
+    existing.deinit();
+
+    std.Io.Dir.cwd().createDirPath(io, dir_path) catch return error.IoFailed;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    try buf.appendSlice(gpa, ".{\n    .default = ");
+    try appendZonString(gpa, &buf, id);
+    try buf.appendSlice(gpa, ",\n}\n");
+    try writeFileAtomic0600(gpa, io, fpath, buf.items);
 }
 
 const ModeZonFile = struct {

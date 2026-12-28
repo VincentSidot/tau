@@ -1,6 +1,8 @@
 //! Shared wire types for named modes (`~/.config/tau/modes/*.zon`) and
 //! per-model profiles (`~/.config/tau/profiles/<model>/*.zon`) (`#52`).
 
+const std = @import("std");
+
 /// Named per-model execution profile storing ONLY fields explicitly overridden by the user.
 pub const ProfileSpec = struct {
     id: []const u8,
@@ -16,7 +18,60 @@ pub const ProfileSpec = struct {
     vram_mib: ?u64 = null,
     /// Optional guard policy (`ask|auto|strict`; never widens beyond `permissions.zon`).
     guard: ?[]const u8 = null,
+
+    /// Custom JSON serializer printing `f32` overrides as the shortest decimal round-tripping
+    /// to the same `f32` (e.g. `0.3`, never `0.30000001192092896`, `#73.8`).
+    pub fn jsonStringify(self: ProfileSpec, jw: *std.json.Stringify) std.Io.Writer.Error!void {
+        try jw.beginObject();
+        try jw.objectField("id");
+        try jw.write(self.id);
+        try jw.objectField("model");
+        try jw.write(self.model);
+        try jw.objectField("description");
+        try jw.write(self.description);
+        if (self.reasoning_effort) |v| {
+            try jw.objectField("reasoning_effort");
+            try jw.write(v);
+        }
+        if (self.temperature) |v| {
+            try jw.objectField("temperature");
+            try writeShortestF32(jw, v);
+        }
+        if (self.top_p) |v| {
+            try jw.objectField("top_p");
+            try writeShortestF32(jw, v);
+        }
+        if (self.top_k) |v| {
+            try jw.objectField("top_k");
+            try jw.write(v);
+        }
+        if (self.min_p) |v| {
+            try jw.objectField("min_p");
+            try writeShortestF32(jw, v);
+        }
+        if (self.max_tokens) |v| {
+            try jw.objectField("max_tokens");
+            try jw.write(v);
+        }
+        if (self.vram_mib) |v| {
+            try jw.objectField("vram_mib");
+            try jw.write(v);
+        }
+        if (self.guard) |v| {
+            try jw.objectField("guard");
+            try jw.write(v);
+        }
+        try jw.endObject();
+    }
 };
+
+fn writeShortestF32(jw: *std.json.Stringify, val: f32) std.Io.Writer.Error!void {
+    var buf: [64]u8 = undefined;
+    const s = std.mem.print(&buf, "{d}", .{val}) catch "0";
+    try jw.beginWriteRaw();
+    try jw.writer.writeAll(s);
+    jw.endWriteRaw();
+}
 
 /// Advised default sampling/thinking parameters fetched from Neutrino (`neutrino#173`),
 /// returned alongside user profile overrides so clients can display "changed" and "reset".

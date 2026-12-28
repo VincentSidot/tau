@@ -329,6 +329,8 @@ pub const ParsedCreateSession = struct {
     client_tools: []protocol.ClientToolDef = &.{},
     mode: ?[]const u8 = null,
     profile: ?[]const u8 = null,
+    /// True when `"profile"` was explicitly present in JSON (distinguishes explicit `null` from omitted, `#73.3`).
+    profile_specified: bool = false,
 
     /// Releases all parsed strings and tool definitions.
     pub fn deinit(self: *ParsedCreateSession) void {
@@ -383,11 +385,14 @@ pub fn parseCreateSessionPayload(gpa: Allocator, body: []const u8) error{ Invali
         .null => {},
         else => return error.InvalidJson,
     };
-    if (obj.get("profile")) |v| switch (v) {
-        .string => |s| res.profile = s,
-        .null => {},
-        else => return error.InvalidJson,
-    };
+    if (obj.get("profile")) |v| {
+        res.profile_specified = true;
+        switch (v) {
+            .string => |s| res.profile = if (s.len > 0) s else null,
+            .null => res.profile = null,
+            else => return error.InvalidJson,
+        }
+    }
     if (obj.get("skills")) |sv| {
         if (sv != .null) {
             if (sv != .array) return error.InvalidJson;

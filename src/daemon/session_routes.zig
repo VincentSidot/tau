@@ -153,7 +153,20 @@ pub fn handleCreateSession(
     defer d.gpa.free(sid);
     d.mu.unlock(d.io);
 
-    const eff_profile: ?[]const u8 = parsed.profile orelse if (owned_mode) |om| om.mode.profile else null;
+    // Profile precedence (`#73.3`, `#73.4`):
+    // 1. Explicit `profile` in `POST /sessions` (`"x"` or explicit `null` for none on purpose).
+    // 2. Mode's `profile` (if mode names one).
+    // 3. Model's default profile (`_default.zon`).
+    var owned_default_profile: ?[]u8 = null;
+    defer if (owned_default_profile) |dp| d.gpa.free(dp);
+    const eff_profile: ?[]const u8 = if (parsed.profile_specified)
+        parsed.profile
+    else if (owned_mode != null and owned_mode.?.mode.profile != null)
+        owned_mode.?.mode.profile
+    else blk: {
+        owned_default_profile = try core.modes_mod.getDefaultProfile(d.gpa, d.io, d.config.global_config_dir, model);
+        break :blk owned_default_profile;
+    };
     const def_proj: ?[]const u8 = if (owned_mode) |om| om.mode.default_project else null;
     if (parsed.mode != null or eff_profile != null or def_proj != null) {
         d.engine.store.patchMetadata(sid, .{

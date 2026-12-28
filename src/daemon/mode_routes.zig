@@ -151,6 +151,60 @@ pub fn dispatchProfiles(
         }
     }
 
+    // `PUT /profiles/:model` sets or clears the model's default profile (`#73.1`).
+    if (method == .PUT) {
+        const body = (try routes.readBody(d.gpa, req)) orelse {
+            try routes.respondError(d.gpa, req, .payload_too_large, "request body too large");
+            return true;
+        };
+        defer d.gpa.free(body);
+
+        var parsed = std.json.parseFromSlice(std.json.Value, d.gpa, body, .{}) catch {
+            try routes.respondError(d.gpa, req, .bad_request, "invalid JSON payload (expected {\"default\": \"<id>\" | null})");
+            return true;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            try routes.respondError(d.gpa, req, .bad_request, "expected JSON object with 'default' field");
+            return true;
+        }
+        const def_val = parsed.value.object.get("default") orelse {
+            try routes.respondError(d.gpa, req, .bad_request, "missing required 'default' field");
+            return true;
+        };
+        const def_id: ?[]const u8 = switch (def_val) {
+            .null => null,
+            .string => |s| if (s.len > 0) s else null,
+            else => {
+                try routes.respondError(d.gpa, req, .bad_request, "'default' must be a profile id string or null");
+                return true;
+            },
+        };
+        modes_mod.setDefaultProfile(d.gpa, d.io, d.config.global_config_dir, rest, def_id) catch |err| {
+            if (err == error.NotFound) {
+                const msg = try d.gpa.print("unknown profile '{s}' for model '{s}'", .{ def_id orelse "", rest });
+                defer d.gpa.free(msg);
+                try routes.respondError(d.gpa, req, .bad_request, msg);
+                return true;
+            }
+            try respondModeErr(d.gpa, req, err);
+            return true;
+        };
+        var out_put: std.ArrayList(u8) = .empty;
+        defer out_put.deinit(d.gpa);
+        try out_put.appendSlice(d.gpa, "{\"model\":");
+        try protocol.appendJsonString(d.gpa, &out_put, rest);
+        try out_put.appendSlice(d.gpa, ",\"default\":");
+        if (def_id) |did| {
+            try protocol.appendJsonString(d.gpa, &out_put, did);
+        } else {
+            try out_put.appendSlice(d.gpa, "null");
+        }
+        try out_put.append(d.gpa, '}');
+        try req.respond(out_put.items, .{ .status = .ok, .extra_headers = &routes.json_headers });
+        return true;
+    }
+
     // `GET /profiles/:model`
     if (method != .GET) {
         try routes.respondError(d.gpa, req, .method_not_allowed, "method not allowed");
@@ -161,6 +215,9 @@ pub fn dispatchProfiles(
         return true;
     };
     defer listed.deinit();
+
+    const default_profile = try modes_mod.getDefaultProfile(d.gpa, d.io, d.config.global_config_dir, rest);
+    defer if (default_profile) |dp| d.gpa.free(dp);
 
     // Query Neutrino `GET /v1/models` (<= 2 s, zero autoload) for advised defaults (`#57.1`).
     // Degrades gracefully to `{"available":false}` with status 200 when down/old/unknown.
@@ -183,13 +240,18 @@ pub fn dispatchProfiles(
     defer out.deinit(d.gpa);
     try out.appendSlice(d.gpa, "{\"model\":");
     try protocol.appendJsonString(d.gpa, &out, rest);
+    try out.appendSlice(d.gpa, ",\"default\":");
+    if (default_profile) |dp| {
+        try protocol.appendJsonString(d.gpa, &out, dp);
+    } else {
+        try out.appendSlice(d.gpa, "null");
+    }
     try out.print(d.gpa, ",\"advised\":{s},\"profiles\":{s},\"errors\":{s}}}", .{
         advised_json,
         profiles_json,
         errors_json,
     });
-    const json_headers = [_]std.http.Header{.{ .name = "content-type", .value = "application/json" }};
-    try req.respond(out.items, .{ .status = .ok, .extra_headers = &json_headers });
+    try req.respond(out.items, .{ .status = .ok, .extra_headers = &routes.json_headers });
     return true;
 }
 

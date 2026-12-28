@@ -639,6 +639,7 @@ test {
     _ = @import("vault_test.zig");
     _ = @import("artifacts_test.zig");
     _ = @import("turn_note_test.zig");
+    _ = @import("profiles_73_test.zig");
     _ = @import("root_test.zig");
     _ = @import("qa_test.zig");
 }

@@ -109,6 +109,30 @@ pub fn handleLoadModel(
             d.engine.store.setSessionModel(sid, model_id) catch |err| {
                 log.warn("failed updating session {s} model to {s}: {t}", .{ sid, model_id, err });
             };
+            // `#73.5`: if the session's profile does not exist for the new model, replace it with the new model's default.
+            if (d.engine.store.loadRefs(sid)) |refs_val| {
+                var refs = refs_val;
+                defer refs.deinit();
+                if (refs.refs.profile) |cur_prof| {
+                    const exists_on_new = if (@import("core").modes_mod.getProfile(d.gpa, d.io, d.config.global_config_dir, model_id, cur_prof)) |pr_val| blk: {
+                        var pr = pr_val;
+                        pr.deinit();
+                        break :blk true;
+                    } else |_| false;
+                    if (!exists_on_new) {
+                        const new_def = try @import("core").modes_mod.getDefaultProfile(d.gpa, d.io, d.config.global_config_dir, model_id);
+                        defer if (new_def) |nd| d.gpa.free(nd);
+                        d.engine.store.patchMetadata(sid, .{
+                            .profile = if (new_def) |nd| .{ .set = nd } else .clear,
+                        }) catch |err| {
+                            log.debug("session profile fallback on model swap skipped: {t}", .{err});
+                        };
+                        d.notify.emitSession("session_updated", sid, refs.refs.title);
+                    }
+                }
+            } else |err| {
+                log.debug("loadRefs after setSessionModel skipped: {t}", .{err});
+            }
         }
     }
 
