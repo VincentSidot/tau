@@ -8,6 +8,7 @@ const tui = @import("tui");
 const chat = @import("chat.zig");
 const slash = @import("slash.zig");
 const render = @import("render.zig");
+const chat_entry = @import("chat_entry.zig");
 const chat_agents = @import("chat_agents.zig");
 const chat_models = @import("chat_models.zig");
 const chat_autonomy = @import("chat_autonomy.zig");
@@ -20,183 +21,43 @@ const log = std.log.scoped(.chat);
 
 /// Static slash command catalogue powering the fuzzy autocomplete popup.
 pub const slash_catalog = [_]tui.widgets.select.Item{
-    .{ .label = "/help", .detail = "show available commands" },
-    .{ .label = "/thoughts", .detail = "toggle reasoning trace display" },
-    .{ .label = "/reasoning ", .detail = "set effort: off|low|medium|high|auto" },
-    .{ .label = "/tools", .detail = "list registered daemon tools" },
-    .{ .label = "/allow ", .detail = "restrict allowed tools (csv or all|none)" },
-    .{ .label = "/image ", .detail = "attach PNG/JPEG image to next turn" },
-    .{ .label = "/fork ", .detail = "fork current session branch" },
-    .{ .label = "/branch ", .detail = "switch active DAG branch" },
-    .{ .label = "/distill ", .detail = "run isolated fork-and-distill sub-task" },
-    .{ .label = "/compact", .detail = "compact session history" },
-    .{ .label = "/tree", .detail = "inspect session DAG branches" },
-    .{ .label = "/rollback ", .detail = "rollback branch to node id" },
-    .{ .label = "/vram", .detail = "inspect neutrino VRAM budget" },
-    .{ .label = "/model", .detail = "list, hot-swap (/model <id>), or unload active LLM" },
-    .{ .label = "/loop ", .detail = "autonomous goal loop (--max N --verify \"cmd\" <goal> | stop | status)" },
-    .{ .label = "/cron", .detail = "list, pause, resume, or cancel persistent cron jobs" },
-    .{ .label = "/void", .detail = "inspect /void/ workspace or '/void promote <path> [name]'" },
-    .{ .label = "/perms", .detail = "inspect, grant (/perms grant [--project] <cap>), or revoke capabilities" },
-    .{ .label = "/afk ", .detail = "toggle AFK mode (on|off) — denies interactive elevations" },
-    .{ .label = "/guard ", .detail = "set elevation guard policy: ask|auto|strict|disabled (Shift+Tab)" },
-    .{ .label = "/usage", .detail = "session tokens, cache & dynamic VRAM popup" },
-    .{ .label = "/agents", .detail = "toggle live agent inspector (Alt+A)" },
-    .{ .label = "/queue ", .detail = "queue message for after current turn (usable anywhere in prompt)" },
-    .{ .label = "/tasks", .detail = "list background async tasks" },
-    .{ .label = "/title ", .detail = "rename current session title" },
-    .{ .label = "/mode ", .detail = "list modes or switch session mode" },
-    .{ .label = "/profile ", .detail = "list profiles or select model profile" },
-    .{ .label = "/new", .detail = "start a fresh session" },
-    .{ .label = "/quit", .detail = "exit tau chat" },
+    .{ .label = "/help", .detail = "what tau understands" },
+    .{ .label = "/thoughts", .detail = "open or close the steps" },
+    .{ .label = "/reasoning ", .detail = "how much it thinks: off, low, medium, high, auto" },
+    .{ .label = "/tools", .detail = "what tau can use" },
+    .{ .label = "/allow ", .detail = "the tools it may use: names, all, none" },
+    .{ .label = "/image ", .detail = "send a picture with your next words" },
+    .{ .label = "/fork ", .detail = "branch off from here" },
+    .{ .label = "/branch ", .detail = "go to another branch" },
+    .{ .label = "/distill ", .detail = "do this apart, keep only the result" },
+    .{ .label = "/compact", .detail = "sum the thread up, free the memory" },
+    .{ .label = "/tree", .detail = "the branches of this thread" },
+    .{ .label = "/rollback ", .detail = "go back to a node" },
+    .{ .label = "/vram", .detail = "what fills the card" },
+    .{ .label = "/model", .detail = "load a model, free the card" },
+    .{ .label = "/loop ", .detail = "work on a goal alone: --max N --verify \"cmd\" <goal>, stop, status" },
+    .{ .label = "/cron", .detail = "timers: list, pause, resume, cancel" },
+    .{ .label = "/void", .detail = "scratch files, or promote <path> [name]" },
+    .{ .label = "/perms", .detail = "what is allowed: grant [--project] <cap>, revoke" },
+    .{ .label = "/afk ", .detail = "you are away, it refuses instead of asking" },
+    .{ .label = "/guard ", .detail = "who decides: ask, auto, strict, disabled" },
+    .{ .label = "/usage", .detail = "tokens, card, memory, speed" },
+    .{ .label = "/agents", .detail = "watch the agents, talk to them" },
+    .{ .label = "/queue ", .detail = "say it after the answer, anywhere in your words" },
+    .{ .label = "/tasks", .detail = "what runs in the background" },
+    .{ .label = "/title ", .detail = "name this thread" },
+    .{ .label = "/mode ", .detail = "the modes, or change it" },
+    .{ .label = "/profile ", .detail = "the profiles, or change it" },
+    .{ .label = "/new", .detail = "start a new thread" },
+    .{ .label = "/quit", .detail = "leave" },
 };
 
-/// One uploaded Kitty image embedded inside a conversation feed entry.
-pub const EntryImage = struct {
-    image_id: u32,
-    px_w: u32,
-    px_h: u32,
-    label: []u8,
-    /// Retained PNG bytes so the image can be re-uploaded cleanly if scrolled off-screen & back on Ghostty.
-    png_bytes: []u8 = &.{},
-    needs_reupload: bool = false,
-
-    /// Frees the owned label and PNG buffers.
-    pub fn deinit(self: *EntryImage, gpa: Allocator) void {
-        gpa.free(self.label);
-        if (self.png_bytes.len > 0) gpa.free(self.png_bytes);
-    }
-};
-
-/// One chronologically ordered block inside an assistant `ChatEntry`.
-pub const EntryBlock = struct {
-    kind: Kind,
-    body: std.ArrayList(u8) = .empty,
-
-    /// Block kind rendered in exact stream/history arrival order.
-    pub const Kind = enum {
-        thought,
-        tool,
-        text,
-    };
-
-    /// Releases owned body buffer.
-    pub fn deinit(self: *EntryBlock, gpa: Allocator) void {
-        self.body.deinit(gpa);
-    }
-};
-
-/// One chat conversation entry stored in `ChatTuiModel`.
-pub const ChatEntry = struct {
-    role: Role,
-    /// Flat message text for `.user` and `.system` entries.
-    text: std.ArrayList(u8) = .empty,
-    /// Chronologically ordered thought / text / tool blocks for `.assistant` entries.
-    blocks: std.ArrayList(EntryBlock) = .empty,
-    meta: std.ArrayList(u8) = .empty,
-    stop_warning: std.ArrayList(u8) = .empty,
-    thinking_budget_hit: bool = false,
-    /// Zero or more images rendered inline inside this feed entry.
-    images: std.ArrayList(EntryImage) = .empty,
-
-    /// Message origin role.
-    pub const Role = enum {
-        user,
-        assistant,
-        system,
-        shell,
-    };
-
-    /// Appends a streaming reasoning delta to the active `.thought` block or opens a new one.
-    pub fn appendThought(self: *ChatEntry, gpa: Allocator, delta: []const u8) Allocator.Error!void {
-        if (delta.len == 0) return;
-        const blk = try self.ensureTailBlock(gpa, .thought);
-        try blk.body.appendSlice(gpa, delta);
-    }
-
-    /// Appends a streaming text delta to the active `.text` block or opens a new one.
-    pub fn appendText(self: *ChatEntry, gpa: Allocator, delta: []const u8) Allocator.Error!void {
-        if (delta.len == 0) return;
-        const blk = try self.ensureTailBlock(gpa, .text);
-        try blk.body.appendSlice(gpa, delta);
-    }
-
-    /// Appends a formatted tool call/result line to the active `.tool` block or opens a new one.
-    pub fn appendToolLine(self: *ChatEntry, gpa: Allocator, line: []const u8) Allocator.Error!void {
-        if (line.len == 0) return;
-        const blk = try self.ensureTailBlock(gpa, .tool);
-        if (blk.body.items.len > 0) try blk.body.append(gpa, '\n');
-        try blk.body.appendSlice(gpa, line);
-    }
-
-    fn ensureTailBlock(self: *ChatEntry, gpa: Allocator, kind: EntryBlock.Kind) Allocator.Error!*EntryBlock {
-        if (self.blocks.items.len > 0) {
-            const last = &self.blocks.items[self.blocks.items.len - 1];
-            if (last.kind == kind) return last;
-        }
-        try self.blocks.append(gpa, .{ .kind = kind });
-        return &self.blocks.items[self.blocks.items.len - 1];
-    }
-
-    /// Releases all owned buffers.
-    pub fn deinit(self: *ChatEntry, gpa: Allocator) void {
-        self.text.deinit(gpa);
-        for (self.blocks.items) |*blk| blk.deinit(gpa);
-        self.blocks.deinit(gpa);
-        self.meta.deinit(gpa);
-        self.stop_warning.deinit(gpa);
-        for (self.images.items) |*img| img.deinit(gpa);
-        self.images.deinit(gpa);
-    }
-};
-
-/// Formats a tool invocation into syntax-highlightable transcript lines (`eval` Lisp, `bash` sh, or JSON args).
-pub fn formatToolNoteAlloc(gpa: Allocator, name: []const u8, args_json: []const u8) Allocator.Error![]u8 {
-    if (std.mem.eql(u8, name, "eval")) {
-        const EvalPreview = struct {
-            code: ?[]const u8 = null,
-            file: ?[]const u8 = null,
-            dry_run: ?bool = null,
-        };
-        if (std.json.parseFromSlice(EvalPreview, gpa, args_json, .{ .ignore_unknown_fields = true })) |parsed| {
-            defer parsed.deinit();
-            var out: std.ArrayList(u8) = .empty;
-            errdefer out.deinit(gpa);
-            const dry_tag: []const u8 = if (parsed.value.dry_run orelse false) " [dry-run]" else "";
-            if (parsed.value.file) |f| {
-                try out.print(gpa, "▶ eval{s} {s}", .{ dry_tag, f });
-                return out.toOwnedSlice(gpa);
-            }
-            if (parsed.value.code) |code| {
-                try out.print(gpa, "▶ eval{s}\n", .{dry_tag});
-                var lines = std.mem.splitScalar(u8, code, '\n');
-                var count: usize = 0;
-                while (lines.next()) |ln| {
-                    if (count >= 8) {
-                        try out.appendSlice(gpa, "  lisp| …");
-                        break;
-                    }
-                    if (count > 0) try out.append(gpa, '\n');
-                    try out.print(gpa, "  lisp| {s}", .{std.mem.trimEnd(u8, ln, "\r")});
-                    count += 1;
-                }
-                return out.toOwnedSlice(gpa);
-            }
-        } else |err| {
-            log.debug("eval preview json parse skipped: {t}", .{err});
-        }
-    }
-    if (std.mem.eql(u8, name, "bash")) {
-        const BashPreview = struct { cmd: []const u8 };
-        if (std.json.parseFromSlice(BashPreview, gpa, args_json, .{ .ignore_unknown_fields = true })) |parsed| {
-            defer parsed.deinit();
-            return gpa.print("▶ bash\n  sh| {s}", .{chat.firstLineClip(parsed.value.cmd, 120)});
-        } else |err| {
-            log.debug("bash preview json parse skipped: {t}", .{err});
-        }
-    }
-    return gpa.print("▶ {s}({s})", .{ name, chat.firstLineClip(args_json, 96) });
-}
+/// Re-exported conversation entry and its parts.
+pub const ChatEntry = chat_entry.ChatEntry;
+/// Re-exported inline feed image entry.
+pub const EntryImage = chat_entry.EntryImage;
+/// Re-exported block of an answer.
+pub const EntryBlock = chat_entry.EntryBlock;
 
 /// Live telemetry snapshot polled from `tau daemon` (`GET /llm/telemetry`).
 pub const TelemetrySnapshot = struct {
@@ -335,7 +196,8 @@ pub const TurnUsageSnapshot = struct {
 pub const ChatAsyncEvent = union(enum) {
     reasoning_delta: []u8,
     text_delta: []u8,
-    tool_note: []u8,
+    tool_start: chat_entry.ToolCall,
+    tool_end: ToolEndEvent,
     steer_applied: []u8,
     turn_meta: []u8,
     stop_warning: []u8,
@@ -347,7 +209,7 @@ pub const ChatAsyncEvent = union(enum) {
     turn_finished: bool,
     system_note: []u8,
     approval_required: chat_perms.ApprovalEvent,
-    approval_resolved: []u8,
+    approval_resolved: chat_perms.ResolvedEvent,
     models_snapshot: chat_models.OwnedModelsSnapshot,
     model_action_done: chat_models.ModelActionEvent,
     shell_done: chat_shell.ShellResultEvent,
@@ -355,6 +217,19 @@ pub const ChatAsyncEvent = union(enum) {
         label: []u8,
         png_bytes: []u8,
     },
+};
+
+/// Result of an action, as the daemon reports it.
+pub const ToolEndEvent = struct {
+    call_id: []u8,
+    output: []u8,
+    exit_code: i32,
+
+    /// Releases the owned texts.
+    pub fn deinit(self: *ToolEndEvent, gpa: Allocator) void {
+        gpa.free(self.call_id);
+        gpa.free(self.output);
+    }
 };
 
 /// Optional desktop `client_tools` callback wiring passed into `sseTurnWorker`.
@@ -429,8 +304,12 @@ pub fn sseTurnWorker(
                     }
                 },
                 .tool_start, .tool_call_request => {
-                    const msg = formatToolNoteAlloc(self.gpa, ev.name orelse "?", ev.arguments orelse "") catch return;
-                    self.queue.putOneUncancelable(self.io, .{ .custom = .{ .tool_note = msg } }) catch self.gpa.free(msg);
+                    const kind: protocol.StepKind = if (ev.step) |v| switch (v) {
+                        .kind => |k| k,
+                        .num => .other,
+                    } else .other;
+                    var call = chat_entry.ToolCall.init(self.gpa, ev.call_id orelse "", ev.name orelse "?", ev.arguments orelse "", kind) catch return;
+                    self.queue.putOneUncancelable(self.io, .{ .custom = .{ .tool_start = call } }) catch call.deinit(self.gpa);
                     if (ev.type == .tool_call_request) {
                         if (self.desktop_opt) |db| {
                             chat_desktop.handleToolCallRequest(
@@ -451,14 +330,14 @@ pub fn sseTurnWorker(
                     self.queue.putOneUncancelable(self.io, .{ .custom = .{ .approval_required = aev } }) catch aev.deinit(self.gpa);
                 },
                 .approval_resolved => {
-                    const aid = self.gpa.dupe(u8, ev.approval_id orelse "") catch return;
-                    self.queue.putOneUncancelable(self.io, .{ .custom = .{ .approval_resolved = aid } }) catch self.gpa.free(aid);
+                    var done = chat_perms.ResolvedEvent.fromTurnEvent(self.gpa, ev) catch return;
+                    self.queue.putOneUncancelable(self.io, .{ .custom = .{ .approval_resolved = done } }) catch done.deinit(self.gpa);
                 },
                 .tool_end => {
-                    const code = ev.exit_code orelse 0;
-                    const icon = if (code == 0) "✓" else "✗";
-                    const msg = self.gpa.print("{s} {s} (exit={d})", .{ icon, ev.name orelse "?", code }) catch return;
-                    self.queue.putOneUncancelable(self.io, .{ .custom = .{ .tool_note = msg } }) catch self.gpa.free(msg);
+                    const cid = self.gpa.dupe(u8, ev.call_id orelse "") catch return;
+                    const out = self.gpa.dupe(u8, ev.output orelse "") catch return self.gpa.free(cid);
+                    var end: ToolEndEvent = .{ .call_id = cid, .output = out, .exit_code = ev.exit_code orelse 0 };
+                    self.queue.putOneUncancelable(self.io, .{ .custom = .{ .tool_end = end } }) catch end.deinit(self.gpa);
                 },
                 .turn_done => {
                     const now_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
@@ -487,8 +366,8 @@ pub fn sseTurnWorker(
                         self.queue.putOneUncancelable(self.io, .{ .custom = .{ .stop_warning = wmsg } }) catch self.gpa.free(wmsg);
                     }
                     const msg = self.gpa.print(
-                        "  [head={s} steps={d} prompt={d} cached={d} ({d}%) gen={d} {d}.{d}s]",
-                        .{ ev.head orelse "?", ev.steps orelse 0, pt, ct, pct, gen, dt_ms / 1000, (dt_ms % 1000) / 100 },
+                        "Node {s}, {d} steps, {d} tokens read, {d}% of them known already, {d} written, {d}.{d} s",
+                        .{ ev.head orelse "?", ev.steps orelse 0, pt, pct, gen, dt_ms / 1000, (dt_ms % 1000) / 100 },
                     ) catch return;
                     self.queue.putOneUncancelable(self.io, .{ .custom = .{ .turn_meta = msg } }) catch self.gpa.free(msg);
                 },
@@ -595,7 +474,7 @@ pub fn sseTurnWorker(
         .onJsonLineFn = Bridge.onLine,
     }) catch |err| {
         if (!cancel_flag.load(.acquire)) {
-            const msg = gpa.print("daemon error: {t}", .{err}) catch null;
+            const msg = gpa.print("The tau daemon went away in the middle of a step ({t}). What is above is kept.", .{err}) catch null;
             if (msg) |m| {
                 queue.putOneUncancelable(io, .{ .custom = .{ .turn_error = m } }) catch gpa.free(m);
             }
@@ -954,12 +833,3 @@ pub fn telemetryPollerWorker(
 }
 
 const chat_render = @import("chat_render.zig");
-
-/// Stack buffers backing zero-allocation status bar formatting.
-pub const StatusBarBuffers = chat_render.StatusBarBuffers;
-/// Formats the bottom status bar for `tau chat`.
-pub const formatStatusBar = chat_render.formatStatusBar;
-/// Renders the top 1-2 line session header bar for `tau chat`.
-pub const renderHeader = chat_render.renderHeader;
-/// Rebuilds the virtualized `ScrollView` transcript from `entries`.
-pub const rebuildTranscript = chat_render.rebuildTranscript;

@@ -31,6 +31,8 @@ pub const MarkdownOptions = struct {
     cell_metrics: graphics.CellMetrics = .{},
     /// Shared placement ID sequence for Kitty placements in the same `ScrollView`.
     placement_seq: ?*u32 = null,
+    /// Sets the first paragraph in bold when more follows it: the answer before its reasons.
+    lead: bool = false,
 };
 
 /// Appends rich Markdown-formatted `text` into `sv`, wrapping cleanly to `max_w`
@@ -229,7 +231,8 @@ pub fn appendMarkdownWithOptions(
             continue;
         }
 
-        try appendInlineWrapped(gpa, sv, trimmed, inner_w, indent, "", theme.text, theme);
+        const strong = opts.lead and idx == 0 and isLead(raw_lines.items);
+        try appendInlineWrapped(gpa, sv, trimmed, inner_w, indent, "", if (strong) theme.accent else theme.text, theme);
         idx += 1;
     }
 
@@ -238,6 +241,12 @@ pub fn appendMarkdownWithOptions(
         const span_rows: u16 = @intCast(@min(sv.lines.items.len -| code_header_row, std.math.maxInt(u16)));
         try sv.pushCodeRegion(gpa, code_header_row, span_rows, indent_w, code_buf.items);
     }
+}
+
+/// A short first paragraph with something after it.
+fn isLead(lines: []const []const u8) bool {
+    return lines.len > 2 and lines[0].len <= 240 and lines[1].len == 0 and
+        std.mem.trim(u8, lines[2], " \t").len > 0;
 }
 
 fn emitDisplayMath(
@@ -279,7 +288,7 @@ fn emitDisplayMath(
                 const chunk_w: usize = @max(@as(usize, 8), fitted.cols);
                 for (0..fitted.rows) |_| {
                     _ = try sv.beginLine(gpa, bg);
-                    if (indent.len > 0) try sv.pushDecor(gpa, indent, theme.code_block);
+                    if (indent.len > 0) try sv.pushDecor(gpa, indent, .{});
                     if (off < expr.len) {
                         const cut = unicode.truncateToWidth(expr[off..], @intCast(chunk_w));
                         try sv.pushRun(gpa, cut.slice, hidden_st);
@@ -324,7 +333,7 @@ fn emitDisplayMath(
         var row_cnt: u16 = 0;
         while (line_it.next()) |raw_ln| {
             _ = try sv.beginLine(gpa, bg);
-            if (indent.len > 0) try sv.pushDecor(gpa, indent, theme.code_block);
+            if (indent.len > 0) try sv.pushDecor(gpa, indent, .{});
             try sv.pushRun(gpa, unicode.truncateToWidth(raw_ln, inner_w -| 2).slice, raw_st);
             row_cnt +|= 1;
         }
@@ -345,7 +354,7 @@ fn emitDisplayMath(
     var row_cnt: u16 = 0;
     for (block.lines) |ln| {
         _ = try sv.beginLine(gpa, bg);
-        if (indent.len > 0) try sv.pushDecor(gpa, indent, theme.code_block);
+        if (indent.len > 0) try sv.pushDecor(gpa, indent, .{});
         const cut = unicode.truncateToWidth(ln, inner_w -| 2);
         try sv.pushRun(gpa, cut.slice, math_st);
         row_cnt +|= 1;
@@ -382,7 +391,10 @@ fn emitCodeLine(
         const n = try sv.beginLine(gpa, bg);
         sv.lines.items[n].bg_x0 = indent_w -| 1;
         sv.lines.items[n].bg_x1 = indent_w + inner_w;
-        if (indent.len > 0) try sv.pushDecor(gpa, indent, .{ .bg = bg });
+        if (indent.len > 0) {
+            try sv.pushDecor(gpa, indent[0 .. indent.len - 1], .{});
+            try sv.pushDecor(gpa, indent[indent.len - 1 ..], .{ .bg = bg });
+        }
         const room = if (first) inner_w else inner_w -| 2;
         if (!first) try sv.pushDecor(gpa, "› ", theme.muted.withBg(bg));
         const cut = unicode.truncateToWidth(rest, room).slice;

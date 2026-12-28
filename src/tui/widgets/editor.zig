@@ -54,14 +54,10 @@ pub const Editor = struct {
     /// Attachment ID currently under the mouse pointer (`null` when not hovering a chip).
     hovered_chip_id: ?u32 = null,
 
-    prompt: []const u8 = "❯ ",
-    /// Optional animated spinner glyph replacing `prompt` while the main model is generating.
-    busy_spinner: ?u21 = null,
-    placeholder: []const u8 = "Message tau… (Enter send, Alt+Enter newline, Ctrl+V paste image, /help)",
-    title: []const u8 = "",
+    /// Said while nothing is written. What surrounds the text belongs to who draws the page.
+    placeholder: []const u8 = "Say something",
     min_lines: u16 = 1,
     max_lines: u16 = 8,
-    bordered: bool = true,
     focused: bool = true,
 
     /// Releases owned text, attachment, paste accumulator, and history buffers.
@@ -398,60 +394,26 @@ pub const Editor = struct {
     /// 2-pass intrinsic sizing: computes exact wrapped visual row count for `avail.max_w`,
     /// clamped to `[min_lines..max_lines]` plus border chrome.
     pub fn measure(self: *const Editor, avail: layout.SizeLimits) layout.SizeHint {
-        const chrome: u16 = if (self.bordered) 2 else 0;
-        const inner_w: u16 = avail.max_w -| chrome;
-        const prompt_w: u16 = @intCast(@min(unicode.displayWidth(self.prompt), inner_w));
-        const text_w: u16 = @max(@as(u16, 4), inner_w -| prompt_w);
-
-        const wrapped = self.countVisualLines(text_w);
-        const content_h: u16 = std.math.clamp(wrapped, self.min_lines, self.max_lines);
-        const min_h = self.min_lines +| chrome;
-        const pref_h = content_h +| chrome;
-        const max_h = self.max_lines +| chrome;
+        const text_w: u16 = @max(@as(u16, 4), avail.max_w);
+        const content_h: u16 = std.math.clamp(self.countVisualLines(text_w), self.min_lines, self.max_lines);
 
         return .{
-            .min = .{ .w = @min(avail.max_w, 16), .h = min_h },
-            .preferred = .{ .w = avail.max_w, .h = pref_h },
-            .max = .{ .w = avail.max_w, .h = max_h },
+            .min = .{ .w = @min(avail.max_w, 16), .h = self.min_lines },
+            .preferred = .{ .w = avail.max_w, .h = content_h },
+            .max = .{ .w = avail.max_w, .h = self.max_lines },
             .flex = 0,
             .priority = 180,
         };
     }
 
-    /// Renders the editor box, wrapped text, highlighted inline attachment chips
+    /// Renders the wrapped text, highlighted inline attachment chips
     /// (recording screen hitboxes for mouse hover), placeholder, and hardware cursor.
     pub fn render(self: *const Editor, surf: buffer.Surface, theme: style.Theme) void {
         const mut_self: *Editor = @constCast(self);
         mut_self.chip_hit_count = 0;
 
         if (surf.width() == 0 or surf.height() == 0) return;
-        const border_st = if (self.focused) theme.border_focus else theme.border;
-        const inner = if (self.bordered and surf.width() >= 3 and surf.height() >= 3) blk: {
-            surf.drawBox(
-                .{ .x = 0, .y = 0, .w = surf.width(), .h = surf.height() },
-                .rounded,
-                border_st,
-                self.title,
-                theme.accent,
-            );
-            break :blk surf.sub(.{ .x = 1, .y = 1, .w = surf.width() - 2, .h = surf.height() - 2 });
-        } else surf;
-
-        if (inner.width() == 0 or inner.height() == 0) return;
-
-        const prompt_w: u16 = if (self.busy_spinner) |sp| blk: {
-            inner.putChar(0, 0, sp, theme.warning);
-            inner.putChar(1, 0, ' ', theme.warning);
-            break :blk 2;
-        } else inner.putText(0, 0, self.prompt, theme.accent);
-        const text_area = inner.sub(.{
-            .x = prompt_w,
-            .y = 0,
-            .w = inner.width() -| prompt_w,
-            .h = inner.height(),
-        });
-        if (text_area.width() == 0) return;
-
+        const text_area = surf;
         if (self.text.items.len == 0) {
             _ = text_area.putText(0, 0, self.placeholder, theme.muted);
             if (self.focused) text_area.setCursor(0, 0, true);
@@ -738,7 +700,6 @@ test "Editor auto-grows, collapses long pastes, pastes Ctrl+V PNG, detects curso
     var ed: Editor = .{
         .min_lines = 1,
         .max_lines = 5,
-        .bordered = true,
         .clipboard_provider = .{ .readFn = mock_clip.read },
     };
     defer ed.deinit(gpa);

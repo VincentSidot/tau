@@ -82,7 +82,7 @@ pub const StackedBar = struct {
         };
     }
 
-    /// Renders `label [████░░░░│░░] suffix` cleanly within `surf.width()` with zero allocs.
+    /// Renders `label ▄▄▄▄────│── suffix` cleanly within `surf.width()` with zero allocs.
     pub fn render(self: *const StackedBar, surf: buffer.Surface, theme: style.Theme) void {
         if (surf.width() == 0 or surf.height() == 0) return;
 
@@ -120,7 +120,7 @@ fn renderBarCells(
 ) void {
     if (total == 0) {
         var i: u16 = 0;
-        while (i < width) : (i += 1) surf.putChar(x0 + i, y, '░', theme.muted);
+        while (i < width) : (i += 1) surf.putChar(x0 + i, y, '─', theme.border);
         return;
     }
 
@@ -182,12 +182,12 @@ fn renderBarCells(
                 x0 + col,
                 y,
                 '│',
-                if (over_ceil) theme.err else .{ .fg = .bright_white, .attrs = .{ .bold = true } },
+                if (over_ceil) theme.err else theme.accent,
             );
         } else if (in_seg) {
-            surf.putChar(x0 + col, y, '█', .{ .fg = segments[cur_seg].color });
+            surf.putChar(x0 + col, y, '▄', .{ .fg = segments[cur_seg].color });
         } else {
-            surf.putChar(x0 + col, y, '░', theme.muted);
+            surf.putChar(x0 + col, y, '─', theme.border);
         }
     }
 }

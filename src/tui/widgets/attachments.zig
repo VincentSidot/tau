@@ -265,7 +265,7 @@ pub const AttachmentStore = struct {
 };
 
 /// Floating preview card widget rendering either a Kitty Graphics preview for
-/// `[Image #N]` or a bordered multi-line text excerpt for `[Pasted text #N]`.
+/// `[Image #N]` or the first lines of a `[Pasted text #N]`.
 pub const AttachmentPopover = struct {
     attachment: *const Attachment,
     cell_metrics: graphics.CellMetrics = .{},
@@ -285,13 +285,13 @@ pub const AttachmentPopover = struct {
                 const fitted = graphics.computeAspectCells(
                     img.px_w,
                     img.px_h,
-                    cap_w -| 2,
-                    cap_h -| 2,
+                    cap_w,
+                    cap_h -| 1,
                     self.cell_metrics,
                     .contain,
                 );
-                const w: u16 = @max(@as(u16, 22), @min(cap_w, fitted.cols +| 2));
-                const h: u16 = @max(@as(u16, 5), @min(cap_h, fitted.rows +| 2));
+                const w: u16 = @max(@as(u16, 22), @min(cap_w, fitted.cols));
+                const h: u16 = @max(@as(u16, 5), @min(cap_h, fitted.rows +| 1));
                 return .{
                     .min = .{ .w = 18, .h = 5 },
                     .preferred = .{ .w = w, .h = h },
@@ -301,8 +301,8 @@ pub const AttachmentPopover = struct {
                 };
             },
             .pasted_text => |pt| {
-                const vis_lines: u16 = @intCast(@min(pt.line_count, cap_h -| 2));
-                const h: u16 = @max(@as(u16, 4), @min(cap_h, vis_lines +| 2));
+                const vis_lines: u16 = @intCast(@min(pt.line_count, cap_h -| 1));
+                const h: u16 = @max(@as(u16, 4), @min(cap_h, vis_lines +| 1));
                 return .{
                     .min = .{ .w = 24, .h = 4 },
                     .preferred = .{ .w = cap_w, .h = h },
@@ -324,12 +324,12 @@ pub const AttachmentPopover = struct {
         var title_buf: [96]u8 = undefined;
         switch (self.attachment.kind) {
             .image => |img| {
-                const title = std.mem.print(&title_buf, "{s} · {d}x{d}", .{
+                const title = std.mem.print(&title_buf, "{s}  {d}x{d}", .{
                     self.attachment.token, img.px_w, img.px_h,
                 }) catch self.attachment.token;
-                surf.drawBox(full, .rounded, theme.border_focus, title, theme.accent);
+                _ = surf.putText(0, 0, title, theme.muted);
 
-                const inner = surf.sub(full.inner());
+                const inner = surf.sub(.{ .x = 0, .y = 1, .w = full.w, .h = full.h - 1 });
                 if (inner.width() == 0 or inner.height() == 0) return;
 
                 if (self.kitty_graphics and img.kitty_image_id > 0) {
@@ -342,27 +342,27 @@ pub const AttachmentPopover = struct {
                         .contain,
                     );
                     const img_r: buffer.Rect = .{
-                        .x = (inner.width() -| fitted.cols) / 2,
-                        .y = (inner.height() -| fitted.rows) / 2,
+                        .x = 0,
+                        .y = 0,
                         .w = @max(@as(u16, 1), fitted.cols),
                         .h = @max(@as(u16, 1), fitted.rows),
                     };
                     inner.drawImage(img_r, img.kitty_image_id, self.placement_id, .{}, 10);
                 } else {
-                    _ = inner.putText(1, 0, img.label, theme.text);
-                    const hint = std.mem.print(&title_buf, "PNG {d}x{d} px ({d} KiB)", .{
+                    _ = inner.putText(0, 0, img.label, theme.text);
+                    const hint = std.mem.print(&title_buf, "{d}x{d}, {d} KB", .{
                         img.px_w, img.px_h, @max(@as(usize, 1), img.png_bytes.len / 1024),
                     }) catch "";
-                    if (inner.height() > 1) _ = inner.putText(1, 1, hint, theme.muted);
+                    if (inner.height() > 1) _ = inner.putText(0, 1, hint, theme.muted);
                 }
             },
             .pasted_text => |pt| {
-                const title = std.mem.print(&title_buf, "Pasted · {d} lines · {d} chars", .{
+                const title = std.mem.print(&title_buf, "Pasted, {d} lines, {d} characters", .{
                     pt.line_count, pt.char_count,
                 }) catch self.attachment.token;
-                surf.drawBox(full, .rounded, theme.border_focus, title, theme.accent);
+                _ = surf.putText(0, 0, title, theme.muted);
 
-                const inner = surf.sub(full.inner());
+                const inner = surf.sub(.{ .x = 0, .y = 1, .w = full.w, .h = full.h - 1 });
                 if (inner.width() == 0 or inner.height() == 0) return;
 
                 var line_it = std.mem.splitScalar(u8, pt.text, '\n');
@@ -371,7 +371,7 @@ pub const AttachmentPopover = struct {
                 while (line_it.next()) |ln| {
                     if (y + 1 == max_rows and pt.line_count > max_rows) {
                         const rem = pt.line_count - y;
-                        const more = std.mem.print(&title_buf, "… (+{d} more lines)", .{rem}) catch "…";
+                        const more = std.mem.print(&title_buf, "{d} more lines", .{rem}) catch "…";
                         _ = inner.putText(0, y, more, theme.muted);
                         break;
                     }

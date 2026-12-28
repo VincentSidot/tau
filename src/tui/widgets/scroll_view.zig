@@ -30,6 +30,14 @@ pub const LineEntry = struct {
     /// Columns covered by `bg_fill` (`bg_x1` is clipped to the viewport).
     bg_x0: u16 = 0,
     bg_x1: u16 = std.math.maxInt(u16),
+    /// Two colored cells in the margin, at the start of a step or of a message.
+    mark: Mark = .none,
+    mark_style: style.Style = .{},
+
+    /// Shape of the colored cells: `half` follows a step of the same color.
+    pub const Mark = enum { none, full, half };
+    /// Column of the colored cells.
+    pub const mark_x: u16 = 2;
 };
 
 /// An image embedded in the virtual document at row range `[start_row .. start_row + full_rows)`.
@@ -194,6 +202,12 @@ pub const ScrollView = struct {
             .style = st,
         });
         self.lines.items[self.lines.items.len - 1].run_count +|= 1;
+    }
+
+    /// Puts colored cells in the margin of line `row`.
+    pub fn setMark(self: *ScrollView, row: usize, shape: LineEntry.Mark, st: style.Style) void {
+        self.lines.items[row].mark = shape;
+        self.lines.items[row].mark_style = st;
     }
 
     /// Appends a run that is drawn but never copied (margins, colored squares, rules).
@@ -697,6 +711,11 @@ pub const ScrollView = struct {
                 if (col >= content_w) break;
                 const txt = self.text_pool.items[run.byte_start .. run.byte_start + run.byte_len];
                 col += content.putText(col, row_y, txt, run.style);
+            }
+            switch (line.mark) {
+                .none => {},
+                .full => content.fill(.{ .x = LineEntry.mark_x, .y = row_y, .w = 2, .h = 1 }, ' ', line.mark_style),
+                .half => content.drawHLine(LineEntry.mark_x, row_y, 2, '▄', line.mark_style),
             }
             if (sel_opt) |rng| {
                 if (doc_line >= rng.start.line and doc_line <= rng.end.line) {

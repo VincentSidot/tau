@@ -18,6 +18,7 @@ pub fn loadSessionHistory(
     session_id: []const u8,
     branch: []const u8,
     entries: *std.ArrayList(chat_stream.ChatEntry),
+    title: *std.ArrayList(u8),
 ) Allocator.Error!bool {
     const path = try gpa.print("/sessions/{s}", .{session_id});
     defer gpa.free(path);
@@ -27,6 +28,8 @@ pub fn loadSessionHistory(
     const parsed = std.json.parseFromSlice(protocol.SessionDetailResponse, gpa, resp.body, .{ .ignore_unknown_fields = true }) catch return false;
     defer parsed.deinit();
     try populateHistoryFromDetail(gpa, parsed.value, branch, entries);
+    title.clearRetainingCapacity();
+    try title.appendSlice(gpa, parsed.value.summary.title orelse "");
     return true;
 }
 
@@ -109,23 +112,25 @@ pub fn populateHistoryFromDetail(
                 if (node.reasoning) |r| {
                     if (r.len > 0) {
                         if (entry.blocks.items.len > 0 and entry.blocks.items[entry.blocks.items.len - 1].kind == .thought) {
-                            try entry.appendThought(gpa, "\n");
+                            try entry.appendThought(gpa, "\n", 0);
                         }
-                        try entry.appendThought(gpa, r);
+                        try entry.appendThought(gpa, r, 0);
+                        entry.settle(0);
+                        entry.lastBlock().?.ms += node.thinking_ms orelse 0;
                     }
                 }
                 if (node.content) |c| {
                     if (std.mem.trim(u8, c, " \t\r\n").len > 0) {
                         if (entry.blocks.items.len > 0 and entry.blocks.items[entry.blocks.items.len - 1].kind == .text) {
-                            try entry.appendText(gpa, "\n\n");
+                            try entry.appendText(gpa, "\n\n", 0);
                         }
-                        try entry.appendText(gpa, c);
+                        try entry.appendText(gpa, c, 0);
+                        entry.settle(0);
+                        entry.lastBlock().?.ms += (node.duration_ms orelse 0) -| (node.thinking_ms orelse 0);
                     }
                 }
                 for (node.tool_calls) |tc| {
-                    const note = try chat_stream.formatToolNoteAlloc(gpa, tc.name, tc.arguments);
-                    defer gpa.free(note);
-                    try entry.appendToolLine(gpa, note);
+                    try entry.startTool(gpa, try .init(gpa, tc.id, tc.name, tc.arguments, .other), 0);
                 }
                 if (node.thinking_budget_hit orelse false) entry.thinking_budget_hit = true;
                 if (try chat_render.formatStopWarningAlloc(gpa, node.stop_reason, node.loop_metrics, false, 0)) |wmsg| {
@@ -137,11 +142,11 @@ pub fn populateHistoryFromDetail(
             .tool => {
                 if (entries.items.len > 0 and entries.items[entries.items.len - 1].role == .assistant) {
                     const entry = &entries.items[entries.items.len - 1];
-                    const code = node.exit_code orelse 0;
-                    const icon = if (code == 0) "✓" else "✗";
-                    var line_buf: [160]u8 = undefined;
-                    const line = std.mem.print(&line_buf, "{s} {s} (exit={d})", .{ icon, node.tool_name orelse "?", code }) catch "✓ tool";
-                    try entry.appendToolLine(gpa, line);
+                    try entry.endTool(gpa, node.call_id orelse "", node.content orelse "", node.exit_code orelse 0, 0);
+                    if (entry.findCall(node.call_id orelse "")) |blk| {
+                        blk.ms = node.duration_ms orelse 0;
+                        blk.call.?.setStep(node.step orelse .other);
+                    }
                 }
                 prev_was_asst_turn = true;
             },
@@ -152,7 +157,9 @@ pub fn populateHistoryFromDetail(
 /// Reloads the active session branch history into `model.entries` in-place.
 pub fn reloadSessionHistory(model: *chat_tui.ChatTuiModel) void {
     var fresh: std.ArrayList(chat_stream.ChatEntry) = .empty;
-    const ok = loadSessionHistory(model.gpa, model.state.io, model.state.endpoint, model.state.session_id, model.state.branch, &fresh) catch false;
+    var title: std.ArrayList(u8) = .empty;
+    defer title.deinit(model.gpa);
+    const ok = loadSessionHistory(model.gpa, model.state.io, model.state.endpoint, model.state.session_id, model.state.branch, &fresh, &title) catch false;
     if (!ok) {
         for (fresh.items) |*e| e.deinit(model.gpa);
         fresh.deinit(model.gpa);
@@ -161,6 +168,7 @@ pub fn reloadSessionHistory(model: *chat_tui.ChatTuiModel) void {
     for (model.entries.items) |*e| e.deinit(model.gpa);
     model.entries.deinit(model.gpa);
     model.entries = fresh;
+    model.setTitle(title.items);
     model.scroll.scrollToBottom();
     model.doc_version +%= 1;
 }

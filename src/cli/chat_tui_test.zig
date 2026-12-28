@@ -35,6 +35,35 @@ fn makeMockState(gpa: Allocator, io: std.Io, session_id: []const u8) !chat.ChatS
     };
 }
 
+/// The whole screen as text, one line per row.
+fn page(gpa: Allocator, harness: anytype) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    for (0..harness.screen.rows) |y| {
+        const row = try harness.rowTextAlloc(@intCast(y));
+        defer gpa.free(row);
+        try out.appendSlice(gpa, row);
+        try out.append(gpa, '\n');
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+fn expectOnPage(gpa: Allocator, harness: anytype, words: []const []const u8) !void {
+    const text = try page(gpa, harness);
+    defer gpa.free(text);
+    for (words) |w| {
+        if (std.mem.find(u8, text, w) != null) continue;
+        // Shows the whole page next to the words it should hold.
+        try std.testing.expectEqualStrings(w, text);
+    }
+}
+
+fn expectNotOnPage(gpa: Allocator, harness: anytype, word: []const u8) !void {
+    const text = try page(gpa, harness);
+    defer gpa.free(text);
+    try std.testing.expect(std.mem.find(u8, text, word) == null);
+}
+
 test "ChatTuiModel handles /slash autocomplete, Markdown tables, thoughts, and tiny resize" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -59,32 +88,21 @@ test "ChatTuiModel handles /slash autocomplete, Markdown tables, thoughts, and t
     // 2. Submit a message and stream mock assistant thought + Markdown table + tool events.
     _ = try harness.feedBytes("hello tau\r");
     _ = try harness.send(.{ .custom = .{ .reasoning_delta = try gpa.dupe(u8, "planning step") } });
-    _ = try harness.send(.{ .custom = .{ .tool_note = try gpa.dupe(u8, "▶ read(src/tui/root.zig)") } });
+    _ = try harness.send(.{ .custom = .{ .tool_start = try .init(gpa, "c1", "read", "{\"path\":\"src/tui/root.zig\"}", .read) } });
+    _ = try harness.send(.{ .custom = .{ .tool_end = .{ .call_id = try gpa.dupe(u8, "c1"), .output = try gpa.dupe(u8, "ok"), .exit_code = 0 } } });
     _ = try harness.send(.{ .custom = .{ .text_delta = try gpa.dupe(
         u8,
         "# Done\n| Module | Status |\n|---|---|\n| tui | ready |\n- [x] Built `src/tui`",
     ) } });
     _ = try harness.send(.{ .custom = .{ .turn_finished = false } });
 
-    var found_done = false;
-    var found_thought = false;
-    var found_table = false;
-    for (0..24) |y| {
-        const line = try harness.rowTextAlloc(@intCast(y));
-        defer gpa.free(line);
-        if (std.mem.find(u8, line, "Done") != null) found_done = true;
-        if (std.mem.find(u8, line, "planning step") != null) found_thought = true;
-        if (std.mem.find(u8, line, "Module   Status") != null) found_table = true;
-    }
-    try std.testing.expect(found_done);
-    try std.testing.expect(found_thought);
-    try std.testing.expect(found_table);
+    try expectOnPage(gpa, &harness, &.{ "Done", "planning step", "Read root.zig", "Module   Status" });
 
     // 3. Resize to ultra-compact 36x9 terminal: must degrade gracefully without panic!
     _ = try harness.send(.{ .resize = .{ .cols = 36, .rows = 9 } });
-    const hdr = try harness.rowTextAlloc(0);
-    defer gpa.free(hdr);
-    try std.testing.expect(std.mem.find(u8, hdr, "tau chat") != null);
+    try expectOnPage(gpa, &harness, &.{ "hello tau", "Say something" });
+    _ = try harness.send(.{ .resize = .{ .cols = 20, .rows = 4 } });
+    _ = try harness.send(.{ .resize = .{ .cols = 36, .rows = 9 } });
 
     // 4. Ctrl+C quits cleanly when idle.
     _ = try harness.feedBytes("\x03");
@@ -317,15 +335,16 @@ test "ChatTuiModel renders Kitty z=1 math PNG over copyable LaTeX, hover copy bu
 
     // 7. Scrolling while a math PNG remains visible must move it in-place with `a=p`
     //    and NEVER emit `a=d,d=i` first (which would make Ghostty evict the image).
-    _ = try harness.feedBytes("more text\r");
-    _ = try harness.send(.{ .custom = .{ .text_delta = try gpa.dupe(u8, "line1\nline2\nline3\nline4\nline5") } });
+    _ = try harness.send(.{ .resize = .{ .cols = 100, .rows = 18 } });
+    _ = try harness.feedBytes("\x15more text\r");
+    _ = try harness.send(.{ .custom = .{ .text_delta = try gpa.dupe(u8, "line1\n\nline2\n\nline3") } });
     _ = try harness.send(.{ .custom = .{ .turn_finished = false } });
     const scroll_frame = try harness.send(.{ .mouse = .{ .kind = .scroll, .button = .wheel_up, .col = 10, .row = 5 } });
     try std.testing.expect(std.mem.find(u8, scroll_frame, ",z=1") != null);
     try std.testing.expect(std.mem.find(u8, scroll_frame, "a=d,d=i") == null);
 }
 
-test "ChatTuiModel handles AZERTY Shift+: -> '/' without PUA glyphs and renders live telemetry bar" {
+test "ChatTuiModel handles AZERTY Shift+: -> '/' without PUA glyphs and renders the state of the card" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -346,7 +365,7 @@ test "ChatTuiModel handles AZERTY Shift+: -> '/' without PUA glyphs and renders 
     try std.testing.expectEqualStrings("/", model.editor.slice());
     try std.testing.expect(model.autocomplete_open);
 
-    // 2. Inject mock daemon telemetry + turn usage -> bottom status bar displays model, ctx/max, tok/s, agents!
+    // 2. Inject mock daemon telemetry + turn usage -> the first row names the model and the agents, the last one the room left.
     var snap: @import("chat_stream.zig").TelemetrySnapshot = .{
         .max_ctx = 128_000,
         .decode_tps = 64.5,
@@ -362,15 +381,11 @@ test "ChatTuiModel handles AZERTY Shift+: -> '/' without PUA glyphs and renders 
         .decode_tps = 64.5,
     } } });
 
-    const bar = try harness.rowTextAlloc(23);
-    defer gpa.free(bar);
-    try std.testing.expect(std.mem.find(u8, bar, "NemoChonk-Nano-95B") != null);
-    try std.testing.expect(std.mem.find(u8, bar, "ctx 4.2k/128k") != null);
-    try std.testing.expect(std.mem.find(u8, bar, "64.5 tok/s") != null);
-    try std.testing.expect(std.mem.find(u8, bar, "agents:2") != null);
+    // The list of commands is open and hides nothing of it.
+    try expectOnPage(gpa, &harness, &.{ "NemoChonk-Nano-95B", "4.2k of 128k", "2 agents" });
 }
 
-test "ChatTuiModel /usage opens centered modal with tokens, cache miss, dynamic VRAM bar, and Esc dismisses" {
+test "ChatTuiModel /usage opens the figures of the session and of the card, and Esc closes them" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -420,25 +435,12 @@ test "ChatTuiModel /usage opens centered modal with tokens, cache miss, dynamic 
         .is_final = true,
     } } });
 
-    // Submit `/usage` -> centered modal opens!
+    // Submit `/usage` -> the figures open above the line.
     _ = try harness.feedBytes("/usage\r");
     try std.testing.expect(model.usage_modal_open);
     try std.testing.expect(!model.usage_modal_rect.isEmpty());
 
-    var joined: std.ArrayList(u8) = .empty;
-    defer joined.deinit(gpa);
-    for (0..26) |y| {
-        const row = try harness.rowTextAlloc(@intCast(y));
-        defer gpa.free(row);
-        try joined.appendSlice(gpa, row);
-        try joined.append(gpa, '\n');
-    }
-    try std.testing.expect(std.mem.find(u8, joined.items, "session usage & telemetry") != null);
-    try std.testing.expect(std.mem.find(u8, joined.items, "Qwen4-35B-A3B") != null);
-    try std.testing.expect(std.mem.find(u8, joined.items, "miss:1.5k") != null);
-    try std.testing.expect(std.mem.find(u8, joined.items, "70% hit") != null);
-    try std.testing.expect(std.mem.find(u8, joined.items, "ceil 22000M") != null);
-    try std.testing.expect(std.mem.find(u8, joined.items, "agents:2") != null);
+    try expectOnPage(gpa, &harness, &.{ "Qwen4-35B-A3B", "1.5k new of 5.0k, 70% known already", "18.8 of 24.0 GB", "2 agents" });
 
     // Pressing `q` closes the modal cleanly without leaking into the editor!
     _ = try harness.feedBytes("q");
@@ -453,7 +455,7 @@ test "ChatTuiModel /usage opens centered modal with tokens, cache miss, dynamic 
     try std.testing.expect(!model.usage_modal_open);
 }
 
-test "ChatTuiModel displays live agent phase ticker and Alt+A adaptive side-by-side & stacked-top inspector" {
+test "ChatTuiModel shows the agents beside or above the thread" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const protocol = @import("protocol");
@@ -495,26 +497,13 @@ test "ChatTuiModel displays live agent phase ticker and Alt+A adaptive side-by-s
     };
     _ = try harness.send(.{ .custom = .{ .tasks_snapshot = .{ .arena = arena, .tasks = tasks } } });
 
-    // Live ticker + bottom status bar reflect THINKING phase + sub-agent trace!
-    var found_ticker = false;
-    var found_bar_phase = false;
-    for (0..26) |y| {
-        const row = try harness.rowTextAlloc(@intCast(y));
-        defer gpa.free(row);
-        if (std.mem.find(u8, row, "[THINKING]") != null and std.mem.find(u8, row, "Inspecting ArenaAllocator") != null) {
-            found_ticker = true;
-        }
-        if (std.mem.find(u8, row, "[THINKING] agents:") != null) found_bar_phase = true;
-    }
-    try std.testing.expect(found_ticker);
-    try std.testing.expect(found_bar_phase);
-
     // 2. Press `Alt+A` (`\x1ba`): opens side-by-side Agent Inspector right drawer (`panel_rect.x > 0`)!
     _ = try harness.feedBytes("\x1ba");
     try std.testing.expect(model.agents.open);
     const wide_split = model.agents.computeBodyRects(.{ .x = 0, .y = 2, .w = 130, .h = 20 });
     try std.testing.expect(wide_split.panel_rect.x > wide_split.chat_rect.x);
     try std.testing.expect(!wide_split.is_modal);
+    try expectOnPage(gpa, &harness, &.{ "1 agent", "│", "Audit leaks in sse.zig", "step 2 of 8, thinks a lot", "Inspecting ArenaAllocator" });
 
     // 3. Resize to narrow terminal (90x24): inspector stacks cleanly ABOVE main chat (`panel_rect.y < chat_rect.y`)!
     _ = try harness.send(.{ .resize = .{ .cols = 90, .rows = 24 } });
@@ -526,7 +515,7 @@ test "ChatTuiModel displays live agent phase ticker and Alt+A adaptive side-by-s
     // 4. Press `m` -> inline Steer prompt opens for `t-1`, type text + Enter -> submits steer cleanly!
     _ = try harness.feedBytes("mfocus on OOM\r");
     try std.testing.expect(!model.agents.steer_active);
-    try std.testing.expect(std.mem.find(u8, model.toast_buf[0..model.toast_len], "steer message queued") != null);
+    try std.testing.expect(std.mem.find(u8, model.toast_buf[0..model.toast_len], "hear it at its next step") != null);
 
     // 5. Press `Enter` -> Zoom full-screen, `Esc` -> unzoom, `Esc` -> close!
     _ = try harness.feedBytes("\r");
@@ -578,34 +567,20 @@ test "populateHistoryFromDetail restores active branch turns, thoughts, tools, a
     try std.testing.expectEqual(chat_stream.EntryBlock.Kind.thought, entries.items[1].blocks.items[0].kind);
     try std.testing.expect(std.mem.find(u8, entries.items[1].blocks.items[0].body.items, "checking readme") != null);
     try std.testing.expectEqual(chat_stream.EntryBlock.Kind.tool, entries.items[1].blocks.items[1].kind);
-    try std.testing.expect(std.mem.find(u8, entries.items[1].blocks.items[1].body.items, "▶ read(") != null);
-    try std.testing.expect(std.mem.find(u8, entries.items[1].blocks.items[1].body.items, "✓ read (exit=0)") != null);
+    const call = entries.items[1].blocks.items[1].call.?;
+    try std.testing.expectEqualStrings("read", call.name);
+    try std.testing.expectEqual(@as(?i32, 0), call.exit_code);
+    try std.testing.expectEqualStrings("ok", entries.items[1].blocks.items[1].body.items);
     try std.testing.expectEqual(chat_stream.EntryBlock.Kind.text, entries.items[1].blocks.items[2].kind);
     try std.testing.expectEqualStrings("Here is $E = mc^2$.", entries.items[1].blocks.items[2].body.items);
 }
 
-test "status bar displays active thinking effort and updates on Shift+Tab cycle" {
+test "the first row says who decides and how much tau thinks" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const chat_stream = @import("chat_stream.zig");
-
-    // 1. Direct formatStatusBar checks (wide, medium, compact).
-    var bufs: chat_stream.StatusBarBuffers = .{};
-    const snap: chat_stream.TelemetrySnapshot = .{};
-    const sb_def = chat_stream.formatStatusBar(&bufs, .wide, 140, &snap, "nemochonk", 1200, 50.0, false, '⠋', .idle, null, false, .png_hd, "", "");
-    try std.testing.expect(std.mem.find(u8, sb_def.right, "effort:default") != null);
-    const sb_high = chat_stream.formatStatusBar(&bufs, .wide, 140, &snap, "nemochonk", 1200, 50.0, false, '⠋', .idle, "high", true, .png_hd, "", "guard:auto·AFK");
-    try std.testing.expect(std.mem.find(u8, sb_high.right, "effort:high") != null);
-    try std.testing.expect(std.mem.find(u8, sb_high.right, "guard:auto·AFK") != null);
-    try std.testing.expect(std.mem.find(u8, sb_high.right, "th:on") != null);
-    const sb_med = chat_stream.formatStatusBar(&bufs, .medium, 100, &snap, "nemochonk", 1200, 50.0, false, '⠋', .idle, "high", false, .png_hd, "", "");
-    try std.testing.expect(std.mem.find(u8, sb_med.right, "eff:high") != null);
-    const sb_compact = chat_stream.formatStatusBar(&bufs, .compact, 60, &snap, "nemochonk", 1200, 50.0, false, '⠋', .idle, "low", false, .png_hd, "", "");
-    try std.testing.expect(std.mem.find(u8, sb_compact.right, "eff:low") != null);
-
-    // 2. End-to-end TUI check: Shift+Tab cycles guard (ask -> auto -> strict -> OFF), Alt+R cycles reasoning.
     var state = try makeMockState(gpa, io, "s-mock-effort");
     defer state.deinit();
+    state.private = true;
     var model = chat_tui.ChatTuiModel.init(gpa, &state);
     defer model.deinit(io);
     model.enable_network = false;
@@ -613,35 +588,32 @@ test "status bar displays active thinking effort and updates on Shift+Tab cycle"
     defer harness.deinit();
     harness.start();
     _ = try harness.send(.{ .tick = 1 });
+    // What is usual is not said; a private session always is.
+    try expectOnPage(gpa, &harness, &.{ "New thread", "private", "no model" });
 
-    const row0 = try harness.rowTextAlloc(19);
-    defer gpa.free(row0);
-    try std.testing.expect(std.mem.find(u8, row0, "guard:ask") != null);
-    try std.testing.expect(std.mem.find(u8, row0, "effort:default") != null);
-
+    // Shift+Tab goes through ask, auto, strict, off. The toast leaves first.
+    const quiet = struct {
+        fn wait(m: *chat_tui.ChatTuiModel) void {
+            m.toast_len = 0;
+        }
+    };
     _ = try harness.feedBytes("\x1b[Z");
-    const row_g1 = try harness.rowTextAlloc(19);
-    defer gpa.free(row_g1);
-    try std.testing.expect(std.mem.find(u8, row_g1, "guard:auto") != null);
-
+    quiet.wait(&model);
+    _ = try harness.render();
+    try expectOnPage(gpa, &harness, &.{"a judge decides"});
     _ = try harness.feedBytes("\x1b[Z\x1b[Z");
-    const row_g3 = try harness.rowTextAlloc(19);
-    defer gpa.free(row_g3);
-    try std.testing.expect(std.mem.find(u8, row_g3, "guard:OFF") != null);
+    quiet.wait(&model);
+    _ = try harness.render();
+    try expectOnPage(gpa, &harness, &.{"no guard"});
 
     _ = try harness.send(.{ .key = .{ .code = .{ .char = 'r' }, .mods = .{ .alt = true } } });
-    const row1 = try harness.rowTextAlloc(19);
-    defer gpa.free(row1);
-    try std.testing.expect(std.mem.find(u8, row1, "effort:low") != null);
-
+    try expectOnPage(gpa, &harness, &.{"Thinks: low"});
+    quiet.wait(&model);
     _ = try harness.send(.{ .resize = .{ .cols = 90, .rows = 20 } });
-    const row2 = try harness.rowTextAlloc(19);
-    defer gpa.free(row2);
-    try std.testing.expect(std.mem.find(u8, row2, "guard:OFF") != null);
-    try std.testing.expect(std.mem.find(u8, row2, "eff:low") != null);
+    try expectOnPage(gpa, &harness, &.{ "no guard", "low" });
 }
 
-test "live prefill progress bar renders stats, handles indeterminate prefill, and clears on decode/token" {
+test "while tau works a strip tells what it reads, does and writes" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -651,79 +623,71 @@ test "live prefill progress bar renders stats, handles indeterminate prefill, an
     var model = chat_tui.ChatTuiModel.init(gpa, &state);
     defer model.deinit(io);
     model.enable_network = false;
-    model.streaming = true;
-    model.agents.beginMainTurn("Analyze 40k context");
 
     var harness = try tui.app.TestHarness(chat_tui.ChatTuiModel).init(gpa, io, &model, 120, 20, false);
     defer harness.deinit();
     harness.start();
+    _ = try harness.feedBytes("Analyze this\r");
+    model.streaming = true;
+    _ = try harness.render();
+    try expectOnPage(gpa, &harness, &.{ "SENT", "0:00", "Steer it, or wait", "esc stops it" });
 
-    // 1. Determinate prefill with cached tokens.
     _ = try harness.send(.{ .custom = .{ .live_progress = .{
         .phase = .prefilling,
         .prefill_done = 12288,
         .prefill_total = 40419,
-        .cached_tokens = 938,
-        .elapsed_ms = 11200,
         .live_tps = 1097.14,
     } } });
-    var found_bar = false;
-    for (0..20) |y| {
-        const row = try harness.rowTextAlloc(@intCast(y));
-        defer gpa.free(row);
-        if (std.mem.find(u8, row, "PREFILL [") != null and
-            std.mem.find(u8, row, "30%") != null and
-            std.mem.find(u8, row, "12.3k/40.4k tok") != null and
-            std.mem.find(u8, row, "1097 t/s") != null and
-            std.mem.find(u8, row, "11.2s") != null and
-            std.mem.find(u8, row, "+938 cached") != null)
-        {
-            found_bar = true;
-            break;
-        }
-    }
-    try std.testing.expect(found_bar);
+    try expectOnPage(gpa, &harness, &.{ "READ", "12k of 40k, 1097 a second" });
 
-    // 2. Indeterminate prefill (`prefill_total == 0`) -> spinner `prefilling...`.
-    _ = try harness.send(.{ .custom = .{ .live_progress = .{
-        .phase = .prefilling,
-        .prefill_total = 0,
-    } } });
-    var found_indet = false;
-    for (0..20) |y| {
-        const row = try harness.rowTextAlloc(@intCast(y));
-        defer gpa.free(row);
-        if (std.mem.find(u8, row, "prefilling...") != null) {
-            found_indet = true;
-            break;
-        }
-    }
-    try std.testing.expect(found_indet);
-
-    // 3. First token delta immediately clears the prefill bar and transitions to `[GENERATING]`.
-    _ = try harness.send(.{ .custom = .{ .text_delta = try gpa.dupe(u8, "Hello world") } });
-    var saw_prefill_after = false;
-    var saw_generating = false;
-    for (0..20) |y| {
-        const row = try harness.rowTextAlloc(@intCast(y));
-        defer gpa.free(row);
-        if (std.mem.find(u8, row, "prefilling...") != null or std.mem.find(u8, row, "PREFILL [") != null) {
-            saw_prefill_after = true;
-        }
-        if (std.mem.find(u8, row, "[GENERATING]") != null) saw_generating = true;
-    }
-    try std.testing.expect(!saw_prefill_after);
-    try std.testing.expect(saw_generating);
-
-    // 4. Transition to `.decoding` also clears any prefill state cleanly.
-    _ = try harness.send(.{ .custom = .{ .live_progress = .{
-        .phase = .prefilling,
-        .prefill_done = 500,
-        .prefill_total = 1000,
-    } } });
-    try std.testing.expectEqual(@import("protocol").LivePhase.prefilling, model.agents.live_prefill.phase);
+    // The end of the reading and the first word both clear it.
     _ = try harness.send(.{ .custom = .{ .live_progress = .{ .phase = .decoding } } });
     try std.testing.expectEqual(@import("protocol").LivePhase.idle, model.agents.live_prefill.phase);
+    _ = try harness.send(.{ .custom = .{ .tool_start = try .init(gpa, "c1", "bash", "{\"cmd\":\"make check\"}", .run) } });
+    try expectOnPage(gpa, &harness, &.{ "RUN", "Running make check" });
+    _ = try harness.send(.{ .custom = .{ .text_delta = try gpa.dupe(u8, "Hello world") } });
+    try expectOnPage(gpa, &harness, &.{ "WRITE", "Hello world", "1 step" });
+    try expectNotOnPage(gpa, &harness, "READ");
+
+    // Once over, the line at the bottom says it is done, then nothing.
+    _ = try harness.send(.{ .custom = .{ .turn_finished = false } });
+    try expectNotOnPage(gpa, &harness, "WRITE");
+    try std.testing.expectEqual(tui.widgets.horizon.State.done, model.lineState());
+}
+
+test "a permission is asked over the whole width, and the answer stays in the turn" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const chat_perms = @import("chat_perms.zig");
+    var state = try makeMockState(gpa, io, "s-mock-ask");
+    defer state.deinit();
+    var model = chat_tui.ChatTuiModel.init(gpa, &state);
+    defer model.deinit(io);
+    model.enable_network = false;
+    var harness = try tui.app.TestHarness(chat_tui.ChatTuiModel).init(gpa, io, &model, 80, 24, false);
+    defer harness.deinit();
+    harness.start();
+    _ = try harness.feedBytes("Fetch it\r");
+    model.streaming = true;
+    const ask: chat_perms.ApprovalEvent = .{
+        .approval_id = try gpa.dupe(u8, "apr-1"),
+        .cmd = try gpa.dupe(u8, "curl example.org"),
+        .needs = try gpa.dupe(u8, "net:example.org"),
+        .reason = try gpa.dupe(u8, "to compare"),
+        .judge_verdict = try gpa.dupe(u8, ""),
+        .timeout_ms = 112_000,
+    };
+    _ = try harness.send(.{ .custom = .{ .approval_required = ask } });
+    try expectOnPage(gpa, &harness, &.{ "Waiting for you", "Run this?", "refused by itself in 1:52", "curl example.org", "Allow once", "1 to 5, or arrows and enter", "esc refuses" });
+    _ = try harness.feedBytes("4");
+    _ = try harness.send(.{ .custom = .{ .approval_resolved = .{ .approval_id = try gpa.dupe(u8, "apr-1"), .decision = .refused, .why = try gpa.dupe(u8, "not today") } } });
+    try expectOnPage(gpa, &harness, &.{ "You refused: not today", "Steer it, or wait" });
+
+    // A turn that breaks says so in its place, and the line with it.
+    _ = try harness.send(.{ .custom = .{ .turn_error = try gpa.dupe(u8, "The model left.") } });
+    _ = try harness.send(.{ .custom = .{ .turn_finished = false } });
+    try expectOnPage(gpa, &harness, &.{ "It stopped there", "The model left." });
+    try std.testing.expectEqual(tui.widgets.horizon.State.failed, model.lineState());
 }
 
 test "ChatTuiModel supports Enter steer, inline /queue anywhere, Ctrl+X p promote, Ctrl+X s send-now, and Ctrl+Shift+P palette" {
@@ -775,19 +739,10 @@ test "ChatTuiModel supports Enter steer, inline /queue anywhere, Ctrl+X p promot
     try std.testing.expect(model.entries.items.len >= 1);
     try std.testing.expectEqualStrings("next task", model.entries.items[0].text.items);
 
-    // 5. `Ctrl+P` (Ghostty-safe) opens top-anchored Command Palette showing keybinds; `Alt+P` toggles too.
+    // 5. `Ctrl+P` (Ghostty-safe) opens every command with its key; `Alt+P` toggles too.
     _ = try harness.send(.{ .key = .{ .code = .{ .char = 'p' }, .mods = .{ .ctrl = true } } });
     try std.testing.expect(model.palette.open);
-    var saw_palette = false;
-    var saw_chord = false;
-    for (0..12) |y| {
-        const row = try harness.rowTextAlloc(@intCast(y));
-        defer gpa.free(row);
-        if (std.mem.find(u8, row, "Command Palette") != null) saw_palette = true;
-        if (std.mem.find(u8, row, "Ctrl+X s") != null) saw_chord = true;
-    }
-    try std.testing.expect(saw_palette);
-    try std.testing.expect(saw_chord);
+    try expectOnPage(gpa, &harness, &.{ "Everything", "ctrl+x s", "Any command" });
     _ = try harness.send(.{ .key = .{ .code = .{ .char = 'p' }, .mods = .{ .alt = true } } });
     try std.testing.expect(!model.palette.open);
 }
@@ -806,10 +761,9 @@ test "ChatTuiModel executes !cmd inline shell escape and copies fenced output vi
     defer harness.deinit();
     harness.start();
 
-    // Typing `!` flips the composer prompt to shell mode (`$ ` / `shell (!cmd)`).
+    // Typing `!` changes the sign before the words: this goes to the shell.
     _ = try harness.send(.{ .key = .{ .code = .{ .char = '!' } } });
-    try std.testing.expectEqualStrings("$ ", model.editor.prompt);
-    try std.testing.expectEqualStrings("shell (!cmd)", model.editor.title);
+    try expectOnPage(gpa, &harness, &.{"  $   !"});
 
     // Submit `!echo bang_line_1 && echo bang_line_2` -> executes locally and renders copyable code block.
     for ("echo bang_line_1 && echo bang_line_2") |c| {
@@ -826,7 +780,7 @@ test "ChatTuiModel executes !cmd inline shell escape and copies fenced output vi
     // `Ctrl+X c` copies the latest code block without touching the mouse (`#37`).
     _ = try harness.send(.{ .key = .{ .code = .{ .char = 'x' }, .mods = .{ .ctrl = true } } });
     _ = try harness.send(.{ .key = .{ .code = .{ .char = 'c' } } });
-    try std.testing.expect(std.mem.find(u8, model.toast_buf[0..model.toast_len], "copied code block") != null);
+    try std.testing.expect(std.mem.find(u8, model.toast_buf[0..model.toast_len], "Copied, 2 lines") != null);
 }
 
 test "daemon-backed slash commands /tasks, /tree, /modes and non-2xx errors against real in-process daemon (#46)" {

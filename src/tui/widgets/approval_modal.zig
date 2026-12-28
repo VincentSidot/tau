@@ -1,4 +1,5 @@
-//! Reusable centered 1-key interactive Shell Elevation Approval Modal (`#26`, `#78`):
+//! The question tau asks before a command leaves the sandbox (`#26`, `#78`): a flat band over
+//! the whole width, the command, why, what it needs, and five answers.
 //! - Keeps the FULL `cmd`, `needs`, `reason`, and `judge` strings (zero silent truncation).
 //! - Escapes control characters, ANSI/CSI sequences (`\r`, `\x1b[2K`, C0/C1), and Unicode
 //!   bidi/invisible spoofing marks (`U+200F`, `U+202E`, etc.) as visible literal text.
@@ -15,8 +16,6 @@ const input = @import("../input.zig");
 const unicode = @import("../unicode.zig");
 
 const Allocator = std.mem.Allocator;
-
-const label_cols: u16 = 7; // "Need   ", "Cmd    ", "Why    ", "Judge  "
 
 /// Outcome emitted by `ApprovalModal.handleKey`.
 pub const Action = union(enum) {
@@ -55,22 +54,22 @@ const WrappedDocIter = struct {
     fn init(modal: *const ApprovalModal, inner_w: u16) WrappedDocIter {
         var secs: [4]Section = undefined;
         var count: usize = 0;
-        secs[count] = .{ .kind = .need, .label = "Need   ", .text = modal.needs.items };
-        count += 1;
-        secs[count] = .{ .kind = .cmd, .label = "Cmd    ", .text = modal.cmd.items };
+        secs[count] = .{ .kind = .cmd, .label = "", .text = modal.cmd.items };
         count += 1;
         if (modal.reason.items.len > 0) {
-            secs[count] = .{ .kind = .why, .label = "Why    ", .text = modal.reason.items };
+            secs[count] = .{ .kind = .why, .label = "", .text = modal.reason.items };
             count += 1;
         }
+        secs[count] = .{ .kind = .need, .label = "It needs ", .text = modal.needs.items };
+        count += 1;
         if (modal.judge.items.len > 0) {
-            secs[count] = .{ .kind = .judge, .label = "Judge  ", .text = modal.judge.items };
+            secs[count] = .{ .kind = .judge, .label = "The judge says ", .text = modal.judge.items };
             count += 1;
         }
         return .{
             .sections = secs,
             .sec_count = count,
-            .text_w = @max(@as(u16, 1), inner_w -| label_cols),
+            .text_w = @max(@as(u16, 1), inner_w),
         };
     }
 
@@ -84,7 +83,8 @@ const WrappedDocIter = struct {
                 self.done_sec = false;
                 continue;
             }
-            const prefix: []const u8 = if (self.first_in_sec) sec.label else "       ";
+            const prefix: []const u8 = if (self.first_in_sec) sec.label else "";
+            const room = @max(@as(u16, 1), self.text_w -| @as(u16, @intCast(prefix.len)));
             self.first_in_sec = false;
 
             if (sec.text.len == 0) {
@@ -103,12 +103,12 @@ const WrappedDocIter = struct {
                     break;
                 }
                 const w: u16 = if (cl.width == 0) 0 else cl.width;
-                if (col + w > self.text_w and pos > 0) break;
+                if (col + w > room and pos > 0) break;
                 col += w;
                 pos += cl.bytes.len;
-                if (col >= self.text_w) break;
+                if (col >= room) break;
             }
-            // Guarantee forward progress even if a single wide glyph exceeds `text_w == 1`.
+            // Guarantee forward progress even if a single wide glyph exceeds `room == 1`.
             if (pos == 0 and !hit_nl and rem.len > 0) {
                 var it2 = unicode.GraphemeIterator.init(rem);
                 if (it2.next()) |cl| pos = cl.bytes.len else pos = 1;
@@ -211,9 +211,9 @@ pub const ApprovalModal = struct {
     selected_idx: u8 = 0,
     scroll_offset: usize = 0,
     seen_end: bool = false,
-    /// Last rendered inner content width (defaults to 80x24 card inner width = 74).
-    last_inner_w: u16 = 74,
-    /// Last rendered details viewport height (defaults to 80x24 viewport = 14).
+    /// Columns of the text when it was last drawn.
+    last_inner_w: u16 = 72,
+    /// Rows of the text when it was last drawn.
     last_viewport_h: u16 = 14,
     /// Total deadline in milliseconds (`null` = wait indefinitely without deadline, `#44`).
     timeout_ms: ?u32 = null,
@@ -430,6 +430,11 @@ pub const ApprovalModal = struct {
             .char => |cp| {
                 if (k.mods.ctrl and !k.mods.alt) {
                     return switch (cp) {
+                        // Who wants out does not want the command either.
+                        'c', 'C' => blk: {
+                            self.close();
+                            break :blk .{ .submit = .{ .decision = "deny" } };
+                        },
                         'd', 'D', 'f', 'F' => blk: {
                             self.scrollDown(page);
                             break :blk .consumed;
@@ -521,59 +526,55 @@ pub const ApprovalModal = struct {
         };
     }
 
-    /// Intrinsic sizing for the centered approval card (holds cleanly at 80x24 and adapts to content).
+    /// Whole width, and the rows the text needs up to the height it is given.
     pub fn measure(self: *const ApprovalModal, avail: layout.SizeLimits) layout.SizeHint {
-        const cap_w: u16 = @min(avail.max_w, @max(@as(u16, 36), avail.max_w -| 2));
-        const pref_w: u16 = @min(cap_w, 78);
-        const inner_w: u16 = pref_w -| 4;
+        const inner_w = layout.readingEdge(avail.max_w) -| layout.text_x;
         const lines: u16 = @intCast(@min(self.totalLinesAt(@max(@as(u16, 12), inner_w)), 200));
-        // Box border (2) + divider (1) + 5 option rows = 8 chrome rows + details lines.
-        const max_h: u16 = @min(avail.max_h, @max(@as(u16, 10), avail.max_h -| 2));
-        const desired_h: u16 = @min(max_h, @max(@as(u16, 12), lines +| 8));
+        const h = @min(avail.max_h, @max(@as(u16, 10), lines +| chrome_rows));
         return .{
             .min = .{ .w = @min(avail.max_w, 36), .h = @min(avail.max_h, 10) },
-            .preferred = .{ .w = @max(@min(avail.max_w, 36), pref_w), .h = desired_h },
-            .max = .{ .w = @min(avail.max_w, 96), .h = max_h },
+            .preferred = .{ .w = avail.max_w, .h = h },
+            .max = .{ .w = avail.max_w, .h = h },
             .priority = 250,
         };
     }
 
-    /// Renders the scrollable approval card with zero heap allocations.
+    /// Band, blank, text, blank or what is still hidden, five answers.
+    const chrome_rows = 8;
+
+    /// The keys that work now, for the last row of the window: on the left, on the right.
+    pub fn keys(self: *const ApprovalModal) [2][]const u8 {
+        if (self.deny_input_active) return .{ "enter sends it   esc goes back", "" };
+        return .{ "1 to 5, or arrows and enter", "esc refuses" };
+    }
+
+    /// Draws the question with zero heap allocations.
     pub fn render(self: *ApprovalModal, surf: buffer.Surface, theme: style.Theme) void {
         if (!self.open or surf.width() < 20 or surf.height() < 8) return;
-        const bg = theme.code_block.bg;
-        const card_st = theme.text.withBg(bg);
-        const muted_st = theme.muted.withBg(bg);
-        const warn_st = theme.warning.withBg(bg);
-        const ok_st = theme.success.withBg(bg);
-        const err_st = theme.err.withBg(bg);
-        const accent_st = theme.accent.withBg(bg);
-
         const full: buffer.Rect = .{ .x = 0, .y = 0, .w = surf.width(), .h = surf.height() };
         surf.occludeImages(full);
-        surf.fill(full, ' ', card_st);
-        var title_buf: [80]u8 = undefined;
-        const base_title: []const u8 = if (self.is_high_risk) "sandbox elevation · HUMAN ONLY" else "sandbox elevation required";
-        const box_title: []const u8 = if (self.remaining_ms) |rem|
-            std.mem.print(&title_buf, "{s} · {d}s left", .{ base_title, (rem + 999) / 1000 }) catch base_title
-        else
-            base_title;
-        surf.drawBox(
-            full,
-            .rounded,
-            if (self.is_high_risk) err_st else warn_st,
-            box_title,
-            if (self.is_high_risk) err_st else warn_st,
-        );
+        surf.fill(full, ' ', theme.panel_bg);
+        const edge = layout.readingEdge(surf.width());
+        const x0 = layout.text_x;
+        var lbuf: [320]u8 = undefined;
 
-        const inner = surf.sub(.{ .x = 2, .y = 1, .w = surf.width() -| 4, .h = surf.height() -| 2 });
-        if (inner.width() < 12 or inner.height() < 6) return;
+        const band = theme.fill(if (self.is_high_risk) .bad else .ask);
+        surf.fill(.{ .x = 0, .y = 0, .w = surf.width(), .h = 1 }, ' ', band);
+        var strong = band;
+        strong.attrs.bold = true;
+        var x = x0 + surf.putText(x0, 0, "Run this?", strong) + 2;
+        if (self.is_high_risk) x += surf.putText(x, 0, "Only a person can say yes", band) + 2;
+        if (self.remaining_ms) |rem| {
+            const s = (rem + 999) / 1000;
+            const long = std.mem.print(&lbuf, "refused by itself in {d}:{d:0>2}", .{ s / 60, s % 60 }) catch "";
+            const cut = if (x + long.len <= edge) long else long["refused by itself in ".len..];
+            _ = surf.putText(edge -| @as(u16, @intCast(cut.len)), 0, cut, band);
+        }
 
-        const footer_rows: u16 = if (self.deny_input_active) 3 else 6;
-        const viewport_h: u16 = @max(@as(u16, 1), inner.height() -| footer_rows);
+        const inner = surf.sub(.{ .x = x0, .y = 2, .w = edge -| x0, .h = surf.height() - 2 });
+        const viewport_h: u16 = @max(@as(u16, 1), inner.height() -| (chrome_rows - 2));
         self.last_inner_w = inner.width();
         self.last_viewport_h = viewport_h;
-
         const total = self.totalLinesAt(inner.width());
         const max_scroll = total -| viewport_h;
         if (self.scroll_offset > max_scroll) self.scroll_offset = max_scroll;
@@ -586,77 +587,54 @@ pub const ApprovalModal = struct {
         while (it.next()) |row| : (row_idx += 1) {
             if (row_idx < self.scroll_offset) continue;
             if (y >= viewport_h) break;
-            const row_st = switch (row.kind) {
-                .need => if (self.is_high_risk) err_st else accent_st,
-                .cmd => card_st,
-                .why => muted_st,
-                .judge => warn_st,
+            const st = switch (row.kind) {
+                .cmd => theme.accent,
+                .why, .judge => theme.soft,
+                .need => if (self.is_high_risk) theme.ink(.bad) else theme.soft,
             };
-            _ = inner.putText(0, y, row.prefix, muted_st);
-            if (row.slice.len > 0) {
-                _ = inner.putText(label_cols, y, row.slice, row_st);
-            }
+            const px = inner.putText(0, y, row.prefix, theme.muted);
+            _ = inner.putText(px, y, row.slice, st);
             y += 1;
         }
 
-        // Scroll indicator + divider row.
-        const div_y: u16 = viewport_h;
-        var lbuf: [320]u8 = undefined;
-        if (div_y < inner.height()) {
-            inner.drawHLine(0, div_y, inner.width(), '─', theme.border.withBg(bg));
-            if (hidden_below > 0) {
-                const msg = if (self.scroll_offset > 0)
-                    std.mem.print(&lbuf, " {d} above · {d} more lines (PgDn/End) ", .{ self.scroll_offset, hidden_below }) catch " more lines "
-                else
-                    std.mem.print(&lbuf, " {d} more lines (PgDn/End) ", .{hidden_below}) catch " more lines ";
-                _ = inner.putText(1, div_y, msg, warn_st.merge(.{ .attrs = .{ .bold = true } }));
-            } else if (self.scroll_offset > 0) {
-                const msg = std.mem.print(&lbuf, " {d} above · end of details ", .{self.scroll_offset}) catch " end ";
-                _ = inner.putText(1, div_y, msg, ok_st);
-            }
+        if (hidden_below > 0) {
+            const msg = std.mem.print(&lbuf, "{d} more lines, page down", .{hidden_below}) catch "more lines, page down";
+            _ = inner.putText(0, viewport_h, msg, theme.ink(.ask));
+        } else if (self.scroll_offset > 0) {
+            _ = inner.putText(0, viewport_h, "that is the end of it", theme.muted);
         }
 
-        var opt_y: u16 = div_y + 1;
+        const opt_y = viewport_h + 1;
         if (self.deny_input_active) {
-            if (opt_y < inner.height()) {
-                _ = inner.putText(0, opt_y, "Deny reason (Enter to send, Esc to cancel):", warn_st);
+            const lw = inner.putText(0, opt_y, "Why not? ", theme.muted);
+            const said = self.deny_reason_buf[0..self.deny_reason_len];
+            var from: usize = 0;
+            while (from < said.len and unicode.displayWidth(said[from..]) + lw + 1 > inner.width()) {
+                from += std.unicode.utf8ByteSequenceLength(said[from]) catch 1;
             }
-            if (opt_y + 1 < inner.height()) {
-                const inp = std.mem.print(&lbuf, "> {s}_", .{self.deny_reason_buf[0..self.deny_reason_len]}) catch "> _";
-                _ = inner.putText(0, opt_y + 1, inp, card_st);
-            }
+            const tw = inner.putText(lw, opt_y, said[@min(from, said.len)..], theme.text);
+            inner.fill(.{ .x = lw + tw, .y = opt_y, .w = 1, .h = 1 }, ' ', theme.fill(.write));
+            _ = inner.putText(0, opt_y + 1, "tau will look for another way.", theme.muted);
             return;
         }
 
+        const locked: []const u8 = "read to the end first";
         const broad_ok = self.canAllowBroad();
-        const opts = [_]struct { txt: []const u8, st: style.Style, locked: bool }{
-            .{ .txt = "[1/y] Allow once", .st = ok_st, .locked = false },
-            .{
-                .txt = if (broad_ok)
-                    "[2/s] Allow for this session (broadens file -> parent dir)"
-                else
-                    "[2/s] Allow for this session (scroll to end first)",
-                .st = if (broad_ok) ok_st else muted_st,
-                .locked = !broad_ok,
-            },
-            .{
-                .txt = if (broad_ok)
-                    "[3/p] Allow for project (.tau/permissions.zon)"
-                else
-                    "[3/p] Allow for project (scroll to end first)",
-                .st = if (broad_ok) accent_st else muted_st,
-                .locked = !broad_ok,
-            },
-            .{ .txt = "[4/n] Deny (Esc)", .st = err_st, .locked = false },
-            .{ .txt = "[5]   Deny with reason...", .st = warn_st, .locked = false },
+        const opts = [_]struct { []const u8, []const u8, bool }{
+            .{ "Allow once", "", false },
+            .{ "Allow for this session", if (broad_ok) "and the folder around a file" else locked, !broad_ok },
+            .{ "Allow for this project", if (broad_ok) "kept in .tau/permissions.zon" else locked, !broad_ok },
+            .{ "Refuse", "", false },
+            .{ "Refuse, and say why", "", false },
         };
         for (opts, 0..) |o, i| {
-            if (opt_y >= inner.height()) break;
-            const is_sel = self.selected_idx == @as(u8, @intCast(i));
-            const row_st = if (is_sel) o.st.merge(.{ .attrs = .{ .bold = true, .reverse = true } }) else o.st;
-            const row_txt = std.mem.print(&lbuf, "{s} {s}", .{ if (is_sel) "▸" else " ", o.txt }) catch o.txt;
-            _ = inner.putText(0, opt_y, row_txt, row_st);
-            opt_y += 1;
+            const oy = opt_y + @as(u16, @intCast(i));
+            if (oy >= inner.height()) break;
+            const on = self.selected_idx == i;
+            if (on) surf.fill(.{ .x = x0 - 2, .y = 2 + oy, .w = @min(32, edge -| (x0 - 2)), .h = 1 }, ' ', theme.selection);
+            _ = inner.putText(0, oy, &.{'1' + @as(u8, @intCast(i))}, if (on) theme.selection else theme.muted);
+            _ = inner.putText(3, oy, o[0], if (on) theme.selection else if (o[2]) theme.muted else theme.soft);
+            _ = inner.putText(33, oy, unicode.truncateToWidth(o[1], inner.width() -| 33).slice, theme.muted);
         }
     }
 };
@@ -698,14 +676,14 @@ test "ApprovalModal handles 1..5 decisions and inline deny reason" {
         else => return error.TestUnexpectedResult,
     }
 
-    // High-risk human_only target shows `HUMAN ONLY` badge and `y` triggers allow_once.
+    // High-risk human_only target says that only a person can say yes and `y` triggers allow_once.
     try modal.show(gpa, "apr-3", "cat ~/.ssh/id_ed25519", "fs:ro:~/.ssh/id_ed25519", "inspect", "");
     screen.beginFrame();
     modal.render(screen.surface(), style.Theme.dark);
     _ = try screen.diffToSlice();
     const hdr = try screen.frontRowTextAlloc(gpa, 0);
     defer gpa.free(hdr);
-    try std.testing.expect(std.mem.find(u8, hdr, "HUMAN ONLY") != null);
+    try std.testing.expect(std.mem.find(u8, hdr, "Only a person can say yes") != null);
     const act3 = modal.handleKey(.{ .code = .{ .char = 'y' } });
     switch (act3) {
         .submit => |s| try std.testing.expectEqualStrings("allow_once", s.decision),
@@ -788,17 +766,10 @@ test "#78: 5000-byte command wraps, counts hidden lines, blocks session/project 
     // Concatenate the rendered details viewport text (joining hard-wrapped lines) and verify the full tail is on screen.
     var tail_view: std.ArrayList(u8) = .empty;
     defer tail_view.deinit(gpa);
-    for (rect.y + 1..rect.y + 1 + modal.last_viewport_h) |r| {
+    for (rect.y + 2..rect.y + 2 + modal.last_viewport_h) |r| {
         const line = try screen.frontRowTextAlloc(gpa, @intCast(r));
         defer gpa.free(line);
-        const left_bar = std.mem.find(u8, line, "│") orelse continue;
-        const after_bar = line[left_bar + "│".len ..];
-        const right_bar = std.mem.findLast(u8, after_bar, "│") orelse after_bar.len;
-        const interior = after_bar[0..right_bar];
-        if (interior.len > 1 + label_cols) {
-            const text_part = interior[1 + label_cols .. @min(interior.len, interior.len -| 1)];
-            try tail_view.appendSlice(gpa, text_part);
-        }
+        try tail_view.appendSlice(gpa, line[layout.text_x..@min(line.len, layout.text_x + modal.last_inner_w)]);
     }
     try std.testing.expect(std.mem.find(u8, tail_view.items, "rm -rf /important_secret_tail") != null);
 

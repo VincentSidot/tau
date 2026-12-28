@@ -57,31 +57,49 @@ pub fn extractQueueDirective(gpa: Allocator, raw: []const u8) Allocator.Error!Qu
     return .{ .is_queue = found, .cleaned = dup };
 }
 
-/// Searchable Command Palette catalog (displays shortcuts on the right to teach chords).
+/// Every command, with its key on the right so that one learns it.
 pub const palette_commands = [_]tui.widgets.command_palette.PaletteItem{
-    .{ .id = "send_now", .label = "Send steer message now", .description = "Interrupt active turn and send immediately", .keybind = "Ctrl+X s" },
-    .{ .id = "promote_queue", .label = "Promote queued message to steer", .description = "Move oldest /queue item into live steering", .keybind = "Ctrl+X p" },
-    .{ .id = "clear_queue", .label = "Clear queued messages", .description = "Drop all pending /queue prompts", .keybind = "Ctrl+X q" },
-    .{ .id = "recall_pending", .label = "Edit queued or steer message", .description = "Recall pending prompt back into composer", .keybind = "Ctrl+X e" },
-    .{ .id = "cancel_turn", .label = "Cancel active turn", .description = "Stop current generation/prefill", .keybind = "Esc / Ctrl+X k" },
-    .{ .id = "toggle_agents", .label = "Toggle Agent Inspector", .description = "Inspect live sub-agents & steering", .keybind = "Alt+A / Ctrl+X a" },
-    .{ .id = "open_usage", .label = "Session usage & VRAM telemetry", .description = "Open live token, cache, and VRAM modal", .keybind = "/usage / Ctrl+X u" },
-    .{ .id = "open_models", .label = "Switch or unload LLM model", .description = "List Neutrino presets, hot-swap, or unload VRAM", .keybind = "/model / Ctrl+X l" },
-    .{ .id = "loop_status", .label = "Inspect /loop goal status", .description = "Show active /loop iteration, notes & verify state", .keybind = "/loop status" },
-    .{ .id = "loop_stop", .label = "Stop active /loop", .description = "Gracefully halt running autonomous goal loop", .keybind = "/loop stop" },
-    .{ .id = "list_crons", .label = "List session cron jobs", .description = "Inspect programmable persistent cron/* jobs", .keybind = "/cron" },
-    .{ .id = "inspect_void", .label = "Inspect /void/ workspace", .description = "Show RAM scratch files, scripts, and groups", .keybind = "/void" },
-    .{ .id = "inspect_perms", .label = "Inspect sandbox permissions", .description = "Show 3-scope grants, guard policy & AFK state", .keybind = "/perms" },
-    .{ .id = "toggle_afk", .label = "Toggle AFK mode", .description = "Auto-deny interactive elevations while away", .keybind = "/afk" },
-    .{ .id = "cycle_guard", .label = "Cycle permission guard mode", .description = "Switch ask / auto / strict / disabled", .keybind = "Shift+Tab / Ctrl+X g" },
-    .{ .id = "guard_auto", .label = "Set guard mode: auto (judge)", .description = "Use neutrino POST /v1/judge for elevations", .keybind = "/guard auto" },
-    .{ .id = "toggle_thoughts", .label = "Toggle model thoughts", .description = "Show or collapse reasoning blocks", .keybind = "Ctrl+T / Ctrl+X t" },
-    .{ .id = "cycle_reasoning", .label = "Cycle reasoning effort", .description = "Switch default / low / medium / high / off", .keybind = "Alt+R / Ctrl+X r" },
-    .{ .id = "cycle_math", .label = "Cycle math render mode", .description = "Switch PNG HD / Unicode 2D / LaTeX raw", .keybind = "Alt+M / Ctrl+X m" },
-    .{ .id = "fork_branch", .label = "Fork session branch", .description = "Create a CoW branch from current head", .keybind = "/fork" },
-    .{ .id = "compact_ctx", .label = "Compact session context", .description = "Summarize context & reclaim KV cache", .keybind = "/compact" },
-    .{ .id = "paste_clip", .label = "Paste clipboard (image or text)", .description = "Attach PNG or long text chip", .keybind = "Ctrl+V" },
-    .{ .id = "copy_code", .label = "Copy latest code block", .description = "Copy raw un-wrapped latest fenced code block", .keybind = "Ctrl+X c" },
+    .{ .id = "open_models", .label = "Models", .description = "load one, free the card", .keybind = "ctrl+x l" },
+    .{ .id = "toggle_thoughts", .label = "Open the steps", .description = "thoughts, commands, results", .keybind = "ctrl+t" },
+    .{ .id = "toggle_agents", .label = "Agents", .description = "watch them, talk to them", .keybind = "alt+a" },
+    .{ .id = "open_usage", .label = "Usage", .description = "tokens, card, memory, speed", .keybind = "ctrl+x u" },
+    .{ .id = "cycle_reasoning", .label = "How much it thinks", .description = "low, medium, high, off", .keybind = "alt+r" },
+    .{ .id = "cycle_guard", .label = "Who decides", .description = "ask, a judge, strict, nobody", .keybind = "shift+tab" },
+    .{ .id = "toggle_afk", .label = "I am away", .description = "refuses instead of asking", .keybind = "/afk" },
+    .{ .id = "inspect_perms", .label = "Permissions", .description = "what was allowed, and where", .keybind = "/perms" },
+    .{ .id = "send_now", .label = "Say it now", .description = "stops tau and sends what waits", .keybind = "ctrl+x s" },
+    .{ .id = "promote_queue", .label = "Say it at the next step", .description = "instead of after the answer", .keybind = "ctrl+x p" },
+    .{ .id = "recall_pending", .label = "Edit what waits", .keybind = "ctrl+x e" },
+    .{ .id = "clear_queue", .label = "Drop what waits", .keybind = "ctrl+x q" },
+    .{ .id = "cancel_turn", .label = "Stop tau", .keybind = "esc" },
+    .{ .id = "copy_code", .label = "Copy the last code", .keybind = "ctrl+x c" },
+    .{ .id = "paste_clip", .label = "Paste", .description = "text or picture", .keybind = "ctrl+v" },
+    .{ .id = "fork_branch", .label = "Branch off here", .keybind = "/fork" },
+    .{ .id = "compact_ctx", .label = "Make the thread shorter", .description = "sums it up, frees the memory", .keybind = "/compact" },
+    .{ .id = "loop_status", .label = "Loop", .description = "where the running goal is", .keybind = "/loop status" },
+    .{ .id = "loop_stop", .label = "Stop the loop", .keybind = "/loop stop" },
+    .{ .id = "list_crons", .label = "Timers", .description = "what this session does by itself", .keybind = "/cron" },
+    .{ .id = "inspect_void", .label = "Scratch space", .description = "files and variables in /void", .keybind = "/void" },
+    .{ .id = "guard_auto", .label = "Let a judge decide", .keybind = "/guard auto" },
+    .{ .id = "cycle_math", .label = "How formulas look", .description = "picture, text, source", .keybind = "alt+m" },
+};
+
+/// What follows ctrl+x.
+pub const leader_keys = [_][2][]const u8{
+    .{ "s", "say it now" },
+    .{ "p", "say it at the next step" },
+    .{ "e", "edit what waits" },
+    .{ "q", "drop what waits" },
+    .{ "k", "stop tau" },
+    .{ "c", "copy the last code" },
+    .{ "a", "agents" },
+    .{ "l", "models" },
+    .{ "u", "usage" },
+    .{ "t", "open the steps" },
+    .{ "r", "how much it thinks" },
+    .{ "g", "who decides" },
+    .{ "m", "how formulas look" },
+    .{ ":", "everything" },
 };
 
 /// Chat TUI keyboard actions compiled at `comptime` via `tui.keymap.Keymap`.
@@ -204,7 +222,6 @@ pub fn handleKey(
     }
     if (k.code == .char and k.mods.ctrl and !k.mods.alt and !k.mods.shift and (k.code.char == 'x' or k.code.char == 'X')) {
         self.leader_pending = true;
-        self.setToast(.info, "^X: c copy-code · s send-now · p promote · q clear · e edit · a agents · l model · u usage · : palette");
         ctx.markDirty();
         return;
     }
@@ -256,17 +273,17 @@ pub fn handleKey(
                 return;
             },
             .toast_steered => {
-                self.setToast(.success, "steer message queued to agent");
+                self.setToast(.success, "It will hear it at its next step");
                 ctx.markDirty();
                 return;
             },
             .toast_cancelled => {
-                self.setToast(.warning, "cancel requested for agent");
+                self.setToast(.warning, "Stopping it");
                 ctx.markDirty();
                 return;
             },
             .toast_cannot_target_main => {
-                self.setToast(.info, "select a sub-agent (t-N) to steer/cancel");
+                self.setToast(.info, "This one is tau itself, talk to it below");
                 ctx.markDirty();
                 return;
             },
@@ -279,11 +296,10 @@ pub fn handleKey(
             .cancel_or_quit => {
                 if (self.shell_running) {
                     self.cancelActiveShell(ctx.io);
-                    self.setToast(.warning, "shell command cancelled");
+                    self.setToast(.warning, "Stopped");
                     ctx.markDirty();
                 } else if (self.streaming) {
                     self.cancelActiveTurn(ctx.io, true);
-                    self.setToast(.warning, "turn cancelled");
                     ctx.markDirty();
                 } else {
                     ctx.quit();
@@ -300,11 +316,10 @@ pub fn handleKey(
                     ctx.markDirty();
                 } else if (self.shell_running) {
                     self.cancelActiveShell(ctx.io);
-                    self.setToast(.warning, "shell command cancelled");
+                    self.setToast(.warning, "Stopped");
                     ctx.markDirty();
                 } else if (self.streaming) {
                     self.cancelActiveTurn(ctx.io, true);
-                    self.setToast(.warning, "turn cancelled");
                     ctx.markDirty();
                 }
                 return;
@@ -317,11 +332,10 @@ pub fn handleKey(
                 const res = try self.editor.pasteFromClipboard(self.gpa, ctx.io);
                 if (res == .changed) {
                     try self.ensureActivePopoverUploaded(ctx);
-                    self.setToast(.success, "pasted from clipboard");
                     try self.refreshAutocomplete();
                     ctx.markDirty();
                 } else {
-                    self.setToast(.info, "clipboard empty");
+                    self.setToast(.info, "There is nothing to paste");
                     ctx.markDirty();
                 }
                 return;
@@ -329,7 +343,6 @@ pub fn handleKey(
             .toggle_thoughts => {
                 self.state.show_thoughts = !self.state.show_thoughts;
                 self.doc_version +%= 1;
-                self.setToast(.info, if (self.state.show_thoughts) "thoughts: on" else "thoughts: off");
                 ctx.markDirty();
                 return;
             },
@@ -444,14 +457,7 @@ fn handleLeaderSecondKey(
     k: tui.input.KeyEvent,
     ctx: *tui.app.Context(chat_tui.ChatAsyncEvent),
 ) Allocator.Error!void {
-    if (k.code == .escape) {
-        self.toast_len = 0;
-        return;
-    }
-    if (k.code != .char) {
-        self.setToast(.info, "chord cancelled");
-        return;
-    }
+    if (k.code != .char) return;
     const ch = std.ascii.toLower(@as(u8, @truncate(k.code.char)));
     switch (ch) {
         'c' => try executePaletteCommand(self, "copy_code", ctx),
@@ -462,9 +468,8 @@ fn handleLeaderSecondKey(
         'k' => {
             if (self.streaming) {
                 self.cancelActiveTurn(ctx.io, true);
-                self.setToast(.warning, "turn cancelled");
             } else {
-                self.setToast(.info, "no active turn");
+                self.setToast(.info, "tau is not working");
             }
         },
         'a' => self.toggleAgentsPanel(ctx),
@@ -475,7 +480,7 @@ fn handleLeaderSecondKey(
         'r' => try self.cycleReasoning(),
         'm' => try executePaletteCommand(self, "cycle_math", ctx),
         ':', ' ' => self.openCommandPalette(),
-        else => self.setToast(.info, "unknown ^X chord (press Ctrl+P for commands)"),
+        else => self.setToast(.info, "No such key, ctrl+p shows everything"),
     }
 }
 
@@ -496,7 +501,6 @@ pub fn executePaletteCommand(
     } else if (std.mem.eql(u8, cmd_id, "cancel_turn")) {
         if (self.streaming) {
             self.cancelActiveTurn(ctx.io, true);
-            self.setToast(.warning, "turn cancelled");
         }
     } else if (std.mem.eql(u8, cmd_id, "toggle_agents")) {
         self.toggleAgentsPanel(ctx);
@@ -524,7 +528,6 @@ pub fn executePaletteCommand(
     } else if (std.mem.eql(u8, cmd_id, "toggle_thoughts")) {
         self.state.show_thoughts = !self.state.show_thoughts;
         self.doc_version +%= 1;
-        self.setToast(.info, if (self.state.show_thoughts) "thoughts: on" else "thoughts: off");
     } else if (std.mem.eql(u8, cmd_id, "cycle_reasoning")) {
         try self.cycleReasoning();
     } else if (std.mem.eql(u8, cmd_id, "cycle_math")) {
@@ -540,7 +543,6 @@ pub fn executePaletteCommand(
         const res = try self.editor.pasteFromClipboard(self.gpa, ctx.io);
         if (res == .changed) {
             try self.ensureActivePopoverUploaded(ctx);
-            self.setToast(.success, "pasted from clipboard");
         }
     } else if (std.mem.eql(u8, cmd_id, "copy_code")) {
         if (self.scroll.latestCodeBlock()) |code| {
@@ -551,10 +553,10 @@ pub fn executePaletteCommand(
                 if (b == '\n') line_cnt += 1;
             }
             var tbuf: [64]u8 = undefined;
-            const tmsg = std.mem.print(&tbuf, "copied code block ({d} lines, {d} B)", .{ line_cnt, code.len }) catch "copied code block";
+            const tmsg = std.mem.print(&tbuf, "Copied, {d} lines", .{line_cnt}) catch "Copied";
             self.setToast(.success, tmsg);
         } else {
-            self.setToast(.info, "no code block in transcript");
+            self.setToast(.info, "No code in this thread");
         }
     } else {
         _ = slash;

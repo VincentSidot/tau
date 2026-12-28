@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const http = @import("http");
+const protocol = @import("protocol");
 const tui = @import("tui");
 const chat = @import("chat.zig");
 const slash = @import("slash.zig");
@@ -15,6 +16,8 @@ const chat_perms = @import("chat_perms.zig");
 const chat_shell = @import("chat_shell.zig");
 const chat_tui_keys = @import("chat_tui_keys.zig");
 const chat_tui_view = @import("chat_tui_view.zig");
+const chat_reel = @import("chat_reel.zig");
+const chat_motion = @import("chat_motion.zig");
 
 /// Re-exported async event type produced by `chat_stream.sseTurnWorker`.
 pub const ChatAsyncEvent = chat_stream.ChatAsyncEvent;
@@ -46,7 +49,7 @@ pub const ChatTuiModel = struct {
     entries: std.ArrayList(ChatEntry) = .empty,
     editor: tui.widgets.Editor = .{},
     scroll: tui.widgets.ScrollView = .{},
-    autocomplete: tui.widgets.SelectList = .{ .title = "commands", .max_visible = 7 },
+    autocomplete: tui.widgets.SelectList = .{ .title = "Commands", .aside = "enter runs it   tab fills it in", .max_visible = 7 },
     image_cache: tui.graphics.ImageCache(32) = .{},
     math_cache: tui.widgets.math_png.MathPngCache = .{},
     math_mode: tui.widgets.math_png.MathRenderMode = .png_hd,
@@ -68,14 +71,28 @@ pub const ChatTuiModel = struct {
     telemetry_started: bool = false,
     telemetry_cancel: std.atomic.Value(bool) = .init(false),
     telemetry_future: ?std.Io.Future(void) = null,
-    spinner: tui.widgets.Spinner = .{},
     tick_count: u64 = 0,
+    /// The time, read again at each event: what the view shows depends on it alone.
+    now_ms: i64 = 0,
     /// When the last tick came, for everything that counts real time.
-    last_tick: ?std.Io.Timestamp = null,
+    last_tick_ms: ?i64 = null,
+    /// Moments of the line, about six a second, only while it moves.
+    frame: u32 = 0,
+    focus: bool = true,
+    motion: chat_motion.Motion = .all,
+    last_key_ms: i64 = 0,
+    /// When the last letter was written: it plucks the line.
+    pluck_tick: ?u64 = null,
+    /// When the turn under way began, and how the last one ended.
+    turn_ms: i64 = 0,
+    ended: ?struct { at_ms: i64, well: bool } = null,
+    title_buf: [160]u8 = undefined,
+    title_len: usize = 0,
 
     toast_buf: [192]u8 = @splat(0),
     toast_len: usize = 0,
     toast_level: tui.widgets.Toast.Level = .info,
+    toast_until_ms: i64 = 0,
 
     streaming: bool = false,
     autocomplete_open: bool = false,
@@ -91,11 +108,13 @@ pub const ChatTuiModel = struct {
     shell_running: bool = false,
     shell_cancel: std.atomic.Value(bool) = .init(false),
     shell_future: ?std.Io.Future(void) = null,
-    /// Reusable document layout tracking so `view()` stays zero-alloc when unchanged.
+    /// The conversation as it is drawn, and the line below it.
+    reel: chat_reel.Reel = .{},
+    horizon: tui.widgets.horizon.Horizon = .{},
+    /// Goes up when the conversation changed: all of it, or only its last entry.
     doc_version: u64 = 1,
-    rendered_version: u64 = 0,
-    rendered_width: u16 = 0,
-    rendered_kitty: bool = false,
+    tail_version: u64 = 1,
+    drawn: chat_tui_view.Drawn = .{},
 
     /// Custom async event type required by `tui.app.App`.
     pub const CustomEvent = ChatAsyncEvent;
@@ -105,6 +124,7 @@ pub const ChatTuiModel = struct {
         return .{
             .gpa = gpa,
             .state = state,
+            .motion = .parse(state.term_env.motion),
         };
     }
 
@@ -125,6 +145,8 @@ pub const ChatTuiModel = struct {
         self.entries.deinit(self.gpa);
         self.editor.deinit(self.gpa);
         self.scroll.deinit(self.gpa);
+        self.reel.deinit(self.gpa);
+        self.horizon.deinit(self.gpa);
         self.autocomplete.deinit(self.gpa);
         self.math_cache.deinit(self.gpa);
         self.approval_modal.deinit(self.gpa);
@@ -132,12 +154,59 @@ pub const ChatTuiModel = struct {
         self.agents.deinit();
     }
 
-    /// Sets a transient toast banner message.
+    /// Says something for a moment, in the corner.
     pub fn setToast(self: *ChatTuiModel, level: tui.widgets.Toast.Level, msg: []const u8) void {
         const n = @min(msg.len, self.toast_buf.len);
         @memcpy(self.toast_buf[0..n], msg[0..n]);
         self.toast_len = n;
         self.toast_level = level;
+        self.toast_until_ms = self.now_ms + if (level == .err) @as(i64, 8000) else 4000;
+    }
+
+    /// The name of the session: its title, else the first thing said in it.
+    pub fn title(self: *const ChatTuiModel) []const u8 {
+        if (self.title_len > 0) return self.title_buf[0..self.title_len];
+        for (self.entries.items) |*e| {
+            if (e.role != .user) continue;
+            const t = std.mem.trim(u8, e.text.items, " \t\r\n");
+            return t[0 .. std.mem.findScalar(u8, t, '\n') orelse t.len];
+        }
+        return "New thread";
+    }
+
+    /// Keeps the title of the session (empty: there is none).
+    pub fn setTitle(self: *ChatTuiModel, text: []const u8) void {
+        const cut = protocol.truncateUtf8(text, self.title_buf.len);
+        @memcpy(self.title_buf[0..cut.len], cut);
+        self.title_len = cut.len;
+    }
+
+    /// Something is being done, here or by tau.
+    pub fn isBusy(self: *const ChatTuiModel) bool {
+        return self.streaming or self.shell_running or self.model_ui.isLoading();
+    }
+
+    /// What the line says now.
+    pub fn lineState(self: *const ChatTuiModel) tui.widgets.horizon.State {
+        if (self.approval_modal.open) return .ask;
+        if (self.streaming) {
+            if (self.reel.turn.current()) |s| return s.kind.state();
+            return if (self.reel.turn.answer != null) .write else .think;
+        }
+        if (self.shell_running) return .run;
+        if (self.model_ui.isLoading()) return .read;
+        if (self.ended) |e| {
+            const age = self.now_ms - e.at_ms;
+            if (!e.well and age < 8000) return .failed;
+            if (e.well and age < 3000) return .done;
+        }
+        return if (self.telemetry.running_tasks > 0) .run else .rest;
+    }
+
+    /// The line moves only for someone who looks, near enough for it to cost nothing.
+    pub fn isMoving(self: *const ChatTuiModel) bool {
+        if (self.motion == .off or self.state.term_env.remote or !self.focus) return false;
+        return self.lineState() != .rest or self.now_ms - self.last_key_ms < 60_000;
     }
 
     /// Appends a system notice card to the transcript.
@@ -175,33 +244,11 @@ pub const ChatTuiModel = struct {
         ev: tui.app.AppEvent(CustomEvent),
         ctx: *tui.app.Context(CustomEvent),
     ) Allocator.Error!void {
+        self.now_ms = @intCast(@divTrunc(std.Io.Timestamp.now(ctx.io, .awake).nanoseconds, std.time.ns_per_ms));
         switch (ev) {
-            .tick => {
-                self.tick_count +%= 1;
-                if (self.enable_network and !self.telemetry_started) {
-                    self.telemetry_started = true;
-                    if (self.gpa.dupe(u8, self.state.session_id)) |sid_copy| {
-                        self.telemetry_future = ctx.io.concurrent(chat_stream.telemetryPollerWorker, .{ self.gpa, ctx.io, self.state.endpoint, sid_copy, &self.telemetry_cancel, ctx.queue }) catch blk: {
-                            self.gpa.free(sid_copy);
-                            break :blk null;
-                        };
-                    } else |err| {
-                        log.debug("telemetry poller sid dupe failed: {t}", .{err});
-                    }
-                }
-                // Real time, not a count of ticks: a busy moment must not make the countdown late.
-                const now = std.Io.Timestamp.now(ctx.io, .awake);
-                const since: i64 = if (self.last_tick) |t| t.durationTo(now).toMilliseconds() else tick_ms;
-                self.last_tick = now;
-                if (self.approval_modal.tickCountdown(@intCast(std.math.clamp(since, 0, 60_000)))) ctx.markDirty();
-                if (self.scroll.tick(self.tick_count)) ctx.markDirty();
-                if (self.streaming or self.shell_running or self.telemetry.running_tasks > 0 or self.model_ui.isLoading()) {
-                    self.spinner.advance();
-                    ctx.markDirty();
-                }
-            },
+            .tick => self.onTick(ctx),
             .resize => {
-                self.rendered_width = 0;
+                self.drawn.width = 0;
                 ctx.markDirty();
             },
             .paste_start => self.editor.beginPaste(),
@@ -254,10 +301,85 @@ pub const ChatTuiModel = struct {
                     try chat_agents.handleScrollMathMouse(self, m, ctx);
                 }
             },
-            .key => |k| try chat_tui_keys.handleKey(self, k, ctx),
+            .key => |k| {
+                self.last_key_ms = self.now_ms;
+                self.focus = true;
+                const before = self.editor.text.items.len;
+                try chat_tui_keys.handleKey(self, k, ctx);
+                if (self.editor.text.items.len != before) self.pluck_tick = self.tick_count;
+            },
             .custom => |c| try self.handleAsyncEvent(c, ctx),
-            .focus_gained, .focus_lost => {},
+            .focus_gained => {
+                self.focus = true;
+                self.last_key_ms = self.now_ms;
+                ctx.markDirty();
+            },
+            .focus_lost => {
+                self.focus = false;
+                ctx.markDirty();
+            },
         }
+    }
+
+    fn onTick(self: *ChatTuiModel, ctx: *tui.app.Context(CustomEvent)) void {
+        self.tick_count +%= 1;
+        if (self.enable_network and !self.telemetry_started) {
+            self.telemetry_started = true;
+            if (self.gpa.dupe(u8, self.state.session_id)) |sid_copy| {
+                self.telemetry_future = ctx.io.concurrent(chat_stream.telemetryPollerWorker, .{ self.gpa, ctx.io, self.state.endpoint, sid_copy, &self.telemetry_cancel, ctx.queue }) catch blk: {
+                    self.gpa.free(sid_copy);
+                    break :blk null;
+                };
+            } else |err| {
+                log.debug("telemetry poller sid dupe failed: {t}", .{err});
+            }
+        }
+        // Real time, not a count of ticks: a busy moment must not make the countdown late.
+        const was = self.last_tick_ms orelse self.now_ms - tick_ms;
+        self.last_tick_ms = self.now_ms;
+        const since: u32 = @intCast(std.math.clamp(self.now_ms - was, 0, 60_000));
+        if (self.approval_modal.tickCountdown(since)) ctx.markDirty();
+        if (self.scroll.tick(self.tick_count)) ctx.markDirty();
+        if (self.toast_len > 0 and self.now_ms >= self.toast_until_ms) {
+            self.toast_len = 0;
+            ctx.markDirty();
+        }
+        if (self.ended) |e| {
+            const lasts: i64 = if (e.well) 3000 else 8000;
+            if (self.now_ms - e.at_ms >= lasts) {
+                self.ended = null;
+                ctx.markDirty();
+            }
+        }
+
+        const moving = self.isMoving();
+        if (moving and self.tick_count % 2 == 0) {
+            self.frame +%= 1;
+            ctx.markDirty();
+        }
+        if (self.pluck_tick) |t| {
+            if (self.tick_count -% t > tui.widgets.horizon.pluck_frames) self.pluck_tick = null;
+            if (moving) ctx.markDirty();
+        }
+        if (!self.isBusy()) return;
+        // The clocks change once a second, the square of the step twice.
+        const second = @divTrunc(self.now_ms, 1000) != @divTrunc(was, 1000);
+        const blinks = moving and self.tick_count % blink_ticks == 0;
+        if (self.streaming and (second or blinks)) self.tail_version +%= 1;
+        if (second or blinks) ctx.markDirty();
+    }
+
+    /// The square of the step under way is off, for a moment.
+    pub fn blink(self: *const ChatTuiModel) bool {
+        return self.isMoving() and self.tick_count / blink_ticks % 2 == 1;
+    }
+
+    /// Ends the turn on the screen: nothing in it is under way any more.
+    fn settleTurn(self: *ChatTuiModel) void {
+        self.streaming = false;
+        for (self.entries.items) |*e| e.settle(self.now_ms);
+        self.doc_version +%= 1;
+        self.agents.finishMainTurn();
     }
 
     fn handleAsyncEvent(
@@ -270,24 +392,35 @@ pub const ChatTuiModel = struct {
                 defer self.gpa.free(txt);
                 self.agents.recordMainDelta(.thinking, txt, false);
                 const entry = try self.ensureActiveAssistant();
-                try entry.appendThought(self.gpa, txt);
-                self.doc_version +%= 1;
+                try entry.appendThought(self.gpa, txt, self.now_ms);
+                self.tail_version +%= 1;
                 ctx.markDirty();
             },
             .text_delta => |txt| {
                 defer self.gpa.free(txt);
                 self.agents.recordMainDelta(.generating, txt, false);
                 const entry = try self.ensureActiveAssistant();
-                try entry.appendText(self.gpa, txt);
-                self.doc_version +%= 1;
+                try entry.appendText(self.gpa, txt, self.now_ms);
+                self.tail_version +%= 1;
                 ctx.markDirty();
             },
-            .tool_note => |txt| {
-                defer self.gpa.free(txt);
-                self.agents.recordMainDelta(.tool_call, txt, true);
+            .tool_start => |call_val| {
+                var call = call_val;
+                self.agents.recordMainDelta(.tool_call, call.target, true);
+                const entry = self.ensureActiveAssistant() catch |err| {
+                    call.deinit(self.gpa);
+                    return err;
+                };
+                try entry.startTool(self.gpa, call, self.now_ms);
+                self.tail_version +%= 1;
+                ctx.markDirty();
+            },
+            .tool_end => |end_val| {
+                var end = end_val;
+                defer end.deinit(self.gpa);
                 const entry = try self.ensureActiveAssistant();
-                try entry.appendToolLine(self.gpa, txt);
-                self.doc_version +%= 1;
+                try entry.endTool(self.gpa, end.call_id, end.output, end.exit_code, self.now_ms);
+                self.tail_version +%= 1;
                 ctx.markDirty();
             },
             .steer_applied => |txt| {
@@ -296,12 +429,9 @@ pub const ChatTuiModel = struct {
                     ps.deinit(self.gpa);
                     self.pending_steer = null;
                 }
-                var u_entry: ChatEntry = .{ .role = .user };
-                errdefer u_entry.deinit(self.gpa);
-                try u_entry.text.print(self.gpa, "↪ {s}", .{txt});
-                try self.entries.append(self.gpa, u_entry);
-                self.doc_version +%= 1;
-                self.setToast(.success, "steer applied mid-turn");
+                const entry = try self.ensureActiveAssistant();
+                try entry.addNote(self.gpa, txt, self.now_ms);
+                self.tail_version +%= 1;
                 ctx.markDirty();
             },
             .turn_meta => |txt| {
@@ -317,7 +447,6 @@ pub const ChatTuiModel = struct {
                 const entry = try self.ensureActiveAssistant();
                 entry.stop_warning.clearRetainingCapacity();
                 try entry.stop_warning.appendSlice(self.gpa, txt);
-                self.setToast(.warning, txt);
                 self.doc_version +%= 1;
                 ctx.markDirty();
             },
@@ -349,8 +478,11 @@ pub const ChatTuiModel = struct {
             },
             .turn_error => |msg| {
                 defer self.gpa.free(msg);
-                self.setToast(.err, msg);
-                try self.pushSystem(msg);
+                const entry = try self.ensureActiveAssistant();
+                entry.trouble.clearRetainingCapacity();
+                try entry.trouble.print(self.gpa, "It stopped there\n{s}", .{msg});
+                self.ended = .{ .at_ms = self.now_ms, .well = false };
+                self.doc_version +%= 1;
                 ctx.markDirty();
             },
             .image_preview => |pv| {
@@ -374,8 +506,8 @@ pub const ChatTuiModel = struct {
                 ctx.markDirty();
             },
             .turn_finished => |was_canceled| {
-                self.streaming = false;
-                self.agents.finishMainTurn();
+                self.settleTurn();
+                if (!was_canceled and self.ended == null) self.ended = .{ .at_ms = self.now_ms, .well = true };
                 if (self.turn_future) |*fut| {
                     fut.await(ctx.io);
                     self.turn_future = null;
@@ -389,7 +521,9 @@ pub const ChatTuiModel = struct {
                     return;
                 }
                 if (was_canceled) {
-                    try self.pushSystem("[cancelled]");
+                    const entry = try self.ensureActiveAssistant();
+                    entry.stop_warning.clearRetainingCapacity();
+                    try entry.stop_warning.appendSlice(self.gpa, "You stopped it there");
                 } else if (self.pending_steer) |*ps| {
                     var taken = ps.*;
                     self.pending_steer = null;
@@ -411,14 +545,23 @@ pub const ChatTuiModel = struct {
                 var aev = aev_val;
                 defer aev.deinit(self.gpa);
                 try self.approval_modal.showWithDeadline(self.gpa, aev.approval_id, aev.cmd, aev.needs, aev.reason, aev.judge_verdict, aev.timeout_ms);
+                const entry = try self.ensureActiveAssistant();
+                try entry.startAsk(self.gpa, self.now_ms);
+                self.tail_version +%= 1;
                 ctx.markDirty();
             },
-            .approval_resolved => |aid| {
-                defer self.gpa.free(aid);
-                if (self.approval_modal.open and std.mem.eql(u8, self.approval_modal.approvalId(), aid)) {
+            .approval_resolved => |done_val| {
+                var done = done_val;
+                defer done.deinit(self.gpa);
+                if (self.approval_modal.open and std.mem.eql(u8, self.approval_modal.approvalId(), done.approval_id)) {
                     self.approval_modal.close();
-                    ctx.markDirty();
                 }
+                if (self.streaming) {
+                    const entry = try self.ensureActiveAssistant();
+                    try entry.endAsk(self.gpa, done.decision, done.why, self.now_ms);
+                    self.tail_version +%= 1;
+                }
+                ctx.markDirty();
             },
             .models_snapshot => |snap| {
                 self.model_ui.applySnapshot(snap);
@@ -440,13 +583,7 @@ pub const ChatTuiModel = struct {
                 try self.entries.append(self.gpa, entry);
                 self.scroll.scrollToBottom();
                 self.doc_version +%= 1;
-                var tbuf: [64]u8 = undefined;
-                if (sev.cancelled) {
-                    self.setToast(.warning, "shell command cancelled");
-                } else {
-                    const tmsg = std.mem.print(&tbuf, "! exited {d}", .{sev.exit_code}) catch "! finished";
-                    self.setToast(if (sev.exit_code == 0) .success else .warning, tmsg);
-                }
+                if (sev.cancelled) self.setToast(.warning, "Stopped");
                 ctx.markDirty();
             },
         }
@@ -488,7 +625,7 @@ pub const ChatTuiModel = struct {
         }
         try self.state.setOwnedOpt(&self.state.reasoning, reasoning_cycle[idx]);
         var buf: [64]u8 = undefined;
-        const msg = std.mem.print(&buf, "reasoning: {s}", .{self.state.reasoning orelse "default"}) catch "reasoning updated";
+        const msg = std.mem.print(&buf, "Thinks: {s}", .{self.state.reasoning orelse "as it wants"}) catch "Thinks: changed";
         self.setToast(.info, msg);
     }
 
@@ -542,7 +679,7 @@ pub const ChatTuiModel = struct {
             }
         }
         if (qdir.cleaned.len == 0) {
-            self.setToast(.info, "message empty after /queue");
+            self.setToast(.info, "Nothing to say after /queue");
             return;
         }
 
@@ -556,9 +693,6 @@ pub const ChatTuiModel = struct {
             }
             if (qdir.is_queue) {
                 try self.queued_messages.append(self.gpa, .{ .text = msg_copy, .images = imgs_owned });
-                var tbuf: [96]u8 = undefined;
-                const tmsg = std.mem.print(&tbuf, "queued ({d}) · Ctrl+X p promote · Ctrl+X s send now", .{self.queued_messages.items.len}) catch "queued";
-                self.setToast(.info, tmsg);
             } else {
                 try self.enqueueSteer(.{ .text = msg_copy, .images = imgs_owned }, ctx);
             }
@@ -598,19 +732,18 @@ pub const ChatTuiModel = struct {
                 };
             }
         }
-        self.setToast(.info, "steer pending for next step · Ctrl+X s send now");
     }
 
     /// Promotes the oldest `/queue` message into live steering (`Ctrl+X p`).
     pub fn promoteQueueToSteer(self: *ChatTuiModel, ctx: *tui.app.Context(CustomEvent)) Allocator.Error!void {
         if (self.queued_messages.items.len == 0) {
-            self.setToast(.info, "queue is empty");
+            self.setToast(.info, "Nothing waits");
             return;
         }
         const first = self.queued_messages.orderedRemove(0);
         if (self.streaming) {
             try self.enqueueSteer(first, ctx);
-            self.setToast(.success, "promoted queued message -> steer · Ctrl+X s send now");
+            self.setToast(.success, "It will hear it at the next step");
         } else {
             var taken = first;
             defer taken.deinit(self.gpa);
@@ -637,7 +770,7 @@ pub const ChatTuiModel = struct {
         }
 
         const ps = self.pending_steer orelse {
-            self.setToast(.info, "no steer or queued message to send now");
+            self.setToast(.info, "Nothing waits");
             return;
         };
         self.pending_steer = null;
@@ -656,7 +789,7 @@ pub const ChatTuiModel = struct {
                     self.gpa.free(sid_copy);
                     log.debug("async cancel spawn skipped: {t}", .{err});
                 };
-                self.setToast(.warning, "interrupting turn to send now…");
+                self.setToast(.warning, "Stopping, then sending");
             } else {
                 // Local/mock turn without a live SSE worker: interrupt synchronously & launch immediately.
                 self.cancelActiveTurn(ctx.io, false);
@@ -678,7 +811,7 @@ pub const ChatTuiModel = struct {
     pub fn clearQueue(self: *ChatTuiModel) void {
         for (self.queued_messages.items) |*qm| qm.deinit(self.gpa);
         self.queued_messages.clearRetainingCapacity();
-        self.setToast(.info, "queue cleared");
+        self.setToast(.info, "Nothing waits any more");
     }
 
     /// Recalls the latest queued or steer message back into the editor for editing (`Ctrl+X e`).
@@ -687,7 +820,6 @@ pub const ChatTuiModel = struct {
             var last = self.queued_messages.pop().?;
             defer last.deinit(self.gpa);
             try self.editor.setText(self.gpa, last.text);
-            self.setToast(.info, "recalled queued message to editor");
             return;
         }
         if (self.pending_steer) |*ps| {
@@ -695,10 +827,9 @@ pub const ChatTuiModel = struct {
             self.pending_steer = null;
             defer taken.deinit(self.gpa);
             try self.editor.setText(self.gpa, taken.text);
-            self.setToast(.info, "recalled steer message to editor");
             return;
         }
-        self.setToast(.info, "no pending steer or queued message");
+        self.setToast(.info, "Nothing waits");
     }
 
     /// Opens the VS Code-style searchable Command Palette (`Ctrl+Shift+P`).
@@ -762,6 +893,8 @@ pub const ChatTuiModel = struct {
         try self.entries.append(self.gpa, user_entry);
         try self.entries.append(self.gpa, .{ .role = .assistant });
         self.agents.beginMainTurn(content);
+        self.turn_ms = self.now_ms;
+        self.ended = null;
         self.scroll.scrollToBottom();
         self.doc_version +%= 1;
 
@@ -769,7 +902,7 @@ pub const ChatTuiModel = struct {
 
         const body = chat_stream.buildTurnRequestBody(self.gpa, ctx.io, self.state, content, inline_image, pasted_pngs) catch |err| switch (err) {
             error.ImageReadFailed => {
-                self.setToast(.err, "failed to read image file");
+                self.setToast(.err, "This picture cannot be read");
                 return;
             },
             error.OutOfMemory => return error.OutOfMemory,
@@ -791,7 +924,7 @@ pub const ChatTuiModel = struct {
             self.gpa.free(path);
             self.gpa.free(body);
             self.streaming = false;
-            self.setToast(.err, "concurrency unavailable for turn stream");
+            self.setToast(.err, "Too much at once, try again");
             return;
         };
     }
@@ -803,11 +936,11 @@ pub const ChatTuiModel = struct {
         ctx: *tui.app.Context(CustomEvent),
     ) Allocator.Error!void {
         if (cmd.len == 0) {
-            self.setToast(.info, "usage: !<command> (runs locally in session cwd)");
+            self.setToast(.info, "Write a command after the !");
             return;
         }
         if (self.shell_running) {
-            self.setToast(.warning, "shell command already running (Esc / Ctrl+C to cancel)");
+            self.setToast(.warning, "One command at a time, esc stops it");
             return;
         }
         if (!self.enable_network) {
@@ -817,9 +950,6 @@ pub const ChatTuiModel = struct {
             try self.entries.append(self.gpa, entry);
             self.scroll.scrollToBottom();
             self.doc_version +%= 1;
-            var tbuf: [64]u8 = undefined;
-            const tmsg = std.mem.print(&tbuf, "! exited {d}", .{res.exit_code}) catch "! finished";
-            self.setToast(if (res.exit_code == 0) .success else .warning, tmsg);
             return;
         }
         const cwd_dup = try self.gpa.dupe(u8, self.state.cwd);
@@ -829,14 +959,14 @@ pub const ChatTuiModel = struct {
 
         self.shell_cancel.store(false, .release);
         self.shell_running = true;
-        self.setToast(.info, "running local shell command…");
+        self.turn_ms = self.now_ms;
         self.shell_future = ctx.io.concurrent(chat_shell.runLocalShellWorker, .{
             self.gpa, ctx.io, cwd_dup, cmd_dup, &self.shell_cancel, ctx.queue,
         }) catch {
             self.gpa.free(cwd_dup);
             self.gpa.free(cmd_dup);
             self.shell_running = false;
-            self.setToast(.err, "concurrency unavailable for shell command");
+            self.setToast(.err, "Too much at once, try again");
             return;
         };
     }
@@ -873,8 +1003,7 @@ pub const ChatTuiModel = struct {
             fut.cancel(io);
             self.turn_future = null;
         }
-        self.streaming = false;
-        self.agents.finishMainTurn();
+        self.settleTurn();
     }
 
     /// Toggles the Agent Inspector panel and fires an async `/tasks` refresh when opening.
@@ -897,11 +1026,14 @@ pub const ChatTuiModel = struct {
         }
     }
 
-    /// 2-pass responsive view rendering (`Header` + `ScrollView` + `Toast` + auto-grow `Editor` + `StatusBar` + overlays).
+    /// Draws one frame, see `chat_tui_view.zig`.
     pub fn view(self: *const ChatTuiModel, surf: tui.buffer.Surface, theme: tui.style.Theme) void {
         chat_tui_view.renderView(self, surf, theme);
     }
 };
+
+/// Ticks between two states of the square of the step under way.
+const blink_ticks = 5;
 
 /// How often the interface moves, in milliseconds.
 pub const tick_ms: u32 = 80;
@@ -922,11 +1054,7 @@ pub fn runInteractive(st: *chat.ChatState) u8 {
     if (chat_stream.fetchTelemetryOnce(st.gpa, st.io, st.endpoint)) |snap| {
         model.telemetry = snap;
     }
-    if (chat_agents.loadSessionHistory(st.gpa, st.io, st.endpoint, st.session_id, st.branch, &model.entries)) |loaded| {
-        if (loaded and model.entries.items.len > 0) model.doc_version +%= 1;
-    } else |err| {
-        log.warn("session history load skipped: {t}", .{err});
-    }
+    chat_agents.reloadSessionHistory(&model);
 
     tui.app.App(ChatTuiModel).run(st.gpa, st.io, &model, .{
         .term_opts = termOptions(st.term_env),

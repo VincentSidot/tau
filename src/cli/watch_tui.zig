@@ -342,10 +342,8 @@ pub const WatchTuiModel = struct {
                 .selected_idx = self.selected_idx,
                 .focused = true,
                 .zoomed = self.zoomed,
-                .is_modal = false,
                 .steer_active = self.steer_active,
                 .steer_text = self.steer_buf[0..self.steer_len],
-                .spinner_glyph = self.spinner.glyph(),
             };
 
             if (!self.show_vram_pane or self.zoomed or rects.body.h < 10) {

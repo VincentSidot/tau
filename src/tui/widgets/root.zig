@@ -26,6 +26,8 @@ pub const math_png = @import("math_png.zig");
 pub const select = @import("select.zig");
 /// The horizon line: the mark of tau, light enough to live behind the words.
 pub const horizon = @import("horizon.zig");
+/// The one list of the interface.
+pub const drawer = @import("drawer.zig");
 /// Aspect-ratio-aware `ImageView` widget (Kitty Graphics + half-block `▀` / card fallback).
 pub const image = @import("image.zig");
 /// Telemetry & chrome widgets (`StatusBar`, adaptive `StackedBar`, `VuMeter`, `Spinner`).
@@ -36,11 +38,11 @@ pub const usage_modal = @import("usage_modal.zig");
 pub const agent_inspector = @import("agent_inspector.zig");
 /// Inline prompt attachment chips (`[Image #N]`, `[Pasted text #N +Kchars]`) and `AttachmentPopover`.
 pub const attachments = @import("attachments.zig");
-/// VS Code-style top-anchored searchable Command Palette popup (`Ctrl+Shift+P`).
+/// Searchable list of every command (`Ctrl+P`).
 pub const command_palette = @import("command_palette.zig");
-/// Centered 1-key interactive shell elevation approval modal (`1..5` + deny reason, `#26`).
+/// Asks before a command leaves the sandbox (`1..5` + why not, `#26`).
 pub const approval_modal = @import("approval_modal.zig");
-/// Centered interactive LLM preset picker & hot-swap modal (`/model`, `#27`).
+/// Interactive LLM preset picker & hot-swap modal (`/model`, `#27`).
 pub const model_modal = @import("model_modal.zig");
 
 /// Re-exported `Editor` widget.
@@ -65,8 +67,6 @@ pub const UsageModal = usage_modal.UsageModal;
 pub const ApprovalModal = approval_modal.ApprovalModal;
 /// Re-exported `ModelModal` popup widget (`#27`).
 pub const ModelModal = model_modal.ModelModal;
-/// Re-exported `LiveAgentStrip` live status ticker widget.
-pub const LiveAgentStrip = agent_inspector.LiveAgentStrip;
 /// Re-exported `AgentInspector` side/stacked/zoom panel widget.
 pub const AgentInspector = agent_inspector.AgentInspector;
 /// Re-exported `AttachmentPopover` preview widget.
@@ -181,7 +181,8 @@ test {
         verifyWidget(Toast);
         verifyWidget(UsageModal);
         verifyWidget(ApprovalModal);
-        verifyWidget(LiveAgentStrip);
+        verifyWidget(ModelModal);
+        verifyWidget(CommandPalette);
         verifyWidget(AgentInspector);
         verifyWidget(AttachmentPopover);
     }
@@ -193,6 +194,8 @@ test {
     _ = math_font;
     _ = math_png;
     _ = select;
+    _ = drawer;
+    _ = model_modal;
     _ = image;
     _ = bars;
     _ = usage_modal;

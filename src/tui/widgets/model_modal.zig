@@ -1,14 +1,14 @@
-//! Centered interactive LLM preset picker & hot-swap modal (`/model`, `#27`).
+//! Interactive LLM preset picker & hot-swap modal (`/model`, `#27`).
 //! Displays Neutrino Unified AI Daemon presets (`loaded` / `loading` / `unloaded`),
 //! context length, vision capability, and VRAM footprint, with 1-key load/unload.
 
 const std = @import("std");
 const protocol = @import("protocol");
 const style = @import("../style.zig");
-const unicode = @import("../unicode.zig");
 const buffer = @import("../buffer.zig");
 const layout = @import("../layout.zig");
 const input = @import("../input.zig");
+const drawer_mod = @import("drawer.zig");
 
 /// Outcome returned by `ModelModal.handleKey`.
 pub const KeyOutcome = union(enum) {
@@ -47,16 +47,10 @@ pub const ModelModal = struct {
         self.open = false;
     }
 
-    /// Computes desired centered modal size within `avail`.
+    /// Whole width, up to ten models and a sentence on the chosen one.
     pub fn measure(self: *const ModelModal, avail: layout.SizeLimits) layout.SizeHint {
-        const rows: u16 = @intCast(@min(@max(self.models.len, 1), 10));
-        const h: u16 = @min(avail.max_h, rows + 7);
-        const w: u16 = @min(avail.max_w, 76);
-        return .{
-            .min = .{ .w = @min(avail.max_w, 40), .h = @min(avail.max_h, 7) },
-            .preferred = .{ .w = w, .h = h },
-            .max = .{ .w = w, .h = h },
-        };
+        const h = @min(avail.max_h, self.drawer().height(10));
+        return .{ .min = .{ .w = @min(avail.max_w, 20), .h = @min(avail.max_h, 3) }, .preferred = .{ .w = avail.max_w, .h = h }, .max = .{ .w = avail.max_w, .h = h } };
     }
 
     /// Handles keyboard input while `self.open` is true.
@@ -113,79 +107,38 @@ pub const ModelModal = struct {
         }
     }
 
-    /// Renders the centered model picker modal into `surf`.
+    /// Draws the models tau can load.
     pub fn render(self: *const ModelModal, surf: buffer.Surface, theme: style.Theme) void {
-        if (surf.width() < 20 or surf.height() < 6) return;
-        const bg = theme.text.withBg(theme.code_block.bg);
-        surf.fill(.{ .x = 0, .y = 0, .w = surf.width(), .h = surf.height() }, ' ', bg);
-        const title_st = theme.accent.merge(.{ .attrs = .{ .bold = true } }).withBg(bg.bg);
-        surf.drawBox(
-            .{ .x = 0, .y = 0, .w = surf.width(), .h = surf.height() },
-            .rounded,
-            theme.accent.withBg(bg.bg),
-            "Models · Neutrino Unified Daemon",
-            title_st,
-        );
+        self.drawer().render(surf, theme, self);
+    }
 
-        const inner_w = surf.width() -| 4;
-        var y: u16 = 2;
-        if (self.loading) {
-            _ = surf.putText(2, y, "Loading presets from daemon…", theme.muted.withBg(bg.bg));
-        } else if (self.models.len == 0) {
-            _ = surf.putText(2, y, "No model presets reported by GET /models.", theme.muted.withBg(bg.bg));
-        } else {
-            const max_rows: usize = @intCast(surf.height() -| 6);
-            const count = @min(self.models.len, max_rows);
-            for (self.models[0..count], 0..) |m, idx| {
-                const is_sel = idx == self.selected;
-                const row_st = if (is_sel) theme.selection else bg;
-                if (is_sel) {
-                    surf.fill(.{ .x = 1, .y = y, .w = surf.width() -| 2, .h = 1 }, ' ', row_st);
-                }
-                const dot: []const u8 = switch (m.status) {
-                    .loaded => "●",
-                    .loading => "◐",
-                    .unloaded => "○",
-                };
-                const dot_st = switch (m.status) {
-                    .loaded => theme.success.withBg(row_st.bg),
-                    .loading => theme.warning.withBg(row_st.bg),
-                    .unloaded => theme.muted.withBg(row_st.bg),
-                };
-                var x: u16 = 2;
-                x += surf.putText(x, y, if (is_sel) "▸ " else "  ", row_st);
-                x += surf.putText(x, y, dot, dot_st);
-                x += surf.putText(x, y, " ", row_st);
+    /// One row of the list, for `Drawer`.
+    pub fn row(self: *const ModelModal, i: usize, buf: *drawer_mod.RowBuf) drawer_mod.Row {
+        const m = self.models[i];
+        var ctx_b: [16]u8 = undefined;
+        const ctx = if (m.max_model_len > 0) protocol.fmt.formatTokensCompact(&ctx_b, m.max_model_len) else "";
+        var size_b: [16]u8 = undefined;
+        const size = if (m.vram_mib > 0) std.mem.print(&size_b, "{d:.1} GB", .{@as(f64, @floatFromInt(m.vram_mib)) / 1024.0}) catch "" else "";
+        return .{
+            .name = m.id,
+            .detail = m.architecture,
+            .right = std.mem.print(buf, "{s:>6}   {s:<4}  {s:>8}", .{ ctx, if (m.vision) "sees" else "", size }) catch "",
+            .hue = if (m.status == .unloaded) null else .write,
+            .hollow = m.status == .loading,
+        };
+    }
 
-                var ctx_b: [16]u8 = undefined;
-                const ctx_s = if (m.max_model_len > 0) protocol.fmt.formatTokensCompact(&ctx_b, m.max_model_len) else "?";
-                var line_buf: [192]u8 = undefined;
-                var vb: [24]u8 = undefined;
-                const vram_s: []const u8 = if (m.vram_mib > 0)
-                    (std.mem.print(&vb, " · {d}MiB", .{m.vram_mib}) catch "")
-                else
-                    "";
-                const vis_s: []const u8 = if (m.vision) " · vis" else "";
-                const arch_s: []const u8 = if (m.architecture.len > 0) m.architecture else "llm";
-                const row_txt = std.mem.print(&line_buf, "{s}  [{s}]  {s} · ctx {s}{s}{s}", .{
-                    m.id, m.status.label(), arch_s, ctx_s, vis_s, vram_s,
-                }) catch m.id;
-                const clip = unicode.truncateToWidth(row_txt, inner_w -| 4).slice;
-                _ = surf.putText(x, y, clip, row_st);
-                y += 1;
-            }
-            if (self.selected < self.models.len and self.models[self.selected].description.len > 0 and surf.height() >= 7) {
-                const desc_y = surf.height() -| 3;
-                const dclip = unicode.truncateToWidth(self.models[self.selected].description, inner_w).slice;
-                _ = surf.putText(2, desc_y, dclip, theme.muted.withBg(bg.bg));
-            }
-        }
-
-        const foot_y = surf.height() -| 2;
-        var fbuf: [96]u8 = undefined;
-        const foot = std.mem.print(&fbuf, "[↑↓] Select  [Enter] Load  [u] Unload  [f] Force:{s}  [Esc] Close", .{
-            if (self.force) "ON" else "OFF",
-        }) catch "[Enter] Load [u] Unload [Esc] Close";
-        _ = surf.putText(2, foot_y, unicode.truncateToWidth(foot, inner_w).slice, theme.muted.withBg(bg.bg));
+    fn drawer(self: *const ModelModal) drawer_mod.Drawer {
+        const note = if (self.selected < self.models.len) self.models[self.selected].description else "";
+        return .{
+            .title = "Models",
+            .aside = if (self.force) "even if it is busy" else "",
+            .note = if (note.len > 0) note else " ",
+            .empty = if (self.loading) "Asking the card" else "The card has no model to offer",
+            .count = self.models.len,
+            .selected = self.selected,
+            .squares = true,
+            .name_cols = 30,
+        };
     }
 };

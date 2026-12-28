@@ -7,10 +7,32 @@ const std = @import("std");
 const protocol = @import("protocol");
 const http = @import("http");
 const chat = @import("chat.zig");
+const chat_entry = @import("chat_entry.zig");
 const chat_stream = @import("chat_stream.zig");
 
 const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.chat);
+
+/// Owned payload carried by `ChatAsyncEvent.approval_resolved`.
+pub const ResolvedEvent = struct {
+    approval_id: []u8,
+    decision: chat_entry.Decision,
+    /// What the person said with it.
+    why: []u8,
+
+    /// Clones an `approval_resolved` `TurnEvent` into owned strings.
+    pub fn fromTurnEvent(gpa: Allocator, ev: protocol.TurnEvent) Allocator.Error!ResolvedEvent {
+        const aid = try gpa.dupe(u8, ev.approval_id orelse "");
+        errdefer gpa.free(aid);
+        return .{ .approval_id = aid, .decision = .parse(ev.decision orelse ""), .why = try gpa.dupe(u8, ev.reason orelse "") };
+    }
+
+    /// Releases all owned strings.
+    pub fn deinit(self: *ResolvedEvent, gpa: Allocator) void {
+        gpa.free(self.approval_id);
+        gpa.free(self.why);
+    }
+};
 
 /// Owned payload carried by `ChatAsyncEvent.approval_required`.
 pub const ApprovalEvent = struct {

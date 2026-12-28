@@ -1,4 +1,4 @@
-//! VS Code-style top-anchored searchable Command Palette popup (`Ctrl+Shift+P`).
+//! Searchable list of every command (`Ctrl+P`), drawn in the drawer.
 //! Zero heap allocations on key handling or rendering: filters static command descriptors
 //! live by label, description, or keybind and displays each command's shortcut on the right
 //! so users naturally learn `Ctrl+X` chords and global bindings.
@@ -7,10 +7,10 @@ const std = @import("std");
 const style = @import("../style.zig");
 const buffer = @import("../buffer.zig");
 const input = @import("../input.zig");
-const unicode = @import("../unicode.zig");
+const layout = @import("../layout.zig");
+const drawer_mod = @import("drawer.zig");
 
 const Surface = buffer.Surface;
-const Rect = buffer.Rect;
 const Theme = style.Theme;
 
 /// One searchable command entry displayed inside `CommandPalette`.
@@ -29,7 +29,7 @@ pub const Outcome = union(enum) {
     execute: []const u8,
 };
 
-/// Top-anchored fuzzy-filterable command palette widget (zero steady-state heap allocations).
+/// Fuzzy-filterable command palette widget (zero steady-state heap allocations).
 pub const CommandPalette = struct {
     open: bool = false,
     items: []const PaletteItem = &.{},
@@ -133,94 +133,25 @@ pub const CommandPalette = struct {
         }
     }
 
-    /// Computes a centered top-of-screen popup rectangle inside `full`.
-    pub fn computeRect(self: *const CommandPalette, full: Rect) Rect {
-        if (full.w < 24 or full.h < 7) return full;
-        const max_w: u16 = @min(@as(u16, 76), full.w -| 4);
-        const visible_rows: u16 = @intCast(@min(@max(self.matchCount(), 1), 10));
-        const h: u16 = @min(visible_rows + 5, full.h -| 2);
-        const x: u16 = full.x + (full.w -| max_w) / 2;
-        const y: u16 = full.y + @min(@as(u16, 1), full.h -| h);
-        return .{ .x = x, .y = y, .w = max_w, .h = h };
+    /// Whole width, up to ten commands.
+    pub fn measure(self: *const CommandPalette, avail: layout.SizeLimits) layout.SizeHint {
+        const h = @min(avail.max_h, self.drawer().height(10));
+        return .{ .min = .{ .w = @min(avail.max_w, 20), .h = @min(avail.max_h, 3) }, .preferred = .{ .w = avail.max_w, .h = h }, .max = .{ .w = avail.max_w, .h = h } };
     }
 
-    /// Renders the palette popup onto `surf`.
+    /// Draws the commands that match; what is typed shows on the line where one writes.
     pub fn render(self: *const CommandPalette, surf: Surface, theme: Theme) void {
-        if (!self.open or surf.width() < 16 or surf.height() < 6) return;
-        const bg = theme.code_block.bg;
-        const base = theme.text.withBg(bg);
-        const muted = theme.muted.withBg(bg);
-        const border_st = theme.accent.withBg(bg);
-        const kb_st = theme.accent_soft.withBg(bg);
+        if (self.open) self.drawer().render(surf, theme, self);
+    }
 
-        surf.fill(.{ .x = 0, .y = 0, .w = surf.width(), .h = surf.height() }, ' ', base);
-        surf.drawBox(
-            .{ .x = 0, .y = 0, .w = surf.width(), .h = surf.height() },
-            .rounded,
-            border_st,
-            "Command Palette",
-            theme.accent.merge(.{ .attrs = .{ .bold = true } }).withBg(bg),
-        );
+    /// One row of the list, for `Drawer`.
+    pub fn row(self: *const CommandPalette, i: usize, _: *drawer_mod.RowBuf) drawer_mod.Row {
+        const it = self.matchAt(i) orelse return .{ .name = "" };
+        return .{ .name = it.label, .detail = it.description, .right = it.keybind };
+    }
 
-        // Search input row (y = 1).
-        const inner_w = surf.width() -| 4;
-        _ = surf.putText(2, 1, "> ", theme.accent.withBg(bg));
-        if (self.query_len == 0) {
-            _ = surf.putText(4, 1, unicode.truncateToWidth("Type a command or keybind…", inner_w -| 2).slice, muted);
-        } else {
-            const q = unicode.truncateToWidth(self.query(), inner_w -| 3).slice;
-            const qw = surf.putText(4, 1, q, base);
-            _ = surf.putText(4 + qw, 1, "█", theme.accent.withBg(bg));
-        }
-
-        // Separator (y = 2).
-        surf.drawHLine(1, 2, surf.width() -| 2, '─', theme.border.withBg(bg));
-
-        // Filtered rows (y = 3 .. height - 2).
-        const max_rows: usize = surf.height() -| 5;
-        const total = self.matchCount();
-        if (total == 0) {
-            _ = surf.putText(2, 3, "No matching commands", muted);
-        } else {
-            const sel = @min(self.selected, total - 1);
-            const start_idx: usize = if (sel >= max_rows and max_rows > 0) sel - max_rows + 1 else 0;
-            var row: usize = 0;
-            while (row < max_rows and start_idx + row < total) : (row += 1) {
-                const idx = start_idx + row;
-                const item = self.matchAt(idx) orelse break;
-                const y: u16 = @intCast(3 + row);
-                const is_sel = idx == sel;
-                const row_bg = if (is_sel) theme.selection.bg else bg;
-                const row_st = if (is_sel) theme.selection else base;
-                const desc_st = if (is_sel) theme.selection else muted;
-                const key_st = if (is_sel)
-                    theme.accent.merge(.{ .attrs = .{ .bold = true } }).withBg(row_bg)
-                else
-                    kb_st;
-
-                surf.fill(.{ .x = 1, .y = y, .w = surf.width() -| 2, .h = 1 }, ' ', row_st);
-                const kb_w: u16 = @intCast(@min(unicode.displayWidth(item.keybind), surf.width() / 2));
-                const left_avail: u16 = surf.width() -| (4 + kb_w + (if (kb_w > 0) @as(u16, 2) else 0));
-
-                const lbl_cut = unicode.truncateToWidth(item.label, left_avail).slice;
-                const lw = surf.putText(2, y, lbl_cut, if (is_sel) row_st.merge(.{ .attrs = .{ .bold = true } }) else row_st);
-                if (item.description.len > 0 and left_avail > lw + 3) {
-                    const rem = left_avail -| (lw + 2);
-                    const dcut = unicode.truncateToWidth(item.description, rem).slice;
-                    _ = surf.putText(2 + lw + 2, y, dcut, desc_st);
-                }
-                if (kb_w > 0 and surf.width() > kb_w + 2) {
-                    const kx = surf.width() -| (kb_w + 2);
-                    _ = surf.putText(kx, y, item.keybind, key_st);
-                }
-            }
-        }
-
-        // Footer hint on bottom border.
-        const hint = " ↑↓ navigate · Enter run · Esc close ";
-        if (surf.width() > hint.len + 2) {
-            _ = surf.putText(2, surf.height() - 1, hint, muted);
-        }
+    fn drawer(self: *const CommandPalette) drawer_mod.Drawer {
+        return .{ .title = "Everything", .empty = "No command has this name", .count = self.matchCount(), .selected = self.selected, .name_cols = 30 };
     }
 };
 

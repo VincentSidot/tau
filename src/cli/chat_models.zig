@@ -234,6 +234,7 @@ pub const ModelUiState = struct {
     snapshot: ?OwnedModelsSnapshot = null,
     loading_buf: [64]u8 = @splat(0),
     loading_len: u8 = 0,
+    loading_since_ms: i64 = 0,
     active_buf: [64]u8 = @splat(0),
     active_len: u8 = 0,
 
@@ -257,8 +258,9 @@ pub const ModelUiState = struct {
         return self.loading_len > 0;
     }
 
-    /// Marks `model_id` as actively loading in the status bar.
-    pub fn setLoading(self: *ModelUiState, model_id: []const u8) void {
+    /// Marks `model_id` as on its way to the card.
+    pub fn setLoading(self: *ModelUiState, model_id: []const u8, now_ms: i64) void {
+        self.loading_since_ms = now_ms;
         const n = @min(model_id.len, self.loading_buf.len);
         @memcpy(self.loading_buf[0..n], model_id[0..n]);
         self.loading_len = @intCast(n);
@@ -312,10 +314,7 @@ pub const ModelUiState = struct {
         force: bool,
         ctx: *tui.app.Context(chat_stream.ChatAsyncEvent),
     ) void {
-        self.setLoading(model_id);
-        var buf: [128]u8 = undefined;
-        const t = std.mem.print(&buf, "loading {s}…", .{model_id}) catch "loading model…";
-        model.setToast(.info, t);
+        self.setLoading(model_id, model.now_ms);
         if (!model.enable_network) {
             self.clearLoading();
             self.setActiveModel(model_id);
@@ -337,7 +336,7 @@ pub const ModelUiState = struct {
             model.gpa.free(mid);
             model.gpa.free(sid);
             self.clearLoading();
-            model.setToast(.err, "failed to spawn model load worker");
+            model.setToast(.err, "Too much at once, try again");
         };
     }
 
@@ -348,8 +347,7 @@ pub const ModelUiState = struct {
         force: bool,
         ctx: *tui.app.Context(chat_stream.ChatAsyncEvent),
     ) void {
-        self.setLoading("unloading");
-        model.setToast(.info, "unloading active LLM…");
+        self.setLoading("unloading", model.now_ms);
         if (!model.enable_network) {
             self.clearLoading();
             self.setActiveModel("none");

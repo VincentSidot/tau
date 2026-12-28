@@ -975,5 +975,9 @@ test {
     _ = watch_tui;
     _ = @import("chat_desktop.zig");
     _ = @import("chat_render.zig");
+    _ = @import("chat_entry.zig");
+    _ = @import("chat_steps.zig");
+    _ = @import("chat_reel.zig");
+    _ = @import("chat_motion.zig");
     _ = @import("qa_test.zig");
 }

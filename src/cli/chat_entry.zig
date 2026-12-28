@@ -1,0 +1,430 @@
+//! What `tau chat` remembers of a conversation: entries, and inside an answer the thoughts,
+//! actions, questions and words in the order they came, each with the time it took.
+
+const std = @import("std");
+const protocol = @import("protocol");
+
+const Allocator = std.mem.Allocator;
+
+/// One uploaded Kitty image embedded inside a conversation feed entry.
+pub const EntryImage = struct {
+    image_id: u32,
+    px_w: u32,
+    px_h: u32,
+    label: []u8,
+    /// Retained PNG bytes so the image can be re-uploaded cleanly if scrolled off-screen & back on Ghostty.
+    png_bytes: []u8 = &.{},
+    needs_reupload: bool = false,
+
+    /// Frees the owned label and PNG buffers.
+    pub fn deinit(self: *EntryImage, gpa: Allocator) void {
+        gpa.free(self.label);
+        if (self.png_bytes.len > 0) gpa.free(self.png_bytes);
+    }
+};
+
+/// What an action does, said in one short phrase by `chat_steps`.
+pub const Act = enum {
+    change,
+    read,
+    look,
+    know,
+    learn,
+    web,
+    page,
+    send_out,
+    check_on,
+    explore,
+    draw,
+    view,
+    scratch,
+    command,
+    other,
+};
+
+/// One action of the model, reduced to what the screen shows.
+pub const ToolCall = struct {
+    call_id: []u8,
+    name: []u8,
+    /// File, address or command, on one line.
+    target: []u8,
+    /// The program that was run, when there is one.
+    code: []u8,
+    lang: Lang,
+    step: protocol.StepKind,
+    act: Act,
+    exit_code: ?i32 = null,
+
+    /// How to color `code`.
+    pub const Lang = enum { none, sh, lisp, json };
+
+    /// Longest program kept: more than a screen of it says nothing.
+    const max_code = 1200;
+
+    /// Reads the arguments once, so that no redraw has to.
+    pub fn init(
+        gpa: Allocator,
+        call_id: []const u8,
+        name: []const u8,
+        args_json: []const u8,
+        step: protocol.StepKind,
+    ) Allocator.Error!ToolCall {
+        const Args = struct {
+            cmd: ?[]const u8 = null,
+            command: ?[]const u8 = null,
+            code: ?[]const u8 = null,
+            file: ?[]const u8 = null,
+            path: ?[]const u8 = null,
+            file_path: ?[]const u8 = null,
+            filename: ?[]const u8 = null,
+            url: ?[]const u8 = null,
+            query: ?[]const u8 = null,
+        };
+        const parsed: ?std.json.Parsed(Args) = std.json.parseFromSlice(Args, gpa, args_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+        defer if (parsed) |p| p.deinit();
+        const a: Args = if (parsed) |p| p.value else .{};
+
+        const cmd = a.cmd orelse a.command;
+        const target = cmd orelse a.path orelse a.file orelse a.file_path orelse a.filename orelse a.url orelse a.query orelse "";
+        const code, const lang: Lang = if (cmd) |c|
+            .{ c, .sh }
+        else if (a.code) |c|
+            .{ c, .lisp }
+        else if (target.len == 0 and args_json.len > 2)
+            .{ args_json, .json }
+        else
+            .{ "", .none };
+
+        const own_id = try gpa.dupe(u8, call_id);
+        errdefer gpa.free(own_id);
+        const own_name = try gpa.dupe(u8, name);
+        errdefer gpa.free(own_name);
+        const own_target = try gpa.dupe(u8, firstLine(if (cmd != null) withoutCd(target) else target));
+        errdefer gpa.free(own_target);
+        return .{
+            .call_id = own_id,
+            .name = own_name,
+            .target = own_target,
+            .code = try gpa.dupe(u8, protocol.truncateUtf8(code, max_code)),
+            .lang = lang,
+            .step = step,
+            .act = classify(name, step, args_json),
+        };
+    }
+
+    /// Releases the owned texts.
+    pub fn deinit(self: *ToolCall, gpa: Allocator) void {
+        gpa.free(self.call_id);
+        gpa.free(self.name);
+        gpa.free(self.target);
+        gpa.free(self.code);
+    }
+
+    /// Takes the kind the daemon wrote in the session, once it is known.
+    pub fn setStep(self: *ToolCall, step: protocol.StepKind) void {
+        self.step = step;
+        self.act = classify(self.name, step, self.code);
+    }
+
+    fn classify(name: []const u8, step: protocol.StepKind, args_json: []const u8) Act {
+        const starts = std.mem.startsWith;
+        const has = std.mem.find;
+        if (starts(u8, name, "mcp_kerr_")) {
+            if (std.mem.endsWith(u8, name, "_propose")) {
+                const only_looks = has(u8, args_json, "\"list_") != null or has(u8, args_json, "\"read_") != null;
+                return if (only_looks) .know else .learn;
+            }
+            return .know;
+        }
+        if (std.mem.eql(u8, name, "bash")) return if (step == .search) .look else .command;
+        if (std.mem.eql(u8, name, "eval")) return if (step == .image) .draw else .scratch;
+        if (starts(u8, name, "edit_image") or starts(u8, name, "generate_image")) return .draw;
+        for ([_][]const u8{ "edit", "write", "create", "patch", "apply" }) |p| if (starts(u8, name, p)) return .change;
+        if (starts(u8, name, "read")) return .read;
+        if (starts(u8, name, "delegate")) return .send_out;
+        if (starts(u8, name, "fork_distill") or starts(u8, name, "explore")) return .explore;
+        return switch (step) {
+            .agent => .check_on,
+            .image => if (has(u8, name, "audit") != null or has(u8, name, "inspect") != null) .view else .draw,
+            .web => if (has(u8, name, "search") != null or has(u8, name, "searx") != null) .web else .page,
+            .search => .look,
+            .read => .read,
+            .edit => .change,
+            .think, .run, .ask, .answer, .other => .other,
+        };
+    }
+};
+
+/// How a question to the person ended.
+pub const Decision = enum {
+    waiting,
+    once,
+    session,
+    project,
+    refused,
+    late,
+
+    /// Reads the decision the daemon sends (`allow_once`, `deny`, `timeout`…).
+    pub fn parse(raw: []const u8) Decision {
+        const table = [_]struct { []const u8, Decision }{
+            .{ "allow_once", .once },
+            .{ "allow_session", .session },
+            .{ "allow_project", .project },
+            .{ "timeout", .late },
+        };
+        for (table) |t| if (std.mem.eql(u8, raw, t[0])) return t[1];
+        return .refused;
+    }
+};
+
+/// One chronologically ordered block inside an assistant `ChatEntry`.
+pub const EntryBlock = struct {
+    kind: Kind,
+    /// Thought, words, output of the action, or the reason given with a decision.
+    body: std.ArrayList(u8) = .empty,
+    /// Set for `.tool`.
+    call: ?ToolCall = null,
+    /// Meaningful for `.ask`.
+    decision: Decision = .waiting,
+    /// When it began, on the clock of the interface; `null` once it is over.
+    since_ms: ?i64 = null,
+    /// How long it took, once it is over.
+    ms: u64 = 0,
+
+    /// Block kind rendered in exact stream/history arrival order.
+    pub const Kind = enum {
+        thought,
+        tool,
+        text,
+        /// A permission asked to the person.
+        ask,
+        /// What the person said while tau worked.
+        note,
+    };
+
+    /// Time spent so far.
+    pub fn elapsed(self: *const EntryBlock, now_ms: i64) u64 {
+        const since = self.since_ms orelse return self.ms;
+        return self.ms + @as(u64, @intCast(@max(0, now_ms - since)));
+    }
+
+    fn close(self: *EntryBlock, now_ms: i64) void {
+        self.ms = self.elapsed(now_ms);
+        self.since_ms = null;
+    }
+
+    /// Releases owned buffers.
+    pub fn deinit(self: *EntryBlock, gpa: Allocator) void {
+        self.body.deinit(gpa);
+        if (self.call) |*c| c.deinit(gpa);
+    }
+};
+
+/// One chat conversation entry stored in `ChatTuiModel`.
+pub const ChatEntry = struct {
+    role: Role,
+    /// Flat message text for `.user` and `.system` entries.
+    text: std.ArrayList(u8) = .empty,
+    /// Chronologically ordered blocks for `.assistant` entries.
+    blocks: std.ArrayList(EntryBlock) = .empty,
+    /// Technical line, shown with the steps.
+    meta: std.ArrayList(u8) = .empty,
+    stop_warning: std.ArrayList(u8) = .empty,
+    /// Why the turn could not go on.
+    trouble: std.ArrayList(u8) = .empty,
+    thinking_budget_hit: bool = false,
+    /// Zero or more images rendered inline inside this feed entry.
+    images: std.ArrayList(EntryImage) = .empty,
+
+    /// Message origin role.
+    pub const Role = enum {
+        user,
+        assistant,
+        system,
+        shell,
+    };
+
+    /// Longest output kept of one action: its end, where the result is.
+    pub const max_output = 4000;
+
+    /// Appends a streaming reasoning delta to the active `.thought` block or opens a new one.
+    pub fn appendThought(self: *ChatEntry, gpa: Allocator, delta: []const u8, now_ms: i64) Allocator.Error!void {
+        if (delta.len == 0) return;
+        const blk = try self.ensureTailBlock(gpa, .thought, now_ms);
+        try blk.body.appendSlice(gpa, delta);
+    }
+
+    /// Appends a streaming text delta to the active `.text` block or opens a new one.
+    pub fn appendText(self: *ChatEntry, gpa: Allocator, delta: []const u8, now_ms: i64) Allocator.Error!void {
+        if (delta.len == 0) return;
+        const blk = try self.ensureTailBlock(gpa, .text, now_ms);
+        try blk.body.appendSlice(gpa, delta);
+    }
+
+    /// Opens a block for an action. Takes ownership of `call`.
+    pub fn startTool(self: *ChatEntry, gpa: Allocator, call: ToolCall, now_ms: i64) Allocator.Error!void {
+        var own = call;
+        errdefer own.deinit(gpa);
+        // The same call may be announced twice (when it starts, then when it is handed to us).
+        if (own.call_id.len > 0 and self.findCall(own.call_id) != null) {
+            own.deinit(gpa);
+            return;
+        }
+        self.settleWords(now_ms);
+        try self.blocks.append(gpa, .{ .kind = .tool, .call = own, .since_ms = now_ms });
+    }
+
+    /// Closes the action `call_id` (the latest open one when it has no id) with its result.
+    pub fn endTool(
+        self: *ChatEntry,
+        gpa: Allocator,
+        call_id: []const u8,
+        output: []const u8,
+        exit_code: i32,
+        now_ms: i64,
+    ) Allocator.Error!void {
+        const blk = self.findCall(call_id) orelse return;
+        blk.call.?.exit_code = exit_code;
+        if (blk.since_ms != null) blk.close(now_ms);
+        const tail = std.mem.trimEnd(u8, output, " \t\r\n");
+        blk.body.clearRetainingCapacity();
+        try blk.body.appendSlice(gpa, lastBytes(tail, max_output));
+    }
+
+    /// The action with this id; the latest one without a result when it has none.
+    pub fn findCall(self: *ChatEntry, call_id: []const u8) ?*EntryBlock {
+        var i = self.blocks.items.len;
+        while (i > 0) {
+            i -= 1;
+            const blk = &self.blocks.items[i];
+            const call = blk.call orelse continue;
+            if (call_id.len == 0 and call.exit_code == null) return blk;
+            if (call_id.len > 0 and std.mem.eql(u8, call.call_id, call_id)) return blk;
+        }
+        return null;
+    }
+
+    /// Opens a question to the person.
+    pub fn startAsk(self: *ChatEntry, gpa: Allocator, now_ms: i64) Allocator.Error!void {
+        // What waits for the answer does not work meanwhile.
+        self.settle(now_ms);
+        try self.blocks.append(gpa, .{ .kind = .ask, .since_ms = now_ms });
+    }
+
+    /// Writes down how the open question ended.
+    pub fn endAsk(self: *ChatEntry, gpa: Allocator, decision: Decision, why: []const u8, now_ms: i64) Allocator.Error!void {
+        var i = self.blocks.items.len;
+        while (i > 0) {
+            i -= 1;
+            const blk = &self.blocks.items[i];
+            if (blk.kind != .ask or blk.decision != .waiting) continue;
+            blk.close(now_ms);
+            blk.decision = decision;
+            if (self.findCall("")) |tool| tool.since_ms = now_ms;
+            try blk.body.appendSlice(gpa, why);
+            return;
+        }
+    }
+
+    /// Keeps what the person said while tau worked.
+    pub fn addNote(self: *ChatEntry, gpa: Allocator, text: []const u8, now_ms: i64) Allocator.Error!void {
+        self.settleWords(now_ms);
+        try self.blocks.append(gpa, .{ .kind = .note });
+        try self.blocks.items[self.blocks.items.len - 1].body.appendSlice(gpa, text);
+    }
+
+    /// Ends everything that was under way: the turn is over.
+    pub fn settle(self: *ChatEntry, now_ms: i64) void {
+        for (self.blocks.items) |*blk| if (blk.since_ms != null) blk.close(now_ms);
+    }
+
+    /// Ends the thought or the words under way. Actions go on: several can run at once.
+    fn settleWords(self: *ChatEntry, now_ms: i64) void {
+        const last = self.lastBlock() orelse return;
+        if ((last.kind == .thought or last.kind == .text) and last.since_ms != null) last.close(now_ms);
+    }
+
+    /// The block that came last.
+    pub fn lastBlock(self: *ChatEntry) ?*EntryBlock {
+        if (self.blocks.items.len == 0) return null;
+        return &self.blocks.items[self.blocks.items.len - 1];
+    }
+
+    fn ensureTailBlock(self: *ChatEntry, gpa: Allocator, kind: EntryBlock.Kind, now_ms: i64) Allocator.Error!*EntryBlock {
+        if (self.lastBlock()) |last| {
+            if (last.kind == kind) return last;
+        }
+        self.settleWords(now_ms);
+        try self.blocks.append(gpa, .{ .kind = kind, .since_ms = now_ms });
+        return self.lastBlock().?;
+    }
+
+    /// Releases all owned buffers.
+    pub fn deinit(self: *ChatEntry, gpa: Allocator) void {
+        self.text.deinit(gpa);
+        for (self.blocks.items) |*blk| blk.deinit(gpa);
+        self.blocks.deinit(gpa);
+        self.meta.deinit(gpa);
+        self.stop_warning.deinit(gpa);
+        self.trouble.deinit(gpa);
+        for (self.images.items) |*img| img.deinit(gpa);
+        self.images.deinit(gpa);
+    }
+};
+
+fn firstLine(s: []const u8) []const u8 {
+    const t = std.mem.trim(u8, s, " \t\r\n");
+    return t[0 .. std.mem.findScalar(u8, t, '\n') orelse t.len];
+}
+
+fn lastBytes(s: []const u8, max: usize) []const u8 {
+    if (s.len <= max) return s;
+    var i = s.len - max;
+    while (i < s.len and (s[i] & 0xC0) == 0x80) i += 1;
+    return s[i..];
+}
+
+/// `cd somewhere && make` is `make`: where it runs is the business of the session.
+fn withoutCd(cmd: []const u8) []const u8 {
+    const t = std.mem.trimStart(u8, cmd, " \t\r\n");
+    if (!std.mem.startsWith(u8, t, "cd ")) return t;
+    const at = std.mem.find(u8, t, "&&") orelse return t;
+    if (std.mem.findScalar(u8, t[0..at], '\n') != null) return t;
+    const rest = std.mem.trimStart(u8, t[at + 2 ..], " \t\r\n");
+    return if (rest.len > 0) rest else t;
+}
+
+test "an answer keeps its blocks in order, with their time and their result" {
+    const gpa = std.testing.allocator;
+    var e: ChatEntry = .{ .role = .assistant };
+    defer e.deinit(gpa);
+    try e.appendThought(gpa, "one ", 1000);
+    try e.appendThought(gpa, "two", 2000);
+    try e.startTool(gpa, try .init(gpa, "c1", "bash", "{\"cmd\":\"cd /tmp/x && make check\\nls\"}", .run), 3000);
+    try e.startTool(gpa, try .init(gpa, "c2", "read", "{\"path\":\"a/b.zig\"}", .read), 3000);
+    try e.startTool(gpa, try .init(gpa, "c2", "read", "{\"path\":\"a/b.zig\"}", .read), 3500);
+    try e.endTool(gpa, "c1", "ok\n", 0, 5000);
+    try e.appendText(gpa, "Done.", 6000);
+    e.settle(7000);
+    try std.testing.expectEqual(4, e.blocks.items.len);
+    const b = e.blocks.items;
+    try std.testing.expectEqualStrings("one two", b[0].body.items);
+    try std.testing.expectEqual(2000, b[0].ms);
+    try std.testing.expectEqualStrings("make check", b[1].call.?.target);
+    try std.testing.expectEqual(2000, b[1].ms);
+    try std.testing.expectEqualStrings("ok", b[1].body.items);
+    try std.testing.expectEqual(null, b[2].call.?.exit_code);
+    try std.testing.expectEqual(4000, b[2].ms);
+    try std.testing.expectEqual(Act.read, b[2].call.?.act);
+}
+
+test "arguments that are not JSON still give an action" {
+    const gpa = std.testing.allocator;
+    var c: ToolCall = try .init(gpa, "", "mcp_thing", "{oops", .other);
+    defer c.deinit(gpa);
+    try std.testing.expectEqualStrings("", c.target);
+    try std.testing.expectEqual(ToolCall.Lang.json, c.lang);
+}

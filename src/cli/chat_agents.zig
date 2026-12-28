@@ -126,57 +126,6 @@ pub const AgentPanelState = struct {
         self.live_prefill = .{};
     }
 
-    /// Returns the current headline phase across main turn + running sub-agents (for bottom status bar).
-    pub fn activePhase(self: *const AgentPanelState, main_streaming: bool) protocol.TaskPhase {
-        if (main_streaming and self.main_phase != .idle) return self.main_phase;
-        for (self.taskSlice()) |t| {
-            if (t.status == .running) return t.phase;
-        }
-        return .idle;
-    }
-
-    /// Builds the 1-row `LiveAgentStrip` showing active phase + live tokens/tool call.
-    pub fn buildLiveStrip(
-        self: *const AgentPanelState,
-        main_streaming: bool,
-        spinner_glyph: u21,
-        show_thoughts: bool,
-    ) tui.widgets.LiveAgentStrip {
-        var running_subs: u32 = 0;
-        var first_running: ?protocol.TaskInfo = null;
-        for (self.taskSlice()) |t| {
-            if (t.status == .running) {
-                running_subs += 1;
-                if (first_running == null) first_running = t;
-            }
-        }
-        if (main_streaming) {
-            return .{
-                .active = true,
-                .agent_id = "main",
-                .phase = if (self.main_phase == .idle) .thinking else self.main_phase,
-                .live_tail = self.main_live_buf[0..self.main_live_len],
-                .running_subagents = running_subs,
-                .spinner_glyph = spinner_glyph,
-                .show_thoughts = show_thoughts,
-                .prefill = self.live_prefill,
-            };
-        }
-        if (first_running) |sub| {
-            const tail = sub.live_trace orelse sub.current_activity orelse sub.goal;
-            return .{
-                .active = true,
-                .agent_id = sub.id,
-                .phase = sub.phase,
-                .live_tail = tail,
-                .running_subagents = running_subs,
-                .spinner_glyph = spinner_glyph,
-                .show_thoughts = true,
-            };
-        }
-        return .{};
-    }
-
     /// Populates `out_buf` with unified views (`main` when active/recent + all session sub-agents).
     pub fn collectViews(
         self: *const AgentPanelState,
@@ -545,7 +494,7 @@ pub fn handleScrollMathMouse(
                 try ctx.screen.queueOsc52Copy(sel);
                 _ = model.editor.clipboard_provider.writeText(ctx.io, sel);
                 var tbuf: [64]u8 = undefined;
-                const tmsg = std.mem.print(&tbuf, "copied {d} chars to clipboard", .{sel.len}) catch "copied to clipboard";
+                const tmsg = std.mem.print(&tbuf, "Copied, {d} characters", .{sel.len}) catch "Copied";
                 model.setToast(.success, tmsg);
             }
             model.scroll.clearSelection();
@@ -559,24 +508,24 @@ pub fn handleScrollMathMouse(
                 if (b == '\n') line_cnt += 1;
             }
             var tbuf: [64]u8 = undefined;
-            const tmsg = std.mem.print(&tbuf, "copied code block ({d} lines, {d} B)", .{ line_cnt, code.len }) catch "copied code block";
+            const tmsg = std.mem.print(&tbuf, "Copied, {d} lines", .{line_cnt}) catch "Copied";
             model.setToast(.success, tmsg);
             ctx.markDirty();
         },
         .copy_latex => |latex| {
             try ctx.screen.queueOsc52Copy(latex);
             _ = model.editor.clipboard_provider.writeText(ctx.io, latex);
-            model.setToast(.success, "copied LaTeX to clipboard");
+            model.setToast(.success, "Copied the LaTeX");
             ctx.markDirty();
         },
         .copy_png => |latex| {
             if (model.math_cache.renderTransparentPngAlloc(model.gpa, ctx.io, latex)) |png| {
                 defer model.gpa.free(png);
                 _ = model.editor.clipboard_provider.writePng(ctx.io, png);
-                model.setToast(.success, "copied math PNG to clipboard");
+                model.setToast(.success, "Copied the picture");
             } else |err| {
                 log.warn("math PNG clipboard render failed: {t}", .{err});
-                model.setToast(.err, "math PNG export failed");
+                model.setToast(.err, "This formula has no picture");
             }
             ctx.markDirty();
         },
@@ -621,7 +570,7 @@ pub fn handleSlashTui(
         .thoughts => {
             model.state.show_thoughts = !model.state.show_thoughts;
             model.doc_version +%= 1;
-            model.setToast(.info, if (model.state.show_thoughts) "thoughts: on" else "thoughts: off");
+            model.setToast(.info, if (model.state.show_thoughts) "The steps are open" else "The steps are closed");
         },
         .reasoning => |arg_opt| {
             if (arg_opt) |v| {
@@ -632,7 +581,7 @@ pub fn handleSlashTui(
                 }
             }
             var buf: [64]u8 = undefined;
-            const msg = std.mem.print(&buf, "reasoning: {s}", .{model.state.reasoning orelse "default"}) catch "reasoning";
+            const msg = std.mem.print(&buf, "Thinks: {s}", .{model.state.reasoning orelse "as it wants"}) catch "Thinks: changed";
             model.setToast(.info, msg);
         },
         .allow => |arg_opt| {
@@ -650,21 +599,21 @@ pub fn handleSlashTui(
                 try model.state.setOwnedOpt(&model.state.tool_mode, null);
                 try model.state.setOwnedOpt(&model.state.allowed_tools_csv, a);
             }
-            model.setToast(.success, "tool policy updated");
+            model.setToast(.success, "Tools changed");
         },
         .image => |img| {
             if (img.prompt) |prompt| {
                 try model.launchTurn(prompt, img.path, &.{}, ctx);
             } else {
                 try model.state.setOwnedOpt(&model.state.staged_image, img.path);
-                model.setToast(.success, "image staged for next turn");
+                model.setToast(.success, "The picture goes with your next words");
                 if (std.Io.Dir.cwd().readFileAlloc(ctx.io, img.path, model.gpa, .limited(8 << 20))) |bytes| {
                     defer model.gpa.free(bytes);
                     if (tui.graphics.parsePngInfo(bytes)) |info| {
                         const id = try model.stageImagePreview(ctx, img.path, bytes);
                         var entry: chat_stream.ChatEntry = .{ .role = .system };
                         errdefer entry.deinit(model.gpa);
-                        try entry.text.print(model.gpa, "staged image: {s} ({d}x{d})", .{ img.path, info.width, info.height });
+                        try entry.text.print(model.gpa, "{s}, {d}x{d}, goes with your next words", .{ img.path, info.width, info.height });
                         try entry.images.append(model.gpa, .{
                             .image_id = id,
                             .px_w = info.width,
@@ -683,7 +632,7 @@ pub fn handleSlashTui(
         },
         .unknown => |name| {
             var buf: [128]u8 = undefined;
-            const msg = std.mem.print(&buf, "unknown command '/{s}' (try /help)", .{name}) catch "unknown command";
+            const msg = std.mem.print(&buf, "No command /{s}, ctrl+p shows them all", .{name}) catch "No such command";
             model.setToast(.warning, msg);
         },
         .branch => |name_opt| {
@@ -692,7 +641,7 @@ pub fn handleSlashTui(
                 if (model.enable_network) {
                     reloadSessionHistory(model);
                 }
-                model.setToast(.success, "branch switched");
+                model.setToast(.success, "Another branch");
             } else {
                 model.setToast(.info, model.state.branch);
             }
@@ -715,7 +664,7 @@ pub fn handleSlashTui(
                 if (out.toast) |msg| model.setToast(out.toast_level, msg);
             } else {
                 model.sandbox_badge.afk = !model.sandbox_badge.afk;
-                model.setToast(.info, if (model.sandbox_badge.afk) "AFK: on" else "AFK: off");
+                model.setToast(.info, if (model.sandbox_badge.afk) "It refuses instead of asking" else "It asks you again");
             }
         },
         .guard => |arg_opt| {
@@ -774,7 +723,8 @@ pub const loadSessionHistory = chat_history.loadSessionHistory;
 /// Linearizes `branch` from `detail.nodes` and appends reconstructed entries.
 pub const populateHistoryFromDetail = chat_history.populateHistoryFromDetail;
 
-const reloadSessionHistory = chat_history.reloadSessionHistory;
+/// Reads the session again and shows it.
+pub const reloadSessionHistory = chat_history.reloadSessionHistory;
 
 test "parseTasksSnapshot owns all strings after HTTP response buffer is poisoned and freed" {
     const gpa = std.testing.allocator;

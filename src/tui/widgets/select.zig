@@ -3,9 +3,9 @@
 
 const std = @import("std");
 const style = @import("../style.zig");
-const unicode = @import("../unicode.zig");
 const buffer = @import("../buffer.zig");
 const layout = @import("../layout.zig");
+const drawer_mod = @import("drawer.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -23,8 +23,9 @@ pub const SelectList = struct {
     scores: std.ArrayList(u32) = .empty,
     selected_idx: usize = 0,
     title: []const u8 = "",
+    /// Said beside the title.
+    aside: []const u8 = "",
     max_visible: u16 = 8,
-    bordered: bool = true,
 
     /// Releases retained filter index buffers.
     pub fn deinit(self: *SelectList, gpa: Allocator) void {
@@ -94,21 +95,14 @@ pub const SelectList = struct {
         return self.filtered.items.len;
     }
 
-    /// Content-driven intrinsic size bounded by `max_visible` and `avail`.
+    /// Whole width, as many rows as there are matches up to `max_visible`.
     pub fn measure(self: *const SelectList, avail: layout.SizeLimits) layout.SizeHint {
         if (self.filtered.items.len == 0) return .{};
-        const chrome: u16 = if (self.bordered) 2 else 0;
-        const rows: u16 = @min(self.max_visible, @as(u16, @intCast(@min(self.filtered.items.len, std.math.maxInt(u16)))));
-        var max_w: u16 = 20;
-        for (self.filtered.items[0..@min(self.filtered.items.len, self.max_visible)]) |idx| {
-            const it = self.items[idx];
-            const w = unicode.displayWidth(it.label) + (if (it.detail.len > 0) 2 + unicode.displayWidth(it.detail) else 0) + 4;
-            max_w = @max(max_w, @as(u16, @intCast(@min(w, avail.max_w))));
-        }
+        const h = @min(avail.max_h, self.drawer().height(self.max_visible));
         return .{
-            .min = .{ .w = @min(avail.max_w, 18), .h = @min(avail.max_h, 1 +| chrome) },
-            .preferred = .{ .w = @min(avail.max_w, max_w +| chrome), .h = @min(avail.max_h, rows +| chrome) },
-            .max = .{ .w = avail.max_w, .h = self.max_visible +| chrome },
+            .min = .{ .w = @min(avail.max_w, 20), .h = @min(avail.max_h, 2) },
+            .preferred = .{ .w = avail.max_w, .h = h },
+            .max = .{ .w = avail.max_w, .h = h },
             .priority = 160,
             .collapsible = true,
         };
@@ -116,42 +110,18 @@ pub const SelectList = struct {
 
     /// Renders the filtered selection list onto `surf`.
     pub fn render(self: *const SelectList, surf: buffer.Surface, theme: style.Theme) void {
-        if (self.filtered.items.len == 0 or surf.width() == 0 or surf.height() == 0) return;
-        surf.occludeImages(.{ .x = 0, .y = 0, .w = surf.width(), .h = surf.height() });
+        if (self.filtered.items.len == 0) return;
+        self.drawer().render(surf, theme, self);
+    }
 
-        const inner = if (self.bordered and surf.width() >= 3 and surf.height() >= 3) blk: {
-            surf.fill(.{ .x = 0, .y = 0, .w = surf.width(), .h = surf.height() }, ' ', theme.panel_bg);
-            surf.drawBox(
-                .{ .x = 0, .y = 0, .w = surf.width(), .h = surf.height() },
-                .rounded,
-                theme.border_focus,
-                self.title,
-                theme.accent,
-            );
-            break :blk surf.sub(.{ .x = 1, .y = 1, .w = surf.width() - 2, .h = surf.height() - 2 });
-        } else surf;
+    /// One row of the list, for `Drawer`.
+    pub fn row(self: *const SelectList, i: usize, _: *drawer_mod.RowBuf) drawer_mod.Row {
+        const it = self.items[self.filtered.items[i]];
+        return .{ .name = it.label, .detail = it.detail };
+    }
 
-        const vis: usize = inner.height();
-        if (vis == 0) return;
-        const start = if (self.selected_idx >= vis) self.selected_idx - vis + 1 else 0;
-        const end = @min(self.filtered.items.len, start + vis);
-
-        var y: u16 = 0;
-        for (self.filtered.items[start..end], start..) |item_idx, row_idx| {
-            const it = self.items[item_idx];
-            const is_sel = row_idx == self.selected_idx;
-            const row_st = if (is_sel) theme.selection else theme.text;
-            const det_st = if (is_sel) theme.selection else theme.muted;
-
-            inner.fill(.{ .x = 0, .y = y, .w = inner.width(), .h = 1 }, ' ', row_st);
-            var x: u16 = inner.putText(0, y, if (is_sel) "▸ " else "  ", row_st);
-            x += inner.putText(x, y, it.label, row_st);
-            if (it.detail.len > 0 and x + 2 < inner.width()) {
-                x += inner.putText(x, y, "  ", det_st);
-                _ = inner.putText(x, y, it.detail, det_st);
-            }
-            y += 1;
-        }
+    fn drawer(self: *const SelectList) drawer_mod.Drawer {
+        return .{ .title = self.title, .aside = self.aside, .count = self.filtered.items.len, .selected = self.selected_idx, .name_cols = 14 };
     }
 };
 

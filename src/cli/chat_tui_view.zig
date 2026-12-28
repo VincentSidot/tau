@@ -1,245 +1,482 @@
-//! 2-pass responsive layout, status bar, transcript rendering, and modal/popover
-//! overlays for the interactive `tau chat` TUI.
+//! The page of `tau chat`: the name of the session, its line of time, and at the bottom the
+//! place where one writes, on the line that ends in the mark of tau. Lists open above it.
 
 const std = @import("std");
+const protocol = @import("protocol");
 const tui = @import("tui");
-const chat_stream = @import("chat_stream.zig");
-const chat_render = @import("chat_render.zig");
 const chat_tui = @import("chat_tui.zig");
 const chat_tui_keys = @import("chat_tui_keys.zig");
+const chat_reel = @import("chat_reel.zig");
+const chat_steps = @import("chat_steps.zig");
 
 const log = std.log.scoped(.chat);
+const Model = chat_tui.ChatTuiModel;
+const Surface = tui.buffer.Surface;
+const Theme = tui.style.Theme;
+const Style = tui.style.Style;
+const SizeLimits = tui.layout.SizeLimits;
+const Drawer = tui.widgets.drawer.Drawer;
+const text_x = tui.layout.text_x;
+const margin_x = tui.layout.margin_x;
+const width = tui.unicode.displayWidth;
+const clip = tui.unicode.truncateToWidth;
 
-/// Renders one complete responsive `tau chat` frame onto `surf`.
-pub fn renderView(self: *const chat_tui.ChatTuiModel, surf: tui.buffer.Surface, theme: tui.style.Theme) void {
-    const mut_self: *chat_tui.ChatTuiModel = @constCast(self);
-    const full: tui.buffer.Rect = .{ .x = 0, .y = 0, .w = surf.width(), .h = surf.height() };
-    const avail = tui.layout.SizeLimits.fromRect(full);
-    const size_class = avail.class();
+/// What the conversation on the screen was built from: it is built again only when this changes.
+pub const Drawn = struct {
+    doc: u64 = 0,
+    tail: u64 = 0,
+    width: u16 = 0,
+    kitty: bool = false,
+    ground: tui.style.Color = .default,
+};
 
-    const header_h: u16 = if (size_class == .compact) 1 else 2;
-    const header_hint: tui.layout.SizeHint = .{
-        .min = .{ .w = 10, .h = 1 },
-        .preferred = .{ .w = avail.max_w, .h = header_h },
-        .max = .{ .w = avail.max_w, .h = 2 },
-        .priority = 120,
-    };
+/// Window from which the agents stand beside the conversation.
+const side_from = 116;
 
-    var pending_buf: [192]u8 = undefined;
-    var toast_text: []const u8 = self.toast_buf[0..self.toast_len];
-    var toast_lvl = self.toast_level;
-    if (toast_text.len == 0) {
-        if (self.pending_steer) |ps| {
-            const clip = tui.unicode.truncateToWidth(ps.text, 48).slice;
-            toast_text = if (self.queued_messages.items.len > 0)
-                std.mem.print(&pending_buf, "↪ steer: \"{s}\" · queued:{d}  [Ctrl+X s send now · Ctrl+X p promote]", .{ clip, self.queued_messages.items.len }) catch "↪ steer pending"
-            else
-                std.mem.print(&pending_buf, "↪ steer: \"{s}\"  [Ctrl+X s send now · Ctrl+X e edit]", .{clip}) catch "↪ steer pending";
-            toast_lvl = .info;
-        } else if (self.queued_messages.items.len > 0) {
-            const clip = tui.unicode.truncateToWidth(self.queued_messages.items[0].text, 48).slice;
-            toast_text = std.mem.print(&pending_buf, "⏳ queued ({d}): \"{s}\"  [Ctrl+X p promote · Ctrl+X s send now · Ctrl+X q clear]", .{ self.queued_messages.items.len, clip }) catch "⏳ queued";
-            toast_lvl = .info;
-        }
-    }
-    const toast: tui.widgets.Toast = .{
-        .text = toast_text,
-        .level = toast_lvl,
-    };
-    const live_strip = self.agents.buildLiveStrip(self.streaming, self.spinner.glyph(), self.state.show_thoughts);
-    var status_bufs: chat_stream.StatusBarBuffers = .{};
-    var sb_badge_buf: [48]u8 = undefined;
-    const sb_badge = self.sandbox_badge.formatBadge(&sb_badge_buf);
-    const status = chat_render.formatStatusBarWithLoading(
-        &status_bufs,
-        size_class,
-        full.w,
-        &self.telemetry,
-        self.model_ui.activeModelSlice() orelse self.state.model,
-        self.model_ui.loadingSlice(),
-        self.ctx_used_tokens,
-        self.last_turn_tps,
-        self.streaming,
-        self.spinner.glyph(),
-        self.agents.activePhase(self.streaming),
-        self.state.reasoning,
-        self.state.show_thoughts,
-        self.math_mode,
-        chat_tui_keys.chat_keys.legend,
-        sb_badge,
-    );
-
-    const rects = tui.layout.solveVertical(full, .{
-        .header = header_hint,
-        .body = self.scroll.measure(avail),
-        .toast = toast.measure(avail),
-        .live = live_strip.measure(avail),
-        .input = self.editor.measure(avail),
-        .status = status.measure(avail),
-    });
-
-    chat_stream.renderHeader(
-        surf.sub(rects.header),
-        theme,
-        self.state.session_id,
-        self.state.branch,
-        self.streaming,
-        self.spinner.glyph(),
-        self.state.staged_image != null,
-    );
-
-    // Adaptive body split: full chat, side-by-side (>=116 cols), stacked above chat (<116 cols), or zoom/modal.
-    const split = self.agents.computeBodyRects(rects.body);
-    if (!split.chat_rect.isEmpty()) {
-        mut_self.scroll.last_viewport_rows = split.chat_rect.h;
-        const body_w: u16 = if (split.chat_rect.w > 2) split.chat_rect.w - 1 else split.chat_rect.w;
-        const kitty_on = surf.screen.kitty_graphics;
-        if (mut_self.rendered_version != self.doc_version or
-            mut_self.rendered_width != body_w or
-            mut_self.rendered_kitty != kitty_on)
-        {
-            chat_stream.rebuildTranscript(
-                self.gpa,
-                self.state.io,
-                &mut_self.scroll,
-                self.entries.items,
-                self.state.show_thoughts,
-                self.math_mode,
-                &mut_self.math_cache,
-                body_w,
-                theme,
-                surf.screen.cell_metrics,
-                kitty_on,
-            ) catch |err| {
-                log.warn("chat transcript rebuild failed: {t}", .{err});
-            };
-            mut_self.rendered_version = self.doc_version;
-            mut_self.rendered_width = body_w;
-            mut_self.rendered_kitty = kitty_on;
-        }
-        // Re-upload any math or feed PNGs whose last placement previously vanished (Ghostty safety).
-        var van_buf: [32]u32 = undefined;
-        const vanished = surf.screen.drainVanishedImageIds(&van_buf);
-        if (vanished.len > 0) {
-            mut_self.math_cache.markVanished(vanished);
-            for (mut_self.entries.items) |*e| {
-                for (e.images.items) |*img| {
-                    for (vanished) |vid| {
-                        if (img.image_id == vid) img.needs_reupload = true;
-                    }
-                }
-            }
-        }
-        self.scroll.render(surf.sub(split.chat_rect), theme);
-        if (kitty_on) {
-            mut_self.math_cache.flushUploads(surf.screen) catch |err| {
-                log.warn("math PNG upload flush failed: {t}", .{err});
-            };
-            for (mut_self.entries.items) |*e| {
-                for (e.images.items) |*img| {
-                    if (img.needs_reupload and img.png_bytes.len > 0 and surf.screen.hasBackPlacementForImage(img.image_id)) {
-                        surf.screen.queueImageUploadDirect(img.image_id, .png, img.px_w, img.px_h, img.png_bytes) catch |err| {
-                            log.warn("feed PNG re-upload failed: {t}", .{err});
-                        };
-                        img.needs_reupload = false;
-                    }
-                }
-            }
-        }
-    }
-    if (!split.panel_rect.isEmpty()) {
-        var views_buf: [32]tui.widgets.agent_inspector.AgentView = undefined;
-        const views = self.agents.collectViews(&views_buf, self.streaming);
-        const insp: tui.widgets.AgentInspector = .{
-            .agents = views,
-            .selected_idx = self.agents.selected_idx,
-            .focused = self.agents.focused,
-            .zoomed = self.agents.zoomed,
-            .is_modal = split.is_modal,
-            .steer_active = self.agents.steer_active,
-            .steer_text = self.agents.steer_buf[0..self.agents.steer_len],
-            .spinner_glyph = self.spinner.glyph(),
-        };
-        insp.render(surf.sub(split.panel_rect), theme);
-    }
-
-    if (!rects.toast.isEmpty()) toast.render(surf.sub(rects.toast), theme);
-    if (!rects.live.isEmpty()) live_strip.render(surf.sub(rects.live), theme);
-    const is_bang_shell = std.mem.startsWith(u8, std.mem.trimStart(u8, self.editor.slice(), " \t"), "!");
-    mut_self.editor.prompt = if (is_bang_shell) "$ " else "❯ ";
-    mut_self.editor.title = if (is_bang_shell) "shell (!cmd)" else "";
-    mut_self.editor.busy_spinner = if (self.streaming or self.shell_running) self.spinner.glyph() else null;
-    mut_self.editor.placeholder = if (self.streaming)
-        "Steer next step (Enter) · !cmd shell · /queue · Shift+Enter newline · Ctrl+P"
-    else
-        "Message tau… (Enter send, !cmd shell, Shift+Enter newline, Ctrl+V paste, Ctrl+P)";
-    if (!rects.input.isEmpty()) self.editor.render(surf.sub(rects.input), theme);
-    if (!rects.status.isEmpty()) status.render(surf.sub(rects.status), theme);
-
-    // Interactive Shell Elevation Approval Modal (`1..5` + deny reason + scrollable details) overlays everything when active.
-    if (self.approval_modal.open) {
-        const ah = self.approval_modal.measure(avail);
-        const arect = tui.layout.centeredModal(full, ah.preferred.w, ah.preferred.h);
-        if (!arect.isEmpty()) mut_self.approval_modal.render(surf.sub(arect), theme);
+/// Draws one frame.
+pub fn renderView(self: *const Model, surf: Surface, theme: Theme) void {
+    // Drawing keeps what it made for the next frame: the document, the pictures, where things are.
+    const m: *Model = @constCast(self);
+    const w = surf.width();
+    const h = surf.height();
+    if (w < 24 or h < 6) {
+        _ = surf.putText(0, 0, clip("tau needs a larger window", w).slice, theme.soft);
         return;
     }
+    const beside = m.agents.open and !m.agents.zoomed and w >= side_from;
+    const split = m.agents.computeBodyRects(.{ .x = 0, .y = 0, .w = w, .h = h });
+    const page = if (beside) surf.sub(split.chat_rect) else surf;
+    if (beside) renderAgents(m, surf.sub(split.panel_rect), theme, true);
 
-    // Top-of-screen VS Code-style Command Palette (`Ctrl+P` / `Alt+P`) overlays everything when open.
-    if (self.palette.open) {
-        const prect = self.palette.computeRect(full);
-        if (!prect.isEmpty()) {
-            self.palette.render(surf.sub(prect), theme);
-        }
-        return;
+    var p: Page = .init(m, page, theme);
+    p.build();
+    p.header();
+    if (m.approval_modal.open) {
+        p.question();
+    } else {
+        p.writing();
+        p.strip();
+        p.pending();
+        p.drawers();
     }
-
-    // Centered interactive `/model` preset picker modal.
-    if (self.model_ui.modal.open) {
-        const mh = self.model_ui.modal.measure(avail);
-        const mrect = tui.layout.centeredModal(full, mh.preferred.w, mh.preferred.h);
-        if (!mrect.isEmpty()) self.model_ui.modal.render(surf.sub(mrect), theme);
-        return;
-    }
-
-    // Centered `/usage` modal popup takes priority over bottom popovers when open.
-    if (self.usage_modal_open) {
-        const modal: tui.widgets.UsageModal = .{
-            .stats = self.session_stats,
-            .telemetry = self.telemetry.toModalData(
-                self.state.model,
-                self.state.session_id,
-                self.state.branch,
-                self.streaming,
-            ),
-        };
-        const mh = modal.measure(avail);
-        const mrect = tui.layout.centeredModal(full, mh.preferred.w, mh.preferred.h);
-        mut_self.usage_modal_rect = mrect;
-        if (!mrect.isEmpty()) {
-            modal.render(surf.sub(mrect), theme);
-        }
-        return;
-    }
-    mut_self.usage_modal_rect = .empty;
-
-    // Floating `/slash` autocomplete popup OR Claude-Code-style attachment popover
-    // (triggered when hovering or placing cursor on `[Image #N]` / `[Pasted text #N]`).
-    if (self.autocomplete_open and self.autocomplete.matchCount() > 0) {
-        const ac_hint = self.autocomplete.measure(avail);
-        const pop_rect = tui.layout.popupAbove(full, rects.input, ac_hint.preferred.w, ac_hint.preferred.h);
-        if (!pop_rect.isEmpty()) {
-            self.autocomplete.render(surf.sub(pop_rect), theme);
-        }
-    } else if (self.editor.activePreviewAttachment()) |att| {
-        const pop: tui.widgets.AttachmentPopover = .{
-            .attachment = att,
-            .cell_metrics = surf.screen.cell_metrics,
-            .kitty_graphics = surf.screen.kitty_graphics,
-        };
-        const ph = pop.measure(avail);
-        const pop_rect = tui.layout.popupAbove(full, rects.input, ph.preferred.w, ph.preferred.h);
-        if (!pop_rect.isEmpty()) {
-            pop.render(surf.sub(pop_rect), theme);
-        }
-    }
+    p.body(!beside);
+    p.line();
 }
+
+fn renderAgents(m: *Model, surf: Surface, theme: Theme, side: bool) void {
+    var views_buf: [32]tui.widgets.agent_inspector.AgentView = undefined;
+    const insp: tui.widgets.AgentInspector = .{
+        .agents = m.agents.collectViews(&views_buf, m.streaming),
+        .selected_idx = m.agents.selected_idx,
+        .focused = m.agents.focused,
+        .zoomed = m.agents.zoomed,
+        .side = side,
+        .steer_active = m.agents.steer_active,
+        .steer_text = m.agents.steer_buf[0..m.agents.steer_len],
+        .aside = if (m.agents.zoomed) "esc makes it small" else "alt+a hides them",
+    };
+    insp.render(surf, theme);
+}
+
+/// One frame, laid out from the bottom: each part takes its rows and gives back the first one
+/// it uses; the conversation gets what is left.
+const Page = struct {
+    m: *Model,
+    surf: Surface,
+    theme: Theme,
+    w: u16,
+    h: u16,
+    edge: u16,
+    /// Enough rows to leave some empty.
+    airy: bool,
+    /// First row taken at the bottom.
+    top: u16,
+    keys: []const u8 = "",
+    caret: ?u16 = null,
+
+    fn init(m: *Model, surf: Surface, theme: Theme) Page {
+        const w = surf.width();
+        const h = surf.height();
+        return .{ .m = m, .surf = surf, .theme = theme, .w = w, .h = h, .edge = tui.layout.readingEdge(w), .airy = h >= 16, .top = h - 2 };
+    }
+
+    fn row(p: *Page, y: u16, rows: u16) Surface {
+        return p.surf.sub(.{ .x = 0, .y = y, .w = p.w, .h = rows });
+    }
+
+    fn right(p: *Page, edge: u16, y: u16, text: []const u8, st: Style) void {
+        const n: u16 = @intCast(width(text));
+        if (n > 0 and n + text_x <= edge) _ = p.surf.putText(edge - n, y, text, st);
+    }
+
+    // -- top
+
+    /// The name of the session, and what is out of the ordinary.
+    fn header(p: *Page) void {
+        const m = p.m;
+        const t = p.theme;
+        var states: States = .{};
+        var bufs: [4][64]u8 = undefined;
+        const loading = m.model_ui.loadingSlice();
+        if (std.mem.eql(u8, loading, "unloading")) {
+            states.add("freeing the card", t.ink(.write));
+        } else if (loading.len > 0) {
+            states.add(std.mem.print(&bufs[0], "loading {s}", .{protocol.fmt.shortModelName(loading)}) catch "loading", t.ink(.write));
+        }
+        if (m.state.private) states.add("private", t.ink(.ask));
+        if (m.sandbox_badge.afk) states.add("you are away", t.ink(.ask));
+        const guard = m.sandbox_badge.guardSlice();
+        if (std.mem.eql(u8, guard, "auto")) states.add("a judge decides", t.soft);
+        if (std.mem.eql(u8, guard, "strict")) states.add("strict", t.soft);
+        if (std.mem.eql(u8, guard, "disabled")) states.add("no guard", t.ink(.bad));
+        if (m.state.staged_image != null) states.add("1 picture ready", t.soft);
+        const tel = &m.telemetry;
+        if (tel.running_tasks > 0) {
+            states.add(std.mem.print(&bufs[1], "{d} agent{s}", .{ tel.running_tasks, if (tel.running_tasks == 1) "" else "s" }) catch "agents", t.ink(.agent));
+        }
+        if (tel.loop_max > 0) states.add(std.mem.print(&bufs[2], "loop {d} of {d}", .{ tel.loop_iter, tel.loop_max }) catch "loop", t.soft);
+        if (tel.active_crons > 0) states.add(std.mem.print(&bufs[3], "{d} on a timer", .{tel.active_crons}) catch "timers", t.soft);
+        if (m.state.reasoning) |r| states.add(r, t.soft);
+        if (!std.mem.eql(u8, m.state.branch, "main")) states.add(clip(m.state.branch, 20).slice, t.soft);
+        const model = if (tel.modelSlice().len > 0) tel.modelSlice() else m.model_ui.activeModelSlice() orelse m.state.model orelse "none";
+        const unloaded = std.mem.eql(u8, model, "none");
+        if (loading.len == 0) states.add(if (unloaded) "no model" else clip(protocol.fmt.shortModelName(model), 24).slice, if (unloaded) t.ink(.run) else t.muted);
+
+        var x = p.edge;
+        if (m.toast_len > 0) {
+            const said = clip(m.toast_buf[0..m.toast_len], p.edge -| (text_x + 2)).slice;
+            const n: u16 = @intCast(width(said));
+            const block = t.fill(switch (m.toast_level) {
+                .info, .success => .write,
+                .warning => .run,
+                .err => .bad,
+            });
+            x -|= n + 2;
+            p.surf.fill(.{ .x = x, .y = 0, .w = n + 2, .h = 1 }, ' ', block);
+            _ = p.surf.putText(x + 1, 0, said, block);
+            x -|= 3;
+        } else {
+            x = states.render(p.surf, p.edge, p.edge / 2);
+        }
+        _ = p.surf.putText(text_x, 0, clip(m.title(), x -| (text_x + 2)).slice, t.soft);
+    }
+
+    // -- bottom
+
+    /// Where one writes.
+    fn writing(p: *Page) void {
+        const m = p.m;
+        const t = p.theme;
+        const room = p.edge -| (text_x + tui.widgets.horizon.ball_cols + 1);
+        const hint = m.editor.measure(.{ .max_w = room, .max_h = p.h });
+        const rows = @min(hint.preferred.h, @max(1, p.h / 3));
+        p.top = p.h - 2 - rows;
+        const at = p.surf.sub(.{ .x = text_x, .y = p.top, .w = room, .h = rows });
+
+        if (m.palette.open) {
+            _ = p.surf.putText(margin_x, p.top, "/", t.muted);
+            const x = at.putText(0, 0, m.palette.query(), t.text);
+            if (x == 0) _ = at.putText(0, 0, "Any command", t.muted);
+            at.setCursor(x, 0, true);
+            return;
+        }
+        const words = std.mem.trimStart(u8, m.editor.slice(), " \t");
+        const shell = std.mem.startsWith(u8, words, "!");
+        const sign: []const u8 = if (shell) "$" else "τ";
+        const state = m.lineState();
+        const sign_st = if (shell) t.ink(.run) else if (words.len > 0) t.text else if (!p.surf.screen.kitty_graphics and state != .rest) t.ink(state.hue()) else t.muted;
+        _ = p.surf.putText(margin_x, p.top, sign, sign_st);
+        m.editor.placeholder = if (m.streaming) "Steer it, or wait" else "Say something";
+        m.editor.focused = !m.model_ui.modal.open and !m.usage_modal_open and !(m.agents.open and m.agents.focused);
+        m.editor.render(at, t);
+        if (p.surf.screen.cursor_visible) p.caret = p.surf.screen.cursor_x -| p.surf.clip.x;
+    }
+
+    /// The turn so far, while something is being done.
+    fn strip(p: *Page) void {
+        const m = p.m;
+        if (!m.isBusy() or p.h < 10) return;
+        const gap: u16 = if (p.airy) 2 else 1;
+        p.top -|= gap;
+        const at = p.surf.sub(.{ .x = margin_x, .y = p.top, .w = p.edge - margin_x, .h = 1 });
+        var buf: [96]u8 = undefined;
+        if (!m.streaming) {
+            const run = m.shell_running;
+            const since = if (run) m.turn_ms else m.model_ui.loading_since_ms;
+            const spent: u64 = @intCast(@max(0, m.now_ms - since));
+            const step: [1]chat_steps.Step = .{.{ .kind = if (run) .run else .write, .from = 0, .to = 0, .ms = @max(1, spent) }};
+            chat_reel.renderStrip(at, p.theme, &step, 0, if (run) "RUN" else "LOAD", "", spent);
+            return;
+        }
+        const turn = &m.reel.turn;
+        const spent: u64 = @intCast(@max(0, m.now_ms - m.turn_ms));
+        const lp = &m.agents.live_prefill;
+        var word: []const u8 = "SENT";
+        var detail: []const u8 = "";
+        var writing_ms: u64 = 0;
+        if (turn.current()) |s| {
+            word = s.kind.word();
+        } else if (turn.answer != null) {
+            word = "WRITE";
+            writing_ms = @max(1, turn.ms -| stepsMs(turn.steps.items));
+        }
+        if (lp.phase == .prefilling and lp.prefill_total > 0) {
+            word = "READ";
+            var a: [20]u8 = undefined;
+            var b: [20]u8 = undefined;
+            detail = std.mem.print(&buf, "{s} of {s}, {d:.0} a second", .{
+                protocol.fmt.formatTokensCompact(&a, @min(lp.prefill_done, lp.prefill_total)),
+                protocol.fmt.formatTokensCompact(&b, lp.prefill_total),
+                lp.live_tps,
+            }) catch "";
+        }
+        chat_reel.renderStrip(at, p.theme, turn.steps.items, writing_ms, word, detail, spent);
+    }
+
+    /// What was said and waits for its moment.
+    fn pending(p: *Page) void {
+        const m = p.m;
+        const next = m.pending_steer;
+        const after = m.queued_messages.items;
+        const rows: u16 = @intFromBool(next != null) + @as(u16, @intFromBool(after.len > 0));
+        if (rows == 0 or p.top < rows + 4) return;
+        p.top -= rows + @intFromBool(p.airy);
+        var y = p.top;
+        if (next) |n| {
+            p.waiting(y, "Next step", n.text, "ctrl+x s now   e edit");
+            y += 1;
+        }
+        if (after.len > 0) {
+            var buf: [24]u8 = undefined;
+            const label = if (after.len == 1) "After it" else std.mem.print(&buf, "After it, {d}", .{after.len}) catch "After it";
+            p.waiting(y, label, after[0].text, "ctrl+x p sooner   q drop");
+        }
+    }
+
+    fn waiting(p: *Page, y: u16, label: []const u8, text: []const u8, keys: []const u8) void {
+        const t = p.theme;
+        p.surf.fill(.{ .x = margin_x, .y = y, .w = 2, .h = 1 }, '▄', .{ .fg = t.text.fg });
+        const x = text_x + p.surf.putText(text_x, y, label, t.muted) + 2;
+        const key_w: u16 = @intCast(width(keys));
+        const with_keys = p.edge > x + key_w + 14;
+        const first = std.mem.trim(u8, text, " \t\r\n");
+        const cut = first[0 .. std.mem.findScalar(u8, first, '\n') orelse first.len];
+        _ = p.surf.putText(x, y, clip(cut, p.edge -| (x + if (with_keys) key_w + 2 else 0)).slice, t.text);
+        if (with_keys) p.right(p.edge, y, keys, t.muted);
+    }
+
+    /// The list that is open, if there is one.
+    fn drawers(p: *Page) void {
+        const m = p.m;
+        const t = p.theme;
+        m.usage_modal_rect = .empty;
+        const free = p.top -| 2;
+        if (free < 3) return;
+        const avail: SizeLimits = .{ .max_w = p.w, .max_h = free };
+        if (m.leader_pending) {
+            const d: Drawer = .{ .title = "ctrl+x, then", .count = chat_tui_keys.leader_keys.len, .name_cols = 6 };
+            d.render(p.take(@min(free, d.height(32))), t, Leader{});
+        } else if (m.palette.open) {
+            p.keys = "enter does it   esc closes";
+            m.palette.render(p.take(m.palette.measure(avail).preferred.h), t);
+        } else if (m.model_ui.modal.open) {
+            p.keys = "enter loads   u frees the card   f even if busy";
+            m.model_ui.modal.render(p.take(m.model_ui.modal.measure(avail).preferred.h), t);
+        } else if (m.usage_modal_open) {
+            p.keys = "r asks again   esc closes";
+            const modal: tui.widgets.UsageModal = .{
+                .stats = m.session_stats,
+                .telemetry = m.telemetry.toModalData(m.state.model, m.state.session_id, m.state.branch, m.streaming),
+            };
+            const at = p.take(modal.measure(avail).preferred.h);
+            m.usage_modal_rect = at.clip;
+            modal.render(at, t);
+        } else if (m.autocomplete_open and m.autocomplete.matchCount() > 0) {
+            m.autocomplete.render(p.take(m.autocomplete.measure(avail).preferred.h), t);
+        } else if (m.editor.activePreviewAttachment()) |att| {
+            const pop: tui.widgets.AttachmentPopover = .{
+                .attachment = att,
+                .cell_metrics = p.surf.screen.cell_metrics,
+                .kitty_graphics = p.surf.screen.kitty_graphics,
+            };
+            const size = pop.measure(.{ .max_w = p.edge - text_x, .max_h = free }).preferred;
+            if (size.h == 0) return;
+            pop.render(p.take(size.h).sub(.{ .x = text_x, .y = 0, .w = size.w, .h = size.h }), t);
+        }
+    }
+
+    /// Gives the `rows` above what is already there, and an empty one in between.
+    fn take(p: *Page, rows: u16) Surface {
+        const gap: u16 = if (p.top > rows + 3) 1 else 0;
+        p.top -= @min(p.top, rows + gap);
+        return p.row(p.top, rows);
+    }
+
+    /// tau asks before it runs something: nothing else can be done meanwhile.
+    fn question(p: *Page) void {
+        const m = p.m;
+        const want = m.approval_modal.measure(.{ .max_w = p.w, .max_h = p.h - 3 }).preferred.h;
+        const rows = @min(want + @intFromBool(p.airy), p.h - 3);
+        p.top = p.h - 2 - rows;
+        m.approval_modal.render(p.row(p.top, @min(want, rows)), p.theme);
+    }
+
+    // -- middle
+
+    fn body(p: *Page, with_agents: bool) void {
+        const m = p.m;
+        const first: u16 = if (p.airy) 2 else 1;
+        const rows = (p.top -| @intFromBool(p.airy)) -| first;
+        if (rows == 0) return;
+        var rect: tui.buffer.Rect = .{ .x = 0, .y = first, .w = p.w, .h = rows };
+        if (with_agents and m.agents.open) {
+            const split = m.agents.computeBodyRects(rect);
+            rect = split.chat_rect;
+            if (!rect.isEmpty()) p.thread(rect);
+            renderAgents(m, p.surf.sub(split.panel_rect), p.theme, false);
+        } else p.thread(rect);
+    }
+
+    /// Makes the document again when the conversation or the window changed.
+    fn build(p: *Page) void {
+        const m = p.m;
+        const screen = p.surf.screen;
+        const kitty = screen.kitty_graphics;
+        const now: Drawn = .{ .doc = m.doc_version, .tail = m.tail_version, .width = p.w, .kitty = kitty, .ground = p.theme.ground.fg };
+        if (!std.meta.eql(now, m.drawn)) {
+            const only_tail = now.doc == m.drawn.doc and now.width == m.drawn.width and now.kitty == m.drawn.kitty and now.ground.eql(m.drawn.ground);
+            const before = m.scroll.lineCount();
+            m.reel.rebuild(m.gpa, m.state.io, &m.scroll, &m.math_cache, m.entries.items, only_tail, .{
+                .theme = p.theme,
+                .edge = p.edge,
+                .open = m.state.show_thoughts,
+                .live = m.streaming,
+                .blink = m.blink(),
+                .now_ms = m.now_ms,
+                .math_mode = m.math_mode,
+                .cell_metrics = screen.cell_metrics,
+                .kitty = kitty,
+            }) catch |err| log.warn("the thread could not be drawn: {t}", .{err});
+            // Who reads the past stays there while the end grows.
+            if (only_tail and m.scroll.scroll_from_bottom > 0) m.scroll.scroll_from_bottom += m.scroll.lineCount() -| before;
+            m.drawn = now;
+        }
+    }
+
+    fn thread(p: *Page, rect: tui.buffer.Rect) void {
+        p.m.scroll.last_viewport_rows = rect.h;
+        p.reviveImages();
+        p.m.scroll.render(p.surf.sub(rect), p.theme);
+        if (p.surf.screen.kitty_graphics) p.uploadImages();
+    }
+
+    /// A picture that left the screen may have left the terminal too: it is sent again.
+    fn reviveImages(p: *Page) void {
+        var buf: [32]u32 = undefined;
+        const vanished = p.surf.screen.drainVanishedImageIds(&buf);
+        if (vanished.len == 0) return;
+        p.m.math_cache.markVanished(vanished);
+        for (p.m.entries.items) |*e| for (e.images.items) |*img| {
+            if (std.mem.findScalar(u32, vanished, img.image_id) != null) img.needs_reupload = true;
+        };
+    }
+
+    fn uploadImages(p: *Page) void {
+        const screen = p.surf.screen;
+        p.m.math_cache.flushUploads(screen) catch |err| log.warn("math PNG upload flush failed: {t}", .{err});
+        for (p.m.entries.items) |*e| for (e.images.items) |*img| {
+            if (!img.needs_reupload or img.png_bytes.len == 0 or !screen.hasBackPlacementForImage(img.image_id)) continue;
+            screen.queueImageUploadDirect(img.image_id, .png, img.px_w, img.px_h, img.png_bytes) catch |err| {
+                log.warn("feed PNG re-upload failed: {t}", .{err});
+            };
+            img.needs_reupload = false;
+        };
+    }
+
+    // -- the line
+
+    fn line(p: *Page) void {
+        const m = p.m;
+        const t = p.theme;
+        const y = p.h - 1;
+        const state = m.lineState();
+        const end = p.edge -| tui.widgets.horizon.ball_cols;
+        var buf: [48]u8 = undefined;
+        if (m.approval_modal.open) {
+            const keys = m.approval_modal.keys();
+            const n = p.surf.putText(text_x, y, clip(keys[0], end -| text_x).slice, t.muted);
+            if (text_x + n + 2 + keys[1].len < end) p.right(end, y, keys[1], t.muted);
+        } else {
+            const keys = if (p.keys.len > 0) p.keys else p.usualKeys();
+            const key_w: u16 = @intCast(width(keys));
+            p.right(end, y, keys, t.muted);
+            const used = if (m.ctx_used_tokens > 0) m.ctx_used_tokens else m.telemetry.kv_used_tokens;
+            const most = m.telemetry.max_ctx;
+            if (used > 0 and most > 0) {
+                var a: [20]u8 = undefined;
+                var b: [20]u8 = undefined;
+                const s = std.mem.print(&buf, "{s} of {s}", .{ protocol.fmt.formatTokensCompact(&a, used), protocol.fmt.formatTokensCompact(&b, most) }) catch "";
+                const tight = used * 100 >= most * 85;
+                if (text_x + s.len + 3 + key_w < end) _ = p.surf.putText(text_x, y, s, if (tight) t.ink(.bad) else t.muted);
+            }
+        }
+        var ln: tui.widgets.horizon.Line = .{ .x0 = margin_x, .x1 = p.edge, .row = p.h - 2, .state = state, .frame = m.frame, .still = !m.isMoving() };
+        if (p.caret) |col| if (m.pluck_tick) |tick| {
+            ln.pluck = .{ .col = col, .age = @intCast(@min(m.tick_count -% tick, 99)) };
+        };
+        m.horizon.render(m.gpa, p.surf, t, ln);
+    }
+
+    fn usualKeys(p: *Page) []const u8 {
+        const m = p.m;
+        if (m.scroll.scroll_from_bottom > 0) return "ctrl+end goes back down";
+        if (m.streaming or m.shell_running) return "esc stops it";
+        if (m.state.show_thoughts) return "ctrl+t closes the steps";
+        const n = m.entries.items.len;
+        if (n > 0 and m.reel.turn.steps.items.len > 0) return "ctrl+t opens the steps";
+        return "ctrl+p everything";
+    }
+};
+
+fn stepsMs(steps: []const chat_steps.Step) u64 {
+    var n: u64 = 0;
+    for (steps) |s| n += s.ms;
+    return n;
+}
+
+const Leader = struct {
+    keys: []const [2][]const u8 = &chat_tui_keys.leader_keys,
+
+    /// One key of the chord.
+    pub fn row(self: Leader, i: usize, _: *tui.widgets.drawer.RowBuf) tui.widgets.drawer.Row {
+        const k = self.keys[i];
+        return .{ .name = k[0], .detail = k[1] };
+    }
+};
+
+/// Short words at the right of the first row; the first ones matter most.
+const States = struct {
+    items: [12]struct { []const u8, Style } = undefined,
+    len: usize = 0,
+
+    fn add(s: *States, text: []const u8, st: Style) void {
+        if (s.len == s.items.len or text.len == 0) return;
+        s.items[s.len] = .{ text, st };
+        s.len += 1;
+    }
+
+    /// Draws those that fit in `room` columns and returns where they start.
+    fn render(s: *const States, surf: Surface, edge: u16, room: u16) u16 {
+        var n: usize = 0;
+        var total: u16 = 0;
+        while (n < s.len) : (n += 1) {
+            const w = @as(u16, @intCast(width(s.items[n][0]))) + 3;
+            if (total + w > room) break;
+            total += w;
+        }
+        const x0 = edge -| (total -| 3);
+        var x = x0;
+        for (s.items[0..n]) |it| x += surf.putText(x, 0, it[0], it[1]) + 3;
+        return x0;
+    }
+};

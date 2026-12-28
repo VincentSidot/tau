@@ -7,6 +7,16 @@ const buffer = @import("buffer.zig");
 
 const Rect = buffer.Rect;
 
+/// Column of the colored squares, of the strips and of the line: the margin.
+pub const margin_x: u16 = 2;
+/// Column where words start.
+pub const text_x: u16 = 6;
+
+/// Column where words end in a window of `w` columns: a line of text stays readable.
+pub fn readingEdge(w: u16) u16 {
+    return @min(w -| 2, 118);
+}
+
 /// 2D cell size `(w, h)`.
 pub const Size = struct {
     w: u16 = 0,
