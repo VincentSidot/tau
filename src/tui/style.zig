@@ -416,77 +416,215 @@ fn parseColorToken(comptime tok: []const u8) Color {
     @compileError("tui.style.markup: unknown style token '" ++ tok ++ "'");
 }
 
-/// Semantic UI theme shared across widgets and frontends (`tau chat`, `tau-assistant`).
-pub const Theme = struct {
-    text: Style = .{},
-    muted: Style = .{ .attrs = .{ .dim = true } },
-    accent: Style = .{ .fg = .cyan, .attrs = .{ .bold = true } },
-    accent_soft: Style = .{ .fg = .cyan },
-    border: Style = .{ .fg = .bright_black },
-    border_focus: Style = .{ .fg = .cyan },
-    selection: Style = .{ .bg = Color.hex(0x264F78), .fg = .bright_white, .attrs = .{ .bold = true } },
-    status_bar: Style = .{ .bg = Color.hex(0x1E222A), .fg = .white },
-    panel_bg: Style = .{},
-    success: Style = .{ .fg = .green },
-    warning: Style = .{ .fg = .yellow },
-    err: Style = .{ .fg = .red, .attrs = .{ .bold = true } },
-    info: Style = .{ .fg = .blue },
-    code_inline: Style = .{ .fg = .bright_cyan, .bg = Color.hex(0x242833) },
-    code_block: Style = .{ .fg = .white, .bg = Color.hex(0x1B1F27) },
-    diff_add: Style = .{ .fg = .green },
-    diff_del: Style = .{ .fg = .red },
-    thought: Style = .{ .attrs = .{ .dim = true, .italic = true } },
-    tool: Style = .{ .fg = .yellow },
-    user_label: Style = .{ .fg = .blue, .attrs = .{ .bold = true } },
-    assistant_label: Style = .{ .fg = .green, .attrs = .{ .bold = true } },
+/// What a step of work is about. Each has one color, the same as in tau studio.
+pub const Hue = enum {
+    think,
+    read,
+    edit,
+    run,
+    agent,
+    ask,
+    write,
+    done,
+    bad,
+};
 
-    /// Default modern dark theme (TrueColor with automatic degradation).
+/// Semantic UI theme shared across widgets and frontends (`tau chat`, `tau-assistant`).
+///
+/// The colors are those of tau studio: a near-black ground, an off-white ink in three
+/// strengths, and flat signal colors used as solid blocks. In a hue style, `fg` is the
+/// color as text and `bg` the color as a block: they differ on a light ground.
+pub const Theme = struct {
+    /// The ground of the window, only for text written over a block (`fg`).
+    ground: Style = .{ .fg = Color.hex(0x050505) },
+    text: Style = .{ .fg = Color.hex(0xF5F5F2) },
+    soft: Style = .{ .fg = Color.hex(0xB3B3AE) },
+    muted: Style = .{ .fg = Color.hex(0x8A8A85) },
+    accent: Style = .{ .fg = Color.hex(0xF5F5F2), .attrs = .{ .bold = true } },
+    accent_soft: Style = .{ .fg = Color.hex(0xB3B3AE) },
+    border: Style = .{ .fg = Color.hex(0x505050) },
+    border_focus: Style = .{ .fg = Color.hex(0x8A8A85) },
+    selection: Style = .{ .bg = Color.hex(0xF5F5F2), .fg = Color.hex(0x050505), .attrs = .{ .bold = true } },
+    status_bar: Style = .{ .fg = Color.hex(0x8A8A85) },
+    panel_bg: Style = .{},
+    success: Style = .{ .fg = Color.hex(0x45F56A) },
+    warning: Style = .{ .fg = Color.hex(0xFFE812) },
+    err: Style = .{ .fg = Color.hex(0xFF4458), .attrs = .{ .bold = true } },
+    info: Style = .{ .fg = Color.hex(0xB3B3AE) },
+    code_inline: Style = .{ .fg = Color.hex(0x35D8FF) },
+    code_block: Style = .{ .fg = Color.hex(0xB3B3AE), .bg = Color.hex(0x121212) },
+    diff_add: Style = .{ .fg = Color.hex(0x45F56A), .bg = Color.hex(0x0F2B15) },
+    diff_del: Style = .{ .fg = Color.hex(0xFF4458), .bg = Color.hex(0x371216) },
+    thought: Style = .{ .fg = Color.hex(0x8A8A85) },
+    tool: Style = .{ .fg = Color.hex(0xB3B3AE) },
+    user_label: Style = .{ .fg = Color.hex(0xF5F5F2), .attrs = .{ .bold = true } },
+    assistant_label: Style = .{ .fg = Color.hex(0xC4FF1F), .attrs = .{ .bold = true } },
+
+    think: Style = block(0x9384FF),
+    read: Style = block(0x35D8FF),
+    edit: Style = block(0xFF4AA0),
+    run: Style = block(0xFFE812),
+    agent: Style = block(0x19E6A2),
+    ask: Style = block(0xFF5F22),
+    write: Style = block(0xC4FF1F),
+    done: Style = block(0x45F56A),
+    bad: Style = block(0xFF4458),
+
+    fn block(val: u24) Style {
+        return .{ .fg = Color.hex(val), .bg = Color.hex(val) };
+    }
+
+    fn blockLight(text_val: u24, block_val: u24) Style {
+        return .{ .fg = Color.hex(text_val), .bg = Color.hex(block_val) };
+    }
+
+    /// Default dark theme (TrueColor with automatic degradation).
     pub const dark: Theme = .{};
 
-    /// High-legibility light theme.
+    /// Same design on a light ground: darker text colors, the same blocks.
     pub const light: Theme = .{
-        .text = .{ .fg = .black },
-        .muted = .{ .fg = .bright_black },
-        .accent = .{ .fg = .blue, .attrs = .{ .bold = true } },
-        .accent_soft = .{ .fg = .blue },
-        .border = .{ .fg = .bright_black },
-        .border_focus = .{ .fg = .blue },
-        .selection = .{ .bg = Color.hex(0xCDE3FF), .fg = .black, .attrs = .{ .bold = true } },
-        .status_bar = .{ .bg = Color.hex(0xE8ECF2), .fg = .black },
-        .code_inline = .{ .fg = .magenta, .bg = Color.hex(0xEFF2F6) },
-        .code_block = .{ .fg = .black, .bg = Color.hex(0xF5F7FA) },
+        .ground = .{ .fg = Color.hex(0xECECE9) },
+        .text = .{ .fg = Color.hex(0x0A0A0A) },
+        .soft = .{ .fg = Color.hex(0x43433F) },
+        .muted = .{ .fg = Color.hex(0x5E5E59) },
+        .accent = .{ .fg = Color.hex(0x0A0A0A), .attrs = .{ .bold = true } },
+        .accent_soft = .{ .fg = Color.hex(0x43433F) },
+        .border = .{ .fg = Color.hex(0x929290) },
+        .border_focus = .{ .fg = Color.hex(0x5E5E59) },
+        .selection = .{ .bg = Color.hex(0x0A0A0A), .fg = Color.hex(0xECECE9), .attrs = .{ .bold = true } },
+        .status_bar = .{ .fg = Color.hex(0x5E5E59) },
+        .success = .{ .fg = Color.hex(0x0E4A1B) },
+        .warning = .{ .fg = Color.hex(0x4D4501) },
+        .err = .{ .fg = Color.hex(0xAB2430), .attrs = .{ .bold = true } },
+        .info = .{ .fg = Color.hex(0x43433F) },
+        .code_inline = .{ .fg = Color.hex(0x09404D) },
+        .code_block = .{ .fg = Color.hex(0x43433F), .bg = Color.hex(0xE0E0DD) },
+        .diff_add = .{ .fg = Color.hex(0x0E4A1B), .bg = Color.hex(0xC9D7CE) },
+        .diff_del = .{ .fg = Color.hex(0x4D0E14), .bg = Color.hex(0xDFC4C4) },
+        .thought = .{ .fg = Color.hex(0x5E5E59) },
+        .tool = .{ .fg = Color.hex(0x43433F) },
+        .user_label = .{ .fg = Color.hex(0x0A0A0A), .attrs = .{ .bold = true } },
+        .assistant_label = .{ .fg = Color.hex(0x394D03), .attrs = .{ .bold = true } },
+        .think = blockLight(0x28234D, 0x9384FF),
+        .read = blockLight(0x09404D, 0x35D8FF),
+        .edit = blockLight(0x4D102D, 0xFF4AA0),
+        .run = blockLight(0x4D4501, 0xFFE812),
+        .agent = blockLight(0x02442D, 0x19E6A2),
+        .ask = blockLight(0x4D1704, 0xFF5F22),
+        .write = blockLight(0x394D03, 0xB4F000),
+        .done = blockLight(0x0E4A1B, 0x45F56A),
+        .bad = blockLight(0x4D0E14, 0xFF4458),
     };
 
-    /// Pure ANSI-16 theme (zero TrueColor escapes).
-    pub const ansi16: Theme = dark.adapt(.ansi16);
+    /// Pure ANSI-16 theme (zero TrueColor escapes). The sixteen colors belong to the user, so
+    /// inks and grounds stay the terminal's own.
+    pub const ansi16: Theme = blk: {
+        var t: Theme = dark;
+        t.ground = .{ .fg = .black };
+        t.text = .{};
+        t.soft = .{};
+        t.muted = .{ .attrs = .{ .dim = true } };
+        t.accent = .{ .attrs = .{ .bold = true } };
+        t.accent_soft = .{};
+        t.border = .{ .fg = .bright_black };
+        t.border_focus = .{};
+        t.selection = .{ .attrs = .{ .reverse = true, .bold = true } };
+        t.status_bar = .{ .attrs = .{ .dim = true } };
+        t.success = .{ .fg = .green };
+        t.warning = .{ .fg = .yellow };
+        t.err = .{ .fg = .red, .attrs = .{ .bold = true } };
+        t.info = .{};
+        t.code_inline = .{ .fg = .cyan };
+        t.code_block = .{};
+        t.diff_add = .{ .fg = .green };
+        t.diff_del = .{ .fg = .red };
+        t.thought = .{ .attrs = .{ .dim = true } };
+        t.tool = .{};
+        t.user_label = .{ .attrs = .{ .bold = true } };
+        t.assistant_label = .{ .fg = .green, .attrs = .{ .bold = true } };
+        t.think = .{ .fg = .blue, .bg = .bright_blue };
+        t.read = .{ .fg = .cyan, .bg = .bright_cyan };
+        t.edit = .{ .fg = .magenta, .bg = .bright_magenta };
+        t.run = .{ .fg = .yellow, .bg = .bright_yellow };
+        t.agent = .{ .fg = .green, .bg = .green };
+        t.ask = .{ .fg = .red, .bg = .yellow };
+        t.write = .{ .fg = .green, .bg = .bright_green };
+        t.done = .{ .fg = .green, .bg = .bright_green };
+        t.bad = .{ .fg = .red, .bg = .bright_red };
+        break :blk t;
+    };
 
     /// Monochrome / `NO_COLOR` accessible theme (uses bold/dim/reverse only).
     pub const mono: Theme = .{
+        .ground = .{},
         .text = .{},
+        .soft = .{},
         .muted = .{ .attrs = .{ .dim = true } },
         .accent = .{ .attrs = .{ .bold = true } },
         .accent_soft = .{},
         .border = .{ .attrs = .{ .dim = true } },
         .border_focus = .{ .attrs = .{ .bold = true } },
         .selection = .{ .attrs = .{ .reverse = true, .bold = true } },
-        .status_bar = .{ .attrs = .{ .reverse = true } },
+        .status_bar = .{ .attrs = .{ .dim = true } },
         .success = .{ .attrs = .{ .bold = true } },
         .warning = .{ .attrs = .{ .bold = true, .underline = true } },
         .err = .{ .attrs = .{ .reverse = true, .bold = true } },
-        .info = .{ .attrs = .{ .italic = true } },
+        .info = .{},
         .code_inline = .{ .attrs = .{ .bold = true } },
         .code_block = .{},
         .diff_add = .{ .attrs = .{ .bold = true } },
         .diff_del = .{ .attrs = .{ .dim = true } },
-        .thought = .{ .attrs = .{ .dim = true, .italic = true } },
-        .tool = .{ .attrs = .{ .bold = true } },
+        .thought = .{ .attrs = .{ .dim = true } },
+        .tool = .{},
         .user_label = .{ .attrs = .{ .bold = true } },
         .assistant_label = .{ .attrs = .{ .bold = true, .underline = true } },
+        .think = mono_block,
+        .read = mono_block,
+        .edit = mono_block,
+        .run = mono_block,
+        .agent = mono_block,
+        .ask = mono_block,
+        .write = mono_block,
+        .done = mono_block,
+        .bad = mono_block,
     };
+
+    const mono_block: Style = .{ .attrs = .{ .bold = true } };
+
+    /// Full style of a hue (`fg`: as text, `bg`: as a block).
+    pub fn hue(self: Theme, h: Hue) Style {
+        return switch (h) {
+            inline else => |t| @field(self, @tagName(t)),
+        };
+    }
+
+    /// The hue as the color of some words.
+    pub fn ink(self: Theme, h: Hue) Style {
+        return .{ .fg = self.hue(h).fg, .attrs = self.hue(h).attrs };
+    }
+
+    /// The hue as a solid cell; words written on it take the color of the ground.
+    pub fn fill(self: Theme, h: Hue) Style {
+        const st = self.hue(h);
+        if (st.bg.tag == .default) return .{ .attrs = .{ .reverse = true } };
+        const fg: Color = if (st.bg.tag == .rgb or st.bg.tag == .indexed256) Color.hex(0x050505) else .black;
+        return .{ .fg = fg, .bg = st.bg };
+    }
+
+    /// The hue as the lower half of a cell (`▄`): a thin ribbon.
+    pub fn half(self: Theme, h: Hue) Style {
+        const st = self.hue(h);
+        return .{ .fg = st.bg, .attrs = st.attrs };
+    }
 
     /// Returns a copy of this theme adapted to `depth` (usable at comptime or runtime).
     pub fn adapt(self: Theme, depth: ColorDepth) Theme {
-        if (depth == .none) return .mono;
+        switch (depth) {
+            .none => return .mono,
+            .ansi16 => return .ansi16,
+            .truecolor => return self,
+            .ansi256 => {},
+        }
         var out = self;
         inline for (@typeInfo(Theme).@"struct".field_names) |name| {
             @field(out, name) = @field(self, name).degrade(depth);
@@ -640,7 +778,9 @@ test "Theme.adapt degrades cleanly across color depths" {
     const t256 = Theme.dark.adapt(.ansi256);
     try std.testing.expectEqual(Color.Tag.indexed256, t256.selection.bg.tag);
     const t16 = Theme.dark.adapt(.ansi16);
-    try std.testing.expectEqual(Color.Tag.ansi16, t16.selection.bg.tag);
+    try std.testing.expect(t16.selection.attrs.reverse);
+    // Sixteen colors: no step may look like another by its block alone more than the palette forces.
+    try std.testing.expectEqual(Color.Tag.ansi16, t16.fill(.think).bg.tag);
     const tnone = Theme.dark.adapt(.none);
     try std.testing.expect(tnone.selection.attrs.reverse);
 }

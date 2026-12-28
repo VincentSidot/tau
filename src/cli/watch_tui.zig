@@ -8,6 +8,7 @@ const http = @import("http");
 const tui = @import("tui");
 const chat_stream = @import("chat_stream.zig");
 const chat_agents = @import("chat_agents.zig");
+const chat_tui = @import("chat_tui.zig");
 
 const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.watch);
@@ -665,6 +666,7 @@ pub fn runInteractive(
     endpoint: protocol.Endpoint,
     session_filter: ?[]const u8,
     poll_interval_ms: u64,
+    term_env: tui.term.TermEnv,
 ) u8 {
     var model = WatchTuiModel.init(gpa, endpoint, session_filter, poll_interval_ms);
     defer model.deinit(io);
@@ -675,8 +677,10 @@ pub fn runInteractive(
         model.setTasks(ts);
     }
     tui.app.App(WatchTuiModel).run(gpa, io, &model, .{
+        .term_opts = chat_tui.termOptions(term_env),
         .tick_interval_ms = 100,
         .frame_budget_ms = 16,
+        .theme_light = tui.style.Theme.light,
     }) catch |err| {
         log.warn("tau watch TUI failed: {t}", .{err});
         return 1;

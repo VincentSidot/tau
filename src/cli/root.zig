@@ -903,6 +903,7 @@ fn runChat(
         .plain = opt.plain,
         .desktop_mode = opt.desktop_mode,
         .desktop_socket = desktop_socket,
+        .term_env = .fromMap(environ_map),
     });
 }
 
@@ -916,7 +917,7 @@ fn runWatch(
 ) u8 {
     var ep = resolveEndpoint(gpa, io, environ_map, conn) orelse return 1;
     defer ep.deinit(gpa);
-    return watch_tui.runInteractive(gpa, io, ep.endpoint, session_id, interval_ms);
+    return watch_tui.runInteractive(gpa, io, ep.endpoint, session_id, interval_ms, .fromMap(environ_map));
 }
 
 const usage_text =

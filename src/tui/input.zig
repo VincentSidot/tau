@@ -131,6 +131,8 @@ pub const InputEvent = union(enum) {
     kitty_graphics_err: u32,
     /// Primary Device Attributes (`DA1`) sentinel reply used during capability probing.
     da1_response,
+    /// `OSC 11` reply: the terminal's own background color as `r, g, b`.
+    ground_color: [3]u8,
 };
 
 /// Streaming byte-by-byte terminal input parser with zero heap allocations.
@@ -142,6 +144,7 @@ pub const Parser = struct {
     state: State = .ground,
     csi_buf: [64]u8 = undefined,
     csi_len: usize = 0,
+    /// Shared by APC and OSC string sequences (never open at the same time).
     apc_buf: [128]u8 = undefined,
     apc_len: usize = 0,
     utf8_buf: [4]u8 = undefined,
@@ -158,6 +161,8 @@ pub const Parser = struct {
         ss3,
         apc,
         apc_esc,
+        osc,
+        osc_esc,
         paste,
         paste_esc,
     };
@@ -247,6 +252,9 @@ pub const EventIterator = struct {
                     } else if (b == '_') {
                         p.state = .apc;
                         p.apc_len = 0;
+                    } else if (b == ']') {
+                        p.state = .osc;
+                        p.apc_len = 0;
                     } else if (b == 0x1b) {
                         // Double ESC: emit first ESC and stay in `.esc` for the second.
                         return .{ .key = .{ .code = .escape } };
@@ -294,6 +302,27 @@ pub const EventIterator = struct {
                             p.apc_buf[p.apc_len] = b;
                             p.apc_len += 1;
                         }
+                    }
+                },
+                .osc => {
+                    if (b == 0x07) {
+                        p.state = .ground;
+                        if (decodeOsc(p.apc_buf[0..p.apc_len])) |ev| return ev;
+                    } else if (b == 0x1b) {
+                        p.state = .osc_esc;
+                    } else if (p.apc_len < p.apc_buf.len) {
+                        p.apc_buf[p.apc_len] = b;
+                        p.apc_len += 1;
+                    }
+                },
+                .osc_esc => {
+                    // `ESC \` ends the reply; anything else is a new sequence cutting it short.
+                    if (b == '\\') {
+                        p.state = .ground;
+                        if (decodeOsc(p.apc_buf[0..p.apc_len])) |ev| return ev;
+                    } else {
+                        p.state = .esc;
+                        self.pos -= 1;
                     }
                 },
                 .paste => unreachable,
@@ -357,6 +386,26 @@ fn decodeAltByte(b: u8) ?InputEvent {
         0x20...0x7e => .{ .key = .{ .code = .{ .char = b }, .mods = .{ .alt = true } } },
         else => null,
     };
+}
+
+/// Decodes an `OSC 11` color reply (`11;rgb:RRRR/GGGG/BBBB`, 1 to 4 hex digits per channel).
+fn decodeOsc(body: []const u8) ?InputEvent {
+    const spec = if (std.mem.startsWith(u8, body, "11;rgb:"))
+        body["11;rgb:".len..]
+    else if (std.mem.startsWith(u8, body, "11;rgba:"))
+        body["11;rgba:".len..]
+    else
+        return null;
+    var out: [3]u8 = undefined;
+    var it = std.mem.splitScalar(u8, spec, '/');
+    for (&out) |*ch| {
+        const part = it.next() orelse return null;
+        if (part.len == 0 or part.len > 4) return null;
+        const v = std.fmt.parseInt(u32, part, 16) catch return null;
+        const max: u32 = (@as(u32, 1) << @intCast(part.len * 4)) - 1;
+        ch.* = @intCast((v * 255 + max / 2) / max);
+    }
+    return .{ .ground_color = out };
 }
 
 fn decodeSs3(final: u8) ?InputEvent {
@@ -726,4 +775,14 @@ test "Parser handles AZERTY Shift+: -> '/', ignores standalone Shift PUA, and de
     try std.testing.expectEqual(KeyCode{ .char = 'm' }, alt_m.code);
     try std.testing.expect(alt_m.mods.alt);
     try std.testing.expect(it_alt.next() == null);
+}
+
+test "Parser swallows OSC replies and decodes the terminal ground color" {
+    var p: Parser = .{};
+    var it = p.feed("\x1b]11;rgb:1010/2020/ffff\x07a\x1b]11;rgb:ec/ec/e9\x1b\\\x1b]52;c;xx\x07b");
+    try std.testing.expectEqual([3]u8{ 0x10, 0x20, 0xff }, it.next().?.ground_color);
+    try std.testing.expectEqual(@as(u21, 'a'), it.next().?.key.code.char);
+    try std.testing.expectEqual([3]u8{ 0xec, 0xec, 0xe9 }, it.next().?.ground_color);
+    try std.testing.expectEqual(@as(u21, 'b'), it.next().?.key.code.char);
+    try std.testing.expect(it.next() == null);
 }

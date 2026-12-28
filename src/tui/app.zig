@@ -105,6 +105,10 @@ pub const RunOptions = struct {
     tick_interval_ms: u32 = 0,
     /// Minimum milliseconds between rendered frames (16 ms ~= 60 FPS cap).
     frame_budget_ms: u32 = 16,
+    /// Theme on a dark ground (also when the terminal does not say).
+    theme: style.Theme = style.Theme.dark,
+    /// Theme on a light ground; `null` keeps `theme`.
+    theme_light: ?style.Theme = null,
 };
 
 /// Errors returned by `App(Model).run()`.
@@ -138,7 +142,8 @@ pub fn App(Model: type) type {
             screen.cell_metrics = init_geom.cellMetrics();
             try screen.resize(init_geom.cols, init_geom.rows);
 
-            const theme = style.Theme.dark.adapt(raw_term.caps.color_depth);
+            const base = if (raw_term.caps.isLight()) opts.theme_light orelse opts.theme else opts.theme;
+            const theme = base.adapt(raw_term.caps.color_depth);
 
             var ring: [256]Ev = undefined;
             var queue: std.Io.Queue(Ev) = .init(&ring);
@@ -303,7 +308,7 @@ pub fn App(Model: type) type {
                         off += take;
                     }
                 },
-                .kitty_graphics_ok, .kitty_graphics_err, .da1_response => {},
+                .kitty_graphics_ok, .kitty_graphics_err, .da1_response, .ground_color => {},
             }
         }
     };
@@ -403,7 +408,7 @@ pub fn TestHarness(Model: type) type {
                             off += take;
                         }
                     },
-                    .kitty_graphics_ok, .kitty_graphics_err, .da1_response => {},
+                    .kitty_graphics_ok, .kitty_graphics_err, .da1_response, .ground_color => {},
                 }
                 if (ctx.should_quit) {
                     self.should_quit = true;

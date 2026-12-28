@@ -70,6 +70,8 @@ pub const ChatTuiModel = struct {
     telemetry_future: ?std.Io.Future(void) = null,
     spinner: tui.widgets.Spinner = .{},
     tick_count: u64 = 0,
+    /// When the last tick came, for everything that counts real time.
+    last_tick: ?std.Io.Timestamp = null,
 
     toast_buf: [192]u8 = @splat(0),
     toast_len: usize = 0,
@@ -187,7 +189,11 @@ pub const ChatTuiModel = struct {
                         log.debug("telemetry poller sid dupe failed: {t}", .{err});
                     }
                 }
-                if (self.approval_modal.tickCountdown(50)) ctx.markDirty();
+                // Real time, not a count of ticks: a busy moment must not make the countdown late.
+                const now = std.Io.Timestamp.now(ctx.io, .awake);
+                const since: i64 = if (self.last_tick) |t| t.durationTo(now).toMilliseconds() else tick_ms;
+                self.last_tick = now;
+                if (self.approval_modal.tickCountdown(@intCast(std.math.clamp(since, 0, 60_000)))) ctx.markDirty();
                 if (self.scroll.tick(self.tick_count)) ctx.markDirty();
                 if (self.streaming or self.shell_running or self.telemetry.running_tasks > 0 or self.model_ui.isLoading()) {
                     self.spinner.advance();
@@ -897,6 +903,18 @@ pub const ChatTuiModel = struct {
     }
 };
 
+/// How often the interface moves, in milliseconds.
+pub const tick_ms: u32 = 80;
+
+/// Terminal options of tau's own full-screen frontends: its colors, its ground, its reach.
+pub fn termOptions(env: tui.term.TermEnv) tui.term.EnterOptions {
+    const opts: tui.term.EnterOptions = .{
+        .ground_dark = .{ 0x05, 0x05, 0x05 },
+        .ground_light = .{ 0xEC, 0xEC, 0xE9 },
+    };
+    return opts.withEnv(env);
+}
+
 /// Launches the raw-mode `tau chat` TUI on `st.io`, returning `0` on clean exit.
 pub fn runInteractive(st: *chat.ChatState) u8 {
     var model = ChatTuiModel.init(st.gpa, st);
@@ -911,8 +929,10 @@ pub fn runInteractive(st: *chat.ChatState) u8 {
     }
 
     tui.app.App(ChatTuiModel).run(st.gpa, st.io, &model, .{
-        .tick_interval_ms = 80,
+        .term_opts = termOptions(st.term_env),
+        .tick_interval_ms = tick_ms,
         .frame_budget_ms = 16,
+        .theme_light = tui.style.Theme.light,
     }) catch |err| {
         log.warn("tau chat TUI failed: {t}", .{err});
         return 1;

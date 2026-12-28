@@ -126,6 +126,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "protocol", .module = protocol_mod },
             .{ .name = "cli", .module = cli_mod },
             .{ .name = "daemon", .module = daemon_mod },
+            .{ .name = "tui", .module = tui_mod },
         },
     });
 

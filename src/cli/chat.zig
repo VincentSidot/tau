@@ -40,6 +40,7 @@ pub const ChatOptions = struct {
     plain: bool = false,
     desktop_mode: ?protocol.desktop.DesktopMode = null,
     desktop_socket: ?[]const u8 = null,
+    term_env: tui.term.TermEnv = .{},
 };
 
 /// Signal-safe `SIGINT` flag so `Ctrl+C` cancels an active turn without killing `tau chat`.
@@ -90,6 +91,7 @@ pub const ChatState = struct {
     desktop_mode: ?protocol.desktop.DesktopMode = null,
     desktop_socket: ?[]u8 = null,
     event_cursor: u64 = 0,
+    term_env: tui.term.TermEnv = .{},
 
     /// Releases all owned session/option strings.
     pub fn deinit(self: *ChatState) void {
@@ -269,6 +271,7 @@ fn initState(gpa: Allocator, io: std.Io, opts: ChatOptions) ?ChatState {
         .private = opts.private or protocol.isPrivateSessionId(sid),
         .plain = opts.plain,
         .desktop_mode = opts.desktop_mode,
+        .term_env = opts.term_env,
     };
     st.setOwnedOpt(&st.desktop_socket, opts.desktop_socket) catch {
         st.deinit();

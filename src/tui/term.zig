@@ -8,6 +8,7 @@ const protocol = @import("protocol");
 const style = @import("style.zig");
 const input = @import("input.zig");
 const graphics = @import("graphics.zig");
+const guard = @import("guard.zig");
 
 const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.tui);
@@ -35,6 +36,40 @@ pub const TermCaps = struct {
     bracketed_paste: bool = true,
     focus_events: bool = true,
     cell_metrics: graphics.CellMetrics = .{},
+    /// Background the terminal had when we entered (`OSC 11`), `null` when it does not say.
+    ground: ?[3]u8 = null,
+
+    /// `true` when the terminal reported a light background.
+    pub fn isLight(self: TermCaps) bool {
+        const g = self.ground orelse return false;
+        return @as(u32, g[0]) * 299 + @as(u32, g[1]) * 587 + @as(u32, g[2]) * 114 > 128 * 1000;
+    }
+};
+
+/// What the environment says about the terminal, read once at start-up.
+pub const TermEnv = struct {
+    colorterm: ?[]const u8 = null,
+    term_name: ?[]const u8 = null,
+    no_color: bool = false,
+    /// The terminal is on the other side of an SSH link: fewer bytes, no sound.
+    remote: bool = false,
+    /// Raw `TAU_MOTION` value (`off`, `small`, `all`), see `cli/chat_motion.zig`.
+    motion: ?[]const u8 = null,
+    /// Raw `TAU_SOUND` value (`off`, `on`).
+    sound: ?[]const u8 = null,
+
+    /// Reads the variables that matter from `map` (slices borrow from it).
+    pub fn fromMap(map: *const std.process.Environ.Map) TermEnv {
+        const nc = map.get("NO_COLOR");
+        return .{
+            .colorterm = map.get("COLORTERM"),
+            .term_name = map.get("TERM"),
+            .no_color = nc != null and nc.?.len > 0,
+            .remote = map.get("SSH_CONNECTION") != null or map.get("SSH_TTY") != null,
+            .motion = map.get("TAU_MOTION"),
+            .sound = map.get("TAU_SOUND"),
+        };
+    }
 };
 
 /// Configuration passed to `RawTerminal.enter`.
@@ -49,6 +84,22 @@ pub const EnterOptions = struct {
     no_color: bool = false,
     colorterm: ?[]const u8 = null,
     term_name: ?[]const u8 = null,
+    /// The terminal answers from far away: wait longer for its replies.
+    remote: bool = false,
+    /// Our own background for a dark and a light terminal (`OSC 11`), given back on exit.
+    /// Left alone when `null`, without 256 colors, or when the terminal does not answer.
+    ground_dark: ?[3]u8 = null,
+    ground_light: ?[3]u8 = null,
+
+    /// Fills the color and distance fields from `env`.
+    pub fn withEnv(self: EnterOptions, env: TermEnv) EnterOptions {
+        var out = self;
+        out.colorterm = env.colorterm;
+        out.term_name = env.term_name;
+        out.no_color = env.no_color;
+        out.remote = env.remote;
+        return out;
+    }
 };
 
 /// Errors returned when entering raw terminal mode.
@@ -84,6 +135,8 @@ pub const RawTerminal = struct {
     /// Read end of the `SIGWINCH` self-pipe (read via `std.Io.File.readStreaming`).
     resize_rd: ?std.Io.File = null,
     resize_wr_fd: i32 = -1,
+    /// `true` once our own background replaced the terminal's.
+    ground_set: bool = false,
 
     /// Enters raw mode (`VMIN=1`), sets up the `SIGWINCH` self-pipe, detects
     /// terminal capabilities (including optional Kitty Graphics probe), and
@@ -139,8 +192,20 @@ pub const RawTerminal = struct {
             log.warn("failed to write terminal enter sequences: {t}", .{err});
         };
 
-        if (opts.probe_kitty_graphics) {
-            caps.kitty_graphics = probeKittyGraphics(io, stdin_f, stdout_f);
+        probeTerminal(io, stdin_f, stdout_f, opts, &caps);
+
+        // Everything this program changed is now known: from here on a kill, a crash or a
+        // panic gives the terminal back as well (`guard.zig`).
+        var leave_buf: [256]u8 = undefined;
+        const wants_ground = caps.ground != null and (caps.color_depth == .truecolor or caps.color_depth == .ansi256);
+        const ours: ?[3]u8 = if (!wants_ground) null else if (caps.isLight()) opts.ground_light else opts.ground_dark;
+        guard.arm(leaveSequence(&leave_buf, opts, caps, ours != null), orig);
+        if (ours) |g| {
+            var gbuf: [32]u8 = undefined;
+            const seq = groundSequence(&gbuf, g);
+            stdout_f.writeStreamingAll(io, seq) catch |err| {
+                log.warn("failed to set the terminal background: {t}", .{err});
+            };
         }
 
         const pipe_fds = setupSigwinchPipe();
@@ -154,6 +219,7 @@ pub const RawTerminal = struct {
             .stdout_file = stdout_f,
             .resize_rd = pipe_fds.rd,
             .resize_wr_fd = pipe_fds.wr_fd,
+            .ground_set = ours != null,
         };
     }
 
@@ -173,16 +239,9 @@ pub const RawTerminal = struct {
 
         teardownSigwinchPipe(io, &self.resize_rd, &self.resize_wr_fd);
 
+        guard.disarm();
         var seq_buf: [256]u8 = undefined;
-        var pos: usize = 0;
-        if (self.caps.kitty_graphics) pushSeq(&seq_buf, &pos, "\x1b_Ga=d,d=A,q=2\x1b\\");
-        if (self.opts.enable_mouse) pushSeq(&seq_buf, &pos, "\x1b[?1006l\x1b[?1003l\x1b[?1000l");
-        if (self.opts.enable_focus) pushSeq(&seq_buf, &pos, "\x1b[?1004l");
-        if (self.opts.enable_paste) pushSeq(&seq_buf, &pos, "\x1b[?2004l");
-        if (self.opts.enable_kitty_keyboard) pushSeq(&seq_buf, &pos, "\x1b[<u");
-        pushSeq(&seq_buf, &pos, "\x1b[0m\x1b[?25h");
-        if (self.opts.alt_screen) pushSeq(&seq_buf, &pos, "\x1b[?1049l");
-        self.stdout_file.writeStreamingAll(io, seq_buf[0..pos]) catch |err| {
+        self.stdout_file.writeStreamingAll(io, leaveSequence(&seq_buf, self.opts, self.caps, self.ground_set)) catch |err| {
             log.warn("failed to write terminal leave sequences: {t}", .{err});
         };
 
@@ -256,6 +315,26 @@ pub fn detectColorDepth(no_color: bool, colorterm: ?[]const u8, term_name: ?[]co
     return .ansi16;
 }
 
+/// Bytes that undo everything `RawTerminal.enter` switched on.
+fn leaveSequence(buf: *[256]u8, opts: EnterOptions, caps: TermCaps, ground_set: bool) []const u8 {
+    var pos: usize = 0;
+    if (caps.sync_output) pushSeq(buf, &pos, "\x1b[?2026l");
+    if (caps.kitty_graphics) pushSeq(buf, &pos, "\x1b_Ga=d,d=A,q=2\x1b\\");
+    if (ground_set) pushSeq(buf, &pos, "\x1b]111\x07");
+    if (opts.enable_mouse) pushSeq(buf, &pos, "\x1b[?1006l\x1b[?1003l\x1b[?1000l");
+    if (opts.enable_focus) pushSeq(buf, &pos, "\x1b[?1004l");
+    if (opts.enable_paste) pushSeq(buf, &pos, "\x1b[?2004l");
+    if (opts.enable_kitty_keyboard) pushSeq(buf, &pos, "\x1b[<u");
+    pushSeq(buf, &pos, "\x1b[0m\x1b[?25h");
+    if (opts.alt_screen) pushSeq(buf, &pos, "\x1b[?1049l");
+    return buf[0..pos];
+}
+
+/// `OSC 11` sequence setting the terminal background to `g`.
+pub fn groundSequence(buf: *[32]u8, g: [3]u8) []const u8 {
+    return std.mem.print(buf, "\x1b]11;#{x:0>2}{x:0>2}{x:0>2}\x07", .{ g[0], g[1], g[2] }) catch "";
+}
+
 fn pushSeq(buf: *[256]u8, pos: *usize, seq: []const u8) void {
     const avail = buf.len - pos.*;
     const n = @min(avail, seq.len);
@@ -263,38 +342,43 @@ fn pushSeq(buf: *[256]u8, pos: *usize, seq: []const u8) void {
     pos.* += n;
 }
 
-fn probeKittyGraphics(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) bool {
+/// Asks the terminal for its background and for Kitty graphics, then for `DA1`, which every
+/// terminal answers: the reply to the last question ends the wait.
+fn probeTerminal(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File, opts: EnterOptions, caps: *TermCaps) void {
+    const ask_ground = opts.ground_dark != null or opts.ground_light != null;
+    if (!ask_ground and !opts.probe_kitty_graphics) return;
     const query_id: u32 = 31;
-    const probe = "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c";
-    stdout_file.writeStreamingAll(io, probe) catch return false;
+    if (ask_ground) stdout_file.writeStreamingAll(io, "\x1b]11;?\x07") catch return;
+    if (opts.probe_kitty_graphics) stdout_file.writeStreamingAll(io, "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\") catch return;
+    stdout_file.writeStreamingAll(io, "\x1b[c") catch return;
 
     var parser: input.Parser = .{};
     var buf: [128]u8 = undefined;
-    var supported = false;
+    const wait_ms: i64 = if (opts.remote) 400 else 100;
     const deadline: std.Io.Timeout = .{
-        .deadline = .fromNow(io, .{ .raw = .fromMilliseconds(60), .clock = .awake }),
+        .deadline = .fromNow(io, .{ .raw = .fromMilliseconds(wait_ms), .clock = .awake }),
     };
 
     while (true) {
         const op_res = io.operateTimeout(.{ .file_read_streaming = .{
             .file = stdin_file,
             .data = &.{&buf},
-        } }, deadline) catch break;
-        const n = op_res.file_read_streaming catch break;
-        if (n == 0) break;
+        } }, deadline) catch return;
+        const n = op_res.file_read_streaming catch return;
+        if (n == 0) return;
 
         var it = parser.feed(buf[0..n]);
         while (it.next()) |ev| {
             switch (ev) {
                 .kitty_graphics_ok => |id| {
-                    if (id == query_id) supported = true;
+                    if (id == query_id) caps.kitty_graphics = true;
                 },
-                .da1_response => return supported,
+                .ground_color => |g| caps.ground = g,
+                .da1_response => return,
                 else => {},
             }
         }
     }
-    return supported;
 }
 
 fn setupSigwinchPipe() struct { rd: ?std.Io.File, wr_fd: i32 } {
@@ -360,4 +444,21 @@ test "detectColorDepth respects NO_COLOR, COLORTERM, and TERM" {
     try std.testing.expectEqual(style.ColorDepth.ansi256, detectColorDepth(false, null, "xterm-256color"));
     try std.testing.expectEqual(style.ColorDepth.ansi16, detectColorDepth(false, null, "vt100"));
     try std.testing.expectEqual(style.ColorDepth.none, detectColorDepth(false, null, "dumb"));
+}
+
+test "TermCaps.isLight follows the reported ground" {
+    try std.testing.expect(!(TermCaps{}).isLight());
+    try std.testing.expect(!(TermCaps{ .ground = .{ 0x10, 0x10, 0x10 } }).isLight());
+    try std.testing.expect((TermCaps{ .ground = .{ 0xEC, 0xEC, 0xE9 } }).isLight());
+}
+
+test "leaveSequence gives the ground back only when it was ours" {
+    var buf: [256]u8 = undefined;
+    const with = leaveSequence(&buf, .{}, .{}, true);
+    try std.testing.expect(std.mem.find(u8, with, "\x1b]111\x07") != null);
+    try std.testing.expect(std.mem.endsWith(u8, with, "\x1b[?25h\x1b[?1049l"));
+    const without = leaveSequence(&buf, .{}, .{}, false);
+    try std.testing.expect(std.mem.find(u8, without, "\x1b]111\x07") == null);
+    var gbuf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("\x1b]11;#0a0b0c\x07", groundSequence(&gbuf, .{ 0x0A, 0x0B, 0x0C }));
 }

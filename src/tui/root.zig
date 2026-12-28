@@ -15,6 +15,8 @@ pub const clipboard = @import("clipboard.zig");
 pub const buffer = @import("buffer.zig");
 /// Portable `std.Io`-native raw terminal backend (`SIGWINCH` self-pipe, `TermCaps`, `OSC 52`).
 pub const term = @import("term.zig");
+/// Gives the terminal back after a kill, a crash or a panic (`SIGTERM`, `SIGHUP`, `SIGSEGV`…).
+pub const guard = @import("guard.zig");
 /// Zero-allocation 2-pass widget-driven intrinsic layout engine with `comptime` named slots.
 pub const layout = @import("layout.zig");
 /// `comptime` keybinding DSL with conflict checking and auto-generated legends.
@@ -34,6 +36,7 @@ test {
     _ = clipboard;
     _ = buffer;
     _ = term;
+    _ = guard;
     _ = layout;
     _ = keymap;
     _ = app;
