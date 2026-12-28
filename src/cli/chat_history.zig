@@ -172,4 +172,5 @@ pub fn reloadSessionHistory(model: *chat_tui.ChatTuiModel) void {
     model.scroll.scrollToBottom();
     model.doc_version +%= 1;
     model.pictures_wanted = true;
+    model.join_wanted = true;
 }

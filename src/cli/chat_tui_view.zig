@@ -230,7 +230,10 @@ const Page = struct {
                 lp.live_tps,
             }) catch "";
         }
-        if (m.drawing) |d| {
+        if (m.link_lost) {
+            word = "LOST";
+            detail = "the daemon does not answer, trying again";
+        } else if (m.drawing) |d| {
             word = "DRAW";
             detail = d.words(&buf);
         }

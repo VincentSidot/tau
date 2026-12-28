@@ -150,6 +150,8 @@ pub fn requestRaw(
 pub const LineCallback = struct {
     ctx: *anyopaque,
     onJsonLineFn: *const fn (ctx: *anyopaque, json_payload: []const u8) void,
+    /// Number of the event that follows (`id:`), to ask for the rest after a lost link.
+    onSeqFn: ?*const fn (ctx: *anyopaque, seq: u64) void = null,
 };
 
 /// Executes a streaming SSE `POST` request and delivers each `data:` payload live.
@@ -279,6 +281,11 @@ fn streamSse(
 
 fn dispatchSseLine(raw_line: []const u8, cb: LineCallback) void {
     const line = std.mem.trim(u8, raw_line, " \t\r");
+    if (std.mem.cutPrefix(u8, line, "id:")) |id| {
+        const seq = std.fmt.parseInt(u64, std.mem.trim(u8, id, " \t"), 10) catch return;
+        if (cb.onSeqFn) |f| f(cb.ctx, seq);
+        return;
+    }
     if (!std.mem.startsWith(u8, line, "data:")) return;
     const payload = std.mem.trim(u8, line["data:".len..], " \t");
     if (payload.len == 0 or std.mem.eql(u8, payload, "[DONE]")) return;

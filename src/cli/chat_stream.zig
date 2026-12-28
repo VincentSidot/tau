@@ -214,6 +214,10 @@ pub const ChatAsyncEvent = union(enum) {
     models_snapshot: chat_models.OwnedModelsSnapshot,
     model_action_done: chat_models.ModelActionEvent,
     shell_done: chat_shell.ShellResultEvent,
+    /// The daemon answers, or it does not.
+    link: bool,
+    /// Something was missed: the session has to be read again once the turn is over.
+    stale,
     drawing: chat_pictures.Progress,
     picture: chat_pictures.Arrival,
 };
@@ -237,20 +241,24 @@ pub const DesktopBridge = struct {
     desktop_socket: []const u8,
 };
 
+/// Times a lost turn is asked for again, up to 5 s apart: about a minute.
+const max_tries = 15;
+
 /// Background `std.Io.concurrent` worker streaming one turn's SSE events into `queue`.
+/// Without a `body` it joins the turn that is already running.
 /// Takes ownership of `path` and `body` and frees them on completion or cancellation.
 pub fn sseTurnWorker(
     gpa: Allocator,
     io: std.Io,
     endpoint: protocol.Endpoint,
     path: []u8,
-    body: []u8,
+    body: ?[]u8,
     cancel_flag: *std.atomic.Value(bool),
     queue: *std.Io.Queue(tui.app.AppEvent(ChatAsyncEvent)),
     desktop_opt: ?DesktopBridge,
 ) void {
     defer gpa.free(path);
-    defer gpa.free(body);
+    defer if (body) |b| gpa.free(b);
 
     const Bridge = struct {
         gpa: Allocator,
@@ -261,6 +269,51 @@ pub fn sseTurnWorker(
         start_ns: i96,
         /// `/sessions/<id>`, where the pictures are.
         session_path: []const u8,
+        /// Last event that came, and whether the turn told that it was over.
+        seq: u64 = 0,
+        over: bool = false,
+
+        fn onSeq(raw_ctx: *anyopaque, seq: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+            self.seq = seq;
+        }
+
+        /// Asks for the rest of the turn until it ends, waiting longer each time.
+        fn follow(self: *@This(), cancel: *std.atomic.Value(bool), cb: http.LineCallback) void {
+            const run_path = self.gpa.print("{s}/run", .{self.session_path}) catch return;
+            defer self.gpa.free(run_path);
+            var tries: u32 = 0;
+            while (tries < max_tries and !self.over and !cancel.load(.acquire)) : (tries += 1) {
+                if (tries > 0) {
+                    self.tellLink(false);
+                    self.io.sleep(.fromMilliseconds(@min(@as(u32, 250) << @intCast(tries), 5000)), .awake) catch return;
+                }
+                var resp = http.requestJson(self.gpa, self.io, self.endpoint, "GET", run_path, null) catch continue;
+                defer resp.deinit(self.gpa);
+                if (resp.status != 200) return;
+                const parsed = std.json.parseFromSlice(protocol.RunInfo, self.gpa, resp.body, .{ .ignore_unknown_fields = true }) catch return;
+                defer parsed.deinit();
+                const running = parsed.value.status == .running;
+                // A turn joined on its way is seen from now on; what came before is in the session.
+                if (self.seq == 0) self.seq = parsed.value.last_seq;
+                if (self.seq > parsed.value.last_seq) return;
+                self.tellLink(true);
+                tries = 0;
+                const before = self.seq;
+                const rest = self.gpa.print("{s}/run/events?after={d}", .{ self.session_path, self.seq }) catch return;
+                defer self.gpa.free(rest);
+                http.getSseCancelable(self.gpa, self.io, self.endpoint, rest, cancel, cb) catch |err| log.debug("the turn is lost again: {t}", .{err});
+                if (!running and self.seq == before) {
+                    // It ended while nobody listened: the session has the whole of it.
+                    self.over = true;
+                    self.queue.putOneUncancelable(self.io, .{ .custom = .stale }) catch return;
+                }
+            }
+        }
+
+        fn tellLink(self: *@This(), up: bool) void {
+            self.queue.putOneUncancelable(self.io, .{ .custom = .{ .link = up } }) catch |err| log.debug("link state skipped: {t}", .{err});
+        }
 
         fn onLine(raw_ctx: *anyopaque, json_line: []const u8) void {
             const self: *@This() = @ptrCast(@alignCast(raw_ctx));
@@ -348,6 +401,7 @@ pub fn sseTurnWorker(
                     }
                 },
                 .turn_done => {
+                    self.over = true;
                     const now_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
                     const dt_ms: u64 = if (now_ns > self.start_ns) @intCast(@divTrunc(now_ns - self.start_ns, 1_000_000)) else 0;
                     const pt = ev.prompt_tokens orelse 0;
@@ -387,6 +441,7 @@ pub fn sseTurnWorker(
                     self.queue.putOneUncancelable(self.io, .{ .custom = .{ .system_note = msg } }) catch self.gpa.free(msg);
                 },
                 .@"error" => {
+                    self.over = true;
                     const msg = self.gpa.dupe(u8, ev.message orelse "unknown error") catch return;
                     self.queue.putOneUncancelable(self.io, .{ .custom = .{ .turn_error = msg } }) catch self.gpa.free(msg);
                 },
@@ -403,7 +458,8 @@ pub fn sseTurnWorker(
                     }) catch return;
                     self.queue.putOneUncancelable(self.io, .{ .custom = .{ .system_note = msg } }) catch self.gpa.free(msg);
                 },
-                .resync, .image_plan, .image_version, .image_audit, .image_kept => {},
+                .resync => self.queue.putOneUncancelable(self.io, .{ .custom = .stale }) catch return,
+                .image_plan, .image_version, .image_audit, .image_kept => {},
                 .usage => {
                     const pt = ev.prompt_tokens orelse 0;
                     const gen = ev.completion_tokens orelse 0;
@@ -432,17 +488,26 @@ pub fn sseTurnWorker(
         .session_path = path[0 .. std.mem.findLast(u8, path, "/") orelse path.len],
     };
 
-    http.postSseCancelable(gpa, io, endpoint, path, body, cancel_flag, .{
-        .ctx = &bridge,
-        .onJsonLineFn = Bridge.onLine,
-    }) catch |err| {
-        if (!cancel_flag.load(.acquire)) {
-            const msg = gpa.print("The tau daemon went away in the middle of a step ({t}). What is above is kept.", .{err}) catch null;
-            if (msg) |m| {
-                queue.putOneUncancelable(io, .{ .custom = .{ .turn_error = m } }) catch gpa.free(m);
-            }
-        }
+    const cb: http.LineCallback = .{ .ctx = &bridge, .onJsonLineFn = Bridge.onLine, .onSeqFn = Bridge.onSeq };
+    var trouble: ?http.ClientError = null;
+    if (body) |b| http.postSseCancelable(gpa, io, endpoint, path, b, cancel_flag, cb) catch |err| {
+        trouble = err;
     };
+    // The daemon owns the turn: when only the link was lost, the rest is still there.
+    const refused = if (trouble) |t| t == error.HttpError else false;
+    const never_sent = body != null and bridge.seq == 0;
+    if (!bridge.over and !refused and !never_sent and !cancel_flag.load(.acquire)) bridge.follow(cancel_flag, cb);
+    if (!bridge.over and !cancel_flag.load(.acquire)) {
+        const why: []const u8 = if (refused)
+            "The daemon refused it. This session may already be at work somewhere else."
+        else if (never_sent)
+            "The daemon does not answer. Start it with `tau daemon`, then say it again."
+        else
+            "The daemon does not answer any more. What is above is kept.";
+        if (gpa.dupe(u8, why)) |m| {
+            queue.putOneUncancelable(io, .{ .custom = .{ .turn_error = m } }) catch gpa.free(m);
+        } else |err| log.warn("the end of a turn could not be told: {t}", .{err});
+    }
 
     const was_canceled = cancel_flag.load(.acquire);
     queue.putOneUncancelable(io, .{ .custom = .{ .turn_finished = was_canceled } }) catch |err| {
@@ -514,6 +579,8 @@ pub fn buildTurnRequestBody(
         .tool_mode = st.tool_mode,
         .allowed_tools = if (st.allowed_tools_csv != null) allowed_list.items else null,
         .reasoning_effort = st.reasoning,
+        // A lost link must not end the turn: quitting does, on purpose.
+        .detach = true,
     }, .{ .emit_null_optional_fields = false });
 }
 

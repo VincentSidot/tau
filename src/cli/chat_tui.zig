@@ -102,8 +102,16 @@ pub const ChatTuiModel = struct {
     next_placement_id: u32 = 1,
     /// Ids of the pictures of the conversation, away from all the others.
     next_picture_id: u32 = 20_000,
+    /// The daemon does not answer: the turn is asked for again.
+    link_lost: bool = false,
+    /// Part of the turn was missed: the session is read again when it ends.
+    stale: bool = false,
+    /// The turn under way was started somewhere else.
+    joined: bool = false,
     /// How far the drawing under way is.
     drawing: ?chat_pictures.Progress = null,
+    /// An old session was opened: tau may be at work in it.
+    join_wanted: bool = false,
     /// An old session was opened: its pictures are still to be fetched.
     pictures_wanted: bool = false,
     pictures_future: ?std.Io.Future(void) = null,
@@ -145,7 +153,8 @@ pub const ChatTuiModel = struct {
         }
         if (self.pictures_future) |*fut| fut.cancel(io);
         self.cancelActiveShell(io);
-        self.cancelActiveTurn(io, false);
+        // A turn that was only watched belongs to who started it.
+        self.cancelActiveTurn(io, self.streaming and !self.joined);
         if (self.pending_steer) |*ps| ps.deinit(self.gpa);
         if (self.pending_immediate) |*pi| pi.deinit(self.gpa);
         for (self.queued_messages.items) |*qm| qm.deinit(self.gpa);
@@ -341,6 +350,7 @@ pub const ChatTuiModel = struct {
                 log.debug("telemetry poller sid dupe failed: {t}", .{err});
             }
         }
+        if (self.enable_network and self.join_wanted) self.joinTurn(ctx) catch |err| log.warn("the turn under way could not be joined: {t}", .{err});
         if (self.enable_network and self.pictures_wanted) self.fetchPictures(ctx) catch |err| log.warn("the pictures could not be fetched: {t}", .{err});
         // Real time, not a count of ticks: a busy moment must not make the countdown late.
         const was = self.last_tick_ms orelse self.now_ms - tick_ms;
@@ -495,6 +505,11 @@ pub const ChatTuiModel = struct {
                 self.doc_version +%= 1;
                 ctx.markDirty();
             },
+            .link => |up| {
+                self.link_lost = !up;
+                ctx.markDirty();
+            },
+            .stale => self.stale = true,
             .drawing => |how| {
                 self.drawing = how;
                 ctx.markDirty();
@@ -512,6 +527,17 @@ pub const ChatTuiModel = struct {
                     fut.await(ctx.io);
                     self.turn_future = null;
                 }
+                self.link_lost = false;
+                if (self.stale) {
+                    // Why it ended is not in the session.
+                    var why = (try self.ensureActiveAssistant()).trouble;
+                    (try self.ensureActiveAssistant()).trouble = .empty;
+                    defer why.deinit(self.gpa);
+                    chat_agents.reloadSessionHistory(self);
+                    if (why.items.len > 0) try (try self.ensureActiveAssistant()).trouble.appendSlice(self.gpa, why.items);
+                }
+                self.stale = false;
+                self.joined = false;
                 if (self.pending_immediate) |*imm| {
                     var taken = imm.*;
                     self.pending_immediate = null;
@@ -618,6 +644,32 @@ pub const ChatTuiModel = struct {
         img.px_w = p.w;
         img.px_h = p.h;
         img.state = .ready;
+    }
+
+    /// Follows the turn that already runs in the session that was just opened.
+    fn joinTurn(self: *ChatTuiModel, ctx: *tui.app.Context(CustomEvent)) Allocator.Error!void {
+        self.join_wanted = false;
+        if (self.streaming) return;
+        const path = try self.gpa.print("/sessions/{s}/run", .{self.state.session_id});
+        errdefer self.gpa.free(path);
+        const running = blk: {
+            var resp = http.requestJson(self.gpa, ctx.io, self.state.endpoint, "GET", path, null) catch break :blk false;
+            defer resp.deinit(self.gpa);
+            const parsed = std.json.parseFromSlice(protocol.RunInfo, self.gpa, resp.body, .{ .ignore_unknown_fields = true }) catch break :blk false;
+            defer parsed.deinit();
+            break :blk resp.status == 200 and parsed.value.status == .running;
+        };
+        if (!running) return self.gpa.free(path);
+        self.turn_cancel.store(false, .release);
+        self.turn_future = ctx.io.concurrent(chat_stream.sseTurnWorker, .{ self.gpa, ctx.io, self.state.endpoint, path, null, &self.turn_cancel, ctx.queue, null }) catch return error.OutOfMemory;
+        self.streaming = true;
+        self.stale = true;
+        self.joined = true;
+        self.turn_ms = self.now_ms;
+        _ = try self.ensureActiveAssistant();
+        self.agents.beginMainTurn("");
+        self.doc_version +%= 1;
+        ctx.markDirty();
     }
 
     /// Fetches the pictures of the session that was just opened.
