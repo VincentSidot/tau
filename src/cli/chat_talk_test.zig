@@ -1,0 +1,113 @@
+//! A conversation without a sound: what comes from the daemon is given by hand.
+
+const std = @import("std");
+const tui = @import("tui");
+const chat_talk = @import("chat_talk.zig");
+const chat_test = @import("chat_tui_test.zig");
+const chat_tui = @import("chat_tui.zig");
+const talk = @import("talk.zig");
+
+const Model = chat_tui.ChatTuiModel;
+
+const Line = struct {
+    model: *Model,
+    harness: *tui.app.TestHarness(Model),
+
+    fn tells(self: Line, what: talk.Told.What) !void {
+        _ = try self.harness.send(.{ .custom = .{ .talk = .{ .id = self.model.talking.id, .what = what } } });
+    }
+
+    fn says(self: Line, text: []const u8) !void {
+        _ = try self.harness.send(.{ .custom = .{ .text_delta = try self.model.gpa.dupe(u8, text) } });
+    }
+};
+
+test "a conversation goes in the thread, and its keys never reach the line" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_][2]u16{ .{ 100, 30 }, .{ 80, 24 }, .{ 44, 12 } }) |size| {
+        var state = try chat_test.makeMockState(gpa, io, "s-talk");
+        defer state.deinit();
+        var model = Model.init(gpa, &state);
+        defer model.deinit(io);
+        model.enable_network = false;
+        var harness = try tui.app.TestHarness(Model).init(gpa, io, &model, size[0], size[1], false);
+        defer harness.deinit();
+        harness.start();
+        const line: Line = .{ .model = &model, .harness = &harness };
+
+        _ = try harness.feedBytes("\x1b[111;5u");
+        try std.testing.expectEqual(chat_talk.Scene.wake, chat_talk.sceneOf(&model));
+        try chat_test.expectOnPage(gpa, &harness, &.{" WAKE "});
+        // The finger is still on the key.
+        _ = try harness.feedBytes("\x1b[111;5u\x1b[111;5:3u");
+        try std.testing.expect(model.talking.isOn());
+
+        var voices: talk.Voices = .{ .len = 2 };
+        voices.list[0] = .{ .id = .of("one"), .lang = .of("fr"), .label = .of("One") };
+        voices.list[1] = .{ .id = .of("two"), .lang = .of("en"), .label = .of("Two") };
+        try line.tells(.{ .ready = voices });
+        try chat_test.expectOnPage(gpa, &harness, &.{ " LISTEN ", "Speak, tau listens" });
+
+        try line.tells(.{ .phase = .transcribing });
+        try line.tells(.{ .heard = try gpa.dupe(u8, " open the counter file ") });
+        try line.tells(.turn);
+        try chat_test.expectOnPage(gpa, &harness, &.{ " THINK ", "open the counter file" });
+        try std.testing.expectEqual(2, model.entries.items.len);
+        try std.testing.expectEqualStrings("open the counter file", model.entries.items[0].text.items);
+        try line.says("It **resets** at each start.");
+        model.talking.at = 6;
+        model.talking.speaking = true;
+        _ = try harness.feedBytes("x");
+        try chat_test.expectOnPage(gpa, &harness, &.{ " SPEAK ", "It resets at each start." });
+
+        // Quiet first, then it ends.
+        _ = try harness.feedBytes("\x1b[27u");
+        try std.testing.expect(model.talking.isOn());
+        try std.testing.expect(!model.talking.speaking);
+        _ = try harness.feedBytes("m");
+        try chat_test.expectOnPage(gpa, &harness, &.{" MUTED "});
+        _ = try harness.feedBytes("m \x1b[32;1:3u");
+
+        // The settings: space and esc belong to the list while it is open.
+        _ = try harness.feedBytes("\t");
+        try chat_test.expectOnPage(gpa, &harness, &.{"[One]"});
+        _ = try harness.feedBytes(" \x1b[B\r");
+        try std.testing.expectEqual(1, model.talking.voices.now);
+        _ = try harness.feedBytes("\t \x1b[27u");
+        try std.testing.expect(model.talking.isOn());
+        _ = try harness.feedBytes("\t\r\x1b[B\r\x1b[27u");
+        try std.testing.expect(!model.talking.hands);
+
+        // Hold to talk, with the presses that Ghostty repeats.
+        _ = try harness.feedBytes("\x1b[32;;32u\x1b[32;;32u\x1b[32;;32u");
+        try std.testing.expect(model.talking.holding);
+        _ = try harness.feedBytes("\x1b[32;1:3u");
+        try std.testing.expect(!model.talking.holding);
+
+        try std.testing.expectEqualStrings("", model.editor.slice());
+        _ = try harness.feedBytes("\x1b[27u");
+        try std.testing.expect(!model.talking.isOn());
+        try chat_test.expectOnPage(gpa, &harness, &.{"resets"});
+    }
+}
+
+test "a line that ends says why, and what comes late is dropped" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var state = try chat_test.makeMockState(gpa, io, "s-talk-over");
+    defer state.deinit();
+    var model = Model.init(gpa, &state);
+    defer model.deinit(io);
+    model.enable_network = false;
+    var harness = try tui.app.TestHarness(Model).init(gpa, io, &model, 90, 24, false);
+    defer harness.deinit();
+    harness.start();
+    const line: Line = .{ .model = &model, .harness = &harness };
+    _ = try harness.feedBytes("\x0f");
+    try line.tells(.{ .over = .no_memory });
+    try std.testing.expect(!model.talking.isOn());
+    try chat_test.expectOnPage(gpa, &harness, &.{"Not enough room on the card"});
+    try line.tells(.{ .heard = try gpa.dupe(u8, "late") });
+    try std.testing.expectEqual(0, model.talking.heard.items.len);
+}

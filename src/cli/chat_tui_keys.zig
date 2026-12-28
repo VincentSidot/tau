@@ -11,6 +11,7 @@ const chat_perms = @import("chat_perms.zig");
 const chat_sessions = @import("chat_sessions.zig");
 const chat_spaces = @import("chat_spaces.zig");
 const chat_start = @import("chat_start.zig");
+const chat_talk = @import("chat_talk.zig");
 const chat_tui = @import("chat_tui.zig");
 
 const Allocator = std.mem.Allocator;
@@ -77,6 +78,7 @@ pub const palette_commands = [_]tui.widgets.command_palette.PaletteItem{
     .{ .id = "open_sessions", .label = "Sessions", .description = "find an old one, open it", .keybind = "F3" },
     .{ .id = "open_models", .label = "Models", .description = "load one, free the card", .keybind = "F4" },
     .{ .id = "open_usage", .label = "Usage", .description = "tokens, card, memory, speed", .keybind = "F5" },
+    .{ .id = "talk", .label = "Talk", .description = "tau hears you and answers aloud", .keybind = "ctrl+o" },
     .{ .id = "dictate", .label = "Dictate", .description = "hold space, or this key, and speak", .keybind = "ctrl+n" },
     .{ .id = "toggle_thoughts", .label = "Open the steps", .description = "thoughts, commands, results", .keybind = "ctrl+t" },
     .{ .id = "toggle_agents", .label = "Agents", .description = "watch them, talk to them", .keybind = "alt+a" },
@@ -129,6 +131,7 @@ pub const ChatAction = enum {
     repaint,
     paste_clipboard,
     dictate,
+    talk,
     toggle_thoughts,
     toggle_agents,
     cycle_math_mode,
@@ -147,6 +150,7 @@ pub const chat_keys = tui.keymap.Keymap(ChatAction, &.{
     .{ .chord = "esc", .action = .escape },
     .{ .chord = "ctrl+l", .action = .repaint },
     .{ .chord = "ctrl+v", .action = .paste_clipboard, .label = "Paste Img" },
+    .{ .chord = "ctrl+o", .action = .talk, .label = "Talk" },
     .{ .chord = "ctrl+n", .action = .dictate, .label = "Dictate" },
     .{ .chord = "ctrl+t", .action = .toggle_thoughts, .label = "Thoughts" },
     .{ .chord = "alt+a", .action = .toggle_agents, .label = "Agents" },
@@ -166,6 +170,7 @@ pub fn handleKey(
     ctx: *tui.app.Context(chat_tui.ChatAsyncEvent),
 ) Allocator.Error!void {
     if (try chat_dictate.first(self, k, ctx)) return;
+    if (self.talking.isOn() and try chat_talk.handleKey(self, k, ctx)) return;
     if (k.kind == .release) return;
 
     if (chat_films.endByKey(self)) return ctx.markDirty();
@@ -375,6 +380,7 @@ pub fn handleKey(
                 return;
             },
             .dictate => return chat_dictate.toggle(self, ctx),
+            .talk => return chat_talk.toggle(self, ctx),
             .toggle_thoughts => {
                 self.state.show_thoughts = !self.state.show_thoughts;
                 self.doc_version +%= 1;
@@ -583,6 +589,8 @@ pub fn executePaletteCommand(
         try chat_agents.handleSlashTui(self, .{ .fork = null }, ctx);
     } else if (std.mem.eql(u8, cmd_id, "compact_ctx")) {
         try chat_agents.handleSlashTui(self, .{ .compact = null }, ctx);
+    } else if (std.mem.eql(u8, cmd_id, "talk")) {
+        try chat_talk.toggle(self, ctx);
     } else if (std.mem.eql(u8, cmd_id, "dictate")) {
         try chat_dictate.toggle(self, ctx);
     } else if (std.mem.eql(u8, cmd_id, "paste_clip")) {

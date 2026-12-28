@@ -230,6 +230,7 @@ pub fn handleLoopTui(
                 &model.turn_cancel,
                 ctx.queue,
                 desktop_bridge,
+                .on_its_way,
             }) catch {
                 model.gpa.free(path);
                 model.gpa.free(body);

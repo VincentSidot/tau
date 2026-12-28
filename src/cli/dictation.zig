@@ -43,8 +43,8 @@ pub const Levels = struct {
     /// Moments since the beginning.
     n: usize = 0,
 
-    /// Adds the moments in `samples`.
-    fn add(self: *Levels, samples: []const i16) f32 {
+    /// Adds a moment, and tells how loud it is.
+    pub fn add(self: *Levels, samples: []const i16) f32 {
         var sum: f32 = 0;
         for (samples) |s| {
             const v = @as(f32, @floatFromInt(s)) / 32768;

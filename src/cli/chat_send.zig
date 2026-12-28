@@ -330,7 +330,7 @@ pub fn launchTurn(
         .session_id = self.state.session_id,
         .desktop_socket = ds,
     } else null;
-    self.turn_future = ctx.io.concurrent(chat_stream.sseTurnWorker, .{ self.gpa, ctx.io, self.state.endpoint, if (self.state.draws) self.state.doors.imagine else null, path, body, &self.turn_cancel, ctx.queue, desktop_bridge }) catch {
+    self.turn_future = ctx.io.concurrent(chat_stream.sseTurnWorker, .{ self.gpa, ctx.io, self.state.endpoint, if (self.state.draws) self.state.doors.imagine else null, path, body, &self.turn_cancel, ctx.queue, desktop_bridge, .on_its_way }) catch {
         self.gpa.free(path);
         self.gpa.free(body);
         self.streaming = false;

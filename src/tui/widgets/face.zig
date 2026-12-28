@@ -219,7 +219,7 @@ pub const Face = struct {
         const ox = wide / 2;
         const oy = tall / 2;
 
-        const n: usize = @intFromFloat(std.math.clamp(340 * k + 230 * k * k, 220, cloud_mod.most));
+        const n: usize = @intFromFloat(std.math.clamp(620 * k + 420 * k * k, 300, cloud_mod.most));
         const pts = self.points[0..n];
         c.points(pts, (tall - oy) / k, ox / k);
         @memset(self.dots[0 .. w * h], 0);
@@ -244,7 +244,7 @@ pub const Face = struct {
         }
 
         const ground: Ground = .of(self, k, wide, tall);
-        const deep = film_kit.color(theme, .{ .ink = .deep }, true);
+        const deep = film_kit.color(theme, .{ .ink = if (self.mood == .think) .deep_think else .deep }, true);
         const hot = if (self.mood == .speak) theme.ink(.write).fg else theme.text.fg;
         for (0..h) |y| {
             var x: usize = 0;
@@ -376,6 +376,6 @@ test "the face is the cloud and the words, and a word with accents has its lette
         const c = screen.surface().getCell(@intCast(x), @intCast(y));
         if (c.glyph > 0x2800 and c.glyph <= 0x28FF) dots += 1 else if (c.style.bg.tag != .default or c.glyph != ' ') blocks += 1;
     };
-    try std.testing.expect(dots > 60 and dots < 600);
+    try std.testing.expect(dots > 60 and dots < 900);
     try std.testing.expect(blocks > 100);
 }

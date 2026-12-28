@@ -18,6 +18,7 @@ const chat_perms = @import("chat_perms.zig");
 const chat_pictures = @import("chat_pictures.zig");
 const chat_send = @import("chat_send.zig");
 const chat_sentence = @import("chat_sentence.zig");
+const chat_talk = @import("chat_talk.zig");
 const chat_sessions = @import("chat_sessions.zig");
 const chat_spaces = @import("chat_spaces.zig");
 const chat_start = @import("chat_start.zig");
@@ -142,6 +143,7 @@ pub const ChatTuiModel = struct {
     left_turns: u32 = 0,
     films: chat_films.Player = .{},
     dictate: chat_dictate.Dictate = .{},
+    talking: chat_talk.Talking = .{},
     speaker: sound.Speaker = .{},
     /// The line goes to another row, in four hard steps.
     slide: ?Slide = null,
@@ -216,6 +218,8 @@ pub const ChatTuiModel = struct {
 
     /// Cancels any active turn/telemetry workers and releases all owned UI buffers.
     pub fn deinit(self: *ChatTuiModel, io: std.Io) void {
+        chat_talk.end(self);
+        self.talking.deinit(self.gpa);
         self.telemetry_cancel.store(true, .release);
         if (self.telemetry_future) |*fut| {
             fut.cancel(io);
@@ -255,6 +259,7 @@ pub const ChatTuiModel = struct {
 
     /// Empties the page for another session.
     pub fn clearThread(self: *ChatTuiModel, io: std.Io) void {
+        if (self.talking.isOn()) chat_talk.end(self);
         if (self.turn_future != null) {
             self.left_turns += 1;
             self.cancelActiveTurn(io, false);
@@ -296,7 +301,7 @@ pub const ChatTuiModel = struct {
     /// Plays a sound, if someone is there.
     pub fn hear(self: *ChatTuiModel, what: sound.Sound) void {
         // The microphone would hear it.
-        if (self.focus and !self.dictate.isOn()) self.speaker.play(what, 1);
+        if (self.focus and !self.dictate.isOn() and !self.talking.isOn()) self.speaker.play(what, 1);
     }
 
     /// The sound of a list after a key: it moved from `was`, took something, or refused.
@@ -349,6 +354,7 @@ pub const ChatTuiModel = struct {
     /// What the line says now.
     pub fn lineState(self: *const ChatTuiModel) tui.widgets.horizon.State {
         if (self.approval_modal.open) return .ask;
+        if (self.talking.speaking) return .write;
         if (self.streaming) {
             if (self.reel.turn.current()) |s| return s.kind.state();
             return if (self.reel.turn.answer != null) .write else .think;
@@ -434,6 +440,10 @@ pub const ChatTuiModel = struct {
                     }
                     return;
                 }
+                if (self.talking.isOn() and m.kind != .scroll) {
+                    if (m.kind == .press and m.button == .left) try chat_talk.press(self, m.col, m.row, ctx);
+                    return;
+                }
                 if (m.kind == .press and m.row == 0 and (chat_start.isShown(self) or chat_spaces.isOver(self))) {
                     try chat_spaces.press(self, m.col, ctx);
                     ctx.markDirty();
@@ -488,6 +498,7 @@ pub const ChatTuiModel = struct {
                 self.focus = false;
                 self.speaker.hush(false);
                 chat_dictate.blur(self, ctx);
+                chat_talk.blur(self);
                 ctx.markDirty();
             },
         }
@@ -539,6 +550,7 @@ pub const ChatTuiModel = struct {
         }
 
         chat_dictate.clock(self, ctx);
+        chat_talk.clock(self, ctx);
         const moving = self.isMoving();
         if (moving and self.tick_count % 2 == 0) {
             self.frame +%= 1;
@@ -685,4 +697,7 @@ test {
     _ = @import("chat_sessions.zig");
     _ = @import("chat_spaces.zig");
     _ = @import("chat_start.zig");
+    _ = @import("chat_talk_test.zig");
+    _ = @import("lyrics.zig");
+    _ = @import("talk.zig");
 }

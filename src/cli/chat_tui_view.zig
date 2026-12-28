@@ -13,6 +13,7 @@ const chat_reel = @import("chat_reel.zig");
 const chat_spaces = @import("chat_spaces.zig");
 const chat_start = @import("chat_start.zig");
 const chat_steps = @import("chat_steps.zig");
+const chat_talk_view = @import("chat_talk_view.zig");
 const dictation = @import("dictation.zig");
 
 const log = std.log.scoped(.chat);
@@ -59,7 +60,9 @@ pub fn renderView(self: *const Model, surf: Surface, theme: Theme) void {
 
     m.sessions.now_s = @intCast(@divTrunc(std.Io.Timestamp.now(m.state.io, .real).nanoseconds, std.time.ns_per_s));
     var p: Page = .init(m, page, theme);
-    if (chat_start.isShown(m) and !m.agents.zoomed and chat_start.render(&p)) {
+    const talks = m.talking.isOn();
+    const stage = !beside and chat_talk_view.isStage(m, w, h);
+    if (!talks and chat_start.isShown(m) and !m.agents.zoomed and chat_start.render(&p)) {
         m.start_row = p.line_row;
         p.line();
         return chat_start.menu(&p);
@@ -72,6 +75,9 @@ pub fn renderView(self: *const Model, surf: Surface, theme: Theme) void {
     p.header();
     if (m.approval_modal.open) {
         p.question();
+    } else if (talks) {
+        chat_talk_view.words(&p);
+        p.strip();
     } else if (m.slide != null) {
         p.top = h - 3;
     } else {
@@ -80,8 +86,9 @@ pub fn renderView(self: *const Model, surf: Surface, theme: Theme) void {
         p.pending();
         p.drawers();
     }
-    p.body(!beside);
+    if (stage) chat_talk_view.cloud(&p) else p.body(!beside);
     p.line();
+    if (talks) chat_start.menu(&p);
 }
 
 fn renderAgents(m: *Model, surf: Surface, theme: Theme, side: bool) void {
@@ -566,6 +573,8 @@ pub const Page = struct {
             const keys = m.approval_modal.keys();
             const n = p.surf.putText(text_x, y, clip(keys[0], end -| text_x).slice, t.muted);
             if (text_x + n + 2 + keys[1].len < end) p.right(end, y, keys[1], t.muted);
+        } else if (m.talking.isOn()) {
+            chat_talk_view.state(p, y, end);
         } else {
             const keys = if (p.keys.len > 0) p.keys else p.usualKeys();
             const key_w: u16 = @intCast(width(keys));
@@ -588,6 +597,10 @@ pub const Page = struct {
         if (m.dictate.phase == .listening and m.motion != .off) {
             if (m.dictate.live) |l| said = l.hearing();
             ln.voice = .{ .ctx = &said, .height = dictation.Levels.heightOf };
+        }
+        // Without the cloud, the line is the voice.
+        if (m.talking.isOn() and m.motion != .off and !chat_talk_view.isStage(m, p.w, p.h)) {
+            ln.voice = .{ .ctx = &m.talking.levels, .height = dictation.Levels.heightOf };
         }
         m.horizon.render(m.gpa, p.surf, t, ln);
     }
@@ -618,7 +631,7 @@ pub const Page = struct {
         // Said after the first answer: the names of the views are not on this page.
         const views = chat_spaces.keys_hint;
         if (m.views_new and m.entries.items.len > 0) return if (steps and p.w >= 76) "ctrl+t opens the steps   " ++ views else views;
-        return if (steps) "ctrl+t opens the steps" else "ctrl+p everything";
+        return if (steps) "ctrl+t opens the steps   ctrl+o talks" else "ctrl+o talks   ctrl+p everything";
     }
 };
 

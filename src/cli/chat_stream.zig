@@ -18,6 +18,7 @@ const chat_pictures = @import("chat_pictures.zig");
 const chat_sessions = @import("chat_sessions.zig");
 const chat_shell = @import("chat_shell.zig");
 const dictation = @import("dictation.zig");
+const talk = @import("talk.zig");
 const chat_desktop = @import("chat_desktop.zig");
 
 const Allocator = std.mem.Allocator;
@@ -230,11 +231,13 @@ pub const ChatAsyncEvent = union(enum) {
     listening,
     /// Words that were said, for the line where one writes.
     dictated: dictation.Heard,
+    /// From the conversation by voice.
+    talk: talk.Told,
 
     /// Comes from the turn that is followed, not from the daemon in general.
     pub fn isOfTurn(self: ChatAsyncEvent) bool {
         return switch (self) {
-            .telemetry, .tasks_snapshot, .models_snapshot, .model_action_done, .shell_done, .picture, .painters, .sessions, .listening, .dictated => false,
+            .telemetry, .tasks_snapshot, .models_snapshot, .model_action_done, .shell_done, .picture, .painters, .sessions, .listening, .dictated, .talk => false,
             else => true,
         };
     }
@@ -244,7 +247,7 @@ pub const ChatAsyncEvent = union(enum) {
         switch (self.*) {
             inline else => |*v| switch (@TypeOf(v.*)) {
                 []u8 => gpa.free(v.*),
-                chat_entry.ToolCall, ToolEndEvent, chat_perms.ApprovalEvent, chat_perms.ResolvedEvent, chat_shell.ShellResultEvent, chat_pictures.Arrival, dictation.Heard => v.deinit(gpa),
+                chat_entry.ToolCall, ToolEndEvent, chat_perms.ApprovalEvent, chat_perms.ResolvedEvent, chat_shell.ShellResultEvent, chat_pictures.Arrival, dictation.Heard, talk.Told => v.deinit(gpa),
                 chat_agents.OwnedTasksSnapshot, chat_sessions.Snapshot => v.deinit(),
                 else => {},
             },
@@ -271,6 +274,9 @@ pub const DesktopBridge = struct {
     desktop_socket: []const u8,
 };
 
+/// What is seen of a turn that is joined: only the rest of it, or all from its first word.
+pub const Joins = enum { on_its_way, from_the_start };
+
 /// Times a lost turn is asked for again, up to 5 s apart: about a minute.
 const max_tries = 15;
 
@@ -288,6 +294,7 @@ pub fn sseTurnWorker(
     cancel_flag: *std.atomic.Value(bool),
     queue: *std.Io.Queue(tui.app.AppEvent(ChatAsyncEvent)),
     desktop_opt: ?DesktopBridge,
+    joins: Joins,
 ) void {
     defer gpa.free(path);
     defer if (body) |b| gpa.free(b);
@@ -303,6 +310,7 @@ pub fn sseTurnWorker(
         session_path: []const u8,
         /// Last event that came, and whether the turn told that it was over.
         seq: u64 = 0,
+        joins: Joins,
         heard: bool = false,
         over: bool = false,
 
@@ -328,7 +336,7 @@ pub fn sseTurnWorker(
                 defer parsed.deinit();
                 const running = parsed.value.status == .running;
                 // A turn joined on its way is seen from now on; what came before is in the session.
-                if (self.seq == 0) self.seq = parsed.value.last_seq;
+                if (self.seq == 0 and self.joins == .on_its_way) self.seq = parsed.value.last_seq;
                 if (self.seq > parsed.value.last_seq) return;
                 self.tellLink(true);
                 tries = 0;
@@ -522,6 +530,7 @@ pub fn sseTurnWorker(
         .endpoint = endpoint,
         .desktop_opt = desktop_opt,
         .queue = queue,
+        .joins = joins,
         .start_ns = std.Io.Clock.awake.now(io).nanoseconds,
         .session_path = path[0 .. std.mem.findLast(u8, path, "/") orelse path.len],
     };

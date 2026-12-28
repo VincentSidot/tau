@@ -23,15 +23,17 @@ pub const WebSocket = struct {
     writing: std.Io.Mutex = .init,
     shut: std.atomic.Value(bool) = .init(false),
 
-    /// Connects and asks for the upgrade. `error.HttpError` when the daemon refuses it.
-    pub fn open(io: std.Io, endpoint: protocol.Endpoint, path: []const u8) ClientError!WebSocket {
+    /// Connects. `hangUp` works from now on, even while the daemon makes one wait.
+    pub fn dial(io: std.Io, endpoint: protocol.Endpoint) ClientError!WebSocket {
         if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.IoFailed;
-        const stream = try http.connectEndpoint(io, endpoint);
-        errdefer stream.close(io);
-        const fd = stream.socket.handle;
+        return .{ .io = io, .stream = try http.connectEndpoint(io, endpoint) };
+    }
 
+    /// Asks for the door at `path`. `error.HttpError` when the daemon refuses it.
+    pub fn upgrade(self: *WebSocket, path: []const u8) ClientError!void {
+        const fd = self.stream.socket.handle;
         var seed: [16]u8 = undefined;
-        io.random(&seed);
+        self.io.random(&seed);
         var key: [24]u8 = undefined;
         _ = std.base64.standard.Encoder.encode(&key, &seed);
         var buf: [1024]u8 = undefined;
@@ -50,7 +52,6 @@ pub const WebSocket = struct {
         }
         const status = wire.parseHttpStatus(buf[0..n]) orelse return error.MalformedResponse;
         if (status != 101) return error.HttpError;
-        return .{ .io = io, .stream = stream };
     }
 
     /// Ends the connection for both sides: who reads or writes comes back at once.
@@ -187,8 +188,9 @@ test "a conversation both ways, with a ping, a message in parts and a long one" 
     var got: [3][300]u8 = undefined;
     var lens: [3]usize = @splat(0);
     const other = try std.Thread.spawn(.{}, side.run, .{ &srv, io, &got, &lens });
-    var ws = try WebSocket.open(io, .{ .tcp = .{ .host = "127.0.0.1", .port = srv.socket.address.getPort() } }, "/x");
+    var ws = try WebSocket.dial(io, .{ .tcp = .{ .host = "127.0.0.1", .port = srv.socket.address.getPort() } });
     defer ws.close();
+    try ws.upgrade("/x");
     var room: std.ArrayList(u8) = .empty;
     defer room.deinit(gpa);
     try std.testing.expect(ws.sendText("yes"));

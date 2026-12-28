@@ -48,16 +48,13 @@ fn walk(m: *Model, back: bool) void {
     m.picked = if (to == 0) .nothing else .{ .choice = to - 1 };
 }
 
-/// Keys of the start screen. Returns `false` for all those that belong to the page.
-pub fn handleKey(m: *Model, k: tui.input.KeyEvent, ctx: *Ctx) Allocator.Error!bool {
-    if (!isShown(m) or (m.autocomplete_open and m.autocomplete.matchCount() > 0)) return false;
+/// Keys that go through a sentence and change it. Returns `false` for all the others.
+pub fn sentenceKey(m: *Model, k: tui.input.KeyEvent, ctx: *Ctx) Allocator.Error!bool {
     if (k.code == .tab and !k.mods.ctrl and !k.mods.alt) {
         walk(m, k.mods.shift);
         ctx.markDirty();
         return true;
     }
-    const empty = m.editor.slice().len == 0;
-    const n: u8 = @intCast(chat_sentence.topics(m).len);
     if (m.menu.open) {
         const t = topic(m);
         var room: chat_sentence.Room = .{};
@@ -68,16 +65,36 @@ pub fn handleKey(m: *Model, k: tui.input.KeyEvent, ctx: *Ctx) Allocator.Error!bo
         try chat_sentence.take(m, t, out, ctx);
         return true;
     }
-    if (k.mods.ctrl or k.mods.alt) return false;
+    if (m.picked != .choice or k.mods.ctrl or k.mods.alt) return false;
+    const n: u8 = @intCast(chat_sentence.topics(m).len);
     switch (k.code) {
         .left, .right => {
-            if (!empty or m.picked != .choice) return false;
+            if (m.editor.slice().len > 0) return false;
             m.picked = .{ .choice = (m.picked.choice + if (k.code == .right) @as(u8, 1) else n - 1) % n };
         },
+        .down, .enter => openMenu(m),
+        .escape => m.picked = .nothing,
+        .char => |c| {
+            if (c != ' ') return false;
+            openMenu(m);
+        },
+        else => return false,
+    }
+    ctx.markDirty();
+    return true;
+}
+
+/// Keys of the start screen. Returns `false` for all those that belong to the page.
+pub fn handleKey(m: *Model, k: tui.input.KeyEvent, ctx: *Ctx) Allocator.Error!bool {
+    if (!isShown(m) or (m.autocomplete_open and m.autocomplete.matchCount() > 0)) return false;
+    if (try sentenceKey(m, k, ctx)) return true;
+    if (k.mods.ctrl or k.mods.alt) return false;
+    const empty = m.editor.slice().len == 0;
+    switch (k.code) {
         .up, .down => {
             const down = k.code == .down;
             switch (m.picked) {
-                .choice => if (down) openMenu(m) else return false,
+                .choice => return false,
                 .nothing => {
                     if (!empty or !down or pastCount(m) == 0) return false;
                     m.picked = .{ .past = 0 };
@@ -90,21 +107,13 @@ pub fn handleKey(m: *Model, k: tui.input.KeyEvent, ctx: *Ctx) Allocator.Error!bo
             m.picked = .nothing;
         },
         .enter => {
-            if (m.picked == .choice) {
-                openMenu(m);
-                ctx.markDirty();
-                return true;
-            }
             if (m.picked != .past or !empty) return false;
             const it = m.sessions.recent(m.picked.past) orelse return false;
             try chat_sessions.openSession(m, it.id, ctx.io);
         },
-        .char => |c| {
-            if (c != ' ' or m.picked != .choice) {
-                m.picked = .nothing;
-                return false;
-            }
-            openMenu(m);
+        .char => {
+            m.picked = .nothing;
+            return false;
         },
         else => return false,
     }
@@ -124,7 +133,7 @@ fn openMenu(m: *Model) void {
 
 /// A press on the page: on a word it opens its list, on a value it takes it.
 pub fn press(m: *Model, col: u16, row: u16, ctx: *Ctx) Allocator.Error!bool {
-    if (!isShown(m)) return false;
+    if (!isShown(m) and !m.talking.isOn()) return false;
     if (m.menu.open) {
         const t = topic(m);
         var room: chat_sentence.Room = .{};
@@ -133,6 +142,8 @@ pub fn press(m: *Model, col: u16, row: u16, ctx: *Ctx) Allocator.Error!bool {
         try chat_sentence.take(m, t, out, ctx);
         return true;
     }
+    // In a conversation the sentence is only there once it was asked for.
+    if (m.talking.isOn() and m.picked != .choice) return false;
     for (m.word_places[0..chat_sentence.topics(m).len], 0..) |r, i| {
         if (row != r.y or col < r.x or col >= r.x + r.w) continue;
         m.picked = .{ .choice = @intCast(i) };
@@ -233,8 +244,8 @@ pub fn render(p: *Page) bool {
     return true;
 }
 
-/// "tau uses every tool, asks first, …": returns the row of its last line.
-fn sentence(p: *Page, first: u16) u16 {
+/// "tau uses every tool, asks first, …", from the row `first`: returns the row of its last line.
+pub fn sentence(p: *Page, first: u16) u16 {
     const m = p.m;
     const t = p.theme;
     const edge = @min(p.w - 8, 66);
@@ -246,7 +257,7 @@ fn sentence(p: *Page, first: u16) u16 {
         var room: chat_sentence.Room = .{};
         const words = chat_sentence.wordsOf(m, part, &room);
         const n: u16 = @intCast(width(words));
-        x += p.surf.putText(x, y, chat_sentence.lead(part), t.muted);
+        x += p.surf.putText(x, y, chat_sentence.lead(part, i == 0), t.muted);
         if (x + n > edge) {
             y += 1;
             x = text_x;

@@ -16,10 +16,10 @@ const dropdown = tui.widgets.dropdown;
 const Option = dropdown.Option;
 
 /// What one part of a sentence is about.
-pub const Topic = enum { tools, guard, effort, memory, drafts, shape, painter, check, rounds };
+pub const Topic = enum { voice, pace, hands, tools, guard, effort, memory, drafts, shape, painter, check, rounds };
 
 /// Most parts a sentence has.
-pub const max_parts = 5;
+pub const max_parts = 6;
 
 /// A value of a setting: what the command takes, the words of the sentence, and the list.
 const Way = struct { value: []const u8, words: []const u8, hint: []const u8 = "" };
@@ -42,6 +42,10 @@ const efforts = [_]Way{
     .{ .value = "medium", .words = "for a while" },
     .{ .value = "high", .words = "for a long time", .hint = "the slowest, for hard questions" },
 };
+const hearings = [_]Way{
+    .{ .value = "free", .words = "listens all the time", .hint = "it knows when you are done" },
+    .{ .value = "hold", .words = "listens while you hold space", .hint = "in a noisy room" },
+};
 const memories = [_]Way{
     .{ .value = "keep", .words = "keeps this thread" },
     .{ .value = "private", .words = "keeps nothing", .hint = "gone when you leave it" },
@@ -55,14 +59,17 @@ pub const Room = struct {
 
 /// The parts of the sentence as it is now.
 pub fn topics(m: *const Model) []const Topic {
+    if (m.talking.isOn()) return &.{ .voice, .pace, .hands, .tools, .guard, .effort };
     if (!m.imagine.on) return &.{ .tools, .guard, .effort, .memory };
     return if (m.imagine.check) &.{ .drafts, .shape, .painter, .check, .rounds } else &.{ .drafts, .shape, .painter, .check };
 }
 
-/// What is written before a part.
-pub fn lead(t: Topic) []const u8 {
+/// What is written before a part, `first` of its sentence or not.
+pub fn lead(t: Topic, first: bool) []const u8 {
     return switch (t) {
-        .tools => "tau ",
+        .tools => if (first) "tau " else ", ",
+        .voice => "tau speaks as ",
+        .pace, .hands => ", ",
         .drafts => "tau draws ",
         .guard, .check => ", ",
         .effort => ", thinks ",
@@ -81,6 +88,10 @@ pub fn wordsOf(m: *const Model, t: Topic, room: *Room) []const u8 {
     }
     const ui = &m.imagine;
     return switch (t) {
+        .voice => if (m.talking.voices.len == 0) "it likes" else m.talking.voices.list[m.talking.voices.now].label.slice(),
+        .pace => for (paces) |w| {
+            if (w.n == m.talking.pace) break w.name;
+        } else std.mem.print(&room.text, "at {d} % of its pace", .{m.talking.pace}) catch "at a pace",
         .drafts => if (ui.drafts == 1) "one picture" else std.mem.print(&room.text, "{d} drafts", .{ui.drafts}) catch "drafts",
         .shape => if (ui.shape == 0) "in the format that fits" else std.mem.print(&room.text, "in {s}", .{ui.aspect()}) catch "in a format",
         .painter => ui.painterName() orelse "the model that fits",
@@ -90,7 +101,7 @@ pub fn wordsOf(m: *const Model, t: Topic, room: *Room) []const u8 {
             1 => "retouches once",
             else => std.mem.print(&room.text, "retouches up to {d} times", .{n}) catch "retouches",
         } else "retouches as many times as it wants",
-        .tools, .guard, .effort, .memory => "",
+        .hands, .tools, .guard, .effort, .memory => "",
     };
 }
 
@@ -104,6 +115,14 @@ pub fn choices(m: *const Model, t: Topic, room: *Room) dropdown.Choices {
     }
     const ui = &m.imagine;
     switch (t) {
+        .voice => {
+            for (m.talking.voices.slice(), 0..) |*v, i| o[i] = .{ .name = v.label.slice(), .hint = v.lang.slice(), .on = i == m.talking.voices.now };
+            return .{ .options = o[0..m.talking.voices.len], .empty = "tau did not say yet" };
+        },
+        .pace => {
+            for (paces, 0..) |w, i| o[i] = .{ .name = w.name, .hint = w.hint, .on = w.n == m.talking.pace };
+            return .{ .options = o[0..paces.len], .number = .{ .min = 50, .max = 150 } };
+        },
         .drafts => {
             for (draft_ways, 0..) |w, i| o[i] = .{ .name = w.name, .hint = w.hint, .on = w.n == ui.drafts };
             return .{ .options = o[0..draft_ways.len], .number = .{ .min = 1, .max = chat_imagine.max_drafts } };
@@ -126,7 +145,7 @@ pub fn choices(m: *const Model, t: Topic, room: *Room) dropdown.Choices {
             o[1] = .{ .name = "you choose", .hint = "it shows the drafts and stops there", .on = !ui.check };
             return .{ .options = o[0..2] };
         },
-        .tools, .guard, .effort, .memory => return .{ .options = &.{} },
+        .hands, .tools, .guard, .effort, .memory => return .{ .options = &.{} },
     }
 }
 
@@ -136,11 +155,15 @@ pub fn take(m: *Model, t: Topic, out: dropdown.Outcome, ctx: *Ctx) Allocator.Err
     switch (out) {
         .none, .closed => {},
         .number => |n| switch (t) {
+            .pace => m.talking.pace = @intCast(n),
             .drafts => ui.drafts = @intCast(n),
             .rounds => ui.rounds = @intCast(n),
-            .tools, .guard, .effort, .memory, .shape, .painter, .check => {},
+            .voice, .hands, .tools, .guard, .effort, .memory, .shape, .painter, .check => {},
         },
         .take => |i| switch (t) {
+            .voice => m.talking.voices.now = i,
+            .pace => m.talking.pace = paces[i].n,
+            .hands => m.talking.hands = i == 0,
             .tools => try chat_agents.handleSlashTui(m, .{ .allow = tools[i].value }, ctx),
             .guard => try chat_agents.handleSlashTui(m, .{ .guard = guards[i].value }, ctx),
             .effort => try chat_agents.handleSlashTui(m, .{ .reasoning = efforts[i].value }, ctx),
@@ -158,6 +181,12 @@ pub fn take(m: *Model, t: Topic, out: dropdown.Outcome, ctx: *Ctx) Allocator.Err
     if (m.toast_level != .err) m.toast_len = 0;
 }
 
+const paces = [_]struct { n: u8, name: []const u8, hint: []const u8 = "" }{
+    .{ .n = 80, .name = "slowly", .hint = "80 %" },
+    .{ .n = 100, .name = "at its own pace", .hint = "100 %" },
+    .{ .n = 115, .name = "a little faster", .hint = "115 %" },
+    .{ .n = 130, .name = "fast", .hint = "130 %" },
+};
 const draft_ways = [_]struct { n: u8, name: []const u8, hint: []const u8 = "" }{
     .{ .n = 1, .name = "one picture", .hint = "the fastest" },
     .{ .n = 2, .name = "2 drafts" },
@@ -173,21 +202,23 @@ const round_ways = [_]struct { n: ?u8, name: []const u8, hint: []const u8 = "" }
 
 fn waysOf(t: Topic) ?[]const Way {
     return switch (t) {
+        .hands => &hearings,
         .tools => &tools,
         .guard => &guards,
         .effort => &efforts,
         .memory => &memories,
-        .drafts, .shape, .painter, .check, .rounds => null,
+        .voice, .pace, .drafts, .shape, .painter, .check, .rounds => null,
     };
 }
 
 fn current(m: *const Model, t: Topic) []const u8 {
     return switch (t) {
+        .hands => if (m.talking.hands) "free" else "hold",
         .tools => m.state.tool_mode orelse m.state.allowed_tools_csv orelse "all",
         .guard => m.sandbox_badge.guardSlice(),
         .effort => m.state.reasoning orelse "default",
         .memory => if (m.state.private) "private" else "keep",
-        .drafts, .shape, .painter, .check, .rounds => "",
+        .voice, .pace, .drafts, .shape, .painter, .check, .rounds => "",
     };
 }
 

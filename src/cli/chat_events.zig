@@ -11,6 +11,7 @@ const chat_films = @import("chat_films.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_pictures = @import("chat_pictures.zig");
 const chat_shell = @import("chat_shell.zig");
+const chat_talk = @import("chat_talk.zig");
 const chat_tui = @import("chat_tui.zig");
 
 const Allocator = std.mem.Allocator;
@@ -47,6 +48,7 @@ pub fn handleAsyncEvent(
         },
         .listening => chat_dictate.clock(self, ctx),
         .dictated => |heard| try chat_dictate.take(self, heard, ctx),
+        .talk => |told| try chat_talk.take(self, told, ctx),
         .painters => |got| {
             self.imagine.apply(got);
             ctx.markDirty();
@@ -64,6 +66,7 @@ pub fn handleAsyncEvent(
             self.agents.recordMainDelta(.generating, txt, false);
             const entry = try self.ensureActiveAssistant();
             try entry.appendText(self.gpa, txt, self.now_ms);
+            try chat_talk.wrote(self, txt);
             self.tail_version +%= 1;
             ctx.markDirty();
         },
@@ -319,7 +322,7 @@ pub fn joinTurn(self: *ChatTuiModel, ctx: *tui.app.Context(CustomEvent)) Allocat
         return sendWaiting(self, ctx);
     }
     self.turn_cancel.store(false, .release);
-    self.turn_future = ctx.io.concurrent(chat_stream.sseTurnWorker, .{ self.gpa, ctx.io, self.state.endpoint, null, path, null, &self.turn_cancel, ctx.queue, null }) catch return error.OutOfMemory;
+    self.turn_future = ctx.io.concurrent(chat_stream.sseTurnWorker, .{ self.gpa, ctx.io, self.state.endpoint, null, path, null, &self.turn_cancel, ctx.queue, null, .on_its_way }) catch return error.OutOfMemory;
     self.streaming = true;
     self.stale = true;
     self.joined = true;

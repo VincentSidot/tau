@@ -115,7 +115,7 @@ pub fn stop(m: *Model) void {
 pub fn play(m: *Model, name: Name) void {
     const f = &m.films;
     const env = m.state.term_env;
-    if (m.dictate.isOn()) return;
+    if (m.dictate.isOn() or m.talking.isOn()) return;
     if (m.motion != .all or env.remote or env.no_color or !m.focus) {
         if (isShort(soundOf(name))) m.hear(soundOf(name));
         return;
