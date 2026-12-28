@@ -202,7 +202,8 @@ pub const Page = struct {
             x = states.render(p.surf, p.edge, p.edge / 2);
         }
         if (named) return chat_spaces.render(m, p.surf, t, x);
-        _ = p.surf.putText(text_x, 0, clip(m.title(), x -| (text_x + 2)).slice, t.soft);
+        var name: [640]u8 = undefined;
+        _ = p.surf.putText(text_x, 0, tui.unicode.shorten(&name, m.title(), x -| (text_x + 2)), t.soft);
     }
 
     /// The model that answers, in short; `null` when none is loaded.
@@ -529,7 +530,19 @@ pub const Page = struct {
     /// A picture that left the screen may have left the terminal too: it is sent again.
     fn reviveImages(p: *Page) void {
         var buf: [32]u32 = undefined;
-        const vanished = p.surf.screen.drainVanishedImageIds(&buf);
+        const screen = p.surf.screen;
+        const vanished = screen.drainVanishedImageIds(&buf);
+        if (p.m.pictures_era != screen.era()) {
+            p.m.pictures_era = screen.era();
+            p.m.math_cache.forgetUploads();
+            p.m.image_cache.clear();
+            for (p.m.entries.items) |*e| for (e.images.items) |*img| {
+                img.needs_reupload = true;
+            };
+            if (p.m.editor.activePreviewAttachmentMut()) |att| {
+                _ = tui.widgets.attachments.AttachmentStore.ensureKittyUploaded(att, screen, &p.m.image_cache) catch |err| log.warn("the picture on the line could not be sent again: {t}", .{err});
+            }
+        }
         if (vanished.len == 0) return;
         p.m.math_cache.markVanished(vanished);
         for (p.m.entries.items) |*e| for (e.images.items) |*img| {

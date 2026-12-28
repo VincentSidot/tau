@@ -342,6 +342,8 @@ pub const Screen = struct {
     /// Cursor as the terminal shows it since the last frame (`null`: hidden).
     front_cursor: ?[2]u16 = null,
     force_full_redraw: bool = true,
+    /// Times the terminal was cleared. It drops every picture then, even those not on the screen.
+    clears: u32 = 0,
     /// Our own background, when the terminal took one, and the one shown since the last frame.
     ground: ?[3]u8 = null,
     front_ground: ?[3]u8 = null,
@@ -404,6 +406,11 @@ pub const Screen = struct {
     /// Marks the next `diffToSlice` / `flush` to redraw every cell (e.g. after `Ctrl+L`).
     pub fn invalidate(self: *Screen) void {
         self.force_full_redraw = true;
+    }
+
+    /// Changes each time the terminal loses its pictures: one sent in another era is to be sent again.
+    pub fn era(self: *const Screen) u32 {
+        return self.clears +% @intFromBool(self.force_full_redraw);
     }
 
     /// Queues a Kitty direct image upload to be emitted atomically in the next frame.
@@ -477,6 +484,7 @@ pub const Screen = struct {
         // Clearing may drop pictures too: it goes before the uploads.
         if (self.force_full_redraw) {
             try self.out.appendSlice(self.gpa, "\x1b[0m\x1b[2J\x1b[H");
+            self.clears +%= 1;
         }
 
         // Flush any queued Kitty image uploads / evictions first.

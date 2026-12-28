@@ -339,6 +339,17 @@ pub fn truncateToWidth(text: []const u8, max_cols: usize) TruncateResult {
     return .{ .slice = text[0..end_byte], .cols = cols, .truncated = false };
 }
 
+/// `text` in at most `max_cols` columns, with a sign where it was cut.
+pub fn shorten(buf: []u8, text: []const u8, max_cols: usize) []const u8 {
+    const sign = "…";
+    if (!truncateToWidth(text, max_cols).truncated) return text;
+    var cut = truncateToWidth(text, max_cols -| 1).slice;
+    while (cut.len + sign.len > buf.len) cut = truncateToWidth(cut, displayWidth(cut) -| 1).slice;
+    cut = std.mem.trimEnd(u8, cut, " ,.:;");
+    if (max_cols == 0) return "";
+    return std.mem.print(buf, "{s}" ++ sign, .{cut}) catch cut;
+}
+
 // ---- Unit tests ------------------------------------------------------------
 
 test "codepointWidth classifies ASCII, French accents, CJK, combining marks, and emoji" {

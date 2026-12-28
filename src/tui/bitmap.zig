@@ -86,7 +86,13 @@ pub const PictureCache = struct {
     /// First id used with the terminal, away from those of photographs and formulas.
     const first_id: u32 = 700;
 
-    const Entry = struct { key: u64 = 0, used: u64 = 0, png: []u8 = &.{} };
+    const Entry = struct {
+        key: u64 = 0,
+        used: u64 = 0,
+        png: []u8 = &.{},
+        /// When the terminal got it, see `buffer.Screen.era`.
+        era: u32 = 0,
+    };
 
     /// Releases every drawing kept in memory.
     pub fn deinit(self: *PictureCache, gpa: Allocator) void {
@@ -94,14 +100,17 @@ pub const PictureCache = struct {
         self.* = .{};
     }
 
-    /// Id of the drawing made for `key`, when there is one. After a full repaint it is sent again.
+    /// Id of the drawing made for `key`, when there is one. It is sent again when the terminal lost it.
     pub fn find(self: *PictureCache, screen: *buffer.Screen, key: u64) Allocator.Error!?u32 {
         for (&self.entries, 0..) |*e, i| {
             if (e.png.len == 0 or e.key != key) continue;
             self.clock += 1;
             e.used = self.clock;
             const id = first_id + @as(u32, @intCast(i));
-            if (screen.force_full_redraw) try screen.queueImageUploadDirect(id, .png, 0, 0, e.png);
+            if (e.era != screen.era()) {
+                try screen.queueImageUploadDirect(id, .png, 0, 0, e.png);
+                e.era = screen.era();
+            }
             return id;
         }
         return null;
@@ -128,10 +137,34 @@ pub const PictureCache = struct {
         try screen.queueImageUploadDirect(id, .png, 0, 0, png);
         gpa.free(e.png);
         self.clock += 1;
-        e.* = .{ .key = key, .used = self.clock, .png = png };
+        e.* = .{ .key = key, .used = self.clock, .png = png, .era = screen.era() };
         return id;
     }
 };
+
+test "a drawing the terminal lost while it was not shown is sent again" {
+    const gpa = std.testing.allocator;
+    var pictures: PictureCache = .{};
+    defer pictures.deinit(gpa);
+    var screen = buffer.Screen.init(gpa);
+    defer screen.deinit();
+    screen.kitty_graphics = true;
+    try screen.resize(20, 4);
+    var b = try Bitmap.init(gpa, 8, 8, 1);
+    defer b.deinit(gpa);
+    screen.beginFrame();
+    _ = try pictures.put(gpa, &screen, 1, &b, &.{.{ 1, 2, 3 }});
+    _ = try screen.diffToSlice();
+    // Cleared while nobody asks for it: the frame that shows it next must bring it.
+    try screen.resize(30, 4);
+    screen.beginFrame();
+    _ = try screen.diffToSlice();
+    for ([_]bool{ true, false }) |sent| {
+        screen.beginFrame();
+        _ = try pictures.find(&screen, 1);
+        try std.testing.expectEqual(sent, std.mem.find(u8, try screen.diffToSlice(), "a=t") != null);
+    }
+}
 
 fn round(v: f32) i32 {
     return @intFromFloat(@floor(v + 0.5));

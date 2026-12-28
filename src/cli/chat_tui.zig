@@ -62,6 +62,8 @@ pub const ChatTuiModel = struct {
     autocomplete: tui.widgets.SelectList = .{ .title = "Commands", .aside = "enter runs it   tab fills it in", .max_visible = 7 },
     image_cache: tui.graphics.ImageCache(32) = .{},
     math_cache: tui.widgets.math_png.MathPngCache = .{},
+    /// The terminal had its pictures in this era, see `Screen.era`.
+    pictures_era: u32 = 0,
     math_mode: tui.widgets.math_png.MathRenderMode = .png_hd,
     telemetry: chat_stream.TelemetrySnapshot = .{},
     agents: chat_agents.AgentPanelState = .{},

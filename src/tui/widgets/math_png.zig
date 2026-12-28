@@ -200,6 +200,11 @@ pub const MathPngCache = struct {
         }
     }
 
+    /// The terminal was cleared: it has none of them any more.
+    pub fn forgetUploads(self: *MathPngCache) void {
+        for (&self.entries) |*e| e.uploaded = false;
+    }
+
     /// Queues Kitty image deletions and direct PNG uploads onto `screen` for any
     /// newly rasterized or evicted math entries (0 work when cache is warm).
     pub fn flushUploads(self: *MathPngCache, screen: *buffer.Screen) Allocator.Error!void {

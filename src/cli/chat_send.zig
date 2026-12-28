@@ -257,7 +257,7 @@ pub fn openCommandPalette(self: *ChatTuiModel) void {
 /// Uploads the currently hovered/focused image attachment chip to Kitty Graphics if needed.
 pub fn ensureActivePopoverUploaded(self: *ChatTuiModel, ctx: *tui.app.Context(CustomEvent)) Allocator.Error!void {
     if (self.editor.activePreviewAttachmentMut()) |att| {
-        if (att.kind == .image and att.kind.image.kitty_image_id == 0) {
+        if (att.kind == .image) {
             _ = try tui.widgets.attachments.AttachmentStore.ensureKittyUploaded(att, ctx.screen, &self.image_cache);
         }
     }

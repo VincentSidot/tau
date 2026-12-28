@@ -15,6 +15,8 @@ pub const EntryImage = struct {
     state: State = .ready,
     /// The drawing `index` of the action `call_id`: a new version takes the same place.
     call_id: []u8 = &.{},
+    /// Block of that action: some engines give the same name to an action of each step.
+    block: usize = 0,
     index: u32 = 0,
     /// Where the session keeps it: `media:…`, or `artifact:…` for the one that was kept in the end.
     src: []u8 = &.{},
@@ -327,13 +329,20 @@ pub const ChatEntry = struct {
     pub fn startTool(self: *ChatEntry, gpa: Allocator, call: ToolCall, now_ms: i64) Allocator.Error!void {
         var own = call;
         errdefer own.deinit(gpa);
-        // The same call may be announced twice (when it starts, then when it is handed to us).
-        if (own.call_id.len > 0 and self.findCall(own.call_id) != null) {
+        if (own.call_id.len > 0 and self.isAnnounced(own.call_id)) {
             own.deinit(gpa);
             return;
         }
         self.settleWords(now_ms);
         try self.blocks.append(gpa, .{ .kind = .tool, .call = own, .since_ms = now_ms });
+    }
+
+    /// The same call may be announced twice: when it starts, then when it is handed to us. Once it is
+    /// over, or tau went on, the name is free: some engines count from one again at each step.
+    fn isAnnounced(self: *const ChatEntry, call_id: []const u8) bool {
+        const at = self.callAt(call_id) orelse return false;
+        for (self.blocks.items[at + 1 ..]) |b| if (b.kind != .tool and b.kind != .ask) return false;
+        return self.blocks.items[at].call.?.exit_code == null;
     }
 
     /// Closes the action `call_id` (the latest open one when it has no id) with its result.
@@ -355,13 +364,17 @@ pub const ChatEntry = struct {
 
     /// The action with this id; the latest one without a result when it has none.
     pub fn findCall(self: *ChatEntry, call_id: []const u8) ?*EntryBlock {
+        return &self.blocks.items[self.callAt(call_id) orelse return null];
+    }
+
+    fn callAt(self: *const ChatEntry, call_id: []const u8) ?usize {
         var i = self.blocks.items.len;
         while (i > 0) {
             i -= 1;
             const blk = &self.blocks.items[i];
             const call = blk.call orelse continue;
-            if (call_id.len == 0 and call.exit_code == null) return blk;
-            if (call_id.len > 0 and std.mem.eql(u8, call.call_id, call_id)) return blk;
+            if (call_id.len == 0 and call.exit_code == null) return i;
+            if (call_id.len > 0 and std.mem.eql(u8, call.call_id, call_id)) return i;
         }
         return null;
     }
@@ -375,20 +388,22 @@ pub const ChatEntry = struct {
 
     /// The place of the drawing `index` of `call_id`, made when it is new.
     pub fn drawingPlace(self: *ChatEntry, gpa: Allocator, call_id: []const u8, index: u32) Allocator.Error!*EntryImage {
+        const block = self.callAt(call_id) orelse 0;
         for (self.images.items) |*img| {
-            if (img.index == index and std.mem.eql(u8, img.call_id, call_id)) return img;
+            if (img.index == index and img.block == block and std.mem.eql(u8, img.call_id, call_id)) return img;
         }
         const own = try gpa.dupe(u8, call_id);
         errdefer gpa.free(own);
-        try self.images.append(gpa, .{ .call_id = own, .index = index });
+        try self.images.append(gpa, .{ .call_id = own, .block = block, .index = index });
         return &self.images.items[self.images.items.len - 1];
     }
 
     /// The drawing `call_id` failed: its last preview is not a picture.
     pub fn dropDrawing(self: *ChatEntry, gpa: Allocator, call_id: []const u8) void {
+        const block = self.callAt(call_id) orelse 0;
         var i: usize = 0;
         while (i < self.images.items.len) {
-            if (call_id.len == 0 or !std.mem.eql(u8, self.images.items[i].call_id, call_id)) {
+            if (call_id.len == 0 or self.images.items[i].block != block or !std.mem.eql(u8, self.images.items[i].call_id, call_id)) {
                 i += 1;
                 continue;
             }
@@ -509,6 +524,25 @@ test "an answer keeps its blocks in order, with their time and their result" {
     try std.testing.expectEqual(null, b[2].call.?.exit_code);
     try std.testing.expectEqual(4000, b[2].ms);
     try std.testing.expectEqual(Act.read, b[2].call.?.act);
+}
+
+test "an action with the name of one that is over is another action, and so are its pictures" {
+    const gpa = std.testing.allocator;
+    var e: ChatEntry = .{ .role = .assistant };
+    defer e.deinit(gpa);
+    for ([_][]const u8{ "The first one:", "Another try:" }) |words| {
+        try e.appendText(gpa, words, 0);
+        // Announced when it starts, then when it is handed to us.
+        for (0..2) |_| try e.startTool(gpa, try .init(gpa, "call_1", "generate_image", "{}", .image), 0);
+        for (0..2) |_| _ = try e.drawingPlace(gpa, "call_1", 0);
+        try e.endTool(gpa, "call_1", "done", 0, 0);
+    }
+    try std.testing.expectEqual(4, e.blocks.items.len);
+    try std.testing.expectEqualStrings("Another try:", e.blocks.items[2].body.items);
+    try std.testing.expectEqual(2, e.images.items.len);
+    e.dropDrawing(gpa, "call_1");
+    try std.testing.expectEqual(1, e.images.items.len);
+    try std.testing.expectEqual(1, e.images.items[0].block);
 }
 
 test "arguments that are not JSON still give an action" {

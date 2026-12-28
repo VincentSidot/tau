@@ -124,8 +124,37 @@ pub fn sendPreview(gpa: Allocator, io: std.Io, queue: *Queue, ev: protocol.TurnE
     const bytes = gpa.alloc(u8, len) catch return;
     defer gpa.free(bytes);
     decoder.decode(bytes, b64) catch return;
-    var picture = Picture.fromFile(gpa, bytes) catch |err| return log.debug("preview skipped: {t}", .{err});
+    const file = soften(gpa, bytes) catch |err| return log.debug("preview skipped: {t}", .{err});
+    defer gpa.free(file);
+    var picture = Picture.fromFile(gpa, file) catch |err| return log.debug("preview skipped: {t}", .{err});
     send(gpa, io, queue, ev.call_id orelse "", ev.image orelse 0, "", picture) catch picture.deinit(gpa);
+}
+
+/// A preview is worked out by squares of two by two pixels that do not quite agree: a mesh of thin
+/// lines, which this takes away. Each pixel counts for a half, and its neighbors for a quarter each.
+fn soften(gpa: Allocator, file: []const u8) Picture.Error![]u8 {
+    var img = protocol.png.decodeRgb(gpa, file) catch |err| switch (err) {
+        error.UnsupportedFormat => return gpa.dupe(u8, file),
+        else => return err,
+    };
+    defer img.deinit(gpa);
+    const row = @as(usize, img.width) * 3;
+    const line = try gpa.alloc(u8, @max(row, img.height));
+    defer gpa.free(line);
+    for (0..img.height) |y| {
+        const px = img.pixels[y * row ..][0..row];
+        @memcpy(line[0..row], px);
+        for (px, 0..) |*p, i| p.* = mean(if (i < 3) line[i] else line[i - 3], line[i], if (i + 3 < row) line[i + 3] else line[i]);
+    }
+    for (0..row) |x| {
+        for (0..img.height) |y| line[y] = img.pixels[y * row + x];
+        for (0..img.height) |y| img.pixels[y * row + x] = mean(line[y -| 1], line[y], line[@min(y + 1, img.height - 1)]);
+    }
+    return protocol.png.encodeRgb(gpa, img);
+}
+
+fn mean(before: u8, own: u8, after: u8) u8 {
+    return @intCast((@as(u16, before) + 2 * @as(u16, own) + after + 2) / 4);
 }
 
 /// Fetches what the action `call_id` drew, as the session keeps it.
@@ -231,6 +260,21 @@ test "a large picture is shrunk for the terminal, and keeps a small copy for the
     try std.testing.expectEqual(384, p.h);
     try std.testing.expectEqual(96, p.mosaic.?.width);
     try std.testing.expectError(error.InvalidPng, Picture.fromFile(gpa, "not a picture"));
+}
+
+test "a preview has no mesh" {
+    const gpa = std.testing.allocator;
+    var px: [16 * 12 * 3]u8 = undefined;
+    for (0..12) |y| for (0..16) |x| {
+        px[(y * 16 + x) * 3 ..][0..3].* = @splat(@intCast(100 + 24 * (x % 2) + 16 * (y % 2)));
+    };
+    const file = try protocol.png.encodeRgb(gpa, .{ .width = 16, .height = 12, .pixels = &px });
+    defer gpa.free(file);
+    const soft = try soften(gpa, file);
+    defer gpa.free(soft);
+    var img = try protocol.png.decodeRgb(gpa, soft);
+    defer img.deinit(gpa);
+    for (1..11) |y| for (1..15) |x| try std.testing.expectApproxEqAbs(120, @as(f32, @floatFromInt(img.pixels[(y * 16 + x) * 3])), 1);
 }
 
 test "progress is said in words" {
