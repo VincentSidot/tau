@@ -11,7 +11,9 @@ const live_neutrino_loras: []const u8 =
     \\  "loras": [
     \\    {
     \\      "id": "qwen21/NSFW Qwen by TheseAlpacas V2",
-    \\      "title": "NSFW Qwen Lora V2_copy",
+    \\      "title": "NSFW Qwen by TheseAlpacas V2",
+    \\      "file": "/data/comfy/loras/qwen21/NSFW Qwen by TheseAlpacas V2.safetensors",
+    \\      "trained_as": "NSFW Qwen Lora V2_copy",
     \\      "models": ["qwen-image-2.1-turbo"],
     \\      "trained_on": "qwen_image_2",
     \\      "rank": 16,
@@ -188,6 +190,18 @@ test "daemon #69: opt-in empty default, ?all=1 catalogue, encoded & raw slash ID
     try std.testing.expect(std.mem.find(u8, all0_body, "\"fits\":[]") != null);
     try std.testing.expect(std.mem.find(u8, all0_body, "\"trained_on\":\"MOSS-Image/lora\"") != null);
     try std.testing.expect(std.mem.find(u8, all0_body, "\"size_mib\":36") != null);
+    // `#75`: `?all=1` carries `file` and `trained_as` when Neutrino sends them, and omits them when absent!
+    try std.testing.expect(std.mem.find(u8, all0_body, "\"file\":\"/data/comfy/loras/qwen21/NSFW Qwen by TheseAlpacas V2.safetensors\"") != null);
+    try std.testing.expect(std.mem.find(u8, all0_body, "\"trained_as\":\"NSFW Qwen Lora V2_copy\"") != null);
+    // Verify older-Neutrino entry (`grainscape_qwen21`, no `file`/`trained_as`) omits both keys cleanly.
+    var all0_parsed = try std.json.parseFromSlice(std.json.Value, gpa, all0_body, .{});
+    defer all0_parsed.deinit();
+    for (all0_parsed.value.object.get("loras").?.array.items) |it| {
+        if (std.mem.eql(u8, it.object.get("id").?.string, "qwen21/grainscape_qwen21")) {
+            try std.testing.expect(it.object.get("file") == null);
+            try std.testing.expect(it.object.get("trained_as") == null);
+        }
+    }
 
     try std.testing.expect(std.mem.find(u8, r_put1, "200 OK") != null);
     try std.testing.expect(std.mem.find(u8, r_put2, "200 OK") != null);
@@ -205,6 +219,9 @@ test "daemon #69: opt-in empty default, ?all=1 catalogue, encoded & raw slash ID
     try std.testing.expect(std.mem.find(u8, off_body, "\"title\":\"Style Two\"") != null);
     try std.testing.expect(std.mem.find(u8, off_body, "removed_lora") == null);
     try std.testing.expect(std.mem.find(u8, off_body, "MOSS/character") == null);
+    // `#75`: `GET /image-loras` without `all` MUST NOT carry `file` or `trained_as`!
+    try std.testing.expect(std.mem.find(u8, off_body, "\"file\"") == null);
+    try std.testing.expect(std.mem.find(u8, off_body, "\"trained_as\"") == null);
 
     const all1_body = test_http.bodyOf(r_all1).?;
     try std.testing.expect(std.mem.find(u8, all1_body, "\"id\":\"qwen21/removed_lora\"") != null);

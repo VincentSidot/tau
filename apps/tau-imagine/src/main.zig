@@ -418,7 +418,9 @@ fn runGuidesCmd(gpa: Allocator, io: std.Io, guides_dir: []const u8, do_check: bo
 fn runLorasCmd(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, opt: anytype) u8 {
     switch (opt.action) {
         .list => {
-            const path: []const u8 = if (opt.all) "/image-loras?all=1" else "/image-loras";
+            // For human output, fetch `?all=1` so the on-disk `file` path is available beside each name (`#75`),
+            // while filtering to offered items when `--all` is not set. `--json` preserves exact route output.
+            const path: []const u8 = if (opt.json and !opt.all) "/image-loras" else "/image-loras?all=1";
             var resp = http.requestJson(gpa, io, endpoint, "GET", path, null) catch {
                 writeStderr(io, "tau-imagine: failed to reach tau daemon (start `tau daemon` first)\n");
                 return 1;
@@ -439,18 +441,16 @@ fn runLorasCmd(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, opt: any
                 for (loras) |*l| l.deinit(gpa);
                 if (loras.len > 0) gpa.free(loras);
             }
-            if (loras.len == 0) {
-                writeStdout(io, if (opt.all) "(no LoRAs found)\n" else "(no offered LoRAs — run `tau-imagine loras list --all` then `tau-imagine loras offer <id>`)\n");
-                return 0;
-            }
-            var buf: [512]u8 = undefined;
+            var printed: usize = 0;
+            var buf: [1024]u8 = undefined;
             for (loras) |l| {
-                const status_tag: []const u8 = if (l.missing) "missing" else if (l.offered) "offered" else "hidden";
-                const auto_tag: []const u8 = if (l.by_itself) " auto" else "";
-                const line = std.mem.print(&buf, "[{s}{s}]\t{s}\ttitle={s}\tstrength={d:.2}\n", .{
-                    status_tag, auto_tag, l.id, l.title, l.default_strength,
-                }) catch continue;
+                if (!opt.all and (!l.offered or l.missing)) continue;
+                const line = formatLoraCliLine(&buf, l);
                 writeStdout(io, line);
+                printed += 1;
+            }
+            if (printed == 0) {
+                writeStdout(io, if (opt.all) "(no LoRAs found)\n" else "(no offered LoRAs — run `tau-imagine loras list --all` then `tau-imagine loras offer <id>`)\n");
             }
             return 0;
         },
@@ -483,6 +483,20 @@ fn runLorasCmd(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, opt: any
             return 0;
         },
     }
+}
+
+/// Formats one human-readable line for `tau-imagine loras`, including the on-disk path beside the name (`#75`).
+pub fn formatLoraCliLine(buf: []u8, l: dc.LoraInfo) []const u8 {
+    const status_tag: []const u8 = if (l.missing) "missing" else if (l.offered) "offered" else "hidden";
+    const auto_tag: []const u8 = if (l.by_itself) " auto" else "";
+    if (l.file.len > 0) {
+        return std.mem.print(buf, "[{s}{s}]\t{s}\ttitle={s}\tstrength={d:.2}\t{s}\n", .{
+            status_tag, auto_tag, l.id, l.title, l.default_strength, l.file,
+        }) catch "";
+    }
+    return std.mem.print(buf, "[{s}{s}]\t{s}\ttitle={s}\tstrength={d:.2}\n", .{
+        status_tag, auto_tag, l.id, l.title, l.default_strength,
+    }) catch "";
 }
 
 fn urlEncodeSegment(gpa: Allocator, raw: []const u8) Allocator.Error![]u8 {

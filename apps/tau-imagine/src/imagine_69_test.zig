@@ -217,3 +217,28 @@ test "#69.8: CLI parseArgs supports tau-imagine loras list, offer <id>, hide <id
 
     try std.testing.expectError(error.MissingValue, main_mod.parseArgs(&.{ "loras", "offer" }));
 }
+
+test "#75: tau-imagine loras prints file path beside name and director prompt never includes file or trained_as" {
+    const gpa = std.testing.allocator;
+    const all_json =
+        \\{"loras":[{"id":"qwen21/ink_lines","title":"Ink Lines","file":"/mnt/loras/qwen21/ink_lines.safetensors","trained_as":"ink_v3_copy","models":["qwen-image-2.1-turbo"],"triggers":["ink_draw"],"strength":{"default":0.72,"min":0.0,"max":1.5},"about":"Ink drawings","by_itself":true,"offered":true,"missing":false}]}
+    ;
+    const parsed = try dc.parseLorasJson(gpa, all_json);
+    defer {
+        for (parsed) |*l| l.deinit(gpa);
+        gpa.free(parsed);
+    }
+    try std.testing.expectEqual(@as(usize, 1), parsed.len);
+    var buf: [512]u8 = undefined;
+    const line = main_mod.formatLoraCliLine(&buf, parsed[0]);
+    try std.testing.expect(std.mem.find(u8, line, "Ink Lines") != null);
+    try std.testing.expect(std.mem.find(u8, line, "/mnt/loras/qwen21/ink_lines.safetensors") != null);
+
+    var caps = try dc.parseCapabilities(gpa, caps_with_qwen);
+    defer caps.deinit(gpa);
+    try dc.replaceOfferedLoras(gpa, &caps, all_json);
+    const dir = try iprefs.formatImageDirective(gpa, .{}, &caps);
+    defer gpa.free(dir);
+    try std.testing.expect(std.mem.find(u8, dir, "/mnt/loras/") == null);
+    try std.testing.expect(std.mem.find(u8, dir, "ink_v3_copy") == null);
+}

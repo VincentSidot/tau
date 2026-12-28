@@ -38,6 +38,8 @@ pub const LoraInfo = struct {
     trigger_words: [][]u8 = &.{},
     note: []u8 = &.{},
     about: []u8 = &.{},
+    /// Optional on-disk path returned by `GET /image-loras?all=1` (CLI display only; never injected in prompts, `#75`).
+    file: []u8 = &.{},
     default_strength: f32 = 1.0,
     strength_min: f32 = 0.0,
     strength_max: f32 = 1.5,
@@ -56,6 +58,7 @@ pub const LoraInfo = struct {
         if (self.trigger_words.len > 0) gpa.free(self.trigger_words);
         if (self.note.len > 0) gpa.free(self.note);
         if (self.about.len > 0) gpa.free(self.about);
+        if (self.file.len > 0) gpa.free(self.file);
     }
 };
 
@@ -364,6 +367,7 @@ fn parseLoraArray(gpa: Allocator, items: []const std.json.Value) Allocator.Error
             const fam_s = if (eo.get("family")) |v| (if (v == .string) v.string else "") else "";
             const note_s = if (eo.get("note")) |v| (if (v == .string) v.string else "") else "";
             const about_s = if (eo.get("about")) |v| (if (v == .string) v.string else "") else "";
+            const file_s = if (eo.get("file")) |v| (if (v == .string) v.string else "") else "";
             const by_itself = if (eo.get("by_itself")) |v| (if (v == .bool) v.bool else false) else false;
             const offered = if (eo.get("offered")) |v| (if (v == .bool) v.bool else true) else true;
             const missing = if (eo.get("missing")) |v| (if (v == .bool) v.bool else false) else false;
@@ -420,6 +424,7 @@ fn parseLoraArray(gpa: Allocator, items: []const std.json.Value) Allocator.Error
             if (fam_s.len > 0) info.family = try gpa.dupe(u8, fam_s);
             if (note_s.len > 0) info.note = try gpa.dupe(u8, note_s);
             if (about_s.len > 0) info.about = try gpa.dupe(u8, about_s);
+            if (file_s.len > 0) info.file = try gpa.dupe(u8, file_s);
             if (eo.get("models")) |mv| {
                 if (mv == .array) info.models = try dupStringArray(gpa, mv.array.items);
             }

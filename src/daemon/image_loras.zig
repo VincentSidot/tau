@@ -45,6 +45,8 @@ pub const NeutrinoLora = struct {
     title: []const u8,
     fits: []const []const u8 = &.{},
     trained_on: ?[]const u8 = null,
+    trained_as: ?[]const u8 = null,
+    file: ?[]const u8 = null,
     size_mib: ?u64 = null,
     triggers: []const []const u8 = &.{},
     strength_default: f32 = 1.0,
@@ -155,6 +157,14 @@ pub fn parseNeutrinoLoras(a: Allocator, raw_json: []const u8) Allocator.Error![]
             (if (v == .string and v.string.len > 0) try a.dupe(u8, v.string) else null)
         else
             null;
+        const trained_as: ?[]const u8 = if (o.get("trained_as")) |v|
+            (if (v == .string and v.string.len > 0) try a.dupe(u8, v.string) else null)
+        else
+            null;
+        const file_path: ?[]const u8 = if (o.get("file")) |v|
+            (if (v == .string and v.string.len > 0) try a.dupe(u8, v.string) else null)
+        else
+            null;
         const size_mib: ?u64 = if (o.get("size_mib")) |v| switch (v) {
             .integer => |n| if (n >= 0) @intCast(n) else null,
             else => null,
@@ -186,6 +196,8 @@ pub fn parseNeutrinoLoras(a: Allocator, raw_json: []const u8) Allocator.Error![]
             .title = try a.dupe(u8, title_s),
             .fits = fits,
             .trained_on = trained_on,
+            .trained_as = trained_as,
+            .file = file_path,
             .size_mib = size_mib,
             .triggers = triggers,
             .strength_default = s_def,
@@ -403,6 +415,15 @@ fn appendMergedLoraJson(
                 try out.print(a, "{d}", .{sm});
             } else {
                 try out.appendSlice(a, "null");
+            }
+            // `#75`: Pass on `file` and `trained_as` ONLY in `?all=1` and ONLY when Neutrino sends them.
+            if (nf.file) |fp| {
+                try out.appendSlice(a, ",\"file\":");
+                try protocol.appendJsonString(a, out, fp);
+            }
+            if (nf.trained_as) |ta| {
+                try out.appendSlice(a, ",\"trained_as\":");
+                try protocol.appendJsonString(a, out, ta);
             }
         } else {
             try out.appendSlice(a, "null,\"size_mib\":null");
