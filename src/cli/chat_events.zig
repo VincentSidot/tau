@@ -6,6 +6,7 @@ const protocol = @import("protocol");
 const tui = @import("tui");
 const chat_stream = @import("chat_stream.zig");
 const chat_agents = @import("chat_agents.zig");
+const chat_dictate = @import("chat_dictate.zig");
 const chat_films = @import("chat_films.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_pictures = @import("chat_pictures.zig");
@@ -44,6 +45,8 @@ pub fn handleAsyncEvent(
             self.sessions.apply(snap);
             ctx.markDirty();
         },
+        .listening => chat_dictate.clock(self, ctx),
+        .dictated => |heard| try chat_dictate.take(self, heard, ctx),
         .painters => |got| {
             self.imagine.apply(got);
             ctx.markDirty();
@@ -294,7 +297,7 @@ fn sendWaiting(self: *ChatTuiModel, ctx: *tui.app.Context(CustomEvent)) Allocato
         if (self.queued_messages.items.len > 0) self.queued_messages.orderedRemove(0) else return;
     if (self.pending_immediate != null) self.pending_immediate = null else self.pending_steer = null;
     defer next.deinit(self.gpa);
-    try self.launchTurn(next.text, null, next.images, ctx);
+    try self.launchTurn(next.text, next.spoken, null, next.images, ctx);
 }
 
 /// Follows the turn that already runs in the session that was just opened.

@@ -774,12 +774,16 @@ test "ChatTuiModel supports Enter steer, inline /queue anywhere, Ctrl+X p promot
     const io = std.testing.io;
 
     // 1. `/queue` token stripped cleanly at start, middle, or end.
-    const q1 = try chat_tui.extractQueueDirective(gpa, "/queue run tests");
+    var spoken: tui.widgets.passages.Passages = .{};
+    defer spoken.deinit(gpa);
+    const q1 = try chat_tui.extractQueueDirective(gpa, "/queue run tests", &spoken);
     defer gpa.free(q1.cleaned);
     try std.testing.expect(q1.is_queue);
     try std.testing.expectEqualStrings("run tests", q1.cleaned);
 
-    const q2 = try chat_tui.extractQueueDirective(gpa, "check logs /queue please");
+    try spoken.add(gpa, 6, 24);
+    const q2 = try chat_tui.extractQueueDirective(gpa, "check logs /queue please", &spoken);
+    try std.testing.expectEqualSlices(tui.widgets.passages.Passage, &.{.{ .start = 6, .end = 17 }}, spoken.list.items);
     defer gpa.free(q2.cleaned);
     try std.testing.expect(q2.is_queue);
     try std.testing.expectEqualStrings("check logs please", q2.cleaned);

@@ -120,6 +120,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "daemon", .module = daemon_mod },
             .{ .name = "http", .module = http_mod },
             .{ .name = "tui", .module = tui_mod },
+            .{ .name = "voice", .module = voice_mod },
             .{ .name = "devices", .module = devices_mod },
         },
     });
@@ -377,6 +378,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "daemon", .module = d_mod },
                 .{ .name = "http", .module = h_mod },
                 .{ .name = "tui", .module = tu_mod },
+                .{ .name = "voice", .module = v_mod },
                 .{ .name = "devices", .module = dev_mod },
             },
         });

@@ -10,6 +10,8 @@ const layout = @import("../layout.zig");
 
 /// Multiline UTF-8 text composer with auto-grow `measure()`, word navigation, and history.
 pub const editor = @import("editor.zig");
+/// Which parts of a text were dictated.
+pub const passages = @import("passages.zig");
 /// Virtualized scrollable viewport with styled runs, scrollbar, and smooth Kitty image scroll cropping.
 pub const scroll_view = @import("scroll_view.zig");
 /// Streaming-friendly Markdown, fenced code block, and diff renderer into `ScrollView`.

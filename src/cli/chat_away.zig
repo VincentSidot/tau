@@ -135,7 +135,7 @@ fn leave(m: *Model) Allocator.Error!Away {
     st.private = false;
     m.autocomplete_open = false;
     // What was said before can be called back in both.
-    std.mem.swap(std.ArrayList([]u8), &m.editor.history, &out.editor.history);
+    std.mem.swap(std.ArrayList(tui.widgets.editor.Past), &m.editor.history, &out.editor.history);
     return out;
 }
 
@@ -147,7 +147,7 @@ fn putBack(m: *Model, a: *Away) void {
     st.private = a.private;
     st.fresh = a.fresh;
     st.draws = a.draws;
-    std.mem.swap(std.ArrayList([]u8), &m.editor.history, &a.editor.history);
+    std.mem.swap(std.ArrayList(tui.widgets.editor.Past), &m.editor.history, &a.editor.history);
     m.editor.deinit(m.gpa);
     m.editor = a.editor;
     m.entries.deinit(m.gpa);

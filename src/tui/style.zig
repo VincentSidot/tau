@@ -142,7 +142,8 @@ pub const Attrs = packed struct(u16) {
     strike: bool = false,
     double_underline: bool = false,
     curly_underline: bool = false,
-    _pad: u6 = 0,
+    dotted_underline: bool = false,
+    _pad: u5 = 0,
 
     /// Default empty attribute bitset.
     pub const none: Attrs = .{};
@@ -154,7 +155,7 @@ pub const Attrs = packed struct(u16) {
 
     /// Whether an empty cell looks different with these.
     pub fn onBlank(self: Attrs) bool {
-        return self.reverse or self.underline or self.double_underline or self.curly_underline or self.strike;
+        return self.reverse or self.underline or self.double_underline or self.curly_underline or self.dotted_underline or self.strike;
     }
 
     /// Combines two attribute sets using bitwise OR.
@@ -253,6 +254,7 @@ pub fn formatSgrBuf(buf: *[96]u8, raw_style: Style, depth: ColorDepth) []const u
     if (st.attrs.underline) pos = pushLit(buf, pos, ";4");
     if (st.attrs.double_underline) pos = pushLit(buf, pos, ";4:2");
     if (st.attrs.curly_underline) pos = pushLit(buf, pos, ";4:3");
+    if (st.attrs.dotted_underline) pos = pushLit(buf, pos, ";4:4");
     if (st.attrs.blink) pos = pushLit(buf, pos, ";5");
     if (st.attrs.reverse) pos = pushLit(buf, pos, ";7");
     if (st.attrs.hidden) pos = pushLit(buf, pos, ";8");

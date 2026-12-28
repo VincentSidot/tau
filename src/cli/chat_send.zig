@@ -8,6 +8,7 @@ const chat = @import("chat.zig");
 const slash = @import("slash.zig");
 const chat_stream = @import("chat_stream.zig");
 const chat_agents = @import("chat_agents.zig");
+const chat_dictate = @import("chat_dictate.zig");
 const chat_imagine = @import("chat_imagine.zig");
 const chat_pictures = @import("chat_pictures.zig");
 const chat_shell = @import("chat_shell.zig");
@@ -15,6 +16,7 @@ const chat_tui = @import("chat_tui.zig");
 const chat_tui_keys = @import("chat_tui_keys.zig");
 
 const Allocator = std.mem.Allocator;
+const Passage = tui.widgets.passages.Passage;
 const ChatTuiModel = chat_tui.ChatTuiModel;
 const ChatAsyncEvent = chat_stream.ChatAsyncEvent;
 const CustomEvent = ChatAsyncEvent;
@@ -29,6 +31,9 @@ pub fn submitComposer(self: *ChatTuiModel, ctx: *tui.app.Context(CustomEvent)) A
     defer self.gpa.free(submitted);
     const trimmed = std.mem.trim(u8, submitted, " \t\r\n");
     if (trimmed.len == 0) return;
+    var spoken = try self.editor.expandSpokenAlloc(self.gpa);
+    defer spoken.deinit(self.gpa);
+    spoken.window(@intFromPtr(trimmed.ptr) - @intFromPtr(submitted.ptr), trimmed.len);
 
     // Collect all inline `[Image #N]` PNG payloads before clearing the editor.
     var pasted_pngs: std.ArrayList(chat_stream.PastedImageCopy) = .empty;
@@ -59,10 +64,10 @@ pub fn submitComposer(self: *ChatTuiModel, ctx: *tui.app.Context(CustomEvent)) A
     const talks = chat_shell.parseBangCommand(trimmed) == null and slash.parseSlashCommand(trimmed) == null;
     if (talks and self.imagine.on and !try chat_imagine.begin(self, ctx.io)) return;
 
-    try self.editor.pushHistory(self.gpa, self.editor.slice());
+    try self.editor.pushHistory(self.gpa);
     self.editor.clear(self.gpa);
 
-    const qdir = try extractQueueDirective(self.gpa, trimmed);
+    const qdir = try extractQueueDirective(self.gpa, trimmed, &spoken);
     defer self.gpa.free(qdir.cleaned);
 
     if (!qdir.is_queue) {
@@ -83,26 +88,36 @@ pub fn submitComposer(self: *ChatTuiModel, ctx: *tui.app.Context(CustomEvent)) A
     if (self.streaming) {
         const msg_copy = try self.gpa.dupe(u8, qdir.cleaned);
         errdefer self.gpa.free(msg_copy);
+        const spoken_copy = try self.gpa.dupe(Passage, spoken.list.items);
+        errdefer self.gpa.free(spoken_copy);
         const imgs_owned = try pasted_pngs.toOwnedSlice(self.gpa);
         errdefer {
             for (imgs_owned) |*im| im.deinit(self.gpa);
             self.gpa.free(imgs_owned);
         }
         if (qdir.is_queue) {
-            try self.queued_messages.append(self.gpa, .{ .text = msg_copy, .images = imgs_owned });
+            try self.queued_messages.append(self.gpa, .{ .text = msg_copy, .spoken = spoken_copy, .images = imgs_owned });
         } else {
-            try self.enqueueSteer(.{ .text = msg_copy, .images = imgs_owned }, ctx);
+            try self.enqueueSteer(.{ .text = msg_copy, .spoken = spoken_copy, .images = imgs_owned }, ctx);
         }
         return;
     }
 
-    try self.launchTurn(qdir.cleaned, null, pasted_pngs.items, ctx);
+    try self.launchTurn(qdir.cleaned, spoken.list.items, null, pasted_pngs.items, ctx);
 }
 
 /// Stores `msg` as the live steering message and dispatches `POST /sessions/:id/steer` asynchronously.
 pub fn enqueueSteer(self: *ChatTuiModel, msg: QueuedMessage, ctx: *tui.app.Context(CustomEvent)) Allocator.Error!void {
     if (self.pending_steer) |*prev| {
         const merged = try self.gpa.print("{s}\n{s}", .{ prev.text, msg.text });
+        errdefer self.gpa.free(merged);
+        const spoken = try self.gpa.alloc(Passage, prev.spoken.len + msg.spoken.len);
+        @memcpy(spoken[0..prev.spoken.len], prev.spoken);
+        const by = prev.text.len + 1;
+        for (spoken[prev.spoken.len..], msg.spoken) |*to, p| to.* = .{ .start = p.start + by, .end = p.end + by };
+        self.gpa.free(prev.spoken);
+        prev.spoken = spoken;
+        self.gpa.free(msg.spoken);
         self.gpa.free(prev.text);
         prev.text = merged;
         self.gpa.free(msg.text);
@@ -118,7 +133,8 @@ pub fn enqueueSteer(self: *ChatTuiModel, msg: QueuedMessage, ctx: *tui.app.Conte
         if (self.pending_steer) |ps| {
             const sid_dup = try self.gpa.dupe(u8, self.state.session_id);
             errdefer self.gpa.free(sid_dup);
-            const body_dup = try self.gpa.dupe(u8, ps.text);
+            const plain = try std.json.Stringify.valueAlloc(self.gpa, protocol.MessageTaskRequest{ .message = ps.text }, .{});
+            const body_dup = try chat_dictate.tell(self.gpa, plain, ps.text, ps.spoken);
             errdefer self.gpa.free(body_dup);
             ctx.spawn(chat_stream.postSteerAsync, .{
                 self.gpa, ctx.io, self.state.endpoint, sid_dup, body_dup,
@@ -144,7 +160,7 @@ pub fn promoteQueueToSteer(self: *ChatTuiModel, ctx: *tui.app.Context(CustomEven
     } else {
         var taken = first;
         defer taken.deinit(self.gpa);
-        try self.launchTurn(taken.text, null, taken.images, ctx);
+        try self.launchTurn(taken.text, taken.spoken, null, taken.images, ctx);
     }
 }
 
@@ -154,13 +170,17 @@ pub fn sendSteerNow(self: *ChatTuiModel, ctx: *tui.app.Context(CustomEvent)) All
     if (cur_raw.len > 0) {
         const expanded = try self.editor.expandPromptAlloc(self.gpa);
         defer self.gpa.free(expanded);
-        const qdir = try extractQueueDirective(self.gpa, expanded);
+        var spoken = try self.editor.expandSpokenAlloc(self.gpa);
+        defer spoken.deinit(self.gpa);
+        const qdir = try extractQueueDirective(self.gpa, expanded, &spoken);
         defer self.gpa.free(qdir.cleaned);
         self.editor.clear(self.gpa);
         if (qdir.cleaned.len > 0) {
             const dup = try self.gpa.dupe(u8, qdir.cleaned);
+            errdefer self.gpa.free(dup);
+            const kept = try self.gpa.dupe(Passage, spoken.list.items);
             if (self.pending_steer) |*old| old.deinit(self.gpa);
-            self.pending_steer = .{ .text = dup };
+            self.pending_steer = .{ .text = dup, .spoken = kept };
         }
     } else if (self.pending_steer == null and self.queued_messages.items.len > 0) {
         self.pending_steer = self.queued_messages.orderedRemove(0);
@@ -194,13 +214,13 @@ pub fn sendSteerNow(self: *ChatTuiModel, ctx: *tui.app.Context(CustomEvent)) All
                 var taken = imm.*;
                 self.pending_immediate = null;
                 defer taken.deinit(self.gpa);
-                try self.launchTurn(taken.text, null, taken.images, ctx);
+                try self.launchTurn(taken.text, taken.spoken, null, taken.images, ctx);
             }
         }
     } else {
         var taken = ps;
         defer taken.deinit(self.gpa);
-        try self.launchTurn(taken.text, null, taken.images, ctx);
+        try self.launchTurn(taken.text, taken.spoken, null, taken.images, ctx);
     }
 }
 
@@ -216,14 +236,14 @@ pub fn recallPendingToEditor(self: *ChatTuiModel) Allocator.Error!void {
     if (self.queued_messages.items.len > 0) {
         var last = self.queued_messages.pop().?;
         defer last.deinit(self.gpa);
-        try self.editor.setText(self.gpa, last.text);
+        try self.editor.setWords(self.gpa, last.text, last.spoken);
         return;
     }
     if (self.pending_steer) |*ps| {
         var taken = ps.*;
         self.pending_steer = null;
         defer taken.deinit(self.gpa);
-        try self.editor.setText(self.gpa, taken.text);
+        try self.editor.setWords(self.gpa, taken.text, taken.spoken);
         return;
     }
     self.setToast(.info, "Nothing waits");
@@ -243,10 +263,11 @@ pub fn ensureActivePopoverUploaded(self: *ChatTuiModel, ctx: *tui.app.Context(Cu
     }
 }
 
-/// Launches a new assistant turn (public within `cli` for `chat_agents.handleSlashTui`).
+/// Launches a new assistant turn, `spoken` being what was dictated of `content` (public within `cli` for `chat_agents.handleSlashTui`).
 pub fn launchTurn(
     self: *ChatTuiModel,
     content: []const u8,
+    spoken: []const Passage,
     inline_image: ?[]const u8,
     pasted_pngs: []const chat_stream.PastedImageCopy,
     ctx: *tui.app.Context(CustomEvent),
@@ -284,7 +305,7 @@ pub fn launchTurn(
         chat_imagine.turnBody(self, ctx.io, content, pasted_pngs, first)
     else
         chat_stream.buildTurnRequestBody(self.gpa, ctx.io, self.state, content, inline_image, pasted_pngs);
-    const body = made catch |err| switch (err) {
+    const plain = made catch |err| switch (err) {
         error.NotSent => {
             self.setToast(.err, "This picture could not be given to tau-imagine");
             return;
@@ -295,6 +316,7 @@ pub fn launchTurn(
         },
         error.OutOfMemory => return error.OutOfMemory,
     };
+    const body = try chat_dictate.tell(self.gpa, plain, content, spoken);
 
     const path = self.gpa.print("/sessions/{s}/turns", .{self.state.session_id}) catch {
         self.gpa.free(body);

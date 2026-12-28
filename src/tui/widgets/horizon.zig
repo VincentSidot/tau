@@ -55,6 +55,14 @@ pub const Line = struct {
     still: bool = false,
     /// Column of the writing cursor and age in frames of the last key, for the pluck of the line.
     pluck: ?struct { col: u16, age: u32 } = null,
+    /// Someone speaks: the line is their voice, from the ball to the left.
+    voice: ?Voice = null,
+};
+
+/// How high the line is `i` moments ago, from 0 to 1.
+pub const Voice = struct {
+    ctx: *const anyopaque,
+    height: *const fn (ctx: *const anyopaque, i: usize) f32,
 };
 
 /// Columns the ball needs at the end of the line on the row under it.
@@ -121,7 +129,9 @@ pub const Horizon = struct {
             }
             break :blk try self.pictures.put(gpa, surf.screen, rule_key, &b, &.{rule_ink});
         };
-        surf.placeImage(.{
+        if (line.voice) |v| {
+            drawVoice(surf, theme, line.x0, @intCast(@min(g.left / g.cw, line.x1)), line.row, v);
+        } else surf.placeImage(.{
             .placement_id = rule_id,
             .image_id = rule_pic,
             .col = line.x0,
@@ -452,6 +462,10 @@ fn renderCells(surf: buffer.Surface, theme: style.Theme, line: Line) void {
         .rest, .think, .read, .run, .write => false,
     };
     const len = line.x1 - line.x0;
+    if (line.voice) |v| {
+        drawVoice(surf, theme, line.x0, line.x1, line.row, v);
+        return if (line.big) ballInCells(surf, theme, line);
+    }
     surf.drawHLine(line.x0, line.row, len, '⠤', if (loud) hue else theme.mark);
     const f = line.frame * 2;
     if (!line.still) switch (line.state) {
@@ -470,6 +484,24 @@ fn renderCells(surf: buffer.Surface, theme: style.Theme, line: Line) void {
         .rest, .ask, .done, .failed => {},
     };
     if (line.big) ballInCells(surf, theme, line);
+}
+
+/// Points around the line, two moments a column: the newest one comes out of the ball. A silence is
+/// the dotted line again.
+fn drawVoice(surf: buffer.Surface, theme: style.Theme, x0: u16, x1: u16, row: u16, voice: Voice) void {
+    // Dots of the left and of the right half of a cell, by height.
+    const dots = [5][2]u21{ .{ 0x04, 0x00 }, .{ 0x04, 0x20 }, .{ 0x06, 0x30 }, .{ 0x46, 0xB0 }, .{ 0x47, 0xB8 } };
+    for (x0..x1) |x| {
+        const i = 2 * (@as(usize, x1) - 1 - x);
+        const right = stepOf(voice.height(voice.ctx, i));
+        const left = stepOf(voice.height(voice.ctx, i + 1));
+        const loud = left > 0 or right > 0;
+        surf.putChar(@intCast(x), row, 0x2800 + (dots[left][0] | dots[right][1]), if (loud) theme.text else theme.mark);
+    }
+}
+
+fn stepOf(height: f32) usize {
+    return @intFromFloat(@ceil(std.math.clamp(height, 0, 1) * 4));
 }
 
 /// The large ball in braille, eight dots a cell, only where nothing is written.

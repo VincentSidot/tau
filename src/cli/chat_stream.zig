@@ -17,6 +17,7 @@ const chat_imagine = @import("chat_imagine.zig");
 const chat_pictures = @import("chat_pictures.zig");
 const chat_sessions = @import("chat_sessions.zig");
 const chat_shell = @import("chat_shell.zig");
+const dictation = @import("dictation.zig");
 const chat_desktop = @import("chat_desktop.zig");
 
 const Allocator = std.mem.Allocator;
@@ -225,11 +226,15 @@ pub const ChatAsyncEvent = union(enum) {
     painters: chat_imagine.Painters,
     picture: chat_pictures.Arrival,
     sessions: chat_sessions.Snapshot,
+    /// The microphone is open, and gave something.
+    listening,
+    /// Words that were said, for the line where one writes.
+    dictated: dictation.Heard,
 
     /// Comes from the turn that is followed, not from the daemon in general.
     pub fn isOfTurn(self: ChatAsyncEvent) bool {
         return switch (self) {
-            .telemetry, .tasks_snapshot, .models_snapshot, .model_action_done, .shell_done, .picture, .painters, .sessions => false,
+            .telemetry, .tasks_snapshot, .models_snapshot, .model_action_done, .shell_done, .picture, .painters, .sessions, .listening, .dictated => false,
             else => true,
         };
     }
@@ -239,7 +244,7 @@ pub const ChatAsyncEvent = union(enum) {
         switch (self.*) {
             inline else => |*v| switch (@TypeOf(v.*)) {
                 []u8 => gpa.free(v.*),
-                chat_entry.ToolCall, ToolEndEvent, chat_perms.ApprovalEvent, chat_perms.ResolvedEvent, chat_shell.ShellResultEvent, chat_pictures.Arrival => v.deinit(gpa),
+                chat_entry.ToolCall, ToolEndEvent, chat_perms.ApprovalEvent, chat_perms.ResolvedEvent, chat_shell.ShellResultEvent, chat_pictures.Arrival, dictation.Heard => v.deinit(gpa),
                 chat_agents.OwnedTasksSnapshot, chat_sessions.Snapshot => v.deinit(),
                 else => {},
             },
@@ -802,14 +807,12 @@ pub fn postSteerAsync(
     io: std.Io,
     endpoint: protocol.Endpoint,
     session_id: []u8,
-    message: []u8,
+    body: []u8,
 ) void {
     defer gpa.free(session_id);
-    defer gpa.free(message);
+    defer gpa.free(body);
     const path = gpa.print("/sessions/{s}/steer", .{session_id}) catch return;
     defer gpa.free(path);
-    const body = std.json.Stringify.valueAlloc(gpa, protocol.MessageTaskRequest{ .message = message }, .{}) catch return;
-    defer gpa.free(body);
     var resp = http.requestJson(gpa, io, endpoint, "POST", path, body) catch |err| {
         log.debug("async steer POST failed: {t}", .{err});
         return;

@@ -15,6 +15,10 @@ const layout = @import("../layout.zig");
 const graphics = @import("../graphics.zig");
 const clipboard = @import("../clipboard.zig");
 const attachments_mod = @import("attachments.zig");
+const passages_mod = @import("passages.zig");
+const Passage = passages_mod.Passage;
+const Passages = passages_mod.Passages;
+const isWordChar = passages_mod.isWordByte;
 
 const Allocator = std.mem.Allocator;
 
@@ -28,12 +32,27 @@ pub const EditOutcome = enum {
 /// Maximum inline chip hitboxes recorded per frame for zero-alloc mouse hover detection.
 pub const max_chip_hits: usize = 16;
 
+/// Something that was written before, and which of it was dictated.
+pub const Past = struct {
+    text: []u8,
+    spoken: []Passage,
+
+    fn deinit(self: Past, gpa: Allocator) void {
+        gpa.free(self.text);
+        gpa.free(self.spoken);
+    }
+};
+
 /// Multiline UTF-8 text input widget with intrinsic auto-grow sizing and inline chips.
 pub const Editor = struct {
     text: std.ArrayList(u8) = .empty,
     /// Byte offset of cursor inside `text.items` (always on a UTF-8 codepoint boundary).
     cursor: usize = 0,
-    history: std.ArrayList([]u8) = .empty,
+    /// Which of the text was dictated.
+    spoken: Passages = .{},
+    /// Where the words being said go, while they are: they still change.
+    speech: ?Passage = null,
+    history: std.ArrayList(Past) = .empty,
     history_idx: ?usize = null,
     max_history: usize = 128,
 
@@ -63,9 +82,10 @@ pub const Editor = struct {
     /// Releases owned text, attachment, paste accumulator, and history buffers.
     pub fn deinit(self: *Editor, gpa: Allocator) void {
         self.text.deinit(gpa);
+        self.spoken.deinit(gpa);
         self.paste_accum.deinit(gpa);
         self.attachments.deinit(gpa);
-        for (self.history.items) |entry| gpa.free(entry);
+        for (self.history.items) |entry| entry.deinit(gpa);
         self.history.deinit(gpa);
     }
 
@@ -79,9 +99,66 @@ pub const Editor = struct {
         return self.attachments.expandTextAlloc(gpa, self.text.items);
     }
 
+    /// The dictated passages of the text that `expandPromptAlloc` gives (caller releases them).
+    pub fn expandSpokenAlloc(self: *const Editor, gpa: Allocator) Allocator.Error!Passages {
+        var out: Passages = .{};
+        errdefer out.deinit(gpa);
+        for (self.spoken.list.items) |p| {
+            const before = try self.attachments.expandTextAlloc(gpa, self.text.items[0..p.start]);
+            defer gpa.free(before);
+            try out.add(gpa, before.len, before.len + p.end - p.start);
+        }
+        return out;
+    }
+
+    /// What is said from now on goes where the cursor is.
+    pub fn openSpeech(self: *Editor) void {
+        self.speech = .{ .start = self.cursor, .end = self.cursor };
+        self.history_idx = null;
+    }
+
+    /// The words said so far, in place of those heard before, apart from the words around them.
+    pub fn putSpeech(self: *Editor, gpa: Allocator, words: []const u8) Allocator.Error!void {
+        const at = self.speech orelse return;
+        const s = self.text.items;
+        const lead = words.len > 0 and at.start > 0 and !std.ascii.isWhitespace(s[at.start - 1]);
+        const trail = words.len > 0 and at.end < s.len and !std.ascii.isWhitespace(s[at.end]);
+        const n = words.len + @intFromBool(lead) + @intFromBool(trail);
+        try self.text.ensureUnusedCapacity(gpa, n);
+        self.spoken.cut(at.start, at.end);
+        self.text.replaceRangeAssumeCapacity(at.start, at.end - at.start, "");
+        try self.spoken.grow(gpa, at.start, n);
+        if (trail) self.text.insertAssumeCapacity(at.start, ' ');
+        self.text.insertSliceAssumeCapacity(at.start, words);
+        if (lead) self.text.insertAssumeCapacity(at.start, ' ');
+        self.speech = .{ .start = at.start, .end = at.start + n };
+        self.cursor = at.start + n - @intFromBool(trail);
+    }
+
+    /// The words are said: they stay, as dictated, or leave the line as it was.
+    pub fn closeSpeech(self: *Editor, gpa: Allocator, keep: bool) Allocator.Error!void {
+        if (!keep) try self.putSpeech(gpa, "");
+        const at = self.speech orelse return;
+        self.speech = null;
+        const end = @min(self.cursor, at.end);
+        const lead = at.start < end and at.start > 0 and self.text.items[at.start] == ' ';
+        try self.spoken.add(gpa, at.start + @intFromBool(lead), end);
+    }
+
+    /// Takes back up to `n` spaces just before the cursor: a key that was held wrote them.
+    pub fn takeBackSpaces(self: *Editor, n: usize) void {
+        var from = self.cursor;
+        while (from > 0 and self.cursor - from < n and self.text.items[from - 1] == ' ') from -= 1;
+        self.spoken.cut(from, self.cursor);
+        self.text.replaceRangeAssumeCapacity(from, self.cursor - from, "");
+        self.cursor = from;
+    }
+
     /// Clears the editor text, attachments, hover state, and cursor.
     pub fn clear(self: *Editor, gpa: Allocator) void {
         self.text.clearRetainingCapacity();
+        self.spoken.clear();
+        self.speech = null;
         self.paste_accum.clearRetainingCapacity();
         self.attachments.clear(gpa);
         self.cursor = 0;
@@ -90,30 +167,44 @@ pub const Editor = struct {
         self.hovered_chip_id = null;
     }
 
-    /// Replaces the current buffer contents with `content` and places cursor at end.
+    /// Replaces the current buffer contents with `content`, all typed, and places cursor at end.
     pub fn setText(self: *Editor, gpa: Allocator, content: []const u8) Allocator.Error!void {
+        try self.setWords(gpa, content, &.{});
+    }
+
+    /// The same with the passages of `content` that were dictated.
+    pub fn setWords(self: *Editor, gpa: Allocator, content: []const u8, spoken: []const Passage) Allocator.Error!void {
         self.text.clearRetainingCapacity();
+        self.speech = null;
         try self.text.appendSlice(gpa, content);
+        try self.spoken.set(gpa, spoken);
         self.cursor = self.text.items.len;
         self.attachments.pruneUnused(gpa, self.text.items);
     }
 
-    /// Saves `entry` to the bounded prompt history (skipping empty or consecutive duplicates).
-    pub fn pushHistory(self: *Editor, gpa: Allocator, entry: []const u8) Allocator.Error!void {
+    /// Saves what is written to the bounded prompt history (skipping empty or consecutive duplicates).
+    pub fn pushHistory(self: *Editor, gpa: Allocator) Allocator.Error!void {
+        const entry = self.text.items;
         const trimmed = std.mem.trim(u8, entry, " \t\r\n");
         if (trimmed.len == 0) return;
-        if (self.history.items.len > 0 and std.mem.eql(u8, self.history.items[self.history.items.len - 1], trimmed)) {
+        if (self.history.items.len > 0 and std.mem.eql(u8, self.history.items[self.history.items.len - 1].text, trimmed)) {
             self.history_idx = null;
             return;
         }
         if (self.history.items.len >= self.max_history) {
-            gpa.free(self.history.items[0]);
-            std.mem.copyForwards([]u8, self.history.items[0 .. self.history.items.len - 1], self.history.items[1..]);
+            self.history.items[0].deinit(gpa);
+            std.mem.copyForwards(Past, self.history.items[0 .. self.history.items.len - 1], self.history.items[1..]);
             _ = self.history.pop();
         }
         const owned = try gpa.dupe(u8, trimmed);
         errdefer gpa.free(owned);
-        try self.history.append(gpa, owned);
+        var spoken: Passages = .{};
+        defer spoken.deinit(gpa);
+        try spoken.set(gpa, self.spoken.list.items);
+        spoken.window(@intFromPtr(trimmed.ptr) - @intFromPtr(entry.ptr), trimmed.len);
+        const kept = try gpa.dupe(Passage, spoken.list.items);
+        errdefer gpa.free(kept);
+        try self.history.append(gpa, .{ .text = owned, .spoken = kept });
         self.history_idx = null;
     }
 
@@ -127,6 +218,7 @@ pub const Editor = struct {
     /// Inserts UTF-8 bytes at `self.cursor` (normalizing `\r\n` and `\r` to `\n`).
     pub fn insertSlice(self: *Editor, gpa: Allocator, bytes: []const u8) Allocator.Error!void {
         if (bytes.len == 0) return;
+        const from = self.cursor;
         var i: usize = 0;
         while (i < bytes.len) {
             if (bytes[i] == '\r') {
@@ -141,6 +233,7 @@ pub const Editor = struct {
                 self.cursor += (i - start);
             }
         }
+        try self.spoken.typed(gpa, self.text.items, from, self.cursor);
         self.history_idx = null;
     }
 
@@ -270,19 +363,19 @@ pub const Editor = struct {
                 // Atomic chip deletion if cursor is inside or right at the end of a chip.
                 if (self.attachments.chipAtCursor(self.text.items, self.cursor)) |span| {
                     if (self.cursor > span.start) {
-                        self.removeRange(span.start, span.end);
+                        try self.removeRange(gpa, span.start, span.end);
                         self.cursor = span.start;
                         self.attachments.pruneUnused(gpa, self.text.items);
                         return .changed;
                     }
                 }
                 if (ev.mods.alt or ev.mods.ctrl) {
-                    self.deleteWordBack();
+                    try self.deleteWordBack(gpa);
                     self.attachments.pruneUnused(gpa, self.text.items);
                     return .changed;
                 }
                 const prev = prevCharBoundary(self.text.items, self.cursor);
-                self.removeRange(prev, self.cursor);
+                try self.removeRange(gpa, prev, self.cursor);
                 self.cursor = prev;
                 self.attachments.pruneUnused(gpa, self.text.items);
                 return .changed;
@@ -291,14 +384,14 @@ pub const Editor = struct {
                 if (self.cursor >= self.text.items.len) return .ignored;
                 if (self.attachments.chipAtCursor(self.text.items, self.cursor)) |span| {
                     if (self.cursor < span.end) {
-                        self.removeRange(span.start, span.end);
+                        try self.removeRange(gpa, span.start, span.end);
                         self.cursor = span.start;
                         self.attachments.pruneUnused(gpa, self.text.items);
                         return .changed;
                     }
                 }
                 const nxt = nextCharBoundary(self.text.items, self.cursor);
-                self.removeRange(self.cursor, nxt);
+                try self.removeRange(gpa, self.cursor, nxt);
                 self.attachments.pruneUnused(gpa, self.text.items);
                 return .changed;
             },
@@ -350,7 +443,7 @@ pub const Editor = struct {
                         'u', 'U' => {
                             const ls = lineStart(self.text.items, self.cursor);
                             if (ls < self.cursor) {
-                                self.removeRange(ls, self.cursor);
+                                try self.removeRange(gpa, ls, self.cursor);
                                 self.cursor = ls;
                                 self.attachments.pruneUnused(gpa, self.text.items);
                                 return .changed;
@@ -360,7 +453,7 @@ pub const Editor = struct {
                         'k', 'K' => {
                             const le = lineEnd(self.text.items, self.cursor);
                             if (self.cursor < le) {
-                                self.removeRange(self.cursor, le);
+                                try self.removeRange(gpa, self.cursor, le);
                                 self.attachments.pruneUnused(gpa, self.text.items);
                                 return .changed;
                             }
@@ -368,7 +461,7 @@ pub const Editor = struct {
                         },
                         'w', 'W' => {
                             if (self.cursor > 0) {
-                                self.deleteWordBack();
+                                try self.deleteWordBack(gpa);
                                 self.attachments.pruneUnused(gpa, self.text.items);
                                 return .changed;
                             }
@@ -460,7 +553,7 @@ pub const Editor = struct {
                 const cell_style = if (active_chip_id) |cid|
                     (if (active_id != null and active_id.? == cid) theme.selection else theme.code_inline)
                 else
-                    theme.text;
+                    self.wordStyle(theme, cur_byte, surf.screen.kitty_graphics);
                 _ = text_area.putText(col, screen_y, cluster.bytes, cell_style);
 
                 // Record or expand screen-space hitbox for this chip row.
@@ -482,6 +575,16 @@ pub const Editor = struct {
             const cx = @min(cursor_pos.col, text_area.width() -| 1);
             text_area.setCursor(cx, @min(cy, vis_rows -| 1), true);
         }
+    }
+
+    /// Typed words are plain, dictated ones a little softer on a line of dots; those that may still
+    /// change are softer again. Terminals that have no dots draw a line.
+    fn wordStyle(self: *const Editor, theme: style.Theme, at: usize, dots: bool) style.Style {
+        const live = if (self.speech) |p| at >= p.start and at < p.end else false;
+        if (!live and !self.spoken.has(at)) return theme.text;
+        var st = if (live) theme.muted else theme.soft;
+        if (dots) st.attrs.dotted_underline = true else st.attrs.underline = true;
+        return st;
     }
 
     fn insertMaybeCollapsedPaste(self: *Editor, gpa: Allocator, text: []const u8) Allocator.Error!void {
@@ -543,16 +646,17 @@ pub const Editor = struct {
         return .{ .row = row, .col = col };
     }
 
-    fn removeRange(self: *Editor, start: usize, end: usize) void {
+    fn removeRange(self: *Editor, gpa: Allocator, start: usize, end: usize) Allocator.Error!void {
         if (end <= start or end > self.text.items.len) return;
-        const tail = self.text.items[end..];
-        std.mem.copyForwards(u8, self.text.items[start .. start + tail.len], tail);
-        self.text.items.len -= (end - start);
+        const first = self.text.items[start];
+        const last = self.text.items[end - 1];
+        self.text.replaceRangeAssumeCapacity(start, end - start, "");
+        try self.spoken.erased(gpa, self.text.items, start, first, last, end - start);
     }
 
-    fn deleteWordBack(self: *Editor) void {
+    fn deleteWordBack(self: *Editor, gpa: Allocator) Allocator.Error!void {
         const target = prevWordBoundary(self.text.items, self.cursor);
-        self.removeRange(target, self.cursor);
+        try self.removeRange(gpa, target, self.cursor);
         self.cursor = target;
     }
 
@@ -581,10 +685,8 @@ pub const Editor = struct {
             (if (idx > 0) idx - 1 else 0)
         else
             self.history.items.len - 1;
+        try self.setWords(gpa, self.history.items[next_idx].text, self.history.items[next_idx].spoken);
         self.history_idx = next_idx;
-        self.text.clearRetainingCapacity();
-        try self.text.appendSlice(gpa, self.history.items[next_idx]);
-        self.cursor = self.text.items.len;
         return true;
     }
 
@@ -592,14 +694,11 @@ pub const Editor = struct {
         const idx = self.history_idx orelse return false;
         if (idx + 1 >= self.history.items.len) {
             self.history_idx = null;
-            self.text.clearRetainingCapacity();
-            self.cursor = 0;
+            try self.setText(gpa, "");
             return true;
         }
+        try self.setWords(gpa, self.history.items[idx + 1].text, self.history.items[idx + 1].spoken);
         self.history_idx = idx + 1;
-        self.text.clearRetainingCapacity();
-        try self.text.appendSlice(gpa, self.history.items[idx + 1]);
-        self.cursor = self.text.items.len;
         return true;
     }
 };
@@ -661,10 +760,6 @@ fn lineEnd(s: []const u8, pos: usize) usize {
     var i = @min(pos, s.len);
     while (i < s.len and s[i] != '\n') : (i += 1) {}
     return i;
-}
-
-fn isWordChar(b: u8) bool {
-    return std.ascii.isAlphanumeric(b) or b == '_' or b >= 0x80;
 }
 
 fn prevWordBoundary(s: []const u8, pos: usize) usize {
@@ -743,4 +838,43 @@ test "Editor auto-grows, collapses long pastes, pastes Ctrl+V PNG, detects curso
     _ = try ed.handleKey(gpa, .{ .code = .backspace });
     try std.testing.expect(std.mem.find(u8, ed.slice(), "[Image #1]") == null);
     try std.testing.expectEqual(@as(usize, 1), ed.attachments.items.items.len);
+}
+
+test "dictated words go in at the cursor, apart, and stay known" {
+    const gpa = std.testing.allocator;
+    var ed: Editor = .{};
+    defer ed.deinit(gpa);
+    try ed.setText(gpa, "read now");
+    ed.cursor = 4;
+    ed.openSpeech();
+    try ed.putSpeech(gpa, "the fil");
+    try std.testing.expectEqualStrings("read the fil now", ed.slice());
+    try ed.putSpeech(gpa, "the fig file");
+    try std.testing.expectEqualStrings("read the fig file now", ed.slice());
+    try ed.closeSpeech(gpa, true);
+    try std.testing.expectEqualSlices(Passage, &.{.{ .start = 5, .end = 17 }}, ed.spoken.list.items);
+    try std.testing.expectEqual(17, ed.cursor);
+
+    // One letter corrected: that word was read.
+    ed.cursor = 10;
+    _ = try ed.handleKey(gpa, .{ .code = .backspace });
+    _ = try ed.handleKey(gpa, .{ .code = .{ .char = 'b' } });
+    try std.testing.expectEqualStrings("read the big file now", ed.slice());
+    try std.testing.expectEqualSlices(Passage, &.{ .{ .start = 5, .end = 9 }, .{ .start = 12, .end = 17 } }, ed.spoken.list.items);
+
+    // The past keeps it.
+    try ed.pushHistory(gpa);
+    ed.clear(gpa);
+    try std.testing.expectEqual(0, ed.spoken.list.items.len);
+    _ = try ed.handleKey(gpa, .{ .code = .up });
+    try std.testing.expectEqual(2, ed.spoken.list.items.len);
+
+    // Dropped: nothing is left of it, spaces included.
+    ed.cursor = 4;
+    ed.openSpeech();
+    try ed.putSpeech(gpa, "every word");
+    try ed.closeSpeech(gpa, false);
+    try std.testing.expectEqualStrings("read the big file now", ed.slice());
+    try std.testing.expectEqualSlices(Passage, &.{ .{ .start = 5, .end = 9 }, .{ .start = 12, .end = 17 } }, ed.spoken.list.items);
+    try std.testing.expectEqual(4, ed.cursor);
 }

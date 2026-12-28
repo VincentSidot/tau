@@ -5,6 +5,7 @@ const tui = @import("tui");
 const slash = @import("slash.zig");
 const chat_stream = @import("chat_stream.zig");
 const chat_agents = @import("chat_agents.zig");
+const chat_dictate = @import("chat_dictate.zig");
 const chat_films = @import("chat_films.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_sessions = @import("chat_sessions.zig");
@@ -13,15 +14,20 @@ const chat_start = @import("chat_start.zig");
 const chat_tui = @import("chat_tui.zig");
 
 const Allocator = std.mem.Allocator;
+const Passage = tui.widgets.passages.Passage;
+const Passages = tui.widgets.passages.Passages;
 
 /// A user prompt + optional pasted PNG attachments waiting in steer or queue.
 pub const QueuedMessage = struct {
     text: []u8,
+    /// Which of the text was dictated.
+    spoken: []Passage = &.{},
     images: []chat_stream.PastedImageCopy = &.{},
 
     /// Releases owned text and PNG copies.
     pub fn deinit(self: *QueuedMessage, gpa: Allocator) void {
         gpa.free(self.text);
+        gpa.free(self.spoken);
         for (self.images) |*img| img.deinit(gpa);
         if (self.images.len > 0) gpa.free(self.images);
     }
@@ -34,7 +40,8 @@ pub const QueueDirective = struct {
 };
 
 /// Detects a standalone `/queue` token anywhere in `raw` and returns the cleaned prompt text.
-pub fn extractQueueDirective(gpa: Allocator, raw: []const u8) Allocator.Error!QueueDirective {
+/// The passages `spoken` of `raw` become those of that text.
+pub fn extractQueueDirective(gpa: Allocator, raw: []const u8, spoken: *Passages) Allocator.Error!QueueDirective {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     var found = false;
@@ -47,7 +54,9 @@ pub fn extractQueueDirective(gpa: Allocator, raw: []const u8) Allocator.Error!Qu
             if (before_ok and after_ok) {
                 found = true;
                 i = after_idx;
+                const from = after_idx - "/queue".len;
                 while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t')) : (i += 1) {}
+                spoken.cut(out.items.len, out.items.len + i - from);
                 continue;
             }
         }
@@ -55,6 +64,7 @@ pub fn extractQueueDirective(gpa: Allocator, raw: []const u8) Allocator.Error!Qu
         i += 1;
     }
     const trimmed = std.mem.trim(u8, out.items, " \t\r\n");
+    if (trimmed.len > 0) spoken.window(@intFromPtr(trimmed.ptr) - @intFromPtr(out.items.ptr), trimmed.len);
     const dup = try gpa.dupe(u8, trimmed);
     out.deinit(gpa);
     return .{ .is_queue = found, .cleaned = dup };
@@ -67,6 +77,7 @@ pub const palette_commands = [_]tui.widgets.command_palette.PaletteItem{
     .{ .id = "open_sessions", .label = "Sessions", .description = "find an old one, open it", .keybind = "F3" },
     .{ .id = "open_models", .label = "Models", .description = "load one, free the card", .keybind = "F4" },
     .{ .id = "open_usage", .label = "Usage", .description = "tokens, card, memory, speed", .keybind = "F5" },
+    .{ .id = "dictate", .label = "Dictate", .description = "hold space, or this key, and speak", .keybind = "ctrl+n" },
     .{ .id = "toggle_thoughts", .label = "Open the steps", .description = "thoughts, commands, results", .keybind = "ctrl+t" },
     .{ .id = "toggle_agents", .label = "Agents", .description = "watch them, talk to them", .keybind = "alt+a" },
     .{ .id = "cycle_reasoning", .label = "How much it thinks", .description = "low, medium, high, off", .keybind = "alt+r" },
@@ -117,6 +128,7 @@ pub const ChatAction = enum {
     escape,
     repaint,
     paste_clipboard,
+    dictate,
     toggle_thoughts,
     toggle_agents,
     cycle_math_mode,
@@ -135,6 +147,7 @@ pub const chat_keys = tui.keymap.Keymap(ChatAction, &.{
     .{ .chord = "esc", .action = .escape },
     .{ .chord = "ctrl+l", .action = .repaint },
     .{ .chord = "ctrl+v", .action = .paste_clipboard, .label = "Paste Img" },
+    .{ .chord = "ctrl+n", .action = .dictate, .label = "Dictate" },
     .{ .chord = "ctrl+t", .action = .toggle_thoughts, .label = "Thoughts" },
     .{ .chord = "alt+a", .action = .toggle_agents, .label = "Agents" },
     .{ .chord = "alt+m", .action = .cycle_math_mode, .label = "Math" },
@@ -152,6 +165,7 @@ pub fn handleKey(
     k: tui.input.KeyEvent,
     ctx: *tui.app.Context(chat_tui.ChatAsyncEvent),
 ) Allocator.Error!void {
+    if (try chat_dictate.first(self, k, ctx)) return;
     if (k.kind == .release) return;
 
     if (chat_films.endByKey(self)) return ctx.markDirty();
@@ -360,6 +374,7 @@ pub fn handleKey(
                 }
                 return;
             },
+            .dictate => return chat_dictate.toggle(self, ctx),
             .toggle_thoughts => {
                 self.state.show_thoughts = !self.state.show_thoughts;
                 self.doc_version +%= 1;
@@ -442,6 +457,7 @@ pub fn handleKey(
         return;
     }
 
+    if (try chat_dictate.hold(self, k, ctx)) return;
     const outcome = try self.editor.handleKey(self.gpa, k);
     switch (outcome) {
         .ignored => {},
@@ -567,6 +583,8 @@ pub fn executePaletteCommand(
         try chat_agents.handleSlashTui(self, .{ .fork = null }, ctx);
     } else if (std.mem.eql(u8, cmd_id, "compact_ctx")) {
         try chat_agents.handleSlashTui(self, .{ .compact = null }, ctx);
+    } else if (std.mem.eql(u8, cmd_id, "dictate")) {
+        try chat_dictate.toggle(self, ctx);
     } else if (std.mem.eql(u8, cmd_id, "paste_clip")) {
         const res = try self.editor.pasteFromClipboard(self.gpa, ctx.io);
         if (res == .changed) {

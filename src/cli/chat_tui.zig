@@ -11,6 +11,7 @@ const chat_stream = @import("chat_stream.zig");
 const chat_agents = @import("chat_agents.zig");
 const chat_events = @import("chat_events.zig");
 const chat_away = @import("chat_away.zig");
+const chat_dictate = @import("chat_dictate.zig");
 const chat_films = @import("chat_films.zig");
 const chat_models = @import("chat_models.zig");
 const chat_perms = @import("chat_perms.zig");
@@ -140,6 +141,7 @@ pub const ChatTuiModel = struct {
     /// Turns left on their way whose last events are still in the queue.
     left_turns: u32 = 0,
     films: chat_films.Player = .{},
+    dictate: chat_dictate.Dictate = .{},
     speaker: sound.Speaker = .{},
     /// The line goes to another row, in four hard steps.
     slide: ?Slide = null,
@@ -241,6 +243,7 @@ pub const ChatTuiModel = struct {
         self.sessions.deinit();
         self.films.deinit(self.gpa);
         self.speaker.deinit();
+        chat_dictate.close(self);
         if (self.away) |*a| a.deinit(self, io);
     }
 
@@ -292,7 +295,8 @@ pub const ChatTuiModel = struct {
 
     /// Plays a sound, if someone is there.
     pub fn hear(self: *ChatTuiModel, what: sound.Sound) void {
-        if (self.focus) self.speaker.play(what, 1);
+        // The microphone would hear it.
+        if (self.focus and !self.dictate.isOn()) self.speaker.play(what, 1);
     }
 
     /// The sound of a list after a key: it moved from `was`, took something, or refused.
@@ -416,6 +420,8 @@ pub const ChatTuiModel = struct {
                 ctx.markDirty();
             },
             .mouse => |m| {
+                // Nothing leaves the line while words come into it.
+                if (self.dictate.isOn() and m.kind == .press) return;
                 if (self.approval_modal.open) {
                     if (m.kind == .scroll) {
                         if (m.button == .wheel_up) {
@@ -481,6 +487,7 @@ pub const ChatTuiModel = struct {
             .focus_lost => {
                 self.focus = false;
                 self.speaker.hush(false);
+                chat_dictate.blur(self, ctx);
                 ctx.markDirty();
             },
         }
@@ -531,6 +538,7 @@ pub const ChatTuiModel = struct {
             ctx.markDirty();
         }
 
+        chat_dictate.clock(self, ctx);
         const moving = self.isMoving();
         if (moving and self.tick_count % 2 == 0) {
             self.frame +%= 1;

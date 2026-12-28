@@ -611,7 +611,7 @@ pub fn handleSlashTui(
         },
         .image => |img| {
             if (img.prompt) |prompt| {
-                try model.launchTurn(prompt, img.path, &.{}, ctx);
+                try model.launchTurn(prompt, &.{}, img.path, &.{}, ctx);
             } else {
                 try model.state.setOwnedOpt(&model.state.staged_image, img.path);
                 model.setToast(.success, "The picture goes with your next words");
