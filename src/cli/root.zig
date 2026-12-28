@@ -802,6 +802,14 @@ fn runChat(
         break :blk owned_cwd.?;
     };
 
+    var owned_desktop_sock: ?[]u8 = null;
+    defer if (owned_desktop_sock) |ds| gpa.free(ds);
+    const desktop_socket: ?[]const u8 = if (opt.desktop_mode != null) blk: {
+        if (opt.desktop_socket) |s| break :blk s;
+        owned_desktop_sock = protocol.desktop.defaultSocketPathAlloc(gpa, environ_map) catch break :blk null;
+        break :blk owned_desktop_sock;
+    } else null;
+
     return chat.run(gpa, io, .{
         .endpoint = ep.endpoint,
         .session_id = opt.session_id,
@@ -816,6 +824,8 @@ fn runChat(
         .show_thoughts = opt.show_thoughts,
         .private = opt.private,
         .plain = opt.plain,
+        .desktop_mode = opt.desktop_mode,
+        .desktop_socket = desktop_socket,
     });
 }
 
@@ -845,7 +855,7 @@ const usage_text =
     \\  tau new      [--cwd <dir>] [--system <text>] [--persona <text>] [--model <id>] [--private|-p] [--plain] [--quiet] [--json]
     \\  tau ls       [--json]
     \\  tau send     -s <id> [-b <branch>] [--image <file>] [--tool-mode <m>] [--allowed-tools <a,b>] [--reasoning <lvl>] [--json] [<msg>]
-    \\  tau chat     [-s <id>] [--cwd <dir>] [-b <branch>] [--private|-p] [--plain] [--reasoning <lvl>] [--tool-mode <m>] [--allowed-tools <a,b>] [--thoughts]
+    \\  tau chat     [-s <id>] [--cwd <dir>] [-b <branch>] [--persona <name>] [--desktop[=live|pip]] [--desktop-socket <p>] [--private|-p] [--plain] [--reasoning <lvl>] [--tool-mode <m>] [--allowed-tools <a,b>] [--thoughts]
     \\  tau watch    [-s <id>] [--interval <ms>] [--socket <path> | --host <host:port>]
     \\  tau vault    status|init|unlock|lock|migrate|add-slot|rm-slot|export-session [--json]
     \\
@@ -856,6 +866,7 @@ const usage_text =
     \\Suite apps (separate binaries built via `zig build apps` on top of `tau daemon`):
     \\  tau-assistant  voice & hands-free assistant
     \\  tau-imagine    multimodal Art-Director CLI & Studio Web UI
+    \\  tau-desktop    client-side Wayland/Hyprland Computer Use service
     \\
     \\  tau heard    -s <id> --bytes <N> [--node <id>] [--branch <name>] [--json]
     \\  tau tasks    [-s <id>] [--json]
@@ -881,6 +892,7 @@ test {
     _ = @import("chat_autonomy.zig");
     _ = @import("chat_agents.zig");
     _ = watch_tui;
+    _ = @import("chat_desktop.zig");
     _ = @import("chat_render.zig");
     _ = @import("qa_test.zig");
 }

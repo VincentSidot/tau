@@ -216,6 +216,10 @@ pub fn handleLoopTui(
             model.streaming = true;
             model.telemetry.loop_iter = 1;
             model.telemetry.loop_max = st.max_iters orelse 25;
+            const desktop_bridge: ?chat_stream.DesktopBridge = if (model.state.desktop_socket) |ds| .{
+                .session_id = model.state.session_id,
+                .desktop_socket = ds,
+            } else null;
             model.turn_future = ctx.io.concurrent(chat_stream.sseTurnWorker, .{
                 model.gpa,
                 ctx.io,
@@ -224,6 +228,7 @@ pub fn handleLoopTui(
                 body,
                 &model.turn_cancel,
                 ctx.queue,
+                desktop_bridge,
             }) catch {
                 model.gpa.free(path);
                 model.gpa.free(body);

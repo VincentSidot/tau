@@ -736,7 +736,11 @@ pub const ChatTuiModel = struct {
         self.turn_cancel.store(false, .release);
         self.streaming = true;
 
-        self.turn_future = ctx.io.concurrent(chat_stream.sseTurnWorker, .{ self.gpa, ctx.io, self.state.endpoint, path, body, &self.turn_cancel, ctx.queue }) catch {
+        const desktop_bridge: ?chat_stream.DesktopBridge = if (self.state.desktop_socket) |ds| .{
+            .session_id = self.state.session_id,
+            .desktop_socket = ds,
+        } else null;
+        self.turn_future = ctx.io.concurrent(chat_stream.sseTurnWorker, .{ self.gpa, ctx.io, self.state.endpoint, path, body, &self.turn_cancel, ctx.queue, desktop_bridge }) catch {
             self.gpa.free(path);
             self.gpa.free(body);
             self.streaming = false;
@@ -803,6 +807,9 @@ pub const ChatTuiModel = struct {
     /// Cancels any active streaming turn and optionally notifies `POST /sessions/:id/cancel`.
     pub fn cancelActiveTurn(self: *ChatTuiModel, io: std.Io, notify_daemon: bool) void {
         self.turn_cancel.store(true, .release);
+        if (self.state.desktop_socket) |ds| {
+            chat.chat_desktop.abortDesktop(self.gpa, io, ds);
+        }
         if (notify_daemon and self.enable_network) {
             const path = self.gpa.print("/sessions/{s}/cancel", .{self.state.session_id}) catch null;
             if (path) |p| {

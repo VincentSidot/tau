@@ -17,6 +17,8 @@ pub const stop = @import("stop.zig");
 pub const autonomy = @import("autonomy.zig");
 /// Built-in position-0 system prompt presets.
 pub const prompts = @import("prompts.zig");
+/// Client-side Computer Use IPC types and `desktop` `client_tool` schema (`#41`).
+pub const desktop = @import("desktop.zig");
 /// Encrypted-at-rest session vault & Neutrino L3 KV key wire types (`#32`).
 pub const vault = @import("vault.zig");
 /// Granular termination reason (`Neutrino #156` / `tau #30`).
@@ -219,6 +221,8 @@ pub const CreateSessionRequest = struct {
     plain: bool = false,
     /// Optional list of Agent Skill names (`SKILL.md`) composed into the position-0 system prompt.
     skills: []const []const u8 = &.{},
+    /// Optional frontend `client_tools` registered directly on the session (`#41`).
+    client_tools: ?[]const ClientToolDef = null,
 };
 
 /// Public metadata for one discovered Agent Skill (`SKILL.md`).
@@ -837,5 +841,6 @@ test {
     _ = stop;
     _ = autonomy;
     _ = prompts;
+    _ = desktop;
     _ = vault;
 }

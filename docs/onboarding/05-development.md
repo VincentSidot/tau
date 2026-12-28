@@ -26,7 +26,8 @@ src/                             # Core single static binary (`tau`)
 apps/                            # Standalone suite binaries
 ├── apps/tau-assistant/   # Voice & hands-free assistant (imports only protocol, http, tui)
 ├── apps/tau-imagine/     # Art-Director CLI + Studio Web UI (imports only protocol, http) + CPU verifier sidecar
-└── apps/tau-lang/        # Standalone non-LLM tau-lang CLI & REPL (imports only protocol, lisp, voidfs)
+├── apps/tau-lang/        # Standalone non-LLM tau-lang CLI & REPL (imports only protocol, lisp, voidfs)
+└── apps/tau-desktop/     # Client-side Wayland/Hyprland Computer Use driver & IPC service (imports only protocol, http)
 ```
 
 `src/core/` must never depend on HTTP sockets or terminal I/O so it remains 100% testable via `MockClient` in `< 1 s`.

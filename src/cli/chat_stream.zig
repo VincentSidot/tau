@@ -13,6 +13,7 @@ const chat_models = @import("chat_models.zig");
 const chat_autonomy = @import("chat_autonomy.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_shell = @import("chat_shell.zig");
+const chat_desktop = @import("chat_desktop.zig");
 
 const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.chat);
@@ -348,6 +349,12 @@ pub const ChatAsyncEvent = union(enum) {
     shell_done: chat_shell.ShellResultEvent,
 };
 
+/// Optional desktop `client_tools` callback wiring passed into `sseTurnWorker`.
+pub const DesktopBridge = struct {
+    session_id: []const u8,
+    desktop_socket: []const u8,
+};
+
 /// Background `std.Io.concurrent` worker streaming one turn's SSE events into `queue`.
 /// Takes ownership of `path` and `body` and frees them on completion or cancellation.
 pub fn sseTurnWorker(
@@ -358,6 +365,7 @@ pub fn sseTurnWorker(
     body: []u8,
     cancel_flag: *std.atomic.Value(bool),
     queue: *std.Io.Queue(tui.app.AppEvent(ChatAsyncEvent)),
+    desktop_opt: ?DesktopBridge,
 ) void {
     defer gpa.free(path);
     defer gpa.free(body);
@@ -365,6 +373,8 @@ pub fn sseTurnWorker(
     const Bridge = struct {
         gpa: Allocator,
         io: std.Io,
+        endpoint: protocol.Endpoint,
+        desktop_opt: ?DesktopBridge,
         queue: *std.Io.Queue(tui.app.AppEvent(ChatAsyncEvent)),
         start_ns: i96,
 
@@ -406,6 +416,20 @@ pub fn sseTurnWorker(
                 .tool_start, .tool_call_request => {
                     const msg = formatToolNoteAlloc(self.gpa, ev.name orelse "?", ev.arguments orelse "") catch return;
                     self.queue.putOneUncancelable(self.io, .{ .custom = .{ .tool_note = msg } }) catch self.gpa.free(msg);
+                    if (ev.type == .tool_call_request) {
+                        if (self.desktop_opt) |db| {
+                            chat_desktop.handleToolCallRequest(
+                                self.gpa,
+                                self.io,
+                                self.endpoint,
+                                db.session_id,
+                                db.desktop_socket,
+                                ev.call_id orelse "",
+                                ev.name orelse "",
+                                ev.arguments orelse "",
+                            );
+                        }
+                    }
                 },
                 .approval_required => {
                     var aev = chat_perms.ApprovalEvent.fromTurnEvent(self.gpa, ev) catch return;
@@ -481,6 +505,8 @@ pub fn sseTurnWorker(
     var bridge: Bridge = .{
         .gpa = gpa,
         .io = io,
+        .endpoint = endpoint,
+        .desktop_opt = desktop_opt,
         .queue = queue,
         .start_ns = std.Io.Clock.awake.now(io).nanoseconds,
     };
@@ -598,7 +624,7 @@ pub fn execDaemonSlash(
 ) Allocator.Error!DaemonSlashOutcome {
     switch (cmd) {
         .new_session => {
-            if (chat.createSession(gpa, io, st.endpoint, st.cwd, st.system, st.persona, st.model, st.private, st.plain)) |created| {
+            if (chat.createSession(gpa, io, st.endpoint, st.cwd, st.system, st.persona, st.model, st.private, st.plain, st.desktop_mode != null)) |created| {
                 defer gpa.free(created.id);
                 defer gpa.free(created.branch);
                 try st.setSession(created.id, created.branch);

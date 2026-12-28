@@ -155,6 +155,8 @@ pub const Command = union(enum) {
         show_thoughts: bool = false,
         private: bool = false,
         plain: bool = false,
+        desktop_mode: ?protocol.desktop.DesktopMode = null,
+        desktop_socket: ?[]const u8 = null,
     },
     vault: struct {
         conn: ConnOpts = .{},
@@ -705,6 +707,8 @@ fn parseChatArgs(rest: []const []const u8) ParseError!Command {
     var show_thoughts = false;
     var private = false;
     var plain = false;
+    var desktop_mode: ?protocol.desktop.DesktopMode = null;
+    var desktop_socket: ?[]const u8 = null;
 
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
@@ -728,6 +732,13 @@ fn parseChatArgs(rest: []const []const u8) ParseError!Command {
             tool_mode = try nextVal(rest, &i);
         } else if (std.mem.eql(u8, f, "--allowed-tools")) {
             allowed_tools_csv = try nextVal(rest, &i);
+        } else if (std.mem.eql(u8, f, "--desktop")) {
+            desktop_mode = .live;
+        } else if (std.mem.startsWith(u8, f, "--desktop=")) {
+            desktop_mode = protocol.desktop.DesktopMode.parse(f["--desktop=".len..]) orelse return error.UnknownFlag;
+        } else if (std.mem.eql(u8, f, "--desktop-socket")) {
+            desktop_socket = try nextVal(rest, &i);
+            if (desktop_mode == null) desktop_mode = .live;
         } else if (std.mem.eql(u8, f, "--thoughts")) {
             show_thoughts = true;
         } else if (std.mem.eql(u8, f, "--private") or std.mem.eql(u8, f, "-p")) {
@@ -754,6 +765,8 @@ fn parseChatArgs(rest: []const []const u8) ParseError!Command {
         .show_thoughts = show_thoughts,
         .private = private,
         .plain = plain,
+        .desktop_mode = desktop_mode,
+        .desktop_socket = desktop_socket,
     } };
 }
 
@@ -902,92 +915,6 @@ fn parseDurationSeconds(raw: []const u8) ?u64 {
     return if (mult > 0) base *| mult else base;
 }
 
-test "parseArgs covers fork, distill, compact, and --image" {
-    const c1 = try parseArgs(&.{ "fork", "-s", "s-1", "--name", "alt" });
-    try std.testing.expectEqualStrings("alt", c1.fork.name.?);
-
-    const c2 = try parseArgs(&.{ "distill", "-s", "s-1", "--image", "shot.png", "Summarize error" });
-    try std.testing.expectEqualStrings("shot.png", c2.distill.image_path.?);
-    try std.testing.expectEqualStrings("Summarize error", c2.distill.task);
-
-    const c3 = try parseArgs(&.{ "compact", "-s", "s-1" });
-    try std.testing.expectEqualStrings("s-1", c3.compact.session_id);
-
-    const c4 = try parseArgs(&.{ "send", "-s", "s-1", "-b", "alt", "--image", "a.jpg", "Describe" });
-    try std.testing.expectEqualStrings("alt", c4.send.branch.?);
-    try std.testing.expectEqualStrings("a.jpg", c4.send.image_path.?);
-
-    const c5 = try parseArgs(&.{ "show", "-s", "s-1", "n4" });
-    try std.testing.expectEqualStrings("n4", c5.show.node_id);
-
-    const cw = try parseArgs(&.{ "watch", "-s", "s-1", "--interval", "500" });
-    try std.testing.expectEqualStrings("s-1", cw.watch.session_id.?);
-    try std.testing.expectEqual(@as(u64, 500), cw.watch.interval_ms);
-
-    const c6 = try parseArgs(&.{ "vram", "--free", "4096", "--no-auto" });
-    try std.testing.expectEqual(@as(u64, 4096), c6.vram.free_mib.?);
-    try std.testing.expectEqual(false, c6.vram.auto_vram.?);
-
-    const c7 = try parseArgs(&.{ "heard", "-s", "s-1", "--bytes", "42", "--node", "n3" });
-    try std.testing.expectEqual(@as(usize, 42), c7.heard.heard_bytes);
-    try std.testing.expectEqualStrings("n3", c7.heard.node_id.?);
-
-    const c8 = try parseArgs(&.{ "tasks", "-s", "s-1", "--json" });
-    try std.testing.expectEqualStrings("s-1", c8.tasks.session_id.?);
-
-    const c9 = try parseArgs(&.{ "task-cancel", "t-1" });
-    try std.testing.expectEqualStrings("t-1", c9.task_cancel.task_id);
-
-    const c10 = try parseArgs(&.{ "events", "-s", "s-1", "--wait-ms", "250" });
-    try std.testing.expectEqual(@as(u64, 250), c10.events.wait_ms);
-
-    const c12 = try parseArgs(&.{ "chat", "-s", "s-9", "-b", "exp", "--reasoning", "off", "--allowed-tools", "read,edit", "--thoughts" });
-    try std.testing.expectEqualStrings("s-9", c12.chat.session_id.?);
-    try std.testing.expectEqualStrings("exp", c12.chat.branch.?);
-    try std.testing.expectEqualStrings("off", c12.chat.reasoning.?);
-    try std.testing.expectEqualStrings("read,edit", c12.chat.allowed_tools_csv.?);
-    try std.testing.expect(c12.chat.show_thoughts);
-
-    const c13 = try parseArgs(&.{ "chat", "--no-daemon", "--neutrino", "http://100.64.0.3:8081" });
-    try std.testing.expect(c13.chat.conn.no_daemon);
-    try std.testing.expectEqualStrings("http://100.64.0.3:8081", c13.chat.conn.neutrino_url.?);
-
-    const c15 = try parseArgs(&.{ "daemon", "--log-level", "debug" });
-    try std.testing.expectEqualStrings("debug", c15.daemon.log_level.?);
-    try std.testing.expectEqualStrings("http://127.0.0.1:13703", c15.daemon.neutrino_url);
-
-    const c16 = try parseArgs(&.{ "chat", "--private" });
-    try std.testing.expect(c16.chat.private);
-    const c17 = try parseArgs(&.{ "chat", "-p" });
-    try std.testing.expect(c17.chat.private);
-    const c18 = try parseArgs(&.{ "new", "-p", "--quiet" });
-    try std.testing.expect(c18.new_session.private);
-    try std.testing.expect(c18.new_session.quiet);
-
-    const c19 = try parseArgs(&.{ "new", "--plain" });
-    try std.testing.expect(c19.new_session.plain);
-    const c20 = try parseArgs(&.{ "chat", "--plain" });
-    try std.testing.expect(c20.chat.plain);
-    const c21 = try parseArgs(&.{ "vault", "init", "--label", "primary", "--json" });
-    try std.testing.expectEqual(vault_cmd.VaultAction.init, c21.vault.opts.action);
-    try std.testing.expectEqualStrings("primary", c21.vault.opts.label.?);
-    try std.testing.expect(c21.vault.conn.json);
-    const c22 = try parseArgs(&.{ "vault", "unlock", "--os-keyring" });
-    try std.testing.expectEqual(vault_cmd.VaultAction.unlock, c22.vault.opts.action);
-    try std.testing.expect(c22.vault.opts.use_os_keyring);
-    const c23 = try parseArgs(&.{ "vault", "add-slot", "--kind", "webauthn_prf", "--kek-b64", "abc", "--label", "yubi" });
-    try std.testing.expectEqual(protocol.vault.SlotKind.webauthn_prf, c23.vault.opts.kind);
-    const c24 = try parseArgs(&.{ "vault", "rm-slot", "slot-2" });
-    try std.testing.expectEqualStrings("slot-2", c24.vault.opts.slot_id.?);
-    const c25 = try parseArgs(&.{ "vault", "export-session", "-s", "s-1" });
-    try std.testing.expectEqualStrings("s-1", c25.vault.opts.session_id.?);
-    const c26 = try parseArgs(&.{ "vault", "grant", "-s", "s-1", "--ttl", "30m", "--frozen", "--label", "rev" });
-    try std.testing.expectEqual(vault_cmd.VaultAction.grant, c26.vault.opts.action);
-    try std.testing.expectEqual(@as(u64, 1800), c26.vault.opts.ttl_seconds.?);
-    try std.testing.expect(c26.vault.opts.frozen);
-    const c27 = try parseArgs(&.{ "vault", "revoke", "g-1234abcd" });
-    try std.testing.expectEqualStrings("g-1234abcd", c27.vault.opts.grant_id.?);
-    const c28 = try parseArgs(&.{ "skills", "show", "sculta", "--json" });
-    try std.testing.expectEqualStrings("sculta", c28.skills.show_name.?);
-    try std.testing.expect(c28.skills.conn.json);
+test {
+    _ = @import("args_test.zig");
 }

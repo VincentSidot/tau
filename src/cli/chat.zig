@@ -8,6 +8,8 @@ const protocol = @import("protocol");
 const http = @import("http");
 const tui = @import("tui");
 const render = @import("render.zig");
+/// Thin client-side IPC bridge to `tau-desktop` (`#41`).
+pub const chat_desktop = @import("chat_desktop.zig");
 /// Raw-mode interactive TUI frontend for `tau chat`.
 pub const chat_tui = @import("chat_tui.zig");
 /// Interactive slash command parser and handlers.
@@ -36,6 +38,8 @@ pub const ChatOptions = struct {
     show_thoughts: bool = false,
     private: bool = false,
     plain: bool = false,
+    desktop_mode: ?protocol.desktop.DesktopMode = null,
+    desktop_socket: ?[]const u8 = null,
 };
 
 /// Signal-safe `SIGINT` flag so `Ctrl+C` cancels an active turn without killing `tau chat`.
@@ -83,6 +87,8 @@ pub const ChatState = struct {
     show_thoughts: bool = false,
     private: bool = false,
     plain: bool = false,
+    desktop_mode: ?protocol.desktop.DesktopMode = null,
+    desktop_socket: ?[]u8 = null,
     event_cursor: u64 = 0,
 
     /// Releases all owned session/option strings.
@@ -93,6 +99,7 @@ pub const ChatState = struct {
         if (self.tool_mode) |m| self.gpa.free(m);
         if (self.allowed_tools_csv) |a| self.gpa.free(a);
         if (self.staged_image) |img| self.gpa.free(img);
+        if (self.desktop_socket) |ds| self.gpa.free(ds);
     }
 
     /// Replaces an optional owned string field with a duplicate of `val`.
@@ -199,6 +206,17 @@ fn initState(gpa: Allocator, io: std.Io, opts: ChatOptions) ?ChatState {
     var resumed_nodes: u32 = 0;
     var resumed = false;
 
+    const effective_persona: ?[]const u8 = opts.persona orelse
+        if (opts.desktop_mode != null and opts.system == null) "computer_use" else null;
+
+    if (opts.desktop_socket) |ds| {
+        if (!chat_desktop.checkHealth(gpa, io, ds)) {
+            render.writeStderr(io, ansi.yellow ++ "warning: tau-desktop is not running at " ++ ansi.reset);
+            render.writeStderr(io, ds);
+            render.writeStderr(io, ansi.yellow ++ " (start it with: tau-desktop serve)\n" ++ ansi.reset);
+        }
+    }
+
     if (opts.session_id) |existing_id| {
         const path = gpa.print("/sessions/{s}", .{existing_id}) catch return null;
         defer gpa.free(path);
@@ -226,7 +244,7 @@ fn initState(gpa: Allocator, io: std.Io, opts: ChatOptions) ?ChatState {
         resumed_nodes = parsed.value.summary.node_count;
         resumed = true;
     } else {
-        const created = createSession(gpa, io, opts.endpoint, opts.cwd, opts.system, opts.persona, opts.model, opts.private, opts.plain) orelse return null;
+        const created = createSession(gpa, io, opts.endpoint, opts.cwd, opts.system, effective_persona, opts.model, opts.private, opts.plain, opts.desktop_mode != null) orelse return null;
         sid = created.id;
         branch = if (opts.branch) |b| blk: {
             gpa.free(created.branch);
@@ -243,13 +261,18 @@ fn initState(gpa: Allocator, io: std.Io, opts: ChatOptions) ?ChatState {
         .endpoint = opts.endpoint,
         .cwd = opts.cwd,
         .system = opts.system,
-        .persona = opts.persona,
+        .persona = effective_persona,
         .model = opts.model,
         .session_id = sid,
         .branch = branch,
         .show_thoughts = opts.show_thoughts,
         .private = opts.private or protocol.isPrivateSessionId(sid),
         .plain = opts.plain,
+        .desktop_mode = opts.desktop_mode,
+    };
+    st.setOwnedOpt(&st.desktop_socket, opts.desktop_socket) catch {
+        st.deinit();
+        return null;
     };
     st.setOwnedOpt(&st.reasoning, opts.reasoning) catch {
         st.deinit();
@@ -290,7 +313,9 @@ pub fn createSession(
     model: ?[]const u8,
     private: bool,
     plain: bool,
+    desktop_enabled: bool,
 ) ?CreatedSession {
+    const desktop_tools = [_]protocol.ClientToolDef{protocol.desktop.desktop_tool_def};
     const body = std.json.Stringify.valueAlloc(gpa, protocol.CreateSessionRequest{
         .cwd = cwd,
         .system = system,
@@ -298,6 +323,7 @@ pub fn createSession(
         .model = model,
         .private = private,
         .plain = plain,
+        .client_tools = if (desktop_enabled) &desktop_tools else null,
     }, .{ .emit_null_optional_fields = false }) catch return null;
     defer gpa.free(body);
 
@@ -419,6 +445,9 @@ fn readSingleLine(gpa: Allocator, out: *std.ArrayList(u8)) ReadStatus {
 const ChatSseRenderer = struct {
     gpa: Allocator,
     io: std.Io,
+    endpoint: protocol.Endpoint,
+    session_id: []const u8,
+    desktop_socket: ?[]const u8 = null,
     show_thoughts: bool,
     start_ns: i96,
     in_thought: bool = false,
@@ -475,6 +504,20 @@ const ChatSseRenderer = struct {
                     ansi.bold, ansi.cyan, ev.name orelse "?", ansi.reset, ansi.dim, args_preview, ansi.reset,
                 }) catch "[tool]\n";
                 render.writeStdout(self.io, msg);
+                if (ev.type == .tool_call_request) {
+                    if (self.desktop_socket) |ds| {
+                        chat_desktop.handleToolCallRequest(
+                            self.gpa,
+                            self.io,
+                            self.endpoint,
+                            self.session_id,
+                            ds,
+                            ev.call_id orelse "",
+                            ev.name orelse "",
+                            ev.arguments orelse "",
+                        );
+                    }
+                }
             },
             .progress, .steer_applied, .approval_required, .usage => {},
             .tool_end => {
@@ -640,6 +683,9 @@ fn sendTurnWithSource(
     var renderer: ChatSseRenderer = .{
         .gpa = st.gpa,
         .io = st.io,
+        .endpoint = st.endpoint,
+        .session_id = st.session_id,
+        .desktop_socket = st.desktop_socket,
         .show_thoughts = st.show_thoughts,
         .start_ns = std.Io.Clock.awake.now(st.io).nanoseconds,
     };
@@ -681,6 +727,7 @@ fn sendTurnWithSource(
 }
 
 fn sendCancel(st: *const ChatState) void {
+    if (st.desktop_socket) |ds| chat_desktop.abortDesktop(st.gpa, st.io, ds);
     const path = st.gpa.print("/sessions/{s}/cancel", .{st.session_id}) catch return;
     defer st.gpa.free(path);
     if (http.requestJson(st.gpa, st.io, st.endpoint, "POST", path, "{}")) |*r_const| {

@@ -88,6 +88,7 @@ Read [AGENTS.md](../AGENTS.md) and [docs/SPEC.md](SPEC.md) before modifying code
 - `apps/tau-assistant/` — standalone voice assistant binary (imports only `protocol`, `http`, `tui`).
 - `apps/tau-imagine/` — standalone Art-Director CLI & Studio Web UI binary (imports only `protocol`, `http`) + CPU verifier sidecar.
 - `apps/tau-lang/` — standalone non-LLM `tau-lang` CLI & REPL binary (imports only `protocol`, `lisp`, `voidfs`).
+- `apps/tau-desktop/` — standalone client-side Wayland/Hyprland Computer Use driver & local IPC service (imports only `protocol`, `http`).
 
 ### Hard rules
 1. Hooks: `git config core.hooksPath .githooks`.
