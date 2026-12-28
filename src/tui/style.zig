@@ -152,6 +152,11 @@ pub const Attrs = packed struct(u16) {
         return @as(u16, @bitCast(self)) == @as(u16, @bitCast(other));
     }
 
+    /// Whether an empty cell looks different with these.
+    pub fn onBlank(self: Attrs) bool {
+        return self.reverse or self.underline or self.double_underline or self.curly_underline or self.strike;
+    }
+
     /// Combines two attribute sets using bitwise OR.
     pub fn merge(self: Attrs, overlay: Attrs) Attrs {
         return @bitCast(@as(u16, @bitCast(self)) | @as(u16, @bitCast(overlay)));
@@ -197,7 +202,6 @@ pub const Style = packed struct(u80) {
 
     /// Degrades both foreground and background to `depth`.
     pub fn degrade(self: Style, depth: ColorDepth) Style {
-        if (depth == .none) return .{};
         return .{
             .fg = self.fg.degrade(depth),
             .bg = self.bg.degrade(depth),
@@ -219,13 +223,26 @@ pub fn appendSgr(
     try out.appendSlice(gpa, seq);
 }
 
+/// Like `formatSgrBuf` when the terminal already writes with `was`: only the colors that change.
+pub fn formatSgrChange(buf: *[96]u8, was: ?Style, raw_style: Style, depth: ColorDepth) []const u8 {
+    const old = (was orelse return formatSgrBuf(buf, raw_style, depth)).degrade(depth);
+    const st = raw_style.degrade(depth);
+    if (!old.attrs.eql(st.attrs)) return formatSgrBuf(buf, raw_style, depth);
+    // The semicolon before the first color becomes the bracket.
+    var pos: usize = 1;
+    for ([_]Color{ old.fg, old.bg }, [_]Color{ st.fg, st.bg }, [_]bool{ false, true }) |a, b, is_bg| {
+        if (a.eql(b)) continue;
+        pos = if (b.tag == .default) pushLit(buf, pos, if (is_bg) ";49" else ";39") else pushColorParam(buf, pos, b, is_bg);
+    }
+    if (pos == 1) return buf[0..0];
+    buf[0..2].* = "\x1b[".*;
+    buf[pos] = 'm';
+    return buf[0 .. pos + 1];
+}
+
 /// Formats an ANSI SGR sequence (starting with `\x1b[0` to reset prior state) into
 /// `buf` and returns the written slice. Never allocates or fails (`buf.len >= 96`).
 pub fn formatSgrBuf(buf: *[96]u8, raw_style: Style, depth: ColorDepth) []const u8 {
-    if (depth == .none) {
-        buf[0..4].* = "\x1b[0m".*;
-        return buf[0..4];
-    }
     const st = raw_style.degrade(depth);
     var pos: usize = 0;
 
@@ -801,4 +818,16 @@ test "Theme.adapt degrades cleanly across color depths" {
     try std.testing.expectEqual(Color.Tag.ansi16, t16.fill(.think).bg.tag);
     const tnone = Theme.dark.adapt(.none);
     try std.testing.expect(tnone.selection.attrs.reverse);
+}
+
+test "only what changes is said again" {
+    var buf: [96]u8 = undefined;
+    const a: Style = .{ .fg = Color.hex(0x010203), .bg = Color.hex(0x040506) };
+    try std.testing.expectEqualStrings("\x1b[0;38;2;1;2;3;48;2;4;5;6m", formatSgrChange(&buf, null, a, .truecolor));
+    try std.testing.expectEqualStrings("", formatSgrChange(&buf, a, a, .truecolor));
+    try std.testing.expectEqualStrings("\x1b[49m", formatSgrChange(&buf, a, .{ .fg = a.fg }, .truecolor));
+    try std.testing.expectEqualStrings("\x1b[39;48;2;4;5;7m", formatSgrChange(&buf, a, .{ .bg = Color.hex(0x040507) }, .truecolor));
+    try std.testing.expectEqualStrings("\x1b[0;1m", formatSgrChange(&buf, a, .{ .attrs = .{ .bold = true } }, .truecolor));
+    // Without colors, what is chosen still shows.
+    try std.testing.expectEqualStrings("\x1b[0;7m", formatSgrChange(&buf, null, .{ .bg = a.bg, .attrs = .{ .reverse = true } }, .none));
 }

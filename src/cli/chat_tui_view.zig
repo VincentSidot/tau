@@ -6,6 +6,7 @@ const protocol = @import("protocol");
 const tui = @import("tui");
 const chat_tui = @import("chat_tui.zig");
 const chat_tui_keys = @import("chat_tui_keys.zig");
+const chat_films = @import("chat_films.zig");
 const chat_reel = @import("chat_reel.zig");
 const chat_start = @import("chat_start.zig");
 const chat_steps = @import("chat_steps.zig");
@@ -44,6 +45,9 @@ pub fn renderView(self: *const Model, surf: Surface, theme: Theme) void {
         _ = surf.putText(0, 0, clip("tau needs a larger window", w).slice, theme.soft);
         return;
     }
+    m.films.cols = w;
+    m.films.rows = h;
+    if (m.films.isWhole()) return m.films.render(m.gpa, surf, theme);
     const beside = m.agents.open and !m.agents.zoomed and w >= side_from;
     const split = m.agents.computeBodyRects(.{ .x = 0, .y = 0, .w = w, .h = h });
     const page = if (beside) surf.sub(split.chat_rect) else surf;
@@ -51,11 +55,20 @@ pub fn renderView(self: *const Model, surf: Surface, theme: Theme) void {
 
     m.sessions.now_s = @intCast(@divTrunc(std.Io.Timestamp.now(m.state.io, .real).nanoseconds, std.time.ns_per_s));
     var p: Page = .init(m, page, theme);
-    if (chat_start.isShown(m) and !m.agents.zoomed and chat_start.render(&p)) return p.line();
+    if (chat_start.isShown(m) and !m.agents.zoomed and chat_start.render(&p)) {
+        m.start_row = p.line_row;
+        return p.line();
+    }
+    if (m.start_row) |from| {
+        m.start_row = null;
+        if (m.motion == .all and m.isMoving() and m.streaming) m.slide = .{ .from = from };
+    }
     p.build();
     p.header();
     if (m.approval_modal.open) {
         p.question();
+    } else if (m.slide != null) {
+        p.top = h - 3;
     } else {
         p.writing();
         p.strip();
@@ -439,6 +452,10 @@ pub const Page = struct {
         p.reviveImages();
         p.m.scroll.render(p.surf.sub(rect), p.theme);
         if (p.surf.screen.kitty_graphics) p.uploadImages();
+        const rows = chat_films.band_rows;
+        if (p.m.films.inBand() and p.m.scroll.lineCount() + 1 + rows <= rect.h and p.edge >= margin_x + chat_films.band_cols) {
+            p.m.films.render(p.m.gpa, p.surf.sub(.{ .x = margin_x, .y = rect.y + rect.h - rows, .w = p.edge - margin_x, .h = rows }), p.theme);
+        }
     }
 
     /// A picture that left the screen may have left the terminal too: it is sent again.
@@ -470,6 +487,11 @@ pub const Page = struct {
         const m = p.m;
         const t = p.theme;
         const start = p.line_row;
+        if (m.slide) |s| {
+            const row_ = s.row(p.h - 2, start orelse p.h - 2);
+            _ = p.surf.putText(margin_x, row_ -| 1, "τ", t.text);
+            return m.horizon.render(m.gpa, p.surf, t, .{ .x0 = margin_x, .x1 = p.edge, .row = row_, .state = m.lineState(), .frame = m.frame });
+        }
         // Under the first line everything is said by the sentence and what follows it.
         const y = start orelse p.h - 1;
         const state = m.lineState();

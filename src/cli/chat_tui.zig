@@ -11,6 +11,7 @@ const chat = @import("chat.zig");
 const slash = @import("slash.zig");
 const chat_stream = @import("chat_stream.zig");
 const chat_agents = @import("chat_agents.zig");
+const chat_films = @import("chat_films.zig");
 const chat_models = @import("chat_models.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_pictures = @import("chat_pictures.zig");
@@ -122,6 +123,11 @@ pub const ChatTuiModel = struct {
     picked: chat_start.Picked = .nothing,
     /// Turns left on their way whose last events are still in the queue.
     left_turns: u32 = 0,
+    films: chat_films.Player = .{},
+    /// The line goes to another row, in four hard steps.
+    slide: ?Slide = null,
+    /// Where the line was on the start screen, while it is shown.
+    start_row: ?u16 = null,
 
     /// Active cancel flag for the running SSE turn worker.
     turn_cancel: std.atomic.Value(bool) = .init(false),
@@ -178,6 +184,7 @@ pub const ChatTuiModel = struct {
         self.model_ui.deinit();
         self.agents.deinit();
         self.sessions.deinit();
+        self.films.deinit(self.gpa);
     }
 
     /// Goes away from this session, which keeps working if it was: nobody watches it any more.
@@ -219,6 +226,7 @@ pub const ChatTuiModel = struct {
         self.stale = false;
         self.link_lost = false;
         self.picked = .nothing;
+        self.films.playing = null;
         self.doc_version +%= 1;
     }
 
@@ -426,6 +434,16 @@ pub const ChatTuiModel = struct {
             }
         }
 
+        if (self.films.tick()) {
+            if (self.films.playing == null and self.start_row == null and chat_start.isShown(self)) self.slide = .{};
+            ctx.markDirty();
+        }
+        if (self.slide) |*s| {
+            s.step += 1;
+            if (s.step > Slide.steps) self.slide = null;
+            ctx.markDirty();
+        }
+
         const moving = self.isMoving();
         if (moving and self.tick_count % 2 == 0) {
             self.frame +%= 1;
@@ -559,6 +577,8 @@ pub const ChatTuiModel = struct {
                 ctx.markDirty();
             },
             .tasks_snapshot => |tsnap| {
+                const out = tsnap.running();
+                if (self.streaming and out > 0 and self.agents.running() == 0) chat_films.agentsOut(self, out);
                 self.agents.setTasks(tsnap);
                 ctx.markDirty();
             },
@@ -568,6 +588,7 @@ pub const ChatTuiModel = struct {
                 entry.trouble.clearRetainingCapacity();
                 try entry.trouble.print(self.gpa, "It stopped there\n{s}", .{msg});
                 self.ended = .{ .at_ms = self.now_ms, .well = false };
+                chat_films.play(self, .halt);
                 self.doc_version +%= 1;
                 ctx.markDirty();
             },
@@ -587,8 +608,11 @@ pub const ChatTuiModel = struct {
                 ctx.markDirty();
             },
             .turn_finished => |was_canceled| {
+                if (!was_canceled and self.ended == null) {
+                    self.ended = .{ .at_ms = self.now_ms, .well = true };
+                    if (self.now_ms - self.turn_ms >= chat_films.long_turn_ms) chat_films.turnDone(self);
+                }
                 self.settleTurn();
-                if (!was_canceled and self.ended == null) self.ended = .{ .at_ms = self.now_ms, .well = true };
                 if (self.turn_future) |*fut| {
                     fut.await(ctx.io);
                     self.turn_future = null;
@@ -639,6 +663,7 @@ pub const ChatTuiModel = struct {
                 try self.approval_modal.showWithDeadline(self.gpa, aev.approval_id, aev.cmd, aev.needs, aev.reason, aev.judge_verdict, aev.timeout_ms);
                 const entry = try self.ensureActiveAssistant();
                 try entry.startAsk(self.gpa, self.now_ms);
+                chat_films.play(self, .ask);
                 self.tail_version +%= 1;
                 ctx.markDirty();
             },
@@ -710,6 +735,8 @@ pub const ChatTuiModel = struct {
         img.px_w = p.w;
         img.px_h = p.h;
         img.state = .ready;
+        // The last preview is not the drawing: that one has a place of its own.
+        if (got.call_id.len > 0 and got.src.len > 0) if (img.mosaic) |small| chat_films.pictureReady(self, small);
     }
 
     /// Follows the turn that already runs in the session that was just opened.
@@ -1195,6 +1222,20 @@ pub const ChatTuiModel = struct {
     }
 };
 
+/// How far the line is on its way to its new row.
+pub const Slide = struct {
+    from: ?u16 = null,
+    step: u16 = 1,
+
+    const steps = 4;
+
+    /// The row it is on now, between the one it left (the bottom one when it is not said) and `to`.
+    pub fn row(self: Slide, bottom: u16, to: u16) u16 {
+        const from: i32 = self.from orelse bottom;
+        return @intCast(from + @divTrunc((@as(i32, to) - from) * self.step, steps));
+    }
+};
+
 /// Ticks between two states of the square of the step under way.
 const blink_ticks = 5;
 
@@ -1220,6 +1261,7 @@ pub fn runInteractive(st: *chat.ChatState) u8 {
     }
     chat_agents.reloadSessionHistory(&model);
     chat_perms.refreshBadge(st.gpa, st.io, st, &model.sandbox_badge);
+    if (chat_start.isShown(&model)) chat_films.play(&model, .opening);
 
     tui.app.App(ChatTuiModel).run(st.gpa, st.io, &model, .{
         .term_opts = termOptions(st.term_env),
@@ -1236,6 +1278,7 @@ pub fn runInteractive(st: *chat.ChatState) u8 {
 test {
     _ = @import("chat_tui_test.zig");
     _ = @import("chat_shell.zig");
+    _ = @import("chat_films.zig");
     _ = @import("chat_sessions.zig");
     _ = @import("chat_start.zig");
 }

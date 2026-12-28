@@ -5,6 +5,7 @@ const tui = @import("tui");
 const slash = @import("slash.zig");
 const chat_stream = @import("chat_stream.zig");
 const chat_agents = @import("chat_agents.zig");
+const chat_films = @import("chat_films.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_sessions = @import("chat_sessions.zig");
 const chat_start = @import("chat_start.zig");
@@ -149,6 +150,8 @@ pub fn handleKey(
     ctx: *tui.app.Context(chat_tui.ChatAsyncEvent),
 ) Allocator.Error!void {
     if (k.kind == .release) return;
+
+    if (chat_films.endByKey(self)) return ctx.markDirty();
 
     // 0. Interactive Shell Elevation Approval Modal (`1..5` + inline deny reason) takes absolute priority.
     if (self.approval_modal.open) {

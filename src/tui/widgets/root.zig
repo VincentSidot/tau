@@ -30,6 +30,8 @@ pub const horizon = @import("horizon.zig");
 pub const drawer = @import("drawer.zig");
 /// Large words and corners of the start screen.
 pub const headline = @import("headline.zig");
+/// Short films made of characters.
+pub const films = @import("films.zig");
 /// Telemetry & chrome widgets (`StatusBar`, adaptive `StackedBar`, `VuMeter`, `Spinner`).
 pub const bars = @import("bars.zig");
 /// Centered `/usage` session metrics & dynamic VRAM/RAM telemetry modal popup.
@@ -192,6 +194,8 @@ test {
     _ = math_png;
     _ = select;
     _ = drawer;
+    _ = films;
+    _ = headline;
     _ = model_modal;
     _ = bars;
     _ = usage_modal;

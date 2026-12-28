@@ -964,3 +964,58 @@ test "daemon-backed slash commands /tasks, /tree, /modes and non-2xx errors agai
     try std.testing.expectEqual(tui.widgets.Toast.Level.err, err_out.toast_level);
     try std.testing.expect(std.mem.find(u8, err_out.system_body.?, "error (404)") != null);
 }
+
+test "a film has the window the first time, then only empty rows, and a key ends it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const chat_films = @import("chat_films.zig");
+    var state = try makeMockState(gpa, io, "s-mock-films");
+    defer state.deinit();
+    var model = chat_tui.ChatTuiModel.init(gpa, &state);
+    defer model.deinit(io);
+    model.enable_network = false;
+    var harness = try tui.app.TestHarness(chat_tui.ChatTuiModel).init(gpa, io, &model, 100, 30, false);
+    defer harness.deinit();
+    harness.start();
+    chat_films.play(&model, .opening);
+    _ = try harness.send(.{ .tick = 1 });
+    try std.testing.expect(model.films.isWhole());
+    try expectNotOnPage(gpa, &harness, "Start a thread");
+    // The key ends the film and is not lost.
+    _ = try harness.feedBytes("h");
+    try std.testing.expectEqualStrings("h", model.editor.slice());
+    try expectOnPage(gpa, &harness, &.{"Start a thread"});
+
+    // The second time it stays above the line, and never over words.
+    _ = try harness.feedBytes("ello\r");
+    model.last_key_ms = -100_000;
+    chat_films.modelIn(&model, "Local-8B");
+    _ = try harness.render();
+    try std.testing.expect(model.films.isWhole());
+    try expectNotOnPage(gpa, &harness, "hello");
+    while (model.films.playing != null) _ = try harness.send(.{ .tick = 1 });
+    chat_films.modelIn(&model, "Local-8B");
+    for (0..22) |_| _ = try harness.send(.{ .tick = 1 });
+    try expectOnPage(gpa, &harness, &.{ "hello", "LOCAL-8B  LOCAL-8B", "Say something" });
+
+    // A question behind a film is never answered by the key that ends it.
+    model.last_key_ms = -100_000;
+    _ = try harness.send(.{ .custom = .{ .approval_required = .{
+        .approval_id = try gpa.dupe(u8, "a-1"),
+        .cmd = try gpa.dupe(u8, "make"),
+        .needs = try gpa.dupe(u8, ""),
+        .reason = try gpa.dupe(u8, ""),
+        .judge_verdict = try gpa.dupe(u8, ""),
+        .timeout_ms = 60_000,
+    } } });
+    try std.testing.expect(model.films.isWhole());
+    _ = try harness.feedBytes("1");
+    try std.testing.expect(model.approval_modal.open and !model.films.isWhole());
+    try expectOnPage(gpa, &harness, &.{"Run this?"});
+
+    // Less movement, no film.
+    model.motion = .small;
+    model.films.playing = null;
+    chat_films.play(&model, .halt);
+    try std.testing.expectEqual(null, model.films.playing);
+}

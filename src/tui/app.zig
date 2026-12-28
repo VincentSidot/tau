@@ -138,6 +138,7 @@ pub fn App(Model: type) type {
             defer screen.deinit();
             screen.color_depth = raw_term.caps.color_depth;
             screen.kitty_graphics = raw_term.caps.kitty_graphics;
+            screen.ground = raw_term.ground;
             const init_geom = raw_term.geometry(io);
             screen.cell_metrics = init_geom.cellMetrics();
             try screen.resize(init_geom.cols, init_geom.rows);

@@ -342,6 +342,11 @@ pub const Screen = struct {
     /// Cursor as the terminal shows it since the last frame (`null`: hidden).
     front_cursor: ?[2]u16 = null,
     force_full_redraw: bool = true,
+    /// Our own background, when the terminal took one, and the one shown since the last frame.
+    ground: ?[3]u8 = null,
+    front_ground: ?[3]u8 = null,
+    /// Background of the window for this frame only: a film has its own.
+    film_ground: ?[3]u8 = null,
 
     /// Initializes an empty `Screen` backed by `gpa`.
     pub fn init(gpa: Allocator) Screen {
@@ -385,6 +390,7 @@ pub const Screen = struct {
         self.back_pool.clearRetainingCapacity();
         self.back_placement_count = 0;
         self.cursor_visible = false;
+        self.film_ground = null;
     }
 
     /// Returns the root `Surface` spanning the entire screen.
@@ -460,6 +466,14 @@ pub const Screen = struct {
             self.pending_escapes.clearRetainingCapacity();
         }
 
+        if (self.ground) |ours| {
+            const want = self.film_ground orelse ours;
+            if (!std.mem.eql(u8, &want, &(self.front_ground orelse ours))) {
+                try self.out.print(self.gpa, "\x1b]11;#{x:0>2}{x:0>2}{x:0>2}\x07", .{ want[0], want[1], want[2] });
+            }
+            self.front_ground = want;
+        }
+
         // Clearing may drop pictures too: it goes before the uploads.
         if (self.force_full_redraw) {
             try self.out.appendSlice(self.gpa, "\x1b[0m\x1b[2J\x1b[H");
@@ -518,9 +532,13 @@ pub const Screen = struct {
                     cur_y = y;
                 }
 
-                const want_style = if (next.width == 3) Style.default else next.style;
+                var want_style = if (next.width == 3) Style.default else next.style;
+                // The ink of an empty cell is not seen.
+                if (active_style) |a| if (next.glyph == ' ' and !next.is_grapheme and !want_style.attrs.onBlank()) {
+                    want_style.fg = a.fg;
+                };
                 if (active_style == null or !active_style.?.eql(want_style)) {
-                    const seq = style_mod.formatSgrBuf(&sgr_buf, want_style, self.color_depth);
+                    const seq = style_mod.formatSgrChange(&sgr_buf, active_style, want_style, self.color_depth);
                     try self.out.appendSlice(self.gpa, seq);
                     active_style = want_style;
                 }

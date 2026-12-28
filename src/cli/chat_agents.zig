@@ -20,6 +20,13 @@ pub const OwnedTasksSnapshot = struct {
     arena: std.heap.ArenaAllocator,
     tasks: []const protocol.TaskInfo,
 
+    /// How many are at work.
+    pub fn running(self: *const OwnedTasksSnapshot) usize {
+        var n: usize = 0;
+        for (self.tasks) |t| n += @intFromBool(t.status == .running);
+        return n;
+    }
+
     /// Releases the arena owning all task slices.
     pub fn deinit(self: *OwnedTasksSnapshot) void {
         self.arena.deinit();
@@ -73,6 +80,11 @@ pub const AgentPanelState = struct {
         self.tasks_snap = snap;
         const n = self.taskSlice().len;
         if (n > 0 and self.selected_idx > n) self.selected_idx = n;
+    }
+
+    /// Agents at work now.
+    pub fn running(self: *const AgentPanelState) usize {
+        return if (self.tasks_snap) |*s| s.running() else 0;
     }
 
     /// Returns the slice of tracked background sub-agent tasks.

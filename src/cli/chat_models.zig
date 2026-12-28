@@ -8,6 +8,7 @@ const tui = @import("tui");
 const args_mod = @import("args.zig");
 const render = @import("render.zig");
 const chat_stream = @import("chat_stream.zig");
+const chat_films = @import("chat_films.zig");
 const chat_tui = @import("chat_tui.zig");
 
 const log = std.log.scoped(.chat);
@@ -428,7 +429,7 @@ pub const ModelUiState = struct {
         if (ev.ok) {
             self.setActiveModel(ev.model);
             model.telemetry.setModel(ev.model);
-            if (ev.unloaded) model.telemetry.max_ctx = 0;
+            if (ev.unloaded) model.telemetry.max_ctx = 0 else chat_films.modelIn(model, ev.model);
             model.setToast(.success, ev.message);
         } else {
             model.setToast(.err, ev.message);

@@ -140,6 +140,7 @@ pub const RawTerminal = struct {
     resize_wr_fd: i32 = -1,
     /// `true` once our own background replaced the terminal's.
     ground_set: bool = false,
+    ground: ?[3]u8 = null,
 
     /// Enters raw mode (`VMIN=1`), sets up the `SIGWINCH` self-pipe, detects
     /// terminal capabilities (including optional Kitty Graphics probe), and
@@ -225,6 +226,7 @@ pub const RawTerminal = struct {
             .resize_rd = pipe_fds.rd,
             .resize_wr_fd = pipe_fds.wr_fd,
             .ground_set = ours != null,
+            .ground = ours,
         };
     }
 

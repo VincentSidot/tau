@@ -209,6 +209,13 @@ pub fn render(p: *Page) bool {
     y += if (big) 3 else 2;
     y = p.writingAt(y);
     p.line_row = y;
+    if (m.slide != null) {
+        // The film left the line at the bottom: it climbs to its place alone.
+        const all: tui.buffer.Rect = .{ .x = 0, .y = 0, .w = p.w, .h = p.h };
+        s.fill(all, ' ', .{});
+        s.occludeImages(all);
+        return true;
+    }
     y += 1;
     const gap: u16 = if (big) 2 else 1;
     if (p.below(y + gap)) return true;
