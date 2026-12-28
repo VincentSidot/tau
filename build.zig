@@ -377,6 +377,7 @@ pub fn build(b: *std.Build) void {
                 .imports = &.{
                     .{ .name = "protocol", .module = p_mod },
                     .{ .name = "cli", .module = cl_mod },
+                    .{ .name = "tui", .module = tu_mod },
                     .{ .name = "daemon", .module = d_mod },
                 },
             }),

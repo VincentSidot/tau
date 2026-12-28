@@ -71,6 +71,21 @@ tau events -s "$SID"
 tau send --no-daemon --neutrino http://127.0.0.1:13703 -s scratch "Ping"
 ```
 
+In `tau chat`:
+
+| Keys | What they do |
+|---|---|
+| `Ctrl+P` | Everything tau chat can do, by name |
+| `Tab`, `←` `→`, then `↑` `↓` | On the start screen: pick a part of the sentence, change it |
+| `Ctrl+X` then `o` / `l` / `u` | Sessions / models / usage; the other letters show under the line |
+| `Ctrl+T` | Opens the steps of the turns |
+| `Shift+Tab` / `Alt+R` / `Alt+A` / `Alt+M` | Who decides / how much tau thinks / agents / formulas |
+| `Enter` / `Esc` while tau works | Tells it something / stops it |
+
+- Closing the window or losing the SSH link lets the turn finish on the daemon; `Ctrl+C` or `Esc` stops it.
+- `TAU_MOTION=off|small|all` (default `all`): `small` keeps the line alive without the films, `off` moves nothing. Over SSH, with `NO_COLOR` or without the focus, films never play.
+- Pictures need the Kitty graphics protocol; elsewhere (tmux, plain terminals) they are drawn with quarter blocks.
+
 ---
 
 ## 2. Standalone Suite Apps (`zig build apps`)

@@ -201,7 +201,9 @@ pub const RawTerminal = struct {
         // Everything this program changed is now known: from here on a kill, a crash or a
         // panic gives the terminal back as well (`guard.zig`).
         var leave_buf: [256]u8 = undefined;
-        const wants_ground = caps.ground != null and (caps.color_depth == .truecolor or caps.color_depth == .ansi256);
+        // tmux may not know the ground it is on, yet it can hold one of ours.
+        const has_ground = caps.ground != null or isMultiplexer(opts.term_name);
+        const wants_ground = has_ground and (caps.color_depth == .truecolor or caps.color_depth == .ansi256);
         const ours: ?[3]u8 = if (!wants_ground) null else if (caps.isLight()) opts.ground_light else opts.ground_dark;
         guard.arm(leaveSequence(&leave_buf, opts, caps, ours != null), orig);
         if (ours) |g| {
@@ -354,14 +356,22 @@ fn pushSeq(buf: *[256]u8, pos: *usize, seq: []const u8) void {
     pos.* += n;
 }
 
+/// Whether `TERM` is the one tmux or screen gives to the programs it holds.
+fn isMultiplexer(term_name: ?[]const u8) bool {
+    const t = term_name orelse return false;
+    return std.mem.startsWith(u8, t, "tmux") or std.mem.startsWith(u8, t, "screen");
+}
+
 /// Asks the terminal for its background and for Kitty graphics, then for `DA1`, which every
 /// terminal answers: the reply to the last question ends the wait.
 fn probeTerminal(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File, opts: EnterOptions, caps: *TermCaps) void {
     const ask_ground = opts.ground_dark != null or opts.ground_light != null;
-    if (!ask_ground and !opts.probe_kitty_graphics) return;
+    // tmux shows no picture, and would take the question for the name of its window.
+    const ask_pictures = opts.probe_kitty_graphics and !isMultiplexer(opts.term_name);
+    if (!ask_ground and !ask_pictures) return;
     const query_id: u32 = 31;
     if (ask_ground) stdout_file.writeStreamingAll(io, "\x1b]11;?\x07") catch return;
-    if (opts.probe_kitty_graphics) stdout_file.writeStreamingAll(io, "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\") catch return;
+    if (ask_pictures) stdout_file.writeStreamingAll(io, "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\") catch return;
     stdout_file.writeStreamingAll(io, "\x1b[c") catch return;
 
     var parser: input.Parser = .{};
@@ -475,4 +485,11 @@ test "leaveSequence gives the ground back only when it was ours" {
     try std.testing.expectEqualStrings("\x1b]11;#0a0b0c\x07", groundSequence(&gbuf, .{ 0x0A, 0x0B, 0x0C }));
     var cbuf: [48]u8 = undefined;
     try std.testing.expectEqualStrings("\x1b]12;#c8ff16\x07\x1b[2 q", cursorSequence(&cbuf, .{ 0xC8, 0xFF, 0x16 }));
+}
+
+test "tmux and screen are known by their name" {
+    try std.testing.expect(isMultiplexer("tmux-256color"));
+    try std.testing.expect(isMultiplexer("screen"));
+    try std.testing.expect(!isMultiplexer("xterm-ghostty"));
+    try std.testing.expect(!isMultiplexer(null));
 }

@@ -4,19 +4,18 @@
 //! Markdown, collapsible thoughts/tools, and Kitty Graphics image previews).
 
 const std = @import("std");
-const http = @import("http");
 const protocol = @import("protocol");
 const tui = @import("tui");
 const chat = @import("chat.zig");
-const slash = @import("slash.zig");
 const chat_stream = @import("chat_stream.zig");
 const chat_agents = @import("chat_agents.zig");
+const chat_events = @import("chat_events.zig");
 const chat_films = @import("chat_films.zig");
 const chat_models = @import("chat_models.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_pictures = @import("chat_pictures.zig");
+const chat_send = @import("chat_send.zig");
 const chat_sessions = @import("chat_sessions.zig");
-const chat_shell = @import("chat_shell.zig");
 const chat_start = @import("chat_start.zig");
 const chat_tui_keys = @import("chat_tui_keys.zig");
 const chat_tui_view = @import("chat_tui_view.zig");
@@ -147,6 +146,44 @@ pub const ChatTuiModel = struct {
 
     /// Custom async event type required by `tui.app.App`.
     pub const CustomEvent = ChatAsyncEvent;
+
+    // What the model does with its workers lives in files of its own.
+    /// Ends the turn on the screen: nothing in it is under way any more.
+    pub const settleTurn = chat_events.settleTurn;
+    /// Takes what a worker brought back.
+    pub const handleAsyncEvent = chat_events.handleAsyncEvent;
+    /// Follows the turn that already runs in the session that was just opened.
+    pub const joinTurn = chat_events.joinTurn;
+    /// Fetches the pictures of the session that was just opened.
+    pub const fetchPictures = chat_events.fetchPictures;
+    /// The answer under way, begun if there is none.
+    pub const ensureActiveAssistant = chat_events.ensureActiveAssistant;
+    /// Expands pasted attachments and submits either a `/slash` command or a new chat turn.
+    pub const submitComposer = chat_send.submitComposer;
+    /// Stores `msg` as the live steering message and dispatches `POST /sessions/:id/steer` asynchronously.
+    pub const enqueueSteer = chat_send.enqueueSteer;
+    /// Promotes the oldest `/queue` message into live steering (`Ctrl+X p`).
+    pub const promoteQueueToSteer = chat_send.promoteQueueToSteer;
+    /// Interrupts the active turn (if any) and sends the current composer / steer / queued message immediately (`Ctrl+X s`).
+    pub const sendSteerNow = chat_send.sendSteerNow;
+    /// Clears all pending `/queue` messages (`Ctrl+X q`).
+    pub const clearQueue = chat_send.clearQueue;
+    /// Recalls the latest queued or steer message back into the editor for editing (`Ctrl+X e`).
+    pub const recallPendingToEditor = chat_send.recallPendingToEditor;
+    /// Opens the VS Code-style searchable Command Palette (`Ctrl+Shift+P`).
+    pub const openCommandPalette = chat_send.openCommandPalette;
+    /// Uploads the currently hovered/focused image attachment chip to Kitty Graphics if needed.
+    pub const ensureActivePopoverUploaded = chat_send.ensureActivePopoverUploaded;
+    /// Launches a new assistant turn (public within `cli` for `chat_agents.handleSlashTui`).
+    pub const launchTurn = chat_send.launchTurn;
+    /// Shows a picture the person sent with their words. `id` is the one the terminal has.
+    pub const addSent = chat_send.addSent;
+    /// Executes an inline `!cmd` local shell command in `self.state.cwd` without calling the LLM (`#38`).
+    pub const launchLocalShell = chat_send.launchLocalShell;
+    /// Cancels any active `!cmd` local shell execution (`#38`).
+    pub const cancelActiveShell = chat_send.cancelActiveShell;
+    /// Cancels any active streaming turn and optionally notifies `POST /sessions/:id/cancel`.
+    pub const cancelActiveTurn = chat_send.cancelActiveTurn;
 
     /// Initializes a `ChatTuiModel` bound to an existing `ChatState`.
     pub fn init(gpa: Allocator, state: *chat.ChatState) ChatTuiModel {
@@ -466,329 +503,6 @@ pub const ChatTuiModel = struct {
         return self.isMoving() and self.tick_count / blink_ticks % 2 == 1;
     }
 
-    /// Ends the turn on the screen: nothing in it is under way any more.
-    fn settleTurn(self: *ChatTuiModel) void {
-        self.streaming = false;
-        self.drawing = null;
-        for (self.entries.items) |*e| e.settle(self.now_ms);
-        self.doc_version +%= 1;
-        self.agents.finishMainTurn();
-    }
-
-    fn handleAsyncEvent(
-        self: *ChatTuiModel,
-        ev: ChatAsyncEvent,
-        ctx: *tui.app.Context(CustomEvent),
-    ) Allocator.Error!void {
-        if (self.left_turns > 0 and ev.isOfTurn()) {
-            if (ev == .turn_finished) self.left_turns -= 1;
-            var lost = ev;
-            lost.deinit(self.gpa);
-            return;
-        }
-        switch (ev) {
-            .sessions => |snap| {
-                self.sessions.apply(snap);
-                ctx.markDirty();
-            },
-            .reasoning_delta => |txt| {
-                defer self.gpa.free(txt);
-                self.agents.recordMainDelta(.thinking, txt, false);
-                const entry = try self.ensureActiveAssistant();
-                try entry.appendThought(self.gpa, txt, self.now_ms);
-                self.tail_version +%= 1;
-                ctx.markDirty();
-            },
-            .text_delta => |txt| {
-                defer self.gpa.free(txt);
-                self.agents.recordMainDelta(.generating, txt, false);
-                const entry = try self.ensureActiveAssistant();
-                try entry.appendText(self.gpa, txt, self.now_ms);
-                self.tail_version +%= 1;
-                ctx.markDirty();
-            },
-            .tool_start => |call_val| {
-                var call = call_val;
-                self.agents.recordMainDelta(.tool_call, call.target, true);
-                const entry = self.ensureActiveAssistant() catch |err| {
-                    call.deinit(self.gpa);
-                    return err;
-                };
-                try entry.startTool(self.gpa, call, self.now_ms);
-                self.tail_version +%= 1;
-                ctx.markDirty();
-            },
-            .tool_end => |end_val| {
-                var end = end_val;
-                defer end.deinit(self.gpa);
-                const entry = try self.ensureActiveAssistant();
-                self.drawing = null;
-                try entry.endTool(self.gpa, end.call_id, end.output, end.exit_code, self.now_ms);
-                self.tail_version +%= 1;
-                ctx.markDirty();
-            },
-            .steer_applied => |txt| {
-                defer self.gpa.free(txt);
-                if (self.pending_steer) |*ps| {
-                    ps.deinit(self.gpa);
-                    self.pending_steer = null;
-                }
-                const entry = try self.ensureActiveAssistant();
-                try entry.addNote(self.gpa, txt, self.now_ms);
-                self.tail_version +%= 1;
-                ctx.markDirty();
-            },
-            .turn_meta => |txt| {
-                defer self.gpa.free(txt);
-                const entry = try self.ensureActiveAssistant();
-                entry.meta.clearRetainingCapacity();
-                try entry.meta.appendSlice(self.gpa, txt);
-                self.doc_version +%= 1;
-                ctx.markDirty();
-            },
-            .stop_warning => |txt| {
-                defer self.gpa.free(txt);
-                const entry = try self.ensureActiveAssistant();
-                entry.stop_warning.clearRetainingCapacity();
-                try entry.stop_warning.appendSlice(self.gpa, txt);
-                self.doc_version +%= 1;
-                ctx.markDirty();
-            },
-            .turn_usage => |u| {
-                const total = @as(u64, u.prompt_tokens) + @as(u64, u.completion_tokens);
-                if (total > 0) self.ctx_used_tokens = total;
-                if (u.decode_tps > 0.1) self.last_turn_tps = u.decode_tps;
-                if (u.thinking_budget_hit) {
-                    const entry = try self.ensureActiveAssistant();
-                    entry.thinking_budget_hit = true;
-                    self.doc_version +%= 1;
-                }
-                if (u.is_final) {
-                    self.session_stats.recordTurn(u.prompt_tokens, u.cached_tokens, u.completion_tokens, u.steps, u.dt_ms, u.decode_tps);
-                }
-                ctx.markDirty();
-            },
-            .live_progress => |lp| {
-                self.agents.recordPrefill(lp);
-                ctx.markDirty();
-            },
-            .telemetry => |snap| {
-                self.telemetry = snap;
-                ctx.markDirty();
-            },
-            .tasks_snapshot => |tsnap| {
-                const out = tsnap.running();
-                if (self.streaming and out > 0 and self.agents.running() == 0) chat_films.agentsOut(self, out);
-                self.agents.setTasks(tsnap);
-                ctx.markDirty();
-            },
-            .turn_error => |msg| {
-                defer self.gpa.free(msg);
-                const entry = try self.ensureActiveAssistant();
-                entry.trouble.clearRetainingCapacity();
-                try entry.trouble.print(self.gpa, "It stopped there\n{s}", .{msg});
-                self.ended = .{ .at_ms = self.now_ms, .well = false };
-                chat_films.play(self, .halt);
-                self.doc_version +%= 1;
-                ctx.markDirty();
-            },
-            .link => |up| {
-                self.link_lost = !up;
-                ctx.markDirty();
-            },
-            .stale => self.stale = true,
-            .drawing => |how| {
-                self.drawing = how;
-                ctx.markDirty();
-            },
-            .picture => |arrival| {
-                var got = arrival;
-                defer got.deinit(self.gpa);
-                try self.placePicture(&got, ctx);
-                ctx.markDirty();
-            },
-            .turn_finished => |was_canceled| {
-                if (!was_canceled and self.ended == null) {
-                    self.ended = .{ .at_ms = self.now_ms, .well = true };
-                    if (self.now_ms - self.turn_ms >= chat_films.long_turn_ms) chat_films.turnDone(self);
-                }
-                self.settleTurn();
-                if (self.turn_future) |*fut| {
-                    fut.await(ctx.io);
-                    self.turn_future = null;
-                }
-                self.link_lost = false;
-                if (self.stale) {
-                    // Why it ended is not in the session.
-                    var why = (try self.ensureActiveAssistant()).trouble;
-                    (try self.ensureActiveAssistant()).trouble = .empty;
-                    defer why.deinit(self.gpa);
-                    chat_agents.reloadSessionHistory(self);
-                    if (why.items.len > 0) try (try self.ensureActiveAssistant()).trouble.appendSlice(self.gpa, why.items);
-                }
-                self.stale = false;
-                self.joined = false;
-                if (self.pending_immediate) |*imm| {
-                    var taken = imm.*;
-                    self.pending_immediate = null;
-                    defer taken.deinit(self.gpa);
-                    try self.launchTurn(taken.text, null, taken.images, ctx);
-                    ctx.markDirty();
-                    return;
-                }
-                if (was_canceled) {
-                    const entry = try self.ensureActiveAssistant();
-                    entry.stop_warning.clearRetainingCapacity();
-                    try entry.stop_warning.appendSlice(self.gpa, "You stopped it there");
-                } else if (self.pending_steer) |*ps| {
-                    var taken = ps.*;
-                    self.pending_steer = null;
-                    defer taken.deinit(self.gpa);
-                    try self.launchTurn(taken.text, null, taken.images, ctx);
-                } else if (self.queued_messages.items.len > 0) {
-                    var next_q = self.queued_messages.orderedRemove(0);
-                    defer next_q.deinit(self.gpa);
-                    try self.launchTurn(next_q.text, null, next_q.images, ctx);
-                }
-                ctx.markDirty();
-            },
-            .system_note => |msg| {
-                defer self.gpa.free(msg);
-                try self.pushSystem(msg);
-                ctx.markDirty();
-            },
-            .approval_required => |aev_val| {
-                var aev = aev_val;
-                defer aev.deinit(self.gpa);
-                try self.approval_modal.showWithDeadline(self.gpa, aev.approval_id, aev.cmd, aev.needs, aev.reason, aev.judge_verdict, aev.timeout_ms);
-                const entry = try self.ensureActiveAssistant();
-                try entry.startAsk(self.gpa, self.now_ms);
-                chat_films.play(self, .ask);
-                self.tail_version +%= 1;
-                ctx.markDirty();
-            },
-            .approval_resolved => |done_val| {
-                var done = done_val;
-                defer done.deinit(self.gpa);
-                if (self.approval_modal.open and std.mem.eql(u8, self.approval_modal.approvalId(), done.approval_id)) {
-                    self.approval_modal.close();
-                }
-                if (self.streaming) {
-                    const entry = try self.ensureActiveAssistant();
-                    try entry.endAsk(self.gpa, done.decision, done.why, self.now_ms);
-                    self.tail_version +%= 1;
-                }
-                ctx.markDirty();
-            },
-            .models_snapshot => |snap| {
-                self.model_ui.applySnapshot(snap);
-                ctx.markDirty();
-            },
-            .model_action_done => |mev| {
-                self.model_ui.applyActionDone(self, mev);
-                ctx.markDirty();
-            },
-            .shell_done => |sev_val| {
-                var sev = sev_val;
-                defer sev.deinit(self.gpa);
-                self.shell_running = false;
-                if (self.shell_future) |*fut| {
-                    fut.await(ctx.io);
-                    self.shell_future = null;
-                }
-                const entry = try chat_shell.buildShellEntry(self.gpa, sev.cmd, sev.output, sev.exit_code, sev.cancelled);
-                try self.entries.append(self.gpa, entry);
-                self.scroll.scrollToBottom();
-                self.doc_version +%= 1;
-                if (sev.cancelled) self.setToast(.warning, "Stopped");
-                ctx.markDirty();
-            },
-        }
-    }
-
-    /// Puts a picture where it belongs: a drawing takes the place of its last preview.
-    fn placePicture(self: *ChatTuiModel, got: *chat_pictures.Arrival, ctx: *tui.app.Context(CustomEvent)) Allocator.Error!void {
-        const img = if (got.call_id.len > 0)
-            try (try self.ensureActiveAssistant()).drawingPlace(self.gpa, got.call_id, got.index)
-        else for (self.entries.items) |*e| {
-            const found = for (e.images.items) |*img| {
-                if (img.state == .coming and std.mem.eql(u8, img.src, got.src)) break img;
-            } else continue;
-            break found;
-        } else return;
-
-        self.doc_version +%= 1;
-        const p = if (got.picture) |*p| p else {
-            img.state = .lost;
-            return;
-        };
-        // A new id each time: the terminal drops the places of an image that is sent again.
-        const old = img.image_id;
-        self.next_picture_id += 1;
-        if (ctx.caps.kitty_graphics) {
-            try ctx.screen.queueImageUploadDirect(self.next_picture_id, .png, p.w, p.h, p.png);
-            if (old != 0) try ctx.screen.queueImageDelete(old);
-        }
-        std.mem.swap([]u8, &img.png_bytes, &p.png);
-        std.mem.swap(?protocol.png.RgbImage, &img.mosaic, &p.mosaic);
-        img.image_id = self.next_picture_id;
-        img.px_w = p.w;
-        img.px_h = p.h;
-        img.state = .ready;
-        // The last preview is not the drawing: that one has a place of its own.
-        if (got.call_id.len > 0 and got.src.len > 0) if (img.mosaic) |small| chat_films.pictureReady(self, small);
-    }
-
-    /// Follows the turn that already runs in the session that was just opened.
-    fn joinTurn(self: *ChatTuiModel, ctx: *tui.app.Context(CustomEvent)) Allocator.Error!void {
-        self.join_wanted = false;
-        if (self.streaming) return;
-        const path = try self.gpa.print("/sessions/{s}/run", .{self.state.session_id});
-        errdefer self.gpa.free(path);
-        const running = blk: {
-            var resp = http.requestJson(self.gpa, ctx.io, self.state.endpoint, "GET", path, null) catch break :blk false;
-            defer resp.deinit(self.gpa);
-            const parsed = std.json.parseFromSlice(protocol.RunInfo, self.gpa, resp.body, .{ .ignore_unknown_fields = true }) catch break :blk false;
-            defer parsed.deinit();
-            break :blk resp.status == 200 and parsed.value.status == .running;
-        };
-        if (!running) return self.gpa.free(path);
-        self.turn_cancel.store(false, .release);
-        self.turn_future = ctx.io.concurrent(chat_stream.sseTurnWorker, .{ self.gpa, ctx.io, self.state.endpoint, path, null, &self.turn_cancel, ctx.queue, null }) catch return error.OutOfMemory;
-        self.streaming = true;
-        self.stale = true;
-        self.joined = true;
-        self.turn_ms = self.now_ms;
-        _ = try self.ensureActiveAssistant();
-        self.agents.beginMainTurn("");
-        self.doc_version +%= 1;
-        ctx.markDirty();
-    }
-
-    /// Fetches the pictures of the session that was just opened.
-    fn fetchPictures(self: *ChatTuiModel, ctx: *tui.app.Context(CustomEvent)) Allocator.Error!void {
-        self.pictures_wanted = false;
-        if (self.pictures_future) |*f| f.cancel(ctx.io);
-        self.pictures_future = null;
-        const srcs = try chat_pictures.wanted(self.gpa, self.entries.items);
-        errdefer {
-            for (srcs) |s| self.gpa.free(s);
-            self.gpa.free(srcs);
-        }
-        if (srcs.len == 0) return self.gpa.free(srcs);
-        const path = try self.gpa.print("/sessions/{s}", .{self.state.session_id});
-        errdefer self.gpa.free(path);
-        self.pictures_future = ctx.io.concurrent(chat_pictures.oldPicturesWorker, .{ self.gpa, ctx.io, self.state.endpoint, path, srcs, ctx.queue }) catch return error.OutOfMemory;
-    }
-
-    fn ensureActiveAssistant(self: *ChatTuiModel) Allocator.Error!*ChatEntry {
-        if (self.entries.items.len > 0 and self.entries.items[self.entries.items.len - 1].role == .assistant) {
-            return &self.entries.items[self.entries.items.len - 1];
-        }
-        try self.entries.append(self.gpa, .{ .role = .assistant });
-        return &self.entries.items[self.entries.items.len - 1];
-    }
-
     /// Recomputes the `/slash` autocomplete candidate list from current editor text.
     pub fn refreshAutocomplete(self: *ChatTuiModel) Allocator.Error!void {
         const s = self.editor.slice();
@@ -819,381 +533,6 @@ pub const ChatTuiModel = struct {
         var buf: [64]u8 = undefined;
         const msg = std.mem.print(&buf, "Thinks: {s}", .{self.state.reasoning orelse "as it wants"}) catch "Thinks: changed";
         self.setToast(.info, msg);
-    }
-
-    /// Expands pasted attachments and submits either a `/slash` command or a new chat turn.
-    pub fn submitComposer(self: *ChatTuiModel, ctx: *tui.app.Context(CustomEvent)) Allocator.Error!void {
-        const submitted = try self.editor.expandPromptAlloc(self.gpa);
-        defer self.gpa.free(submitted);
-        const trimmed = std.mem.trim(u8, submitted, " \t\r\n");
-        if (trimmed.len == 0) return;
-
-        // Collect all inline `[Image #N]` PNG payloads before clearing the editor.
-        var pasted_pngs: std.ArrayList(chat_stream.PastedImageCopy) = .empty;
-        defer {
-            for (pasted_pngs.items) |*p| p.deinit(self.gpa);
-            pasted_pngs.deinit(self.gpa);
-        }
-        for (self.editor.attachments.items.items) |*att| {
-            switch (att.kind) {
-                .image => |img| {
-                    const kid = try tui.widgets.attachments.AttachmentStore.ensureKittyUploaded(att, ctx.screen, &self.image_cache);
-                    const png_dup = try self.gpa.dupe(u8, img.png_bytes);
-                    errdefer self.gpa.free(png_dup);
-                    const lbl_dup = try self.gpa.dupe(u8, att.token);
-                    errdefer self.gpa.free(lbl_dup);
-                    try pasted_pngs.append(self.gpa, .{
-                        .png_bytes = png_dup,
-                        .kitty_id = kid,
-                        .px_w = img.px_w,
-                        .px_h = img.px_h,
-                        .label = lbl_dup,
-                    });
-                },
-                .pasted_text => {},
-            }
-        }
-
-        try self.editor.pushHistory(self.gpa, self.editor.slice());
-        self.editor.clear(self.gpa);
-
-        const qdir = try extractQueueDirective(self.gpa, trimmed);
-        defer self.gpa.free(qdir.cleaned);
-
-        if (!qdir.is_queue) {
-            if (chat_shell.parseBangCommand(trimmed)) |bang_cmd| {
-                try self.launchLocalShell(bang_cmd, ctx);
-                return;
-            }
-            if (slash.parseSlashCommand(trimmed)) |cmd| {
-                try chat_agents.handleSlashTui(self, cmd, ctx);
-                return;
-            }
-        }
-        if (qdir.cleaned.len == 0) {
-            self.setToast(.info, "Nothing to say after /queue");
-            return;
-        }
-
-        if (self.streaming) {
-            const msg_copy = try self.gpa.dupe(u8, qdir.cleaned);
-            errdefer self.gpa.free(msg_copy);
-            const imgs_owned = try pasted_pngs.toOwnedSlice(self.gpa);
-            errdefer {
-                for (imgs_owned) |*im| im.deinit(self.gpa);
-                self.gpa.free(imgs_owned);
-            }
-            if (qdir.is_queue) {
-                try self.queued_messages.append(self.gpa, .{ .text = msg_copy, .images = imgs_owned });
-            } else {
-                try self.enqueueSteer(.{ .text = msg_copy, .images = imgs_owned }, ctx);
-            }
-            return;
-        }
-
-        try self.launchTurn(qdir.cleaned, null, pasted_pngs.items, ctx);
-    }
-
-    /// Stores `msg` as the live steering message and dispatches `POST /sessions/:id/steer` asynchronously.
-    pub fn enqueueSteer(self: *ChatTuiModel, msg: QueuedMessage, ctx: *tui.app.Context(CustomEvent)) Allocator.Error!void {
-        if (self.pending_steer) |*prev| {
-            const merged = try self.gpa.print("{s}\n{s}", .{ prev.text, msg.text });
-            self.gpa.free(prev.text);
-            prev.text = merged;
-            self.gpa.free(msg.text);
-            if (msg.images.len > 0) {
-                for (prev.images) |*im| im.deinit(self.gpa);
-                if (prev.images.len > 0) self.gpa.free(prev.images);
-                prev.images = msg.images;
-            }
-        } else {
-            self.pending_steer = msg;
-        }
-        if (self.enable_network) {
-            if (self.pending_steer) |ps| {
-                const sid_dup = try self.gpa.dupe(u8, self.state.session_id);
-                errdefer self.gpa.free(sid_dup);
-                const body_dup = try self.gpa.dupe(u8, ps.text);
-                errdefer self.gpa.free(body_dup);
-                ctx.spawn(chat_stream.postSteerAsync, .{
-                    self.gpa, ctx.io, self.state.endpoint, sid_dup, body_dup,
-                }) catch |err| {
-                    self.gpa.free(sid_dup);
-                    self.gpa.free(body_dup);
-                    log.debug("async steer spawn skipped: {t}", .{err});
-                };
-            }
-        }
-    }
-
-    /// Promotes the oldest `/queue` message into live steering (`Ctrl+X p`).
-    pub fn promoteQueueToSteer(self: *ChatTuiModel, ctx: *tui.app.Context(CustomEvent)) Allocator.Error!void {
-        if (self.queued_messages.items.len == 0) {
-            self.setToast(.info, "Nothing waits");
-            return;
-        }
-        const first = self.queued_messages.orderedRemove(0);
-        if (self.streaming) {
-            try self.enqueueSteer(first, ctx);
-            self.setToast(.success, "It will hear it at the next step");
-        } else {
-            var taken = first;
-            defer taken.deinit(self.gpa);
-            try self.launchTurn(taken.text, null, taken.images, ctx);
-        }
-    }
-
-    /// Interrupts the active turn (if any) and sends the current composer / steer / queued message immediately (`Ctrl+X s`).
-    pub fn sendSteerNow(self: *ChatTuiModel, ctx: *tui.app.Context(CustomEvent)) Allocator.Error!void {
-        const cur_raw = std.mem.trim(u8, self.editor.slice(), " \t\r\n");
-        if (cur_raw.len > 0) {
-            const expanded = try self.editor.expandPromptAlloc(self.gpa);
-            defer self.gpa.free(expanded);
-            const qdir = try extractQueueDirective(self.gpa, expanded);
-            defer self.gpa.free(qdir.cleaned);
-            self.editor.clear(self.gpa);
-            if (qdir.cleaned.len > 0) {
-                const dup = try self.gpa.dupe(u8, qdir.cleaned);
-                if (self.pending_steer) |*old| old.deinit(self.gpa);
-                self.pending_steer = .{ .text = dup };
-            }
-        } else if (self.pending_steer == null and self.queued_messages.items.len > 0) {
-            self.pending_steer = self.queued_messages.orderedRemove(0);
-        }
-
-        const ps = self.pending_steer orelse {
-            self.setToast(.info, "Nothing waits");
-            return;
-        };
-        self.pending_steer = null;
-
-        if (self.streaming) {
-            if (self.pending_immediate) |*old| old.deinit(self.gpa);
-            self.pending_immediate = ps;
-            if (self.enable_network and self.turn_future != null) {
-                // Request clean server-side cancel without aborting the SSE worker mid-flight;
-                // `.turn_finished` will launch `pending_immediate` once the daemon unwinds cleanly.
-                self.turn_cancel.store(true, .release);
-                const sid_copy = try self.gpa.dupe(u8, self.state.session_id);
-                ctx.spawn(chat_agents.postCancelAsync, .{
-                    self.gpa, ctx.io, self.state.endpoint, sid_copy,
-                }) catch |err| {
-                    self.gpa.free(sid_copy);
-                    log.debug("async cancel spawn skipped: {t}", .{err});
-                };
-                self.setToast(.warning, "Stopping, then sending");
-            } else {
-                // Local/mock turn without a live SSE worker: interrupt synchronously & launch immediately.
-                self.cancelActiveTurn(ctx.io, false);
-                if (self.pending_immediate) |*imm| {
-                    var taken = imm.*;
-                    self.pending_immediate = null;
-                    defer taken.deinit(self.gpa);
-                    try self.launchTurn(taken.text, null, taken.images, ctx);
-                }
-            }
-        } else {
-            var taken = ps;
-            defer taken.deinit(self.gpa);
-            try self.launchTurn(taken.text, null, taken.images, ctx);
-        }
-    }
-
-    /// Clears all pending `/queue` messages (`Ctrl+X q`).
-    pub fn clearQueue(self: *ChatTuiModel) void {
-        for (self.queued_messages.items) |*qm| qm.deinit(self.gpa);
-        self.queued_messages.clearRetainingCapacity();
-        self.setToast(.info, "Nothing waits any more");
-    }
-
-    /// Recalls the latest queued or steer message back into the editor for editing (`Ctrl+X e`).
-    pub fn recallPendingToEditor(self: *ChatTuiModel) Allocator.Error!void {
-        if (self.queued_messages.items.len > 0) {
-            var last = self.queued_messages.pop().?;
-            defer last.deinit(self.gpa);
-            try self.editor.setText(self.gpa, last.text);
-            return;
-        }
-        if (self.pending_steer) |*ps| {
-            var taken = ps.*;
-            self.pending_steer = null;
-            defer taken.deinit(self.gpa);
-            try self.editor.setText(self.gpa, taken.text);
-            return;
-        }
-        self.setToast(.info, "Nothing waits");
-    }
-
-    /// Opens the VS Code-style searchable Command Palette (`Ctrl+Shift+P`).
-    pub fn openCommandPalette(self: *ChatTuiModel) void {
-        self.palette.openWith(&chat_tui_keys.palette_commands);
-    }
-
-    /// Uploads the currently hovered/focused image attachment chip to Kitty Graphics if needed.
-    pub fn ensureActivePopoverUploaded(self: *ChatTuiModel, ctx: *tui.app.Context(CustomEvent)) Allocator.Error!void {
-        if (self.editor.activePreviewAttachmentMut()) |att| {
-            if (att.kind == .image and att.kind.image.kitty_image_id == 0) {
-                _ = try tui.widgets.attachments.AttachmentStore.ensureKittyUploaded(att, ctx.screen, &self.image_cache);
-            }
-        }
-    }
-
-    /// Launches a new assistant turn (public within `cli` for `chat_agents.handleSlashTui`).
-    pub fn launchTurn(
-        self: *ChatTuiModel,
-        content: []const u8,
-        inline_image: ?[]const u8,
-        pasted_pngs: []const chat_stream.PastedImageCopy,
-        ctx: *tui.app.Context(CustomEvent),
-    ) Allocator.Error!void {
-        var user_entry: ChatEntry = .{ .role = .user };
-        errdefer user_entry.deinit(self.gpa);
-        try user_entry.text.appendSlice(self.gpa, content);
-
-        // Pasted pictures, then the one of `/image <path> <prompt>`.
-        for (pasted_pngs) |p| try self.addSent(&user_entry, p.kitty_id, p.label, p.png_bytes, ctx);
-        if (inline_image) |img_path| {
-            if (std.Io.Dir.cwd().readFileAlloc(ctx.io, img_path, self.gpa, .limited(8 << 20))) |bytes| {
-                defer self.gpa.free(bytes);
-                const id = try self.stageImagePreview(ctx, bytes);
-                try self.addSent(&user_entry, id, img_path, bytes, ctx);
-            } else |err| {
-                log.debug("inline image read skipped: {t}", .{err});
-            }
-        }
-
-        try self.entries.append(self.gpa, user_entry);
-        try self.entries.append(self.gpa, .{ .role = .assistant });
-        self.agents.beginMainTurn(content);
-        self.turn_ms = self.now_ms;
-        self.ended = null;
-        self.scroll.scrollToBottom();
-        self.doc_version +%= 1;
-
-        if (!self.enable_network) return;
-
-        const body = chat_stream.buildTurnRequestBody(self.gpa, ctx.io, self.state, content, inline_image, pasted_pngs) catch |err| switch (err) {
-            error.ImageReadFailed => {
-                self.setToast(.err, "This picture cannot be read");
-                return;
-            },
-            error.OutOfMemory => return error.OutOfMemory,
-        };
-
-        const path = self.gpa.print("/sessions/{s}/turns", .{self.state.session_id}) catch {
-            self.gpa.free(body);
-            return;
-        };
-
-        self.turn_cancel.store(false, .release);
-        self.streaming = true;
-
-        const desktop_bridge: ?chat_stream.DesktopBridge = if (self.state.desktop_socket) |ds| .{
-            .session_id = self.state.session_id,
-            .desktop_socket = ds,
-        } else null;
-        self.turn_future = ctx.io.concurrent(chat_stream.sseTurnWorker, .{ self.gpa, ctx.io, self.state.endpoint, path, body, &self.turn_cancel, ctx.queue, desktop_bridge }) catch {
-            self.gpa.free(path);
-            self.gpa.free(body);
-            self.streaming = false;
-            self.setToast(.err, "Too much at once, try again");
-            return;
-        };
-    }
-
-    /// Shows a picture the person sent with their words. `id` is the one the terminal has.
-    pub fn addSent(self: *ChatTuiModel, entry: *ChatEntry, id: u32, label: []const u8, png: []const u8, ctx: *tui.app.Context(CustomEvent)) Allocator.Error!void {
-        const info = tui.graphics.parsePngInfo(png) catch return;
-        const own_label = try self.gpa.dupe(u8, label);
-        errdefer self.gpa.free(own_label);
-        const own_png = try self.gpa.dupe(u8, png);
-        errdefer self.gpa.free(own_png);
-        var mosaic: ?protocol.png.RgbImage = null;
-        if (!ctx.caps.kitty_graphics) {
-            if (chat_pictures.Picture.fromFile(self.gpa, png)) |made| {
-                self.gpa.free(made.png);
-                mosaic = made.mosaic;
-            } else |err| log.debug("no small copy of a picture: {t}", .{err});
-        }
-        errdefer if (mosaic) |*m| m.deinit(self.gpa);
-        try entry.images.append(self.gpa, .{ .image_id = id, .px_w = info.width, .px_h = info.height, .label = own_label, .png_bytes = own_png, .mosaic = mosaic });
-    }
-
-    /// Executes an inline `!cmd` local shell command in `self.state.cwd` without calling the LLM (`#38`).
-    pub fn launchLocalShell(
-        self: *ChatTuiModel,
-        cmd: []const u8,
-        ctx: *tui.app.Context(CustomEvent),
-    ) Allocator.Error!void {
-        if (cmd.len == 0) {
-            self.setToast(.info, "Write a command after the !");
-            return;
-        }
-        if (self.shell_running) {
-            self.setToast(.warning, "One command at a time, esc stops it");
-            return;
-        }
-        if (!self.enable_network) {
-            var res = try chat_shell.runLocalShellSync(self.gpa, ctx.io, self.state.cwd, cmd);
-            defer res.deinit(self.gpa);
-            const entry = try chat_shell.buildShellEntry(self.gpa, res.cmd, res.output, res.exit_code, res.cancelled);
-            try self.entries.append(self.gpa, entry);
-            self.scroll.scrollToBottom();
-            self.doc_version +%= 1;
-            return;
-        }
-        const cwd_dup = try self.gpa.dupe(u8, self.state.cwd);
-        errdefer self.gpa.free(cwd_dup);
-        const cmd_dup = try self.gpa.dupe(u8, cmd);
-        errdefer self.gpa.free(cmd_dup);
-
-        self.shell_cancel.store(false, .release);
-        self.shell_running = true;
-        self.turn_ms = self.now_ms;
-        self.shell_future = ctx.io.concurrent(chat_shell.runLocalShellWorker, .{
-            self.gpa, ctx.io, cwd_dup, cmd_dup, &self.shell_cancel, ctx.queue,
-        }) catch {
-            self.gpa.free(cwd_dup);
-            self.gpa.free(cmd_dup);
-            self.shell_running = false;
-            self.setToast(.err, "Too much at once, try again");
-            return;
-        };
-    }
-
-    /// Cancels any active `!cmd` local shell execution (`#38`).
-    pub fn cancelActiveShell(self: *ChatTuiModel, io: std.Io) void {
-        self.shell_cancel.store(true, .release);
-        if (self.shell_future) |*fut| {
-            fut.cancel(io);
-            self.shell_future = null;
-        }
-        self.shell_running = false;
-    }
-
-    /// Cancels any active streaming turn and optionally notifies `POST /sessions/:id/cancel`.
-    pub fn cancelActiveTurn(self: *ChatTuiModel, io: std.Io, notify_daemon: bool) void {
-        self.turn_cancel.store(true, .release);
-        if (self.state.desktop_socket) |ds| {
-            chat.chat_desktop.abortDesktop(self.gpa, io, ds);
-        }
-        if (notify_daemon and self.enable_network) {
-            const path = self.gpa.print("/sessions/{s}/cancel", .{self.state.session_id}) catch null;
-            if (path) |p| {
-                defer self.gpa.free(p);
-                if (http.requestJson(self.gpa, io, self.state.endpoint, "POST", p, "{}")) |*r_const| {
-                    var r = r_const.*;
-                    r.deinit(self.gpa);
-                } else |err| {
-                    log.warn("chat cancel notify failed: {t}", .{err});
-                }
-            }
-        }
-        if (self.turn_future) |*fut| {
-            fut.cancel(io);
-            self.turn_future = null;
-        }
-        self.settleTurn();
     }
 
     /// Toggles the Agent Inspector panel and fires an async `/tasks` refresh when opening.
