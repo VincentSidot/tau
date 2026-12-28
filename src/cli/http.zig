@@ -4,6 +4,7 @@
 const std = @import("std");
 const protocol = @import("protocol");
 const http_audio = @import("http_audio.zig");
+const http_ws = @import("http_ws.zig");
 const wire = protocol.wire;
 
 const Allocator = std.mem.Allocator;
@@ -22,6 +23,9 @@ pub const AudioDecideResult = http_audio.AudioDecideResult;
 pub const postAudioDecide = http_audio.postAudioDecide;
 /// Streams raw `s16le` PCM audio from `POST /v1/audio/speech`.
 pub const streamAudioPcm = http_audio.streamAudioPcm;
+
+/// Client side of a door that stays open both ways.
+pub const WebSocket = http_ws.WebSocket;
 
 /// Owned HTTP response payload for non-streaming requests.
 pub const HttpResponse = struct {
@@ -432,4 +436,8 @@ test "http client handles requestJson, chunked SSE streaming, audio decide & Dae
     const dec = try postAudioDecide(gpa, io, ep, "eou", "RIFF");
     try std.testing.expectApproxEqAbs(@as(f32, 0.88), dec.probability, 0.001);
     try std.testing.expectApproxEqAbs(@as(f32, 8.5), dec.elapsed_ms, 0.01);
+}
+
+test {
+    _ = http_ws;
 }

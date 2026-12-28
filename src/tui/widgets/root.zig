@@ -12,6 +12,8 @@ const layout = @import("../layout.zig");
 pub const editor = @import("editor.zig");
 /// Which parts of a text were dictated.
 pub const passages = @import("passages.zig");
+/// The face of tau while one talks with it.
+pub const face = @import("face.zig");
 /// Where each sign of a text falls in a box.
 pub const flow = @import("flow.zig");
 /// Virtualized scrollable viewport with styled runs, scrollbar, and smooth Kitty image scroll cropping.
@@ -204,6 +206,13 @@ test {
     _ = attachments;
     _ = command_palette;
     _ = approval_modal;
+    _ = passages;
+    _ = flow;
+    _ = face;
+    _ = @import("ear.zig");
+    _ = @import("cloud.zig");
+    _ = horizon;
+    _ = @import("film_kit.zig");
 }
 
 test "FocusGroup cycles cleanly across enum zones" {
