@@ -182,8 +182,12 @@ pub const Page = struct {
             x -|= 3;
         } else if (named) {
             const words = if (tel.running_tasks > 0) "alt+a shows the agents" else "ctrl+p everything";
-            p.right(p.edge, 0, words, t.muted);
-            x -|= @intCast(words.len + 2);
+            // The keys of the names are worth more than this one.
+            const left = p.edge -| @as(u16, @intCast(words.len + 2));
+            if (chat_spaces.fitsKeys(m, left) or !chat_spaces.fitsKeys(m, p.edge)) {
+                p.right(p.edge, 0, words, t.muted);
+                x = left;
+            }
         } else {
             x = states.render(p.surf, p.edge, p.edge / 2);
         }
@@ -452,6 +456,10 @@ pub const Page = struct {
             }) catch |err| log.warn("the thread could not be drawn: {t}", .{err});
             // Who reads the past stays there while the end grows.
             if (only_tail and m.scroll.scroll_from_bottom > 0) m.scroll.scroll_from_bottom += m.scroll.lineCount() -| before;
+            if (m.lines_before) |was| {
+                m.lines_before = null;
+                if (m.scroll.scroll_from_bottom > 0) m.scroll.scroll_from_bottom += m.scroll.lineCount() -| was;
+            }
             m.drawn = now;
         }
     }

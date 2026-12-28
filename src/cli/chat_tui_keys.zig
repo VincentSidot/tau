@@ -63,14 +63,15 @@ pub fn extractQueueDirective(gpa: Allocator, raw: []const u8) Allocator.Error!Qu
 
 /// Every command, with its key on the right so that one learns it.
 pub const palette_commands = [_]tui.widgets.command_palette.PaletteItem{
-    .{ .id = "open_models", .label = "Models", .description = "load one, free the card", .keybind = "ctrl+x l" },
-    .{ .id = "open_sessions", .label = "Sessions", .description = "find an old one, open it", .keybind = "ctrl+x o" },
-    .{ .id = "start_picture", .label = "Imagine", .description = "say what to draw, watch it appear", .keybind = "ctrl+x i" },
+    .{ .id = "start_thread", .label = "Chat", .description = "back to the thread, or another one", .keybind = "F1" },
+    .{ .id = "start_picture", .label = "Imagine", .description = "say what to draw, watch it appear", .keybind = "F2" },
+    .{ .id = "open_sessions", .label = "Sessions", .description = "find an old one, open it", .keybind = "F3" },
+    .{ .id = "open_models", .label = "Models", .description = "load one, free the card", .keybind = "F4" },
+    .{ .id = "open_usage", .label = "Usage", .description = "tokens, card, memory, speed", .keybind = "F5" },
     .{ .id = "toggle_thoughts", .label = "Open the steps", .description = "thoughts, commands, results", .keybind = "ctrl+t" },
     .{ .id = "toggle_agents", .label = "Agents", .description = "watch them, talk to them", .keybind = "alt+a" },
-    .{ .id = "open_usage", .label = "Usage", .description = "tokens, card, memory, speed", .keybind = "ctrl+x u" },
     .{ .id = "cycle_reasoning", .label = "How much it thinks", .description = "low, medium, high, off", .keybind = "alt+r" },
-    .{ .id = "cycle_guard", .label = "Who decides", .description = "ask, a judge, strict, nobody", .keybind = "shift+tab" },
+    .{ .id = "cycle_guard", .label = "Who decides", .description = "ask, a judge, strict, nobody", .keybind = "ctrl+x g" },
     .{ .id = "toggle_afk", .label = "I am away", .description = "refuses instead of asking", .keybind = "/afk" },
     .{ .id = "inspect_perms", .label = "Permissions", .description = "what was allowed, and where", .keybind = "/perms" },
     .{ .id = "send_now", .label = "Say it now", .description = "stops tau and sends what waits", .keybind = "ctrl+x s" },
@@ -155,6 +156,8 @@ pub fn handleKey(
     if (k.kind == .release) return;
 
     if (chat_films.endByKey(self)) return ctx.markDirty();
+
+    if (try chat_spaces.handleKey(self, k, ctx)) return;
 
     // 0. Interactive Shell Elevation Approval Modal (`1..5` + inline deny reason) takes absolute priority.
     if (self.approval_modal.open) {

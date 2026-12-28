@@ -480,6 +480,11 @@ fn decodeCsi(p: *Parser, params: []const u8, final: u8) ?InputEvent {
             4, 8 => .end,
             5 => .page_up,
             6 => .page_down,
+            // tmux, screen and rxvt; Kitty for F3 alone.
+            11 => .{ .f = 1 },
+            12 => .{ .f = 2 },
+            13 => .{ .f = 3 },
+            14 => .{ .f = 4 },
             15 => .{ .f = 5 },
             17 => .{ .f = 6 },
             18 => .{ .f = 7 },

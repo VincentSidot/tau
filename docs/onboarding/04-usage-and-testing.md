@@ -76,14 +76,15 @@ In `tau chat`:
 | Keys | What they do |
 |---|---|
 | `Ctrl+P` | Everything tau chat can do, by name |
-| `Tab`, `←` `→`, then `Enter`, `Space` or `↓` | On the start screen: pick a part of the sentence, open the list of what it can be. In the list: `↑` `↓`, `Enter`, `Esc`; type to search a long one, or a number where there is one |
+| `F1` … `F5` | Chat, Imagine, sessions, models, usage, from anywhere; the page that is left waits as it was |
+| `Tab` / `Shift+Tab`, then `Enter`, `Space` or `↓` | On the start screens: goes round the line and the parts of the sentence, one way or the other; opens the list of what a part can be. In the list: `↑` `↓`, `Enter`, `Esc`; type to search a long one, or a number where there is one |
 | `Ctrl+X` then `i` / `o` / `l` / `u` | Imagine / sessions / models / usage; the other letters show under the line |
 | `Ctrl+T` | Opens the steps of the turns |
-| `Shift+Tab` / `Alt+R` / `Alt+A` / `Alt+M` | Who decides / how much tau thinks / agents / formulas |
+| `Shift+Tab` in a thread / `Alt+R` / `Alt+A` / `Alt+M` | Who decides / how much tau thinks / agents / formulas |
 | `Enter` / `Esc` while tau works | Tells it something / stops it |
 
 - Closing the window or losing the SSH link lets the turn finish on the daemon; `Ctrl+C` or `Esc` stops it.
-- Pictures (`ctrl+x i`, `/imagine`) are drawn by `tau-imagine studio`, found at `TAU_IMAGINE_URL` (default `http://127.0.0.1:7430`). Without it the start screen says so.
+- Pictures (`F2`, `/imagine`) are drawn by `tau-imagine studio`, found at `TAU_IMAGINE_URL` (default `http://127.0.0.1:7430`). Without it the start screen says so.
 - `TAU_MOTION=off|small|all` (default `all`): `small` keeps the line alive without the films, `off` moves nothing. Over SSH, with `NO_COLOR` or without the focus, films never play.
 - `TAU_SOUND=off` keeps it silent. Sounds are baked in the binary (`tools/bake_sounds.mjs`) and played by `pw-cat`, `pacat` or `play`; without them, over SSH or without the focus there is no sound.
 - Pictures need the Kitty graphics protocol; elsewhere (tmux, plain terminals) they are drawn with quarter blocks.

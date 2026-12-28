@@ -821,7 +821,7 @@ test "ChatTuiModel supports Enter steer, inline /queue anywhere, Ctrl+X p promot
     // 5. `Ctrl+P` (Ghostty-safe) opens every command with its key; `Alt+P` toggles too.
     _ = try harness.send(.{ .key = .{ .code = .{ .char = 'p' }, .mods = .{ .ctrl = true } } });
     try std.testing.expect(model.palette.open);
-    try expectOnPage(gpa, &harness, &.{ "Everything", "ctrl+x i", "Any command" });
+    try expectOnPage(gpa, &harness, &.{ "Everything", "F2", "Any command" });
     _ = try harness.send(.{ .key = .{ .code = .{ .char = 'p' }, .mods = .{ .alt = true } } });
     try std.testing.expect(!model.palette.open);
 }

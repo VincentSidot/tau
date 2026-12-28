@@ -7,6 +7,7 @@ const tui = @import("tui");
 const chat_stream = @import("chat_stream.zig");
 const chat_agents = @import("chat_agents.zig");
 const chat_films = @import("chat_films.zig");
+const chat_perms = @import("chat_perms.zig");
 const chat_pictures = @import("chat_pictures.zig");
 const chat_shell = @import("chat_shell.zig");
 const chat_tui = @import("chat_tui.zig");
@@ -186,28 +187,11 @@ pub fn handleAsyncEvent(
             }
             self.stale = false;
             self.joined = false;
-            if (self.pending_immediate) |*imm| {
-                var taken = imm.*;
-                self.pending_immediate = null;
-                defer taken.deinit(self.gpa);
-                try self.launchTurn(taken.text, null, taken.images, ctx);
-                ctx.markDirty();
-                return;
-            }
-            if (was_canceled) {
+            if (was_canceled and self.pending_immediate == null) {
                 const entry = try self.ensureActiveAssistant();
                 entry.stop_warning.clearRetainingCapacity();
                 try entry.stop_warning.appendSlice(self.gpa, "You stopped it there");
-            } else if (self.pending_steer) |*ps| {
-                var taken = ps.*;
-                self.pending_steer = null;
-                defer taken.deinit(self.gpa);
-                try self.launchTurn(taken.text, null, taken.images, ctx);
-            } else if (self.queued_messages.items.len > 0) {
-                var next_q = self.queued_messages.orderedRemove(0);
-                defer next_q.deinit(self.gpa);
-                try self.launchTurn(next_q.text, null, next_q.images, ctx);
-            }
+            } else try sendWaiting(self, ctx);
             ctx.markDirty();
         },
         .system_note => |msg| {
@@ -218,11 +202,7 @@ pub fn handleAsyncEvent(
         .approval_required => |aev_val| {
             var aev = aev_val;
             defer aev.deinit(self.gpa);
-            try self.approval_modal.showWithDeadline(self.gpa, aev.approval_id, aev.cmd, aev.needs, aev.reason, aev.judge_verdict, aev.timeout_ms);
-            const entry = try self.ensureActiveAssistant();
-            try entry.startAsk(self.gpa, self.now_ms);
-            chat_films.play(self, .ask);
-            self.tail_version +%= 1;
+            if (try ask(self, aev)) chat_films.play(self, .ask);
             ctx.markDirty();
         },
         .approval_resolved => |done_val| {
@@ -298,6 +278,25 @@ fn placePicture(self: *ChatTuiModel, got: *chat_pictures.Arrival, ctx: *tui.app.
     if (got.call_id.len > 0 and img.src.len > 0 and (!self.state.draws or img.isKept())) if (img.mosaic) |small| chat_films.pictureReady(self, small);
 }
 
+/// Shows a question. Returns `false` when it is on the screen already.
+fn ask(self: *ChatTuiModel, ev: chat_perms.ApprovalEvent) Allocator.Error!bool {
+    const modal = &self.approval_modal;
+    if (modal.open and std.mem.eql(u8, modal.approvalId(), ev.approval_id)) return false;
+    try modal.showWithDeadline(self.gpa, ev.approval_id, ev.cmd, ev.needs, ev.reason, ev.judge_verdict, ev.timeout_ms);
+    try (try self.ensureActiveAssistant()).startAsk(self.gpa, self.now_ms);
+    self.tail_version +%= 1;
+    return true;
+}
+
+/// Sends the first message that waited for the end of the turn.
+fn sendWaiting(self: *ChatTuiModel, ctx: *tui.app.Context(CustomEvent)) Allocator.Error!void {
+    var next = self.pending_immediate orelse self.pending_steer orelse
+        if (self.queued_messages.items.len > 0) self.queued_messages.orderedRemove(0) else return;
+    if (self.pending_immediate != null) self.pending_immediate = null else self.pending_steer = null;
+    defer next.deinit(self.gpa);
+    try self.launchTurn(next.text, null, next.images, ctx);
+}
+
 /// Follows the turn that already runs in the session that was just opened.
 pub fn joinTurn(self: *ChatTuiModel, ctx: *tui.app.Context(CustomEvent)) Allocator.Error!void {
     self.join_wanted = false;
@@ -311,7 +310,11 @@ pub fn joinTurn(self: *ChatTuiModel, ctx: *tui.app.Context(CustomEvent)) Allocat
         defer parsed.deinit();
         break :blk resp.status == 200 and parsed.value.status == .running;
     };
-    if (!running) return self.gpa.free(path);
+    if (!running) {
+        self.gpa.free(path);
+        // The page was away when the turn ended.
+        return sendWaiting(self, ctx);
+    }
     self.turn_cancel.store(false, .release);
     self.turn_future = ctx.io.concurrent(chat_stream.sseTurnWorker, .{ self.gpa, ctx.io, self.state.endpoint, null, path, null, &self.turn_cancel, ctx.queue, null }) catch return error.OutOfMemory;
     self.streaming = true;
@@ -320,6 +323,12 @@ pub fn joinTurn(self: *ChatTuiModel, ctx: *tui.app.Context(CustomEvent)) Allocat
     self.turn_ms = self.now_ms;
     _ = try self.ensureActiveAssistant();
     self.agents.beginMainTurn("");
+    // What it asked while nobody watched is still to be answered.
+    if (try chat_perms.waiting(self.gpa, ctx.io, self.state)) |found| {
+        var ev = found;
+        defer ev.deinit(self.gpa);
+        _ = try ask(self, ev);
+    }
     self.doc_version +%= 1;
     ctx.markDirty();
 }

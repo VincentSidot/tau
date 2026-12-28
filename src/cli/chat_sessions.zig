@@ -4,6 +4,7 @@ const std = @import("std");
 const protocol = @import("protocol");
 const http = @import("http");
 const tui = @import("tui");
+const chat_away = @import("chat_away.zig");
 const chat_history = @import("chat_history.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_steps = @import("chat_steps.zig");
@@ -189,6 +190,7 @@ pub fn handleKey(m: *Model, k: tui.input.KeyEvent, ctx: *tui.app.Context(chat_st
 /// Leaves this session for `id`. A turn under way goes on without being watched.
 pub fn openSession(m: *Model, id: []const u8, io: std.Io) Allocator.Error!void {
     if (std.mem.eql(u8, id, m.state.session_id)) return;
+    if (m.away) |a| if (std.mem.eql(u8, id, a.session_id)) return chat_away.turnTo(m, a.picture, io);
     var entries: std.ArrayList(chat_stream.ChatEntry) = .empty;
     errdefer {
         for (entries.items) |*e| e.deinit(m.gpa);

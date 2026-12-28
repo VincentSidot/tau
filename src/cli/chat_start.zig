@@ -2,9 +2,9 @@
 //! changed in place, the line where one writes, and the last threads to pick up.
 
 const std = @import("std");
-const http = @import("http");
 const tui = @import("tui");
 const chat = @import("chat.zig");
+const chat_away = @import("chat_away.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_sentence = @import("chat_sentence.zig");
 const chat_sessions = @import("chat_sessions.zig");
@@ -13,7 +13,6 @@ const chat_tui = @import("chat_tui.zig");
 const chat_tui_view = @import("chat_tui_view.zig");
 
 const Allocator = std.mem.Allocator;
-const log = std.log.scoped(.chat);
 const Model = chat_tui.ChatTuiModel;
 const Page = chat_tui_view.Page;
 const Ctx = tui.app.Context(chat_stream.ChatAsyncEvent);
@@ -26,9 +25,10 @@ pub const Picked = union(enum) { nothing, choice: u8, past: u8 };
 
 /// Last threads shown under the line.
 const past_rows = 3;
+
 /// Goes to the start of a thread or of a picture, from wherever one is.
 pub fn go(m: *Model, picture: bool, io: std.Io) Allocator.Error!void {
-    if (!isShown(m) or m.state.draws) try renew(m, false, io);
+    if ((!isShown(m) or m.state.draws) and !try renew(m, false, io)) return;
     m.imagine.on = picture;
     m.picked = .nothing;
 }
@@ -38,9 +38,23 @@ pub fn isShown(m: *const Model) bool {
     return m.entries.items.len == 0 and !m.streaming and !m.shell_running and !m.approval_modal.open;
 }
 
+/// What tab goes through: the line where one writes, then each part of the sentence, then the line again.
+fn walk(m: *Model, back: bool) void {
+    const n: u8 = @intCast(chat_sentence.topics(m).len);
+    const at: u8 = if (m.picked == .choice) m.picked.choice + 1 else 0;
+    const to = (at + if (back) n else 1) % (n + 1);
+    m.menu.open = false;
+    m.picked = if (to == 0) .nothing else .{ .choice = to - 1 };
+}
+
 /// Keys of the start screen. Returns `false` for all those that belong to the page.
 pub fn handleKey(m: *Model, k: tui.input.KeyEvent, ctx: *Ctx) Allocator.Error!bool {
-    if (!isShown(m) or m.autocomplete_open or m.agents.open) return false;
+    if (!isShown(m) or (m.autocomplete_open and m.autocomplete.matchCount() > 0)) return false;
+    if (k.code == .tab and !k.mods.ctrl and !k.mods.alt) {
+        walk(m, k.mods.shift);
+        ctx.markDirty();
+        return true;
+    }
     const empty = m.editor.slice().len == 0;
     const n: u8 = @intCast(chat_sentence.topics(m).len);
     if (m.menu.open) {
@@ -51,18 +65,10 @@ pub fn handleKey(m: *Model, k: tui.input.KeyEvent, ctx: *Ctx) Allocator.Error!bo
         const out = m.menu.handleKey(chat_sentence.choices(m, t, &room), k);
         m.hearList(&m.menu, was, out);
         try chat_sentence.take(m, t, out, ctx);
-        if (k.code != .tab) return true;
-        m.menu.open = false;
+        return true;
     }
     if (k.mods.ctrl or k.mods.alt) return false;
     switch (k.code) {
-        .tab => {
-            if (k.mods.shift) return false;
-            m.picked = switch (m.picked) {
-                .choice => |c| if (c + 1 == n) .nothing else .{ .choice = c + 1 },
-                else => .{ .choice = 0 },
-            };
-        },
         .left, .right => {
             if (!empty or m.picked != .choice) return false;
             m.picked = .{ .choice = (m.picked.choice + if (k.code == .right) @as(u8, 1) else n - 1) % n };
@@ -142,12 +148,15 @@ fn pastCount(m: *const Model) u8 {
 }
 
 /// A new empty session in the place of this one, with the same guard: one is private from its
-/// birth, and has the tools of tau-imagine from its birth too.
-pub fn renew(m: *Model, private: bool, io: std.Io) Allocator.Error!void {
+/// birth, and has the tools of tau-imagine from its birth too. Returns `false`, and says it, when
+/// the daemon would not.
+pub fn renew(m: *Model, private: bool, io: std.Io) Allocator.Error!bool {
     const st = m.state;
     if (m.enable_network) {
-        const made = chat.createSession(m.gpa, io, st.endpoint, st.cwd, st.system, st.persona, st.model, private, st.plain, st.desktop_mode != null) orelse
-            return m.setToast(.err, "The daemon refused it");
+        const made = chat.createSession(m.gpa, io, st.endpoint, st.cwd, st.system, st.persona, st.model, private, st.plain, st.desktop_mode != null) orelse {
+            m.setToast(.err, "The daemon refused it");
+            return false;
+        };
         defer m.gpa.free(made.id);
         defer m.gpa.free(made.branch);
         const guard = try m.gpa.dupe(u8, m.sandbox_badge.guardSlice());
@@ -160,6 +169,7 @@ pub fn renew(m: *Model, private: bool, io: std.Io) Allocator.Error!void {
     } else m.clearThread(io);
     st.private = private;
     st.draws = false;
+    return true;
 }
 
 /// Draws the start screen. Returns `false` when the window is too small for it.
@@ -296,9 +306,63 @@ fn past(p: *Page, first: u16, big: bool) void {
 pub fn dropEmpty(m: *Model, io: std.Io) void {
     const st = m.state;
     const unused = st.fresh and m.entries.items.len == 0 and m.title_len == 0;
-    if (!m.enable_network or !(unused or st.private)) return;
-    const path = m.gpa.print("/sessions/{s}", .{st.session_id}) catch return;
-    defer m.gpa.free(path);
-    var resp = http.requestJson(m.gpa, io, st.endpoint, "DELETE", path, null) catch |err| return log.debug("empty session kept: {t}", .{err});
-    resp.deinit(m.gpa);
+    if (m.enable_network and (unused or st.private)) chat_away.dropSession(m, io, st.session_id);
+}
+
+test "tab goes round the line and the words, shift+tab the other way, and nothing is lost" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const mock = @import("chat_tui_test.zig");
+    var state = try mock.makeMockState(gpa, io, "s-mock-tab");
+    defer state.deinit();
+    var model = Model.init(gpa, &state);
+    defer model.deinit(io);
+    model.enable_network = false;
+    var harness = try tui.app.TestHarness(Model).init(gpa, io, &model, 100, 30, false);
+    defer harness.deinit();
+    harness.start();
+    const guard = model.sandbox_badge;
+    for ([_]bool{ false, true }) |picture| {
+        model.imagine.on = picture;
+        _ = try harness.feedBytes("ab");
+        const n: u8 = @intCast(chat_sentence.topics(&model).len);
+        for (0..n) |i| {
+            _ = try harness.feedBytes("\t");
+            try std.testing.expectEqual(Picked{ .choice = @intCast(i) }, model.picked);
+        }
+        _ = try harness.feedBytes("\t");
+        try std.testing.expectEqual(.nothing, model.picked);
+        for (0..n) |i| {
+            _ = try harness.feedBytes(if (i % 2 == 0) "\x1b[Z" else "\x1b[9;2u");
+            try std.testing.expectEqual(Picked{ .choice = @intCast(n - 1 - i) }, model.picked);
+        }
+        _ = try harness.feedBytes("\x1b[Z");
+        try std.testing.expectEqual(.nothing, model.picked);
+
+        // A list that is open closes as it was.
+        _ = try harness.feedBytes("\t\r\x1b[B");
+        try std.testing.expect(model.menu.open);
+        _ = try harness.feedBytes("\t");
+        try std.testing.expect(!model.menu.open);
+        try std.testing.expectEqual(Picked{ .choice = 1 }, model.picked);
+        _ = try harness.feedBytes("\r\x1b[B\x1b[Z");
+        try std.testing.expect(!model.menu.open);
+        try std.testing.expectEqual(Picked{ .choice = 0 }, model.picked);
+        try std.testing.expectEqual(null, state.allowed_tools_csv);
+        try std.testing.expectEqual(4, model.imagine.drafts);
+
+        // A letter goes back to the line.
+        _ = try harness.feedBytes("c");
+        try std.testing.expectEqual(.nothing, model.picked);
+        try std.testing.expectEqualStrings("abc", model.editor.slice());
+        model.editor.clear(gpa);
+    }
+    // In the sentence shift+tab is not the key of the guard.
+    try std.testing.expectEqualStrings(guard.guardSlice(), model.sandbox_badge.guardSlice());
+    // The commands keep tab while they show.
+    model.imagine.on = false;
+    _ = try harness.feedBytes("/usa\t");
+    try std.testing.expectEqualStrings("/usage", std.mem.trim(u8, model.editor.slice(), " "));
+    _ = try harness.feedBytes("\t");
+    try std.testing.expectEqual(Picked{ .choice = 0 }, model.picked);
 }

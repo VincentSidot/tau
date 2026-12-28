@@ -10,6 +10,7 @@ const chat = @import("chat.zig");
 const chat_stream = @import("chat_stream.zig");
 const chat_agents = @import("chat_agents.zig");
 const chat_events = @import("chat_events.zig");
+const chat_away = @import("chat_away.zig");
 const chat_films = @import("chat_films.zig");
 const chat_models = @import("chat_models.zig");
 const chat_perms = @import("chat_perms.zig");
@@ -92,7 +93,7 @@ pub const ChatTuiModel = struct {
     pluck_tick: ?u64 = null,
     /// When the turn under way began, and how the last one ended.
     turn_ms: i64 = 0,
-    ended: ?struct { at_ms: i64, well: bool } = null,
+    ended: ?chat_away.Ended = null,
     title_buf: [160]u8 = undefined,
     title_len: usize = 0,
 
@@ -130,6 +131,10 @@ pub const ChatTuiModel = struct {
     names_end: u16 = 0,
     word_places: [chat_sentence.max_parts]tui.buffer.Rect = @splat(.empty),
     imagine: chat_imagine.ImagineUi = .{},
+    /// The thread left for a picture, or the picture left for a thread.
+    away: ?chat_away.Away = null,
+    /// How long the page was when it was left: who read the past finds the same place.
+    lines_before: ?usize = null,
     /// Turns left on their way whose last events are still in the queue.
     left_turns: u32 = 0,
     films: chat_films.Player = .{},
@@ -234,6 +239,7 @@ pub const ChatTuiModel = struct {
         self.sessions.deinit();
         self.films.deinit(self.gpa);
         self.speaker.deinit();
+        if (self.away) |*a| a.deinit(self, io);
     }
 
     /// Goes away from this session, which keeps working if it was: nobody watches it any more.
@@ -277,6 +283,7 @@ pub const ChatTuiModel = struct {
         self.link_lost = false;
         self.picked = .nothing;
         self.menu.open = false;
+        self.approval_modal.close();
         chat_films.stop(self);
         self.doc_version +%= 1;
     }
@@ -652,6 +659,7 @@ pub fn runInteractive(st: *chat.ChatState) u8 {
 test {
     _ = @import("chat_tui_test.zig");
     _ = @import("chat_shell.zig");
+    _ = @import("chat_away.zig");
     _ = @import("chat_films.zig");
     _ = @import("sound.zig");
     _ = @import("sound_codec.zig");

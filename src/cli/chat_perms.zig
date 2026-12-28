@@ -67,6 +67,30 @@ pub const ApprovalEvent = struct {
     }
 };
 
+/// The question the session of `st` waits on, with the time that is left (caller releases it).
+pub fn waiting(gpa: Allocator, io: std.Io, st: *const chat.ChatState) Allocator.Error!?ApprovalEvent {
+    const path = try gpa.print("/sessions/{s}/approvals", .{st.session_id});
+    defer gpa.free(path);
+    var resp = http.requestJson(gpa, io, st.endpoint, "GET", path, null) catch |err| {
+        log.debug("pending questions not read: {t}", .{err});
+        return null;
+    };
+    defer resp.deinit(gpa);
+    const parsed = std.json.parseFromSlice(protocol.ApprovalsListResponse, gpa, resp.body, .{ .ignore_unknown_fields = true }) catch return null;
+    defer parsed.deinit();
+    if (resp.status != 200 or parsed.value.approvals.len == 0) return null;
+    const a = parsed.value.approvals[0];
+    return try .fromTurnEvent(gpa, .{
+        .type = .approval_required,
+        .approval_id = a.approval_id,
+        .cmd = a.cmd,
+        .needs = a.needs,
+        .reason = a.reason,
+        .judge_verdict = a.judge_verdict,
+        .timeout_ms = if (a.remaining_ms) |ms| std.math.lossyCast(u32, ms) else a.timeout_ms,
+    });
+}
+
 /// Live sandbox/guard/AFK status tracked for the status bar badge (`sb:ws · auto · AFK`).
 pub const SandboxBadgeState = struct {
     profile_buf: [16]u8 = @splat(0),

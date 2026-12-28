@@ -144,7 +144,9 @@ pub fn take(m: *Model, t: Topic, out: dropdown.Outcome, ctx: *Ctx) Allocator.Err
             .tools => try chat_agents.handleSlashTui(m, .{ .allow = tools[i].value }, ctx),
             .guard => try chat_agents.handleSlashTui(m, .{ .guard = guards[i].value }, ctx),
             .effort => try chat_agents.handleSlashTui(m, .{ .reasoning = efforts[i].value }, ctx),
-            .memory => if ((i == 1) != m.state.private) try chat_start.renew(m, i == 1, ctx.io),
+            .memory => if ((i == 1) != m.state.private) {
+                _ = try chat_start.renew(m, i == 1, ctx.io);
+            },
             .drafts => ui.drafts = draft_ways[i].n,
             .rounds => ui.rounds = round_ways[i].n,
             .shape => ui.shape = @intCast(i),
