@@ -70,8 +70,11 @@ pub const SessionRun = struct {
 
     thread: ?std.Thread = null,
     thread_joined: bool = false,
-    on_approval_ctx: ?*anyopaque = null,
-    onApprovalFn: ?*const fn (ctx: *anyopaque, session_id: []const u8, run_id: []const u8, cmd_opt: ?[]const u8) void = null,
+    last_phase: ?[]const u8 = null,
+    on_event_ctx: ?*anyopaque = null,
+    onPhaseFn: ?*const fn (ctx: *anyopaque, session_id: []const u8, run_id: []const u8, phase: []const u8) void = null,
+    onApprovalFn: ?*const fn (ctx: *anyopaque, session_id: []const u8, run_id: []const u8, approval_id_opt: ?[]const u8, cmd_opt: ?[]const u8) void = null,
+    onApprovalResolvedFn: ?*const fn (ctx: *anyopaque, session_id: []const u8, run_id: []const u8, approval_id_opt: ?[]const u8, status_opt: ?[]const u8) void = null,
 
     /// Allocates and initializes a new `SessionRun` with `ref_count = 1`.
     pub fn create(
@@ -93,7 +96,7 @@ pub const SessionRun = struct {
         errdefer gpa.free(rid);
         const sid = try gpa.dupe(u8, session_id);
         errdefer gpa.free(sid);
-        const pclip = prompt[0..@min(prompt.len, 256)];
+        const pclip = protocol.truncateUtf8(prompt, 256);
         const pdup = try gpa.dupe(u8, pclip);
         errdefer gpa.free(pdup);
         const ring = try gpa.alloc(RingEntry, cap);
@@ -232,13 +235,55 @@ pub const SessionRun = struct {
         };
         if (self.oldest_seq == 0) self.oldest_seq = seq;
 
+        const next_phase: ?[]const u8 = switch (ev.type) {
+            .reasoning => "thinking",
+            .delta => "answering",
+            .tool_start, .tool_call_request => "tool",
+            .approval_required => "waiting_approval",
+            .image_stage => if (ev.stage) |stg|
+                (if (std.mem.eql(u8, stg, "waiting") or std.mem.eql(u8, stg, "queued")) "waiting_vram" else "image")
+            else
+                "image",
+            .image_step => "image",
+            .progress => ev.phase,
+            .steer_applied, .usage, .approval_resolved, .tool_end, .turn_done, .task_progress, .task_done, .resync, .image_plan, .image_version, .image_audit, .image_kept, .@"error" => null,
+        };
+        var emit_phase: ?[]const u8 = null;
+        if (next_phase) |ph| {
+            const changed = if (self.last_phase) |prev| !std.mem.eql(u8, prev, ph) else true;
+            if (changed) {
+                self.last_phase = ph;
+                emit_phase = ph;
+            }
+        }
+
         self.cond.broadcast(self.io);
         self.mu.unlock(self.io);
 
+        if (emit_phase) |ph| {
+            if (self.onPhaseFn) |cb| {
+                if (self.on_event_ctx) |ctx| cb(ctx, self.session_id, self.run_id, ph);
+            }
+        }
         if (ev.type == .approval_required) {
             if (self.onApprovalFn) |cb| {
-                if (self.on_approval_ctx) |ctx| {
-                    cb(ctx, self.session_id, self.run_id, ev.cmd orelse ev.reason);
+                if (self.on_event_ctx) |ctx| {
+                    cb(ctx, self.session_id, self.run_id, ev.approval_id, ev.cmd orelse ev.reason);
+                }
+            }
+        } else if (ev.type == .approval_resolved) {
+            // User approvals are emitted immediately by `POST /sessions/:id/approve`;
+            // timeout & cancel resolutions are emitted here with `run_id` and `approval_id` (`#64`).
+            const is_non_user = if (ev.decider) |dec|
+                std.mem.eql(u8, dec, "timeout") or std.mem.eql(u8, dec, "cancel")
+            else
+                false;
+            if (is_non_user) {
+                if (self.onApprovalResolvedFn) |cb| {
+                    if (self.on_event_ctx) |ctx| {
+                        const st = if (std.mem.eql(u8, ev.decider.?, "cancel")) "cancelled" else "timeout";
+                        cb(ctx, self.session_id, self.run_id, ev.approval_id, st);
+                    }
                 }
             }
         }
@@ -795,7 +840,7 @@ test "SessionRun image_step compaction retains only latest preview per image acr
     for (0..4) |img_i| {
         for (1..13) |st| {
             var pbuf: [64]u8 = undefined;
-            const prev = try std.mem.print(&pbuf, "data:image/png;base64,IMG{d}_STEP{d}", .{ img_i, st });
+            const prev_b64 = try std.mem.print(&pbuf, "IMG{d}_STEP{d}", .{ img_i, st });
             run.pushEvent(.{
                 .type = .image_step,
                 .call_id = "call-img-1",
@@ -803,7 +848,7 @@ test "SessionRun image_step compaction retains only latest preview per image acr
                 .images = 4,
                 .step = .{ .num = @intCast(st) },
                 .steps = 12,
-                .preview = prev,
+                .preview = .{ .mime = "image/png", .w = 128, .h = 96, .b64 = prev_b64 },
             });
         }
     }

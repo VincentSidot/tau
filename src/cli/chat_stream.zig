@@ -496,6 +496,19 @@ pub fn sseTurnWorker(
                     const msg = self.gpa.dupe(u8, ev.message orelse "unknown error") catch return;
                     self.queue.putOneUncancelable(self.io, .{ .custom = .{ .turn_error = msg } }) catch self.gpa.free(msg);
                 },
+                .image_stage => {
+                    const stg = ev.stage orelse "working";
+                    const human_stg: []const u8 = if (std.mem.eql(u8, stg, "waiting"))
+                        "waiting for VRAM"
+                    else
+                        stg;
+                    const msg = self.gpa.print("[image {d}/{d} {s}]", .{
+                        (ev.image orelse 0) + 1,
+                        ev.images orelse 1,
+                        human_stg,
+                    }) catch return;
+                    self.queue.putOneUncancelable(self.io, .{ .custom = .{ .system_note = msg } }) catch self.gpa.free(msg);
+                },
                 .image_step => {
                     const step_n: u32 = if (ev.step) |sv| switch (sv) {
                         .num => |n| n,
@@ -509,25 +522,26 @@ pub fn sseTurnWorker(
                     }) catch return;
                     self.queue.putOneUncancelable(self.io, .{ .custom = .{ .system_note = msg } }) catch self.gpa.free(msg);
                     if (ev.preview) |pv| {
-                        if (std.mem.startsWith(u8, pv, "data:image/png;base64,")) {
-                            const b64 = pv["data:image/png;base64,".len..];
-                            if (std.base64.standard.Decoder.calcSizeForSlice(b64) catch null) |dlen| {
-                                if (dlen > 0 and dlen <= (4 << 20)) {
-                                    if (self.gpa.alloc(u8, dlen) catch null) |raw_png| {
-                                        if (std.base64.standard.Decoder.decode(raw_png, b64)) |_| {
-                                            const lbl = self.gpa.print("preview step {d}/{d}", .{ step_n, ev.steps orelse 0 }) catch {
-                                                self.gpa.free(raw_png);
-                                                return;
-                                            };
-                                            self.queue.putOneUncancelable(self.io, .{ .custom = .{ .image_preview = .{
-                                                .label = lbl,
-                                                .png_bytes = raw_png,
-                                            } } }) catch {
-                                                self.gpa.free(lbl);
-                                                self.gpa.free(raw_png);
-                                            };
-                                        } else |_| self.gpa.free(raw_png);
-                                    }
+                        const raw_b64 = if (std.mem.find(u8, pv.b64, ";base64,")) |idx|
+                            pv.b64[idx + ";base64,".len ..]
+                        else
+                            pv.b64;
+                        if (std.base64.standard.Decoder.calcSizeForSlice(raw_b64) catch null) |dlen| {
+                            if (dlen > 0 and dlen <= (4 << 20)) {
+                                if (self.gpa.alloc(u8, dlen) catch null) |raw_png| {
+                                    if (std.base64.standard.Decoder.decode(raw_png, raw_b64)) |_| {
+                                        const lbl = self.gpa.print("preview step {d}/{d}", .{ step_n, ev.steps orelse 0 }) catch {
+                                            self.gpa.free(raw_png);
+                                            return;
+                                        };
+                                        self.queue.putOneUncancelable(self.io, .{ .custom = .{ .image_preview = .{
+                                            .label = lbl,
+                                            .png_bytes = raw_png,
+                                        } } }) catch {
+                                            self.gpa.free(lbl);
+                                            self.gpa.free(raw_png);
+                                        };
+                                    } else |_| self.gpa.free(raw_png);
                                 }
                             }
                         }

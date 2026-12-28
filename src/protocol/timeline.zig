@@ -64,6 +64,14 @@ pub const StepValue = union(enum) {
     }
 };
 
+/// Live denoising preview frame matching Neutrino `#171` (`{mime, w, h, b64}`, `#66`).
+pub const ImagePreview = struct {
+    mime: []const u8 = "image/png",
+    w: u32 = 0,
+    h: u32 = 0,
+    b64: []const u8,
+};
+
 /// One compact `[kind, ms]` entry in the `GET /sessions?timeline=1` strip (`#50`).
 pub const TimelinePoint = struct {
     kind: StepKind,

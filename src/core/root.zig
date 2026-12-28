@@ -126,6 +126,8 @@ pub const ExplorationResult = struct {
     prompt_tokens: u32 = 0,
     completion_tokens: u32 = 0,
     cached_tokens: u32 = 0,
+    /// Optional serialized JSONL history of the sub-agent's own turns for `extend` (`#64`).
+    history_jsonl: ?[]u8 = null,
 };
 
 /// Result returned by `Engine.runDistill` (Read-Distill-Drop).
@@ -520,6 +522,8 @@ pub const Engine = struct {
             // Pre-register and dispatch every allowed client tool call in this batch up front
             // so frontends can execute parallel client tool calls concurrently without
             // racing `POST /sessions/:id/tool_result` against registration.
+            const ct_batch_started_ms: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(self.store.io).nanoseconds, std.time.ns_per_ms));
+            const ct_batch_t0_ns = std.Io.Clock.awake.now(self.store.io).nanoseconds;
             for (completion.tool_calls) |tc| {
                 if (!isToolAllowed(req.tool_mode, req.allowed_tools, tc.name)) continue;
                 if (tool_dispatch.findClientTool(owned_refs.refs.client_tools, tc.name)) |ct_def| {
@@ -527,12 +531,14 @@ pub const Engine = struct {
                         try cb.registerFn(cb.ctx, tc.id, ct_def.timeout_ms);
                     }
                     if (sink) |s| {
+                        const ct_step = step_kind.classifyTool(tc.name, tc.arguments, null);
                         s.emit(.{
                             .type = .tool_call_request,
                             .call_id = tc.id,
                             .name = tc.name,
                             .arguments = tc.arguments,
                             .timeout_ms = ct_def.timeout_ms,
+                            .step = .{ .kind = ct_step },
                         });
                     }
                 }
@@ -576,6 +582,7 @@ pub const Engine = struct {
                 }
 
                 if (tool_dispatch.findClientTool(owned_refs.refs.client_tools, tc.name)) |ct_def| {
+                    const ct_step = step_kind.classifyTool(tc.name, tc.arguments, null);
                     var ctr = if (client_bridge) |cb|
                         try cb.awaitFn(cb.ctx, gpa, tc.id, ct_def.timeout_ms, cancel_flag)
                     else
@@ -585,6 +592,7 @@ pub const Engine = struct {
                         };
                     defer ctr.deinit(gpa);
 
+                    const ct_elapsed_ms: u64 = @intCast(@max(@as(i96, 0), @divTrunc(std.Io.Clock.awake.now(self.store.io).nanoseconds - ct_batch_t0_ns, std.time.ns_per_ms)));
                     const imgs_const: []const []const u8 = @ptrCast(ctr.images);
                     const tool_node_id = try self.store.appendNodeOnBranch(session_id, target_branch, null, .{
                         .id = "",
@@ -594,6 +602,9 @@ pub const Engine = struct {
                         .content = ctr.output,
                         .images = imgs_const,
                         .exit_code = ctr.exit_code,
+                        .started_ms = ct_batch_started_ms,
+                        .duration_ms = ct_elapsed_ms,
+                        .step = ct_step,
                     });
                     gpa.free(last_head);
                     last_head = tool_node_id;
@@ -605,6 +616,8 @@ pub const Engine = struct {
                             .name = tc.name,
                             .output = ctr.output,
                             .exit_code = ctr.exit_code,
+                            .step = .{ .kind = ct_step },
+                            .elapsed_ms = ct_elapsed_ms,
                         });
                     }
                     if (cancel_flag.load(.acquire)) cancelled_mid_batch = true;

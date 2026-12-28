@@ -134,7 +134,7 @@ pub const SseRenderer = struct {
                 const msg = std.mem.print(&buf, "[tool:{s}] {s}\n", .{ ev.name orelse "?", ev.arguments orelse "" }) catch "[tool]\n";
                 writeStderr(self.io, msg);
             },
-            .progress, .steer_applied, .approval_required, .approval_resolved, .resync, .image_plan, .image_version, .image_audit, .image_kept, .image_step, .usage => {},
+            .progress, .steer_applied, .approval_required, .approval_resolved, .resync, .image_plan, .image_version, .image_audit, .image_kept, .image_stage, .image_step, .usage => {},
             .tool_end => {
                 var buf: [128]u8 = undefined;
                 const msg = std.mem.print(&buf, "[tool:{s} exit={d}]\n", .{ ev.name orelse "?", ev.exit_code orelse 0 }) catch "[tool done]\n";

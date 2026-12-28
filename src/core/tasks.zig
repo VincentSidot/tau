@@ -81,6 +81,21 @@ pub const TaskManager = struct {
     entries_by_id: std.AutoHashMapUnmanaged(u64, *TaskEntry) = .empty,
     entry_order: std.ArrayList(*TaskEntry) = .empty,
     events: EventRing = .{ .cap = default_max_events },
+    event_hook: ?te.TaskEventHook = null,
+
+    /// Installs an optional daemon event callback for `task_started|task_progress|task_done` (`#64`).
+    pub fn setEventHook(self: *TaskManager, hook: te.TaskEventHook) void {
+        self.mu.lockUncancelable(self.io);
+        self.event_hook = hook;
+        self.mu.unlock(self.io);
+    }
+
+    fn emitTaskHook(self: *TaskManager, ev_type: []const u8, session_id: []const u8, task_id: []const u8, goal_opt: ?[]const u8, status_opt: ?[]const u8) void {
+        self.mu.lockUncancelable(self.io);
+        const hook = self.event_hook;
+        self.mu.unlock(self.io);
+        if (hook) |h| h.onEventFn(h.ctx, ev_type, session_id, task_id, goal_opt, status_opt);
+    }
 
     /// Initializes an empty `TaskManager` with default retention limits.
     pub fn init(gpa: Allocator, io: std.Io) TaskManager {
@@ -260,6 +275,7 @@ pub const TaskManager = struct {
         owned_by_manager = true;
         self.mu.unlock(self.io);
 
+        self.emitTaskHook("task_started", session_id, out_id, goal, "running");
         return out_id;
     }
 
@@ -469,8 +485,11 @@ pub const TaskManager = struct {
         const old_thread = entry.thread;
         entry.thread = null;
         if (entry.summary) |prev_sum| {
-            const note = try self.gpa.print("Continue from your previous findings (extended +{d} steps): {s}", .{ clamped, prev_sum });
-            entry.inbox.append(self.gpa, note) catch self.gpa.free(note);
+            // Only inject summary fallback when no saved history exists (`#64`).
+            if (entry.history_jsonl == null) {
+                const note = try self.gpa.print("Continue from your previous findings (extended +{d} steps): {s}", .{ clamped, prev_sum });
+                entry.inbox.append(self.gpa, note) catch self.gpa.free(note);
+            }
             self.gpa.free(prev_sum);
             entry.summary = null;
         }
@@ -492,6 +511,12 @@ pub const TaskManager = struct {
             .client = client,
             .max_steps = clamped,
         };
+        const sid_dup = self.gpa.dupe(u8, entry.session_id) catch null;
+        defer if (sid_dup) |s| self.gpa.free(s);
+        const tid_dup = self.gpa.dupe(u8, entry.id) catch null;
+        defer if (tid_dup) |t| self.gpa.free(t);
+        const goal_dup = self.gpa.dupe(u8, entry.goal) catch null;
+        defer if (goal_dup) |g| self.gpa.free(g);
         const th = std.Thread.spawn(.{}, workerMain, .{args}) catch {
             entry.status = .failed;
             self.completed_count += 1;
@@ -502,6 +527,9 @@ pub const TaskManager = struct {
         entry.thread = th;
         self.mu.unlock(self.io);
         if (old_thread) |ot| ot.join();
+        if (sid_dup != null and tid_dup != null) {
+            self.emitTaskHook("task_started", sid_dup.?, tid_dup.?, goal_dup, "running");
+        }
         return .extended;
     }
 
@@ -534,7 +562,6 @@ pub const TaskManager = struct {
         };
 
         self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
         if (entry.reports.items.len >= max_preliminary_reports) {
             self.gpa.free(entry.reports.orderedRemove(0));
         }
@@ -554,7 +581,10 @@ pub const TaskManager = struct {
             self.gpa.free(ev_copy);
             entry.ref_count -= 1;
         };
+        const hook = self.event_hook;
         self.cond.broadcast(self.io);
+        self.mu.unlock(self.io);
+        if (hook) |h| h.onEventFn(h.ctx, "task_progress", entry.session_id, entry.id, message, "running");
     }
 
     /// Drains any pending steering messages queued for `entry`.
@@ -775,6 +805,11 @@ pub const TaskManager = struct {
             .onTraceFn = HookCtx.onTrace,
         };
 
+        self.mu.lockUncancelable(self.io);
+        const resume_hist = if (entry.history_jsonl) |h| self.gpa.dupe(u8, h) catch null else null;
+        self.mu.unlock(self.io);
+        defer if (resume_hist) |h| self.gpa.free(h);
+
         const sub = args.engine.runBackgroundExplorationOpts(
             self.gpa,
             entry.session_id,
@@ -795,6 +830,8 @@ pub const TaskManager = struct {
                 .include_entropy = entry.include_entropy,
                 .response_format_json = entry.response_format_json,
                 .tool_mode = entry.tool_mode,
+                .capture_history = true,
+                .resume_history_jsonl = resume_hist,
             },
         ) catch |err| {
             if (err == error.Cancelled or entry.cancel_flag.load(.acquire)) {
@@ -810,6 +847,10 @@ pub const TaskManager = struct {
         entry.prompt_tokens = sub.prompt_tokens;
         entry.completion_tokens = sub.completion_tokens;
         entry.cached_tokens = sub.cached_tokens;
+        if (sub.history_jsonl) |hist| {
+            if (entry.history_jsonl) |old_h| self.gpa.free(old_h);
+            entry.history_jsonl = hist;
+        }
         self.mu.unlock(self.io);
         if (std.mem.trim(u8, sub.summary, " \t\r\n").len == 0) {
             self.gpa.free(sub.summary);
@@ -835,7 +876,6 @@ pub const TaskManager = struct {
         const err_copy = if (err_msg_opt) |m| self.gpa.dupe(u8, m) catch null else null;
 
         self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
 
         entry.status = status;
         entry.phase = .idle;
@@ -863,7 +903,10 @@ pub const TaskManager = struct {
             entry.ref_count -= 1;
         };
 
+        const hook = self.event_hook;
         self.cond.broadcast(self.io);
+        self.mu.unlock(self.io);
+        if (hook) |h| h.onEventFn(h.ctx, "task_done", entry.session_id, entry.id, entry.goal, @tagName(status));
     }
 
     /// Executes the `delegate_async` tool call on behalf of `Engine.runTurn`.
@@ -899,89 +942,6 @@ pub const TaskManager = struct {
     }
 };
 
-test "TaskManager extend restarts finished task, rejects running and cancelled, and exposes enriched TaskInfo (#50)" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(root_path);
-    const sessions_dir = try gpa.print("{s}/sessions", .{root_path});
-    defer gpa.free(sessions_dir);
-
-    var eng = try core.Engine.init(gpa, io, sessions_dir, null);
-    defer eng.deinit();
-    const sid = try eng.store.createSession(root_path, "mock", "System");
-    defer gpa.free(sid);
-
-    var replies = [_]llm.MockReply{
-        .{ .content = "Initial findings." },
-        .{ .content = "Extended findings." },
-    };
-    var mock: llm.MockClient = .{ .io = io, .replies = &replies };
-
-    const tid = try eng.tasks.spawn(&eng, sid, "Investigate KV cache hits", null, "low", 2, mock.client());
-    defer gpa.free(tid);
-
-    // Wait for completion.
-    var deadline: usize = 0;
-    while (deadline < 200) : (deadline += 1) {
-        var info_opt = try eng.tasks.get(tid);
-        if (info_opt) |*o| {
-            defer o.deinit();
-            if (o.info.status == .done) break;
-        }
-        io.sleep(.fromMilliseconds(10), .awake) catch break;
-    }
-
-    // Verify enriched TaskInfo fields (`name`, `depth`).
-    {
-        var done_info = (try eng.tasks.get(tid)).?;
-        defer done_info.deinit();
-        try std.testing.expectEqual(protocol.TaskStatus.done, done_info.info.status);
-        try std.testing.expect(done_info.info.name != null);
-        try std.testing.expectEqualStrings("Investigate KV cache", done_info.info.name.?);
-        try std.testing.expectEqual(@as(u8, 1), done_info.info.depth);
-    }
-
-    // Extend finished task -> succeeds and increases `max_steps`.
-    try std.testing.expectEqual(ExtendOutcome.extended, try eng.tasks.extend(&eng, tid, 3, mock.client()));
-    deadline = 0;
-    while (deadline < 200) : (deadline += 1) {
-        var info_opt = try eng.tasks.get(tid);
-        if (info_opt) |*o| {
-            defer o.deinit();
-            if (o.info.status == .done and o.info.max_steps == 5) break;
-        }
-        io.sleep(.fromMilliseconds(10), .awake) catch break;
-    }
-    {
-        var ext_info = (try eng.tasks.get(tid)).?;
-        defer ext_info.deinit();
-        try std.testing.expectEqual(@as(u32, 5), ext_info.info.max_steps);
-        try std.testing.expectEqualStrings("Extended findings.", ext_info.info.summary.?);
-    }
-
-    // Unknown task -> not_found.
-    try std.testing.expectEqual(ExtendOutcome.not_found, try eng.tasks.extend(&eng, "t-9999", 2, mock.client()));
-
-    // Cancelled task -> cannot_extend.
-    var slow_replies = [_]llm.MockReply{.{ .content = "Slow", .delay_ms = 500 }};
-    var slow_mock: llm.MockClient = .{ .io = io, .replies = &slow_replies };
-    const tid2 = try eng.tasks.spawn(&eng, sid, "Slow cancelled job", null, "low", 2, slow_mock.client());
-    defer gpa.free(tid2);
-    // While running -> already_running.
-    try std.testing.expectEqual(ExtendOutcome.already_running, try eng.tasks.extend(&eng, tid2, 2, slow_mock.client()));
-    try std.testing.expect(eng.tasks.cancel(tid2));
-    deadline = 0;
-    while (deadline < 200) : (deadline += 1) {
-        var info_opt = try eng.tasks.get(tid2);
-        if (info_opt) |*o| {
-            defer o.deinit();
-            if (o.info.status == .cancelled) break;
-        }
-        io.sleep(.fromMilliseconds(10), .awake) catch break;
-    }
-    try std.testing.expectEqual(ExtendOutcome.cannot_extend, try eng.tasks.extend(&eng, tid2, 2, slow_mock.client()));
+test {
+    _ = @import("tasks_extend_test.zig");
 }

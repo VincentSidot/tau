@@ -55,6 +55,7 @@ pub fn handlePatchSession(
     if (patch.mode != .keep) {
         summary.mode_note = "position-0 system prompt is immutable; mode change updates tools, skills, and profile only";
     }
+    d.notify.emitSession("session_updated", sid, refs.refs.title);
     try routes.respondJson(d.gpa, req, .ok, summary);
 }
 
@@ -81,7 +82,7 @@ pub fn handleAutoTitle(
         }
     }
 
-    _ = generateAndSaveAutoTitle(d, sid, force);
+    const updated = generateAndSaveAutoTitle(d, sid, force);
 
     var refs = d.engine.store.loadRefs(sid) catch |err| {
         try routes.respondStoreError(d.gpa, req, err);
@@ -91,7 +92,7 @@ pub fn handleAutoTitle(
     var arena = std.heap.ArenaAllocator.init(d.gpa);
     defer arena.deinit();
     const summary = try store_mod.meta.summaryFromRefs(arena.allocator(), sid, refs.refs, d.engine.store.isSessionEncrypted(sid));
-    d.notify.emitSession("session_updated", sid, refs.refs.title);
+    if (!updated) d.notify.emitSession("session_updated", sid, refs.refs.title);
     try routes.respondJson(d.gpa, req, .ok, summary);
 }
 
@@ -116,8 +117,8 @@ pub fn generateAndSaveAutoTitle(d: *daemon_mod.Daemon, sid: []const u8, force: b
     }
     if (user_msg.len == 0) return false;
 
-    const u_clip = user_msg[0..@min(user_msg.len, 300)];
-    const a_clip = asst_msg[0..@min(asst_msg.len, 300)];
+    const u_clip = protocol.truncateUtf8(user_msg, 300);
+    const a_clip = protocol.truncateUtf8(asst_msg, 300);
     const prompt = d.gpa.print("User: {s}\nAssistant: {s}\n\nWrite a concise 3-6 word session title in the same language. Reply with the title ONLY.", .{ u_clip, a_clip }) catch return false;
     defer d.gpa.free(prompt);
 
@@ -139,5 +140,7 @@ pub fn generateAndSaveAutoTitle(d: *daemon_mod.Daemon, sid: []const u8, force: b
 
     const cleaned = (store_mod.meta.sanitizeAutoTitle(d.gpa, res.content) catch return false) orelse return false;
     defer d.gpa.free(cleaned);
-    return d.engine.store.setAutoTitleIfNotManual(sid, cleaned, force) catch false;
+    const saved = d.engine.store.setAutoTitleIfNotManual(sid, cleaned, force) catch false;
+    if (saved) d.notify.emitSession("session_updated", sid, cleaned);
+    return saved;
 }

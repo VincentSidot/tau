@@ -79,6 +79,15 @@ pub fn shortModelName(name: []const u8) []const u8 {
     return if (std.mem.findScalarLast(u8, name, '/')) |idx| name[idx + 1 ..] else name;
 }
 
+/// Truncates UTF-8 string `s` to at most `max_bytes` bytes without ever splitting
+/// a multi-byte UTF-8 codepoint (`#64`).
+pub fn truncateUtf8(s: []const u8, max_bytes: usize) []const u8 {
+    if (s.len <= max_bytes) return s;
+    var end = max_bytes;
+    while (end > 0 and (s[end] & 0xC0) == 0x80) : (end -= 1) {}
+    return s[0..end];
+}
+
 // ---- Unit tests ------------------------------------------------------------
 
 test "formatTokens and formatTokensCompact format SI suffixes accurately" {
@@ -110,4 +119,19 @@ test "formatBytes, formatMibShort, and formatDuration format expected strings" {
     try std.testing.expectEqualStrings("14s", formatDurationSec(&buf, 14));
     try std.testing.expectEqualStrings("2m05s", formatDurationSec(&buf, 125));
     try std.testing.expectEqualStrings("qwen-35b", shortModelName("/models/qwen-35b"));
+}
+
+test "truncateUtf8 never splits multi-byte codepoints and always yields valid UTF-8 JSON (#64)" {
+    const gpa = std.testing.allocator;
+    const s = "Café 🚀 été";
+    for (0..s.len + 2) |lim| {
+        const cut = truncateUtf8(s, lim);
+        try std.testing.expect(cut.len <= lim);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(cut));
+        const js = try std.json.Stringify.valueAlloc(gpa, cut, .{});
+        defer gpa.free(js);
+        try std.testing.expectEqual(@as(u8, '"'), js[0]);
+    }
+    try std.testing.expectEqualStrings("Caf", truncateUtf8("Café", 4));
+    try std.testing.expectEqualStrings("Café", truncateUtf8("Café", 5));
 }

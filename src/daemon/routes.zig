@@ -150,6 +150,10 @@ pub fn dispatch(
                 try respondError(ra, req, .bad_request, "invalid regex query");
                 return;
             },
+            error.InvalidKind => {
+                try respondError(ra, req, .bad_request, "invalid search kind (expected user|assistant|tool|title)");
+                return;
+            },
             else => |serr| {
                 try respondStoreError(ra, req, serr);
                 return;
@@ -451,6 +455,10 @@ pub fn dispatch(
             }
             if (method == .GET and std.mem.startsWith(u8, action, "media/")) {
                 try media_routes.handleSessionMedia(d, req, sid, action["media/".len..]);
+                return;
+            }
+            if (method == .GET and std.mem.eql(u8, action, "plan")) {
+                try media_routes.handleArtifacts(d, req, .GET, sid, "artifacts/plan.json", query);
                 return;
             }
             if (std.mem.eql(u8, action, "artifacts") or std.mem.startsWith(u8, action, "artifacts/")) {

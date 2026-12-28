@@ -129,6 +129,8 @@ pub const ImageStreamSink = struct {
     onDataLineFn: *const fn (ctx: *anyopaque, data: []const u8) bool,
     onJsonBodyFn: *const fn (ctx: *anyopaque, body: []const u8) void,
     isCancelledFn: ?*const fn (ctx: *anyopaque) bool = null,
+    onSocketOpenFn: ?*const fn (ctx: *anyopaque, fd: std.posix.fd_t) void = null,
+    onSocketCloseFn: ?*const fn (ctx: *anyopaque) void = null,
 };
 
 /// Streams `POST /v1/images/{generations,edits}` with `"stream": true` and `X-Request-Id` (`#55`).
@@ -147,7 +149,11 @@ pub fn streamImagePost(
     const hp = protocol.parseHostPort(base_url) catch return error.InvalidUrl;
     const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch return error.InvalidUrl;
     const stream = addr.connect(io, .{ .mode = .stream }) catch return error.ConnectionFailed;
-    defer stream.close(io);
+    defer {
+        if (sink.onSocketCloseFn) |f| f(sink.ctx);
+        stream.close(io);
+    }
+    if (sink.onSocketOpenFn) |f| f(sink.ctx, stream.socket.handle);
 
     const path = if (is_edit) "/v1/images/edits" else "/v1/images/generations";
     var wbuf: [4096]u8 = undefined;

@@ -157,6 +157,8 @@ pub fn handleLoop(
             }
             const dd = job.daemon;
             const r = job.run;
+            turn_routes.wireRunCallbacks(dd, r);
+            dd.notify.emitRun("run_started", r.session_id, r.run_id, "running", "running");
             var outcome = dd.engine.loops.runLoop(&dd.engine, dd.gpa, r.session_id, job.parsed.value, dd.activeLlmClient(), r.asEventSink(), &r.cancel_flag) catch |err| {
                 if (err != error.Cancelled) {
                     var ebuf: [160]u8 = undefined;
@@ -165,6 +167,7 @@ pub fn handleLoop(
                 }
                 const st: protocol.RunStatus = if (err == error.Cancelled) .cancelled else .failed;
                 dd.runs.completeRun(r, st);
+                dd.notify.emitRun("run_failed", r.session_id, r.run_id, null, @tagName(st));
                 if (st == .failed) {
                     const dur_s = elapsedRunSec(dd.io, r.started_ts);
                     dd.notify.maybeNotify(.run_failed, r.session_id, r.run_id, r.prompt, dur_s, r.detach, dd.isVaultLocked());
@@ -182,6 +185,8 @@ pub fn handleLoop(
             }) catch "[loop finished]";
             r.pushEvent(.{ .type = .task_done, .task_id = "loop", .status = outcome.info.status.label(), .message = done_msg });
             dd.runs.completeRun(r, .done);
+            dd.notify.emitRun("run_done", r.session_id, r.run_id, null, "done");
+            dd.notify.emitSession("session_updated", r.session_id, null);
             const dur_s = elapsedRunSec(dd.io, r.started_ts);
             dd.notify.maybeNotify(.answer_ready, r.session_id, r.run_id, outcome.info.summary orelse r.prompt, dur_s, r.detach, dd.isVaultLocked());
         }
@@ -359,18 +364,24 @@ fn execCronTurn(
     };
     defer run.release();
 
-    // `#47`: cron turns on main session get a real sink so subscribers can follow & approve.
+    // `#47`, `#64`: cron turns on main session emit `run_*` & get a real sink so subscribers can follow & approve.
+    turn_routes.wireRunCallbacks(d, run);
+    d.notify.emitRun("run_started", session_id, run.run_id, "running", "running");
     var outcome = d.engine.runTurn(gpa, session_id, .{
         .content = tagged,
         .reasoning_effort = reasoning_effort,
         .source = "cron",
     }, d.activeLlmClient(), run.asEventSink(), &run.cancel_flag) catch |err| {
         log.warn("cron turn failed ({s}): {t}", .{ job_id, err });
-        d.runs.completeRun(run, if (err == error.Cancelled) .cancelled else .failed);
+        const st: protocol.RunStatus = if (err == error.Cancelled) .cancelled else .failed;
+        d.runs.completeRun(run, st);
+        d.notify.emitRun("run_failed", session_id, run.run_id, null, @tagName(st));
         return .{ .ok = false, .summary = gpa.print("turn failed: {t}", .{err}) catch null };
     };
     defer outcome.deinit(gpa);
     d.runs.completeRun(run, .done);
+    d.notify.emitRun("run_done", session_id, run.run_id, null, "done");
+    d.notify.emitSession("session_updated", session_id, null);
     return .{ .ok = true, .summary = gpa.print("head={s} steps={d}", .{ outcome.head, outcome.steps }) catch null };
 }
 

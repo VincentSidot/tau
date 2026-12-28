@@ -72,21 +72,32 @@ pub fn handleLoadModel(
 
     d.notify.emitModel("model_loading", model_id);
     d.activeLlmClient().loadModel(d.gpa, model_id) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
+        error.OutOfMemory => {
+            d.notify.emitModelFailed(model_id, "out of memory");
+            return error.OutOfMemory;
+        },
         error.ModelBusy => {
-            try routes.respondError(d.gpa, req, .conflict, "upstream model swap blocked by in-flight request");
+            const msg = "upstream model swap blocked by in-flight request";
+            d.notify.emitModelFailed(model_id, msg);
+            try routes.respondError(d.gpa, req, .conflict, msg);
             return;
         },
         error.ModelNotFound => {
-            try routes.respondError(d.gpa, req, .not_found, "unknown model preset");
+            const msg = "unknown model preset";
+            d.notify.emitModelFailed(model_id, msg);
+            try routes.respondError(d.gpa, req, .not_found, msg);
             return;
         },
         error.ConnectionFailed => {
-            try routes.respondError(d.gpa, req, .bad_gateway, "cannot connect to upstream neutrino daemon");
+            const msg = "cannot connect to upstream neutrino daemon";
+            d.notify.emitModelFailed(model_id, msg);
+            try routes.respondError(d.gpa, req, .bad_gateway, msg);
             return;
         },
         else => {
-            try routes.respondError(d.gpa, req, .internal_server_error, "upstream model load failed");
+            const msg = "upstream model load failed";
+            d.notify.emitModelFailed(model_id, msg);
+            try routes.respondError(d.gpa, req, .internal_server_error, msg);
             return;
         },
     };

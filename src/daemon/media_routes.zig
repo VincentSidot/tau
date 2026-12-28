@@ -137,7 +137,6 @@ pub fn handleVram(
             return;
         };
         defer d.gpa.free(raw_json);
-        d.notify.emitVramChanged();
         try req.respond(raw_json, .{ .status = .ok, .extra_headers = &json_headers });
         return;
     }
@@ -254,12 +253,22 @@ fn handleImageProxyStream(
     defer if (run) |r| r.release();
 
     const ts_ms: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(d.io).nanoseconds, std.time.ns_per_ms));
+    const seq = d.image_req_seq.fetchAdd(1, .acq_rel);
     var req_id_buf: [64]u8 = undefined;
-    const req_id = std.mem.print(&req_id_buf, "img-{d}", .{ts_ms}) catch "img-stream";
+    const req_id = std.mem.print(&req_id_buf, "img-{d}-{d}", .{ ts_ms, seq }) catch "img-stream";
+
+    var img_cancel = std.atomic.Value(bool).init(false);
+    if (env.session_id) |sid| {
+        try d.registerActiveImage(sid, req_id, &img_cancel);
+    }
+    defer if (env.session_id != null) d.unregisterActiveImage(req_id);
 
     var stream_buf: [4096]u8 = undefined;
     var bw_storage: std.http.BodyWriter = undefined;
     const StreamBridge = struct {
+        daemon: *daemon_mod.Daemon,
+        req_id: []const u8,
+        img_cancel: *std.atomic.Value(bool),
         gpa: Allocator,
         req: *std.http.Server.Request,
         stream_buf: *[4096]u8,
@@ -270,12 +279,23 @@ fn handleImageProxyStream(
         status: u16 = 200,
         responded: bool = false,
         failed: bool = false,
+        warned_malformed: bool = false,
 
         fn isCancelled(raw: *anyopaque) bool {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            if (self.failed) return true;
+            if (self.failed or self.img_cancel.load(.acquire)) return true;
             if (self.run) |r| return r.cancel_flag.load(.acquire);
             return false;
+        }
+
+        fn onSocketOpen(raw: *anyopaque, fd: std.posix.fd_t) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.daemon.setActiveImageFd(self.req_id, fd);
+        }
+
+        fn onSocketClose(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.daemon.setActiveImageFd(self.req_id, null);
         }
 
         fn onHeaders(raw: *anyopaque, status: u16, is_sse: bool) bool {
@@ -314,7 +334,7 @@ fn handleImageProxyStream(
                 };
             }
             if (self.run) |r| {
-                if (r.status == .running) publishImageStepToRun(self.gpa, r, self.call_id, data);
+                if (r.status == .running) publishImageEventToRun(self.gpa, r, self.call_id, data, &self.warned_malformed);
             }
             return !isCancelled(raw);
         }
@@ -331,6 +351,9 @@ fn handleImageProxyStream(
     };
 
     var bridge: StreamBridge = .{
+        .daemon = d,
+        .req_id = req_id,
+        .img_cancel = &img_cancel,
         .gpa = d.gpa,
         .req = req,
         .stream_buf = &stream_buf,
@@ -351,6 +374,8 @@ fn handleImageProxyStream(
             .onDataLineFn = StreamBridge.onDataLine,
             .onJsonBodyFn = StreamBridge.onJsonBody,
             .isCancelledFn = StreamBridge.isCancelled,
+            .onSocketOpenFn = if (env.session_id != null) StreamBridge.onSocketOpen else null,
+            .onSocketCloseFn = if (env.session_id != null) StreamBridge.onSocketClose else null,
         },
     );
     if (bridge.has_bw and !bridge.failed) {
@@ -367,28 +392,95 @@ fn handleImageProxyStream(
     }
 }
 
-fn publishImageStepToRun(gpa: Allocator, run: *daemon_mod.runs_mod.SessionRun, call_id: ?[]const u8, data: []const u8) void {
-    const StepDoc = struct {
-        type: ?[]const u8 = null,
-        image: ?u32 = null,
-        images: ?u32 = null,
-        step: ?u32 = null,
-        steps: ?u32 = null,
-        preview: ?[]const u8 = null,
+fn publishImageEventToRun(
+    gpa: Allocator,
+    run: *daemon_mod.runs_mod.SessionRun,
+    call_id: ?[]const u8,
+    data: []const u8,
+    warned_malformed: *bool,
+) void {
+    const parsed = std.json.parseFromSlice(std.json.Value, gpa, data, .{}) catch |err| {
+        if (!warned_malformed.*) {
+            warned_malformed.* = true;
+            std.log.scoped(.daemon).warn("malformed upstream image SSE event ({t}): {s}", .{ err, protocol.truncateUtf8(data, 120) });
+        }
+        return;
     };
-    const parsed = std.json.parseFromSlice(StepDoc, gpa, data, .{ .ignore_unknown_fields = true }) catch return;
     defer parsed.deinit();
-    const s = parsed.value;
-    if (s.step == null) return;
+    if (parsed.value != .object) {
+        if (!warned_malformed.*) {
+            warned_malformed.* = true;
+            std.log.scoped(.daemon).warn("non-object upstream image SSE event ignored", .{});
+        }
+        return;
+    }
+    const obj = parsed.value.object;
+    const ev_type: []const u8 = if (obj.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
+
+    if (std.mem.eql(u8, ev_type, "stage")) {
+        const stg: []const u8 = if (obj.get("stage")) |sv| (if (sv == .string) sv.string else "") else "";
+        if (stg.len == 0) return;
+        const img_idx = jsonU32(obj.get("image")) orelse 0;
+        const img_cnt = jsonU32(obj.get("images"));
+        run.pushEvent(.{
+            .type = .image_stage,
+            .call_id = call_id,
+            .image = img_idx,
+            .images = img_cnt,
+            .stage = stg,
+        });
+        return;
+    }
+
+    const step_n = jsonU32(obj.get("step")) orelse return;
+    const steps_n = jsonU32(obj.get("steps"));
+    const img_idx = jsonU32(obj.get("image")) orelse 0;
+    const img_cnt = jsonU32(obj.get("images")) orelse 1;
+
+    var preview_opt: ?protocol.timeline.ImagePreview = null;
+    if (obj.get("preview")) |pv| {
+        if (pv == .object) {
+            const po = pv.object;
+            if (po.get("b64")) |bv| {
+                if (bv == .string and bv.string.len > 0) {
+                    const mime_s = if (po.get("mime")) |mv| (if (mv == .string and mv.string.len > 0) mv.string else "image/png") else "image/png";
+                    preview_opt = .{
+                        .mime = mime_s,
+                        .w = jsonU32(po.get("w")) orelse 0,
+                        .h = jsonU32(po.get("h")) orelse 0,
+                        .b64 = bv.string,
+                    };
+                }
+            }
+            if (preview_opt == null and !warned_malformed.*) {
+                warned_malformed.* = true;
+                std.log.scoped(.daemon).warn("image_step preview object missing b64; keeping step {d}", .{step_n});
+            }
+        } else if (pv != .null) {
+            if (!warned_malformed.*) {
+                warned_malformed.* = true;
+                std.log.scoped(.daemon).warn("image_step preview has unexpected JSON type; keeping step {d}", .{step_n});
+            }
+        }
+    }
+
     run.pushEvent(.{
         .type = .image_step,
         .call_id = call_id,
-        .image = s.image orelse 0,
-        .images = s.images orelse 1,
-        .step = .{ .num = s.step.? },
-        .steps = s.steps,
-        .preview = s.preview,
+        .image = img_idx,
+        .images = img_cnt,
+        .step = .{ .num = step_n },
+        .steps = steps_n,
+        .preview = preview_opt,
     });
+}
+
+fn jsonU32(v_opt: ?std.json.Value) ?u32 {
+    const v = v_opt orelse return null;
+    return switch (v) {
+        .integer => |n| if (n >= 0 and n <= std.math.maxInt(u32)) @intCast(n) else null,
+        else => null,
+    };
 }
 
 /// Proxies `GET /v1/images/loras` and `GET /v1/images/loras/*` (including thumbnails)
@@ -548,18 +640,12 @@ fn handleUploadArtifact(
         return;
     }
 
-    const next_n = store.artifacts.nextRefNumber(&d.engine.store, sid) catch |err| {
+    const next_n = store.artifacts.uploadNextRef(&d.engine.store, sid, body) catch |err| {
         try routes.respondStoreError(d.gpa, req, err);
         return;
     };
     const ref_id = try d.gpa.print("ref_r{d:0>2}", .{next_n});
     defer d.gpa.free(ref_id);
-    const rel = try d.gpa.print("refs/{s}.png", .{ref_id});
-    defer d.gpa.free(rel);
-    store.artifacts.writeArtifact(&d.engine.store, sid, rel, body) catch |err| {
-        try routes.respondStoreError(d.gpa, req, err);
-        return;
-    };
     const resp = try d.gpa.print("{{\"id\":\"{s}\",\"file\":\"{s}.png\",\"url\":\"/sessions/{s}/artifacts/refs/{s}.png\"}}\n", .{
         ref_id, ref_id, sid, ref_id,
     });
@@ -645,6 +731,16 @@ pub fn isSafeRelArtifactPath(rel: []const u8) bool {
     return store.artifacts.isSafeRelArtifactPath(rel);
 }
 
+fn extractImageStopReason(body: []const u8) ?[]const u8 {
+    const candidates = [_][]const u8{ "accepted", "no_progress", "round_limit", "step_limit", "cancelled" };
+    for (candidates) |c| {
+        var needle_buf: [64]u8 = undefined;
+        const needle = std.mem.print(&needle_buf, "\"stop_reason\":\"{s}\"", .{c}) catch continue;
+        if (std.mem.find(u8, body, needle) != null) return c;
+    }
+    return null;
+}
+
 fn emitArtifactRunEvents(d: *daemon_mod.Daemon, sid: []const u8, rel: []const u8, body: []const u8) void {
     const run = d.runs.latestForSession(sid) orelse return;
     defer run.release();
@@ -655,7 +751,12 @@ fn emitArtifactRunEvents(d: *daemon_mod.Daemon, sid: []const u8, rel: []const u8
     } else if (std.mem.startsWith(u8, rel, "iters/") and std.mem.endsWith(u8, rel, ".json")) {
         run.pushEvent(.{ .type = .image_version, .name = rel, .output = body });
         if (std.mem.find(u8, body, "\"status\":\"kept\"") != null or std.mem.find(u8, body, "\"status\":\"final\"") != null) {
-            run.pushEvent(.{ .type = .image_kept, .name = rel, .output = body });
+            run.pushEvent(.{
+                .type = .image_kept,
+                .name = rel,
+                .output = body,
+                .reason = extractImageStopReason(body),
+            });
         }
     } else if (std.mem.startsWith(u8, rel, "audits/") and std.mem.endsWith(u8, rel, ".json")) {
         run.pushEvent(.{ .type = .image_audit, .name = rel, .output = body });
@@ -664,275 +765,6 @@ fn emitArtifactRunEvents(d: *daemon_mod.Daemon, sid: []const u8, rel: []const u8
     }
 }
 
-test "media_routes validates artifact paths and rejects path traversal" {
-    try std.testing.expect(isSafeRelArtifactPath("base.png"));
-    try std.testing.expect(isSafeRelArtifactPath("final.png"));
-    try std.testing.expect(isSafeRelArtifactPath("plan.json"));
-    try std.testing.expect(isSafeRelArtifactPath("left_defects.json"));
-    try std.testing.expect(isSafeRelArtifactPath("iters/iter_01.png"));
-    try std.testing.expect(isSafeRelArtifactPath("iters/iter_01.json"));
-    try std.testing.expect(isSafeRelArtifactPath("audits/iter_01.json"));
-    try std.testing.expect(isSafeRelArtifactPath("refs/ref_locked_hero.png"));
-    try std.testing.expect(!isSafeRelArtifactPath("../secret.txt"));
-    try std.testing.expect(!isSafeRelArtifactPath("iters/../../etc/passwd"));
-    try std.testing.expect(!isSafeRelArtifactPath("unknown/foo.png"));
-}
-
-test "VRAM arbiter proxies #45: status/policy/workflows pass-through, errors, oversized & share-grant denial" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const test_http = @import("test_http.zig");
-
-    // 1. Spin up mock upstream Neutrino HTTP server on ephemeral localhost port.
-    const bind_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
-    var up_srv = try bind_addr.listen(io, .{ .reuse_address = true });
-    defer up_srv.deinit(io);
-    const up_port = up_srv.socket.address.getPort();
-
-    const UpstreamCtx = struct {
-        srv: *std.Io.net.Server,
-        io: std.Io,
-        fn run(self: @This()) void {
-            for (0..4) |_| {
-                const stream = self.srv.accept(self.io) catch return;
-                defer stream.close(self.io);
-                var rbuf: [4096]u8 = undefined;
-                var sr = stream.reader(self.io, &rbuf);
-                var req_buf: [512]u8 = undefined;
-                const req_line = protocol.wire.readLineBuf(&sr.interface, &req_buf) catch return;
-                var line_buf: [512]u8 = undefined;
-                while (true) {
-                    const hl = protocol.wire.readLineBuf(&sr.interface, &line_buf) catch return;
-                    if (hl.len == 0) break;
-                }
-                var wbuf: [2048]u8 = undefined;
-                var sw = stream.writer(self.io, &wbuf);
-                if (std.mem.find(u8, req_line, "/v1/vram/status") != null) {
-                    const body = "{\"card_total_mib\":24576,\"vram_ceiling_mib\":22000,\"resources\":[]}";
-                    sw.interface.print("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body }) catch return;
-                } else if (std.mem.find(u8, req_line, "/v1/vram/policy") != null) {
-                    const body = "{\"error\":\"bad_policy\"}";
-                    sw.interface.print("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body }) catch return;
-                } else if (std.mem.find(u8, req_line, "/v1/vram/workflows") != null) {
-                    // Send oversized Content-Length (> 256 KiB) to verify cap enforcement.
-                    sw.interface.print("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 999999\r\nConnection: close\r\n\r\n", .{}) catch return;
-                } else {
-                    const body = "{\"ok\":true}";
-                    sw.interface.print("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body }) catch return;
-                }
-                sw.interface.flush() catch return;
-            }
-        }
-    };
-    const up_thread = try std.Thread.spawn(.{}, UpstreamCtx.run, .{UpstreamCtx{ .srv = &up_srv, .io = io }});
-    defer up_thread.join();
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(tmp_abs);
-    const sock_path = try gpa.print("{s}/tau.sock", .{tmp_abs});
-    defer gpa.free(sock_path);
-    const sess_dir = try gpa.print("{s}/sessions", .{tmp_abs});
-    defer gpa.free(sess_dir);
-    const up_url = try gpa.print("http://127.0.0.1:{d}", .{up_port});
-    defer gpa.free(up_url);
-
-    var d = try daemon_mod.Daemon.bind(gpa, io, .{
-        .endpoint = .{ .unix = sock_path },
-        .sessions_dir = sess_dir,
-        .neutrino_url = up_url,
-    });
-    defer d.deinit();
-
-    const ua = try std.Io.net.UnixAddress.init(sock_path);
-    const DaemonCtx = struct {
-        d: *daemon_mod.Daemon,
-        fn run(self: @This()) void {
-            for (0..5) |_| _ = self.d.serveOne();
-        }
-    };
-    const d_thread = try std.Thread.spawn(.{}, DaemonCtx.run, .{DaemonCtx{ .d = &d }});
-    defer d_thread.join();
-
-    // 1. GET /vram/status passes through 200 + untouched JSON body.
-    const r1 = try test_http.get(gpa, io, ua, "/vram/status");
-    defer gpa.free(r1);
-    try std.testing.expect(std.mem.find(u8, r1, "200 OK") != null);
-    try std.testing.expect(std.mem.find(u8, r1, "\"card_total_mib\":24576") != null);
-
-    // 2. POST /vram/policy passes through upstream 400 + error body untouched.
-    const r2 = try test_http.postJson(gpa, io, ua, "/vram/policy", "{\"mode\":\"bad\"}");
-    defer gpa.free(r2);
-    try std.testing.expect(std.mem.find(u8, r2, "400 Bad Request") != null);
-    try std.testing.expect(std.mem.find(u8, r2, "\"error\":\"bad_policy\"") != null);
-
-    // 3. POST /vram/workflows rejects oversized upstream answer with 502.
-    const r3 = try test_http.postJson(gpa, io, ua, "/vram/workflows", "{\"preset\":\"image\"}");
-    defer gpa.free(r3);
-    try std.testing.expect(std.mem.find(u8, r3, "502 Bad Gateway") != null);
-
-    // 4. POST /vram/policy with a share grant token is refused with 403 (never touches upstream).
-    const r4 = try test_http.postJson(gpa, io, ua, "/vram/policy?token=tau_share_0123456789abcdef0123456789abcdef", "{}");
-    defer gpa.free(r4);
-    try std.testing.expect(std.mem.find(u8, r4, "403 Forbidden") != null);
-
-    // 5. Consume 4th upstream connection via GET /vram/status.
-    const r5 = try test_http.get(gpa, io, ua, "/vram/status");
-    defer gpa.free(r5);
-    try std.testing.expect(std.mem.find(u8, r5, "200 OK") != null);
-}
-
-test "streaming image proxy #55: SSE order, run image_step relay, JSON fallback & mid-stream cancel" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const test_http = @import("test_http.zig");
-
-    const bind_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
-    var up_srv = try bind_addr.listen(io, .{ .reuse_address = true });
-    defer up_srv.deinit(io);
-    const up_port = up_srv.socket.address.getPort();
-
-    var saw_cancel = std.atomic.Value(bool).init(false);
-    var saw_stripped = std.atomic.Value(bool).init(true);
-    const UpCtx = struct {
-        srv: *std.Io.net.Server,
-        io: std.Io,
-        saw_cancel: *std.atomic.Value(bool),
-        saw_stripped: *std.atomic.Value(bool),
-        fn run(self: @This()) void {
-            for (0..4) |idx| {
-                const stream = self.srv.accept(self.io) catch return;
-                defer stream.close(self.io);
-                var rbuf: [4096]u8 = undefined;
-                var sr = stream.reader(self.io, &rbuf);
-                var req_buf: [512]u8 = undefined;
-                const req_line = protocol.wire.readLineBuf(&sr.interface, &req_buf) catch return;
-                var clen: usize = 0;
-                var line_buf: [512]u8 = undefined;
-                while (true) {
-                    const hl = protocol.wire.readLineBuf(&sr.interface, &line_buf) catch return;
-                    if (hl.len == 0) break;
-                    if (std.ascii.startsWithIgnoreCase(hl, "content-length:")) {
-                        clen = std.fmt.parseInt(usize, std.mem.trim(u8, hl["content-length:".len..], " \t"), 10) catch 0;
-                    }
-                }
-                var body_buf: [1024]u8 = undefined;
-                const blen = @min(clen, body_buf.len);
-                if (blen > 0) sr.interface.readSliceAll(body_buf[0..blen]) catch continue;
-                const req_body = body_buf[0..blen];
-                if (std.mem.find(u8, req_body, "session_id") != null or std.mem.find(u8, req_body, "call_id") != null) {
-                    self.saw_stripped.store(false, .release);
-                }
-
-                var wbuf: [2048]u8 = undefined;
-                var sw = stream.writer(self.io, &wbuf);
-                if (std.mem.find(u8, req_line, "/v1/cancel") != null) {
-                    self.saw_cancel.store(true, .release);
-                    sw.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}") catch return;
-                    sw.interface.flush() catch return;
-                    continue;
-                }
-                if (idx == 0) {
-                    // SSE streaming response with 2 steps + done.
-                    sw.interface.writeAll(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" ++
-                            "data: {\"type\":\"step\",\"image\":0,\"images\":1,\"step\":1,\"steps\":2,\"preview\":\"P1\"}\n\n" ++
-                            "data: {\"type\":\"step\",\"image\":0,\"images\":1,\"step\":2,\"steps\":2,\"preview\":\"P2\"}\n\n" ++
-                            "data: {\"type\":\"done\",\"data\":[{\"b64_json\":\"AAAA\"}]}\n\n",
-                    ) catch continue;
-                } else if (idx == 1) {
-                    // Older Neutrino fallback: plain application/json despite stream=true.
-                    const jb = "{\"data\":[{\"b64_json\":\"LEGACY\"}]}";
-                    sw.interface.print("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ jb.len, jb }) catch continue;
-                } else {
-                    // Mid-stream cancel test: client disconnects on cancel, then sends POST /v1/cancel.
-                    sw.interface.writeAll(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" ++
-                            "data: {\"type\":\"step\",\"image\":0,\"images\":1,\"step\":1,\"steps\":5}\n\n",
-                    ) catch continue;
-                }
-                sw.interface.flush() catch continue;
-            }
-        }
-    };
-    const up_th = try std.Thread.spawn(.{}, UpCtx.run, .{UpCtx{
-        .srv = &up_srv,
-        .io = io,
-        .saw_cancel = &saw_cancel,
-        .saw_stripped = &saw_stripped,
-    }});
-    var up_joined = false;
-    defer if (!up_joined) up_th.join();
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(tmp_abs);
-    const sock_path = try gpa.print("{s}/tau.sock", .{tmp_abs});
-    defer gpa.free(sock_path);
-    const sess_dir = try gpa.print("{s}/sessions", .{tmp_abs});
-    defer gpa.free(sess_dir);
-    const up_url = try gpa.print("http://127.0.0.1:{d}", .{up_port});
-    defer gpa.free(up_url);
-
-    var d = try daemon_mod.Daemon.bind(gpa, io, .{
-        .endpoint = .{ .unix = sock_path },
-        .sessions_dir = sess_dir,
-        .neutrino_url = up_url,
-    });
-    defer d.deinit();
-
-    // Start an active run on s-img-live so `image_step` events attach to it.
-    const run = try d.runs.beginRun("s-img-live", .turn, "draw cat", true, false);
-    defer run.release();
-
-    const ua = try std.Io.net.UnixAddress.init(sock_path);
-    const DCtx = struct {
-        d: *daemon_mod.Daemon,
-        fn serve(self: @This()) void {
-            for (0..3) |_| _ = self.d.serveOne();
-        }
-    };
-    const d_th = try std.Thread.spawn(.{}, DCtx.serve, .{DCtx{ .d = &d }});
-    var d_joined = false;
-    defer if (!d_joined) d_th.join();
-
-    // 1. Streaming SSE passes through + publishes `image_step` onto active run (keeping latest P2).
-    const r1 = try test_http.postJson(gpa, io, ua, "/v1/images/generations", "{\"prompt\":\"cat\",\"stream\":true,\"session_id\":\"s-img-live\",\"call_id\":\"c1\"}");
-    defer gpa.free(r1);
-
-    // 2. Older Neutrino JSON fallback passes through cleanly.
-    const r2 = try test_http.postJson(gpa, io, ua, "/v1/images/generations", "{\"prompt\":\"dog\",\"stream\":true}");
-    defer gpa.free(r2);
-
-    // 3. Cancelled run aborts upstream image stream via POST /v1/cancel!
-    const run2 = try d.runs.beginRun("s-img-can", .turn, "draw bird", true, false);
-    defer run2.release();
-    run2.cancel();
-    const r3 = try test_http.postJson(gpa, io, ua, "/v1/images/generations", "{\"prompt\":\"bird\",\"stream\":true,\"session_id\":\"s-img-can\",\"call_id\":\"c2\"}");
-    defer gpa.free(r3);
-    d.runs.completeRun(run2, .cancelled);
-
-    // Join both threads before asserting so any failure reports cleanly without deadlocking.
-    d_th.join();
-    d_joined = true;
-    up_th.join();
-    up_joined = true;
-
-    try std.testing.expect(std.mem.find(u8, r1, "text/event-stream") != null);
-    try std.testing.expect(std.mem.find(u8, r1, "\"step\":1") != null);
-    try std.testing.expect(std.mem.find(u8, r1, "\"step\":2") != null);
-    try std.testing.expect(saw_stripped.load(.acquire));
-
-    var run_out: std.Io.Writer.Allocating = .init(gpa);
-    defer run_out.deinit();
-    d.runs.completeRun(run, .done);
-    run.streamToWriter(gpa, &run_out.writer, null, null, null, 0, false, null);
-    try std.testing.expect(std.mem.find(u8, run_out.written(), "\"type\":\"image_step\"") != null);
-    try std.testing.expect(std.mem.find(u8, run_out.written(), "\"preview\":\"P2\"") != null);
-    try std.testing.expect(std.mem.find(u8, run_out.written(), "\"preview\":\"P1\"") == null);
-
-    try std.testing.expect(std.mem.find(u8, r2, "LEGACY") != null);
-    try std.testing.expect(saw_cancel.load(.acquire));
+test {
+    _ = @import("media_routes_test.zig");
 }

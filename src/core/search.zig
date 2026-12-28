@@ -54,7 +54,15 @@ pub const OwnedSearchResult = struct {
 };
 
 /// Errors returned by `searchSessions`.
-pub const SearchError = store.Error || error{ InvalidQuery, InvalidRegex };
+pub const SearchError = store.Error || error{ InvalidQuery, InvalidRegex, InvalidKind };
+
+/// Returns `true` if `kind` is a supported `GET /search?kind=` filter value.
+pub fn isValidKind(kind: []const u8) bool {
+    return std.mem.eql(u8, kind, "user") or
+        std.mem.eql(u8, kind, "assistant") or
+        std.mem.eql(u8, kind, "tool") or
+        std.mem.eql(u8, kind, "title");
+}
 
 /// Searches across stored sessions via `Store` (plain & encrypted, never `--private`,
 /// `error.VaultLocked` when locked). Title matches rank first, then recent content hits.
@@ -66,20 +74,22 @@ pub fn searchSessions(
 ) SearchError!OwnedSearchResult {
     const trimmed_q = std.mem.trim(u8, query.q, " \t\r\n");
     if (trimmed_q.len == 0) return error.InvalidQuery;
+    if (query.kind) |k| {
+        if (!isValidKind(k)) return error.InvalidKind;
+    }
 
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
 
-    // Compile query once (either stack-allocated linear NFA regex or accent-folded whitespace words).
+    // Compile query once (either stack-allocated linear NFA regex with engine-level
+    // ignore_case so `\D`/`\W`/`\S` stay intact, or accent-folded whitespace words).
     var compiled_rx: ?lisp.regex.Regex = null;
     var folded_words: std.ArrayList([]const u8) = .empty;
     defer folded_words.deinit(a);
 
     if (query.use_regex) {
-        var q_folded: FoldedText = try foldText(a, trimmed_q);
-        defer q_folded.deinit(a);
-        compiled_rx = lisp.regex.Regex.compile(q_folded.buf) catch return error.InvalidRegex;
+        compiled_rx = lisp.regex.Regex.compileOpts(trimmed_q, .{ .ignore_case = true }) catch return error.InvalidRegex;
     } else {
         var q_folded: FoldedText = try foldText(a, trimmed_q);
         defer q_folded.deinit(a);

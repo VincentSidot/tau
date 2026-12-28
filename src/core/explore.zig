@@ -62,6 +62,10 @@ pub const ExploreOptions = struct {
     response_format_json: ?[]const u8 = null,
     /// Optional tool mode override (e.g. `"none"` for pure structured `agent/pmap` workers).
     tool_mode: ?[]const u8 = null,
+    /// When `true`, returns serialized JSONL of the sub-agent's own turns in `history_jsonl` (`#64`).
+    capture_history: bool = false,
+    /// Optional prior JSONL history from an earlier run of this task for `POST /tasks/:id/extend` (`#64`).
+    resume_history_jsonl: ?[]const u8 = null,
 };
 
 /// Runs a disposable `cache_policy = "ephemeral"` sub-exploration (used by both
@@ -126,46 +130,62 @@ pub fn runEphemeralExplorationOpts(
 
     var scratch_nodes: std.ArrayList(protocol.SessionNode) = .empty;
     errdefer scratch_nodes.deinit(a);
-    if (opts.inherit_history) {
-        try scratch_nodes.appendSlice(a, base.nodes);
-        // Drop any trailing unresolved `assistant(tool_calls)` (e.g. when `delegate_async`
-        // or `fork_distill` runs before the parent appends its `.tool` result) so the
-        // chat template never sees an orphan tool_call followed by `.user`.
-        sanitizeTrailingOrphanToolCalls(&scratch_nodes);
-    } else {
-        // Clean spawn: keep position-0 system prompt (`n1`) only for KV stability.
-        for (base.nodes) |node| {
-            if (node.kind == .system) {
-                try scratch_nodes.append(a, node);
-                break;
+    const want_report_progress = if (hooks) |h| h.enable_report_progress else false;
+    var resumed_history = false;
+    if (opts.resume_history_jsonl) |jsonl| {
+        if (jsonl.len > 0) {
+            try parseSavedHistoryNodes(a, jsonl, &scratch_nodes);
+            if (scratch_nodes.items.len > 0) {
+                resumed_history = true;
+                try scratch_nodes.append(a, .{
+                    .id = "distill-extend",
+                    .kind = .user,
+                    .content = try a.print("[extended +{d} steps — continue from your prior investigation above]", .{max_steps}),
+                });
             }
         }
     }
+    if (!resumed_history) {
+        if (opts.inherit_history) {
+            try scratch_nodes.appendSlice(a, base.nodes);
+            // Drop any trailing unresolved `assistant(tool_calls)` (e.g. when `delegate_async`
+            // or `fork_distill` runs before the parent appends its `.tool` result) so the
+            // chat template never sees an orphan tool_call followed by `.user`.
+            sanitizeTrailingOrphanToolCalls(&scratch_nodes);
+        } else {
+            // Clean spawn: keep position-0 system prompt (`n1`) only for KV stability.
+            for (base.nodes) |node| {
+                if (node.kind == .system) {
+                    try scratch_nodes.append(a, node);
+                    break;
+                }
+            }
+        }
 
-    const want_report_progress = if (hooks) |h| h.enable_report_progress else false;
-    const progress_rule: []const u8 = if (want_report_progress)
-        "\n- You also have `report_progress(message, notify_parent?, escalate_thinking?)`: ONLY use it for a brief 1-sentence mid-flight status update while you still have more work to do, or to answer a `[MESSAGE FROM PARENT AGENT]` right away (`notify_parent=true`). NEVER call `report_progress` when you are already ready to give your final summary — just return your final answer directly."
-    else
-        "";
+        const progress_rule: []const u8 = if (want_report_progress)
+            "\n- You also have `report_progress(message, notify_parent?, escalate_thinking?)`: ONLY use it for a brief 1-sentence mid-flight status update while you still have more work to do, or to answer a `[MESSAGE FROM PARENT AGENT]` right away (`notify_parent=true`). NEVER call `report_progress` when you are already ready to give your final summary — just return your final answer directly."
+        else
+            "";
 
-    const distill_prompt = try a.print(
-        \\[DISPOSABLE BRANCH — FACTUAL BACKGROUND INVESTIGATOR]
-        \\Task: {s}
-        \\Rules:
-        \\- Ignore any parent spoken-brevity or voice-style instructions while investigating; you are a factual background researcher.
-        \\- NEVER cite, invent, or guess file paths, symbol names, config keys, or numeric constants from memory.
-        \\- You MUST inspect the workspace with your available tools (`bash`, `read`, etc.) first to verify every path, symbol, and value before reporting it.
-        \\- If a requested file or symbol does not exist, state explicitly what you checked and observed.{s}
-        \\- Once verified, reply with a concise, exact, evidence-backed summary for the parent session.
-    ,
-        .{ task, progress_rule },
-    );
-    try scratch_nodes.append(a, .{
-        .id = "distill-0",
-        .kind = .user,
-        .content = distill_prompt,
-        .images = images,
-    });
+        const distill_prompt = try a.print(
+            \\[DISPOSABLE BRANCH — FACTUAL BACKGROUND INVESTIGATOR]
+            \\Task: {s}
+            \\Rules:
+            \\- Ignore any parent spoken-brevity or voice-style instructions while investigating; you are a factual background researcher.
+            \\- NEVER cite, invent, or guess file paths, symbol names, config keys, or numeric constants from memory.
+            \\- You MUST inspect the workspace with your available tools (`bash`, `read`, etc.) first to verify every path, symbol, and value before reporting it.
+            \\- If a requested file or symbol does not exist, state explicitly what you checked and observed.{s}
+            \\- Once verified, reply with a concise, exact, evidence-backed summary for the parent session.
+        ,
+            .{ task, progress_rule },
+        );
+        try scratch_nodes.append(a, .{
+            .id = "distill-0",
+            .kind = .user,
+            .content = distill_prompt,
+            .images = images,
+        });
+    }
 
     var cfg = try engine.tools_reg.loadConfig(gpa, refs.cwd);
     defer cfg.deinit();
@@ -364,7 +384,7 @@ pub fn runEphemeralExplorationOpts(
             }
             if (hooks) |h| {
                 var abuf: [160]u8 = undefined;
-                const arg_clip = tc.arguments[0..@min(tc.arguments.len, 96)];
+                const arg_clip = protocol.truncateUtf8(tc.arguments, 96);
                 const act = std.mem.print(&abuf, "{s}({s})", .{ tc.name, arg_clip }) catch tc.name;
                 h.onActivityFn(h.ctx, steps + 1, tool_calls_executed + 1, act, true);
                 if (h.onTraceFn) |cb| cb(h.ctx, .tool_call, act, true);
@@ -381,7 +401,7 @@ pub fn runEphemeralExplorationOpts(
                 if (h.onTraceFn) |cb| {
                     if (tr.output.len > 0) {
                         cb(h.ctx, .tool_call, "\n", false);
-                        cb(h.ctx, .tool_call, tr.output[0..@min(tr.output.len, 512)], false);
+                        cb(h.ctx, .tool_call, protocol.truncateUtf8(tr.output, 512), false);
                     }
                 }
             }
@@ -397,6 +417,14 @@ pub fn runEphemeralExplorationOpts(
             });
         }
     }
+
+    // Capture the sub-agent's own conversation history BEFORE any forced step-budget
+    // synthesis prompt so `POST /tasks/:id/extend` resumes cleanly with full tool history (`#64`).
+    const saved_history: ?[]u8 = if (opts.capture_history)
+        try serializeHistoryNodes(gpa, scratch_nodes.items)
+    else
+        null;
+    errdefer if (saved_history) |h| gpa.free(h);
 
     // If the sub-agent exhausted `max_steps` while still issuing tool calls (or emitted
     // an empty final reply), force one tool-free synthesis turn so we never return `""`.
@@ -451,7 +479,36 @@ pub fn runEphemeralExplorationOpts(
         .prompt_tokens = total_prompt_tokens,
         .completion_tokens = total_completion_tokens,
         .cached_tokens = total_cached_tokens,
+        .history_jsonl = saved_history,
     };
+}
+
+fn serializeHistoryNodes(gpa: Allocator, nodes: []const protocol.SessionNode) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    for (nodes) |n| {
+        const line = try std.json.Stringify.valueAlloc(gpa, n, .{ .emit_null_optional_fields = false });
+        defer gpa.free(line);
+        try out.appendSlice(gpa, line);
+        try out.append(gpa, '\n');
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+fn parseSavedHistoryNodes(a: Allocator, jsonl: []const u8, out: *std.ArrayList(protocol.SessionNode)) Allocator.Error!void {
+    var it = std.mem.splitScalar(u8, jsonl, '\n');
+    while (it.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0) continue;
+        const node = std.json.parseFromSliceLeaky(protocol.SessionNode, a, line, .{
+            .ignore_unknown_fields = true,
+            .allocate = .alloc_always,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        try out.append(a, node);
+    }
 }
 
 fn appendDrainedParentMessages(

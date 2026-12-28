@@ -15,6 +15,8 @@ pub const grants_mod = @import("grants.zig");
 pub const runs_mod = @import("runs.zig");
 /// Daemon-wide `/events` hub and notification manager (`#56`).
 pub const notify_mod = @import("notify.zig");
+/// Background SSE relay for upstream Neutrino `/v1/vram/events` (`#64`).
+pub const vram_relay_mod = @import("vram_relay.zig");
 
 const log = std.log.scoped(.daemon);
 const Allocator = std.mem.Allocator;
@@ -77,6 +79,13 @@ pub const Error = error{
     StoreInitFailed,
 };
 
+const ActiveImage = struct {
+    sid: []u8,
+    req_id: []u8,
+    cancel: *std.atomic.Value(bool),
+    fd: ?std.posix.fd_t = null,
+};
+
 /// Bound daemon listener and shared session engine.
 pub const Daemon = struct {
     gpa: Allocator,
@@ -89,12 +98,16 @@ pub const Daemon = struct {
     mu: std.Io.Mutex = .init,
     turn_cond: std.Io.Condition = .init,
     active_cancels: std.StringHashMap(*std.atomic.Value(bool)),
+    active_images: std.ArrayList(ActiveImage) = .empty,
+    image_req_seq: std.atomic.Value(u64) = .init(0),
     active_model_buf: [128]u8 = undefined,
     active_model_len: usize = 0,
     pending_calls: client_tools.PendingClientCalls = .{},
     grants: grants_mod.GrantStore = .{},
     runs: runs_mod.RunRegistry,
     notify: notify_mod.NotificationManager,
+    vram_relay: ?*vram_relay_mod.VramRelay = null,
+    hooks_installed: std.atomic.Value(bool) = .init(false),
     stop_flag: std.atomic.Value(bool) = .init(false),
     active_workers: std.atomic.Value(u32) = .init(0),
 
@@ -149,6 +162,11 @@ pub const Daemon = struct {
     /// Closes the listener socket, cancels active turns, drains worker threads,
     /// removes the Unix socket file if owned, and frees resources.
     pub fn deinit(self: *Daemon) void {
+        if (self.vram_relay) |vr| {
+            vr.stop();
+            self.gpa.destroy(vr);
+            self.vram_relay = null;
+        }
         self.cancelAllSessions();
         self.server.deinit(self.io);
         var waited_ms: u32 = 0;
@@ -160,6 +178,11 @@ pub const Daemon = struct {
         self.pending_calls.deinit(self.gpa);
         self.grants.deinit(self.gpa);
         self.active_cancels.deinit();
+        for (self.active_images.items) |img| {
+            self.gpa.free(img.sid);
+            self.gpa.free(img.req_id);
+        }
+        self.active_images.deinit(self.gpa);
         self.engine.deinit();
         if (self.unix_path) |p| {
             std.Io.Dir.cwd().deleteFile(self.io, p) catch |err| {
@@ -265,6 +288,90 @@ pub const Daemon = struct {
         self.turn_cond.broadcast(self.io);
     }
 
+    /// Registers an in-flight image generation/edit request for `sid` so deleting
+    /// or cancelling the session aborts upstream drawing immediately (`#66`, `#67`).
+    pub fn registerActiveImage(
+        self: *Daemon,
+        sid: []const u8,
+        req_id: []const u8,
+        cancel: *std.atomic.Value(bool),
+    ) Allocator.Error!void {
+        const sid_dup = try self.gpa.dupe(u8, sid);
+        errdefer self.gpa.free(sid_dup);
+        const rid_dup = try self.gpa.dupe(u8, req_id);
+        errdefer self.gpa.free(rid_dup);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        try self.active_images.append(self.gpa, .{
+            .sid = sid_dup,
+            .req_id = rid_dup,
+            .cancel = cancel,
+        });
+    }
+
+    /// Associates or clears the live upstream socket descriptor for `req_id` under `mu`.
+    pub fn setActiveImageFd(self: *Daemon, req_id: []const u8, fd: ?std.posix.fd_t) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        for (self.active_images.items) |*img| {
+            if (std.mem.eql(u8, img.req_id, req_id)) {
+                img.fd = fd;
+                if (fd != null and img.cancel.load(.acquire)) {
+                    shutdownFd(fd.?);
+                }
+                return;
+            }
+        }
+    }
+
+    /// Removes a finished image generation/edit request from tracking.
+    pub fn unregisterActiveImage(self: *Daemon, req_id: []const u8) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        for (self.active_images.items, 0..) |img, i| {
+            if (std.mem.eql(u8, img.req_id, req_id)) {
+                const removed = self.active_images.swapRemove(i);
+                self.gpa.free(removed.sid);
+                self.gpa.free(removed.req_id);
+                return;
+            }
+        }
+    }
+
+    /// Cancels every in-flight image request belonging to `sid` (or all sessions if `sid == null`),
+    /// shutting down any waiting upstream socket and sending `POST /v1/cancel` (`#66`, `#67`).
+    pub fn cancelSessionImages(self: *Daemon, sid_opt: ?[]const u8) void {
+        var req_ids: std.ArrayList([]u8) = .empty;
+        defer {
+            for (req_ids.items) |rid| self.gpa.free(rid);
+            req_ids.deinit(self.gpa);
+        }
+        self.mu.lockUncancelable(self.io);
+        for (self.active_images.items) |*img| {
+            if (sid_opt) |sid| {
+                if (!std.mem.eql(u8, img.sid, sid)) continue;
+            }
+            img.cancel.store(true, .release);
+            if (img.fd) |fd| shutdownFd(fd);
+            if (self.gpa.dupe(u8, img.req_id)) |dup| {
+                req_ids.append(self.gpa, dup) catch self.gpa.free(dup);
+            } else |err| {
+                log.debug("cancelSessionImages req_id dupe failed: {t}", .{err});
+            }
+        }
+        self.mu.unlock(self.io);
+
+        for (req_ids.items) |rid| {
+            llm.image_api.cancelImageRequest(self.io, self.config.neutrino_url, rid);
+        }
+    }
+
+    fn shutdownFd(fd: std.posix.fd_t) void {
+        if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
+            _ = std.posix.system.shutdown(fd, std.posix.SHUT.RDWR);
+        }
+    }
+
     /// Signals cancellation for any active turn on `sid` and sends a best-effort
     /// upstream `POST /v1/cancel` (`<= 500 ms`) to abort an in-flight prefill.
     pub fn cancelSession(self: *Daemon, sid: []const u8) void {
@@ -275,6 +382,7 @@ pub const Daemon = struct {
         } else false;
         self.mu.unlock(self.io);
         const was_run = self.runs.cancelSession(sid);
+        self.cancelSessionImages(sid);
         self.pending_calls.wakeAll(self.io);
         if (was_direct or was_run) _ = self.activeLlmClient().cancelUpstream();
     }
@@ -293,12 +401,48 @@ pub const Daemon = struct {
             self.runs.dropAllOnVaultLock();
             any_active = true;
         }
+        self.cancelSessionImages(null);
         self.pending_calls.wakeAll(self.io);
         if (any_active) _ = self.activeLlmClient().cancelUpstream();
     }
 
+    /// Installs `TaskManager` lifecycle hooks pointing at this daemon's final address (`#64`).
+    pub fn ensureRuntimeHooks(self: *Daemon) void {
+        if (self.hooks_installed.swap(true, .acq_rel)) return;
+        self.engine.tasks.setEventHook(.{
+            .ctx = self,
+            .onEventFn = onTaskLifecycleEvent,
+        });
+    }
+
+    fn onTaskLifecycleEvent(
+        raw: *anyopaque,
+        ev_type: []const u8,
+        session_id: []const u8,
+        task_id: []const u8,
+        goal_opt: ?[]const u8,
+        status_opt: ?[]const u8,
+    ) void {
+        const self: *Daemon = @ptrCast(@alignCast(raw));
+        self.notify.emitTask(ev_type, session_id, task_id, goal_opt, status_opt);
+    }
+
+    fn startVramRelay(self: *Daemon) void {
+        if (self.vram_relay != null or self.config.llm_override != null) return;
+        const vr = self.gpa.create(vram_relay_mod.VramRelay) catch return;
+        vr.* = .{
+            .gpa = self.gpa,
+            .io = self.io,
+            .neutrino_url = self.config.neutrino_url,
+            .notify = &self.notify,
+        };
+        vr.start();
+        self.vram_relay = vr;
+    }
+
     /// Accepts and handles one client connection synchronously (used in unit tests).
     pub fn serveOne(self: *Daemon) bool {
+        self.ensureRuntimeHooks();
         const stream = self.server.accept(self.io) catch |err| {
             log.warn("accept error: {t}", .{err});
             return false;
@@ -309,6 +453,8 @@ pub const Daemon = struct {
 
     /// Runs the blocking multi-threaded accept loop until `SIGINT`/`SIGTERM`.
     pub fn serveForever(self: *Daemon) void {
+        self.ensureRuntimeHooks();
+        self.startVramRelay();
         autonomy_routes.startScheduler(self);
         signal_stop.install(self.server.socket.handle);
         defer signal_stop.clear();
@@ -329,6 +475,8 @@ pub const Daemon = struct {
     /// Runs the multi-threaded accept loop without installing process signal handlers
     /// (for in-process `--no-daemon` mode where the caller owns `SIGINT` / terminal state).
     pub fn serveUntilStopped(self: *Daemon) void {
+        self.ensureRuntimeHooks();
+        self.startVramRelay();
         autonomy_routes.startScheduler(self);
         while (!self.stop_flag.load(.acquire)) {
             const stream = self.server.accept(self.io) catch |err| {
@@ -477,11 +625,13 @@ test {
     _ = client_tools;
     _ = runs_mod;
     _ = notify_mod;
+    _ = vram_relay_mod;
     _ = @import("mode_routes.zig");
     _ = @import("media_routes.zig");
     _ = @import("vault_routes.zig");
     _ = grants_mod;
     _ = @import("vault_test.zig");
+    _ = @import("artifacts_test.zig");
     _ = @import("root_test.zig");
     _ = @import("qa_test.zig");
 }

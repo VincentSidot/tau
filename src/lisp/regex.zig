@@ -39,8 +39,19 @@ const CharClass = struct {
         }
     }
 
-    fn matches(self: *const CharClass, b: u8) bool {
-        const hit = (self.bits[b >> 3] & (@as(u8, 1) << @as(u3, @truncate(b)))) != 0;
+    fn matches(self: *const CharClass, b: u8, ignore_case: bool) bool {
+        var hit = (self.bits[b >> 3] & (@as(u8, 1) << @as(u3, @truncate(b)))) != 0;
+        if (!hit and ignore_case) {
+            const alt: ?u8 = if (b >= 'a' and b <= 'z')
+                b - ('a' - 'A')
+            else if (b >= 'A' and b <= 'Z')
+                b + ('a' - 'A')
+            else
+                null;
+            if (alt) |ab| {
+                hit = (self.bits[ab >> 3] & (@as(u8, 1) << @as(u3, @truncate(ab)))) != 0;
+            }
+        }
         return if (self.negated) !hit else hit;
     }
 };
@@ -70,6 +81,11 @@ const State = struct {
     out2: u16 = none_state,
 };
 
+/// Compilation options for `Regex.compileOpts` (`#64`).
+pub const CompileOptions = struct {
+    ignore_case: bool = false,
+};
+
 /// Compiled NFA ready for allocation-free linear-time matching.
 pub const Regex = struct {
     states: [max_states]State = undefined,
@@ -77,10 +93,17 @@ pub const Regex = struct {
     classes: [max_classes]CharClass = undefined,
     class_count: u8 = 0,
     start_state: u16 = 0,
+    ignore_case: bool = false,
 
-    /// Compiles `pattern` into a bounded Thompson NFA.
+    /// Compiles `pattern` into a bounded Thompson NFA (case-sensitive).
     pub fn compile(pattern: []const u8) CompileError!Regex {
+        return compileOpts(pattern, .{});
+    }
+
+    /// Compiles `pattern` into a bounded Thompson NFA with options (`ignore_case` preserves `\D`/`\W`/`\S`).
+    pub fn compileOpts(pattern: []const u8, opts: CompileOptions) CompileError!Regex {
         var b: Builder = .{ .src = pattern };
+        b.re.ignore_case = opts.ignore_case;
         const frag = try b.parseAlt(0);
         if (b.pos != pattern.len) return error.InvalidPattern;
         const acc = try b.addState(.{ .op = .accept });
@@ -230,9 +253,12 @@ pub const Regex = struct {
 
     fn byteMatches(self: *const Regex, st: State, ch: u8) bool {
         return switch (st.op) {
-            .literal => ch == st.arg,
+            .literal => if (self.ignore_case)
+                std.ascii.toLower(ch) == std.ascii.toLower(st.arg)
+            else
+                ch == st.arg,
             .any => ch != '\n',
-            .class_idx => self.classes[st.arg].matches(ch),
+            .class_idx => self.classes[st.arg].matches(ch, self.ignore_case),
             .digit => ch >= '0' and ch <= '9',
             .not_digit => !(ch >= '0' and ch <= '9'),
             .word => isWordByte(ch),

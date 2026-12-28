@@ -8,7 +8,6 @@
 
 const std = @import("std");
 const protocol = @import("protocol");
-const core = @import("core");
 const daemon_mod = @import("root.zig");
 const routes = @import("routes.zig");
 const grants = @import("grants.zig");
@@ -56,6 +55,12 @@ const OwnedNotification = struct {
             .seen = self.seen,
         };
     }
+};
+
+/// One replayed `/events` SSE frame carrying its own sequence ID (`#64`).
+pub const ReplayFrame = struct {
+    seq: u64,
+    json: []u8,
 };
 
 const RingEvent = struct {
@@ -207,12 +212,13 @@ pub const NotificationManager = struct {
         }, null);
     }
 
-    /// Publishes `approval_required | approval_resolved` (`#48`, command redacted when locked).
+    /// Publishes `approval_required | approval_resolved` (`#48`, `#64`, command redacted when locked).
     pub fn emitApproval(
         self: *NotificationManager,
         ev_type: []const u8,
         session_id: []const u8,
         run_id_opt: ?[]const u8,
+        approval_id_opt: ?[]const u8,
         cmd_opt: ?[]const u8,
         status_opt: ?[]const u8,
     ) void {
@@ -223,6 +229,7 @@ pub const NotificationManager = struct {
             .type = ev_type,
             .session_id = session_id,
             .run_id = run_id_opt,
+            .approval_id = approval_id_opt,
             .status = status_opt,
         };
         var ev_u = ev_l;
@@ -257,6 +264,12 @@ pub const NotificationManager = struct {
     pub fn emitModel(self: *NotificationManager, ev_type: []const u8, model: []const u8) void {
         const ts_ms = nowUnixMs(self.io);
         self.publishEvent(.{ .ts_ms = ts_ms, .type = ev_type, .model = model }, null);
+    }
+
+    /// Publishes `model_failed {model, error}` when `POST /models/load` fails (`#64`).
+    pub fn emitModelFailed(self: *NotificationManager, model: []const u8, err_msg: []const u8) void {
+        const ts_ms = nowUnixMs(self.io);
+        self.publishEvent(.{ .ts_ms = ts_ms, .type = "model_failed", .model = model, .@"error" = err_msg }, null);
     }
 
     /// Publishes `vram_changed` (`#48`).
@@ -320,7 +333,7 @@ pub const NotificationManager = struct {
         const priv_dup: ?[]u8 = if (!vault_locked) blk: {
             if (private_title_opt) |pt| {
                 const tr = std.mem.trim(u8, pt, " \t\r\n");
-                if (tr.len > 0) break :blk try self.gpa.dupe(u8, tr[0..@min(tr.len, 160)]);
+                if (tr.len > 0) break :blk try self.gpa.dupe(u8, protocol.truncateUtf8(tr, 160));
             }
             break :blk null;
         } else null;
@@ -421,9 +434,9 @@ pub const NotificationManager = struct {
         }
     }
 
-    /// Collects replayable event JSON frames strictly after `after_seq` (skips already-seen
+    /// Collects replayable event frames strictly after `after_seq` (skips already-seen
     /// notifications so reconnects never re-fire dismissed alerts). Sets `resync_needed`
-    /// if `after_seq` fell behind the oldest slot in the ring.
+    /// if `after_seq` fell behind the oldest slot in the ring OR exceeded `latest` (`#64`).
     pub fn collectReplay(
         self: *NotificationManager,
         gpa: Allocator,
@@ -431,14 +444,18 @@ pub const NotificationManager = struct {
         vault_locked: bool,
         resync_needed: *bool,
         last_seq_out: *u64,
-    ) Allocator.Error![][]u8 {
+    ) Allocator.Error![]ReplayFrame {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         resync_needed.* = false;
 
         const latest = self.next_seq - 1;
         last_seq_out.* = latest;
-        if (after_seq >= latest) return &.{};
+        if (after_seq > latest) {
+            resync_needed.* = true;
+            return &.{};
+        }
+        if (after_seq == latest) return &.{};
 
         const oldest: u64 = if (latest >= event_ring_cap) latest - event_ring_cap + 1 else 1;
         if (after_seq > 0 and after_seq + 1 < oldest) {
@@ -447,9 +464,9 @@ pub const NotificationManager = struct {
         }
 
         const start_seq: u64 = if (after_seq == 0) oldest else after_seq + 1;
-        var out: std.ArrayList([]u8) = .empty;
+        var out: std.ArrayList(ReplayFrame) = .empty;
         errdefer {
-            for (out.items) |s| gpa.free(s);
+            for (out.items) |f| gpa.free(f.json);
             out.deinit(gpa);
         }
         var seq = start_seq;
@@ -461,7 +478,7 @@ pub const NotificationManager = struct {
             }
             const raw = if (!vault_locked and slot.json_unlocked.len > 0) slot.json_unlocked else slot.json_locked;
             if (raw.len == 0) continue;
-            try out.append(gpa, try gpa.dupe(u8, raw));
+            try out.append(gpa, .{ .seq = seq, .json = try gpa.dupe(u8, raw) });
         }
         return out.toOwnedSlice(gpa);
     }
@@ -681,7 +698,9 @@ fn handleEventStream(
     query: []const u8,
     client_fd: std.posix.fd_t,
 ) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
-    const after_seq = parseQueryU64(query, "after");
+    const query_after = parseQueryU64(query, "after");
+    const header_after = parseLastEventIdHeader(req);
+    const after_seq: u64 = header_after orelse query_after;
     const req_epoch = parseQueryU64(query, "epoch");
     const wait_ms = parseQueryU64(query, "wait_ms");
     const deadline_ns: ?i96 = if (wait_ms > 0)
@@ -725,7 +744,7 @@ fn handleEventStream(
         var latest: u64 = cursor;
         const frames = try d.notify.collectReplay(d.gpa, cursor, locked, &resync, &latest);
         defer {
-            for (frames) |f| d.gpa.free(f);
+            for (frames) |f| d.gpa.free(f.json);
             if (frames.len > 0) d.gpa.free(frames);
         }
 
@@ -744,9 +763,10 @@ fn handleEventStream(
 
         if (frames.len > 0) {
             for (frames) |f| {
-                if (!writeSseFrame(&bw, latest, f)) return;
+                if (!writeSseFrame(&bw, f.seq, f.json)) return;
+                cursor = f.seq;
             }
-            cursor = latest;
+            if (latest > cursor) cursor = latest;
             last_ping_ns = std.Io.Clock.awake.now(d.io).nanoseconds;
             continue;
         }
@@ -796,6 +816,17 @@ fn clientDisconnected(fd: std.posix.fd_t) bool {
     return rc > 0 and (pfd[0].revents & (std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0;
 }
 
+fn parseLastEventIdHeader(req: *const std.http.Server.Request) ?u64 {
+    var it = req.iterateHeaders();
+    while (it.next()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "last-event-id")) {
+            const trimmed = std.mem.trim(u8, h.value, " \t");
+            return std.fmt.parseInt(u64, trimmed, 10) catch null;
+        }
+    }
+    return null;
+}
+
 fn parseQueryU64(query: []const u8, key: []const u8) u64 {
     if (query.len == 0) return 0;
     var it = std.mem.splitScalar(u8, query, '&');
@@ -811,159 +842,6 @@ fn nowUnixMs(io: std.Io) i64 {
     return @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_ms));
 }
 
-test "notify #56: fake-clock thresholds, quiet hours, dedup on reconnect, neutral locked text, seen broadcast, deleted session crons" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    var mgr = NotificationManager.init(gpa, io);
-    defer mgr.deinit();
-
-    // Configure quiet hours 22:00..07:00 UTC and min_duration_s = 60.
-    mgr.updateSettings(.{
-        .quiet_start_hour = 22,
-        .quiet_end_hour = 7,
-        .min_duration_s = 60,
-    });
-
-    const noon_utc: i64 = 12 * 3600;
-    const midnight_utc: i64 = 23 * 3600;
-
-    // 1. Short attached run (10s < 60s) -> suppressed.
-    try std.testing.expectEqual(@as(?[]u8, null), try mgr.maybeEmitAt(gpa, .answer_ready, "s-1", "run-1", "Secret prompt", 10, false, noon_utc, false));
-
-    // 2. Quiet hours (23:00 UTC) -> suppressed even for long 120s run.
-    try std.testing.expectEqual(@as(?[]u8, null), try mgr.maybeEmitAt(gpa, .answer_ready, "s-1", "run-2", "Secret prompt", 120, true, midnight_utc, false));
-
-    // 3. Long 120s run at noon (unlocked) -> emits exactly ONE notification; duplicate for same run_id is ignored!
-    const id1 = (try mgr.maybeEmitAt(gpa, .answer_ready, "s-1", "run-3", "Quarterly financial analysis", 120, true, noon_utc, false)).?;
-    defer gpa.free(id1);
-    try std.testing.expectEqual(@as(?[]u8, null), try mgr.maybeEmitAt(gpa, .answer_ready, "s-1", "run-3", "Quarterly financial analysis", 120, true, noon_utc, false));
-
-    // 4. Locked vault -> neutral title only, private_title MUST be absent!
-    const id2 = (try mgr.maybeEmitAt(gpa, .approval_needed, "s-2", "run-4", "rm -rf /tmp/foo", 1, false, noon_utc, true)).?;
-    defer gpa.free(id2);
-    var list_locked = try mgr.listNotifications(gpa, true);
-    defer list_locked.deinit();
-    try std.testing.expectEqual(@as(usize, 2), list_locked.items.len);
-    try std.testing.expectEqualStrings("tau has finished", list_locked.items[0].title);
-    try std.testing.expectEqual(@as(?[]const u8, null), list_locked.items[0].private_title);
-    try std.testing.expectEqualStrings("tau needs your approval", list_locked.items[1].title);
-    try std.testing.expectEqual(@as(?[]const u8, null), list_locked.items[1].private_title);
-
-    // 5. Mark id1 seen -> broadcasts notification_seen AND reconnect replay from after=0 does NOT duplicate id1!
-    try std.testing.expect(mgr.markSeen(id1));
-    var resync = false;
-    var last_seq: u64 = 0;
-    const replay = try mgr.collectReplay(gpa, 0, false, &resync, &last_seq);
-    defer {
-        for (replay) |r| gpa.free(r);
-        gpa.free(replay);
-    }
-    try std.testing.expect(!resync);
-    var saw_id1_notify = false;
-    var saw_id1_seen = false;
-    var saw_id2_notify = false;
-    for (replay) |f| {
-        if (std.mem.find(u8, f, "\"type\":\"notify\"") != null and std.mem.find(u8, f, id1) != null) saw_id1_notify = true;
-        if (std.mem.find(u8, f, "\"type\":\"notification_seen\"") != null and std.mem.find(u8, f, id1) != null) saw_id1_seen = true;
-        if (std.mem.find(u8, f, "\"type\":\"notify\"") != null and std.mem.find(u8, f, id2) != null) saw_id2_notify = true;
-    }
-    try std.testing.expect(!saw_id1_notify);
-    try std.testing.expect(saw_id1_seen);
-    try std.testing.expect(saw_id2_notify);
-
-    // 6. Vault lock scrubs private_title from RAM completely.
-    mgr.scrubOnVaultLock();
-    var list_after_scrub = try mgr.listNotifications(gpa, false);
-    defer list_after_scrub.deinit();
-    try std.testing.expectEqual(@as(?[]const u8, null), list_after_scrub.items[0].private_title);
-
-    // 7. Jobs of a deleted session disappear from CronScheduler.listAllJobs.
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-    const sdir = try std.Io.Dir.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp_dir.sub_path });
-    defer gpa.free(sdir);
-    var sched = try core.scheduler_mod.CronScheduler.init(gpa, io, sdir);
-    defer sched.deinit();
-    var j1 = try sched.createJob(gpa, "s-keep", .{ .id = "job-keep", .every_sec = 60, .mode = .eval, .code = "1" });
-    j1.deinit();
-    var j2 = try sched.createJob(gpa, "s-del", .{ .id = "job-del", .every_sec = 60, .mode = .eval, .code = "2" });
-    j2.deinit();
-    sched.deleteSession("s-del");
-    var all = try sched.listAllJobs(gpa);
-    defer all.deinit();
-    try std.testing.expectEqual(@as(usize, 1), all.jobs.len);
-    try std.testing.expectEqualStrings("job-keep", all.jobs[0].id);
-}
-
-test "daemon events #48: replay, ring resync, epoch change, locked redaction, private suppression & grant refusal" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const test_http = @import("test_http.zig");
-
-    var mgr = NotificationManager.init(gpa, io);
-    defer mgr.deinit();
-
-    // 1. Private sessions (`p-*`) are never announced on `/events`.
-    mgr.emitSession("session_created", "p-secret-1", "Private title");
-    mgr.emitSession("session_created", "s-pub-1", "Public title");
-    mgr.emitApproval("approval_required", "s-pub-1", "r-1", "rm -rf /secret", "pending");
-
-    var resync = false;
-    var last: u64 = 0;
-    const locked_frames = try mgr.collectReplay(gpa, 0, true, &resync, &last);
-    defer {
-        for (locked_frames) |f| gpa.free(f);
-        gpa.free(locked_frames);
-    }
-    try std.testing.expect(!resync);
-    try std.testing.expectEqual(@as(usize, 2), locked_frames.len);
-    for (locked_frames) |f| {
-        try std.testing.expect(std.mem.find(u8, f, "p-secret-1") == null);
-        try std.testing.expect(std.mem.find(u8, f, "Public title") == null);
-        try std.testing.expect(std.mem.find(u8, f, "rm -rf /secret") == null);
-    }
-
-    // 2. Overflow ring past `event_ring_cap` -> stale cursor triggers `resync`.
-    for (0..(event_ring_cap + 10)) |_| mgr.emitVramChanged();
-    const wrapped = try mgr.collectReplay(gpa, 1, false, &resync, &last);
-    defer {
-        for (wrapped) |f| gpa.free(f);
-        gpa.free(wrapped);
-    }
-    try std.testing.expect(resync);
-
-    // 3. Live daemon `/events`: epoch mismatch emits `resync`, and share grant is refused with 403.
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(tmp_abs);
-    const sock_path = try gpa.print("{s}/tau.sock", .{tmp_abs});
-    defer gpa.free(sock_path);
-    const sess_dir = try gpa.print("{s}/sessions", .{tmp_abs});
-    defer gpa.free(sess_dir);
-
-    var d = try daemon_mod.Daemon.bind(gpa, io, .{
-        .endpoint = .{ .unix = sock_path },
-        .sessions_dir = sess_dir,
-    });
-    defer d.deinit();
-
-    const ua = try std.Io.net.UnixAddress.init(sock_path);
-    const Ctx = struct {
-        d: *daemon_mod.Daemon,
-        fn run(self: @This()) void {
-            for (0..2) |_| _ = self.d.serveOne();
-        }
-    };
-    const th = try std.Thread.spawn(.{}, Ctx.run, .{Ctx{ .d = &d }});
-    defer th.join();
-
-    const r_grant = try test_http.get(gpa, io, ua, "/events?token=tau_share_0123456789abcdef0123456789abcdef");
-    defer gpa.free(r_grant);
-    try std.testing.expect(std.mem.find(u8, r_grant, "403 Forbidden") != null);
-
-    const r_epoch = try test_http.get(gpa, io, ua, "/events?after=0&epoch=1&wait_ms=10");
-    defer gpa.free(r_epoch);
-    try std.testing.expect(std.mem.find(u8, r_epoch, "\"type\":\"resync\"") != null);
+test {
+    _ = @import("notify_test.zig");
 }

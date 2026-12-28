@@ -319,14 +319,29 @@ pub fn handleGetSession(
 }
 
 /// Handles `DELETE /sessions/:id`.
+/// Cancels any active drawing/turn on `sid` before deleting so late writes fail with 404 (`#67`).
 pub fn handleDeleteSession(
     d: *daemon_mod.Daemon,
     req: *std.http.Server.Request,
     sid: []const u8,
 ) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    d.cancelSession(sid);
     if (d.isSessionBusy(sid)) {
-        try routes.respondError(d.gpa, req, .conflict, "session is busy");
-        return;
+        d.mu.lockUncancelable(d.io);
+        const start_ns = std.Io.Clock.awake.now(d.io).nanoseconds;
+        while (d.active_cancels.contains(sid)) {
+            if (std.Io.Clock.awake.now(d.io).nanoseconds - start_ns >= 1_000 * std.time.ns_per_ms) break;
+            d.turn_cond.waitTimeout(d.io, &d.mu, .{
+                .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake },
+            }) catch |err| switch (err) {
+                error.Timeout, error.Canceled => {},
+            };
+        }
+        d.mu.unlock(d.io);
+        if (d.isSessionBusy(sid)) {
+            try routes.respondError(d.gpa, req, .conflict, "session is busy");
+            return;
+        }
     }
     var refs = d.engine.store.loadRefs(sid) catch |err| {
         try routes.respondStoreError(d.gpa, req, err);
@@ -831,7 +846,10 @@ pub fn handleApprove(
         try routes.respondError(d.gpa, req, .not_found, "approval request not found, wrong session, or already resolved");
         return;
     }
-    d.notify.emitApproval("approval_resolved", sid, null, null, parsed.value.decision);
+    const active_run = d.runs.latestForSession(sid);
+    defer if (active_run) |r| r.release();
+    const rid_opt: ?[]const u8 = if (active_run) |r| (if (r.status == .running) r.run_id else null) else null;
+    d.notify.emitApproval("approval_resolved", sid, rid_opt, parsed.value.approval_id, null, parsed.value.decision);
     try routes.respondJson(d.gpa, req, .ok, protocol.OkResponse{});
 }
 

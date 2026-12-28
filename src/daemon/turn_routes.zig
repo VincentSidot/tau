@@ -246,8 +246,7 @@ fn turnRunWorker(job: *TurnJob) void {
         .run = run,
     };
 
-    run.on_approval_ctx = d;
-    run.onApprovalFn = onRunApproval;
+    wireRunCallbacks(d, run);
     d.notify.emitRun("run_started", run.session_id, run.run_id, "running", "running");
 
     const client = d.activeLlmClient();
@@ -268,6 +267,14 @@ fn turnRunWorker(job: *TurnJob) void {
         d.runs.completeRun(run, .done);
         d.notify.emitRun("run_done", run.session_id, run.run_id, null, "done");
         d.notify.maybeNotify(.answer_ready, run.session_id, run.run_id, run.prompt, dur_s, run.detach, d.isVaultLocked());
+        // Emit `session_updated` at end of every completed turn (`#64`).
+        if (d.engine.store.loadRefs(run.session_id)) |refs_val| {
+            var refs = refs_val;
+            defer refs.deinit();
+            d.notify.emitSession("session_updated", run.session_id, refs.refs.title);
+        } else |_| {
+            d.notify.emitSession("session_updated", run.session_id, null);
+        }
         // Stateless low-priority auto-title after first complete turn (`#49`).
         if (d.isAutoTitleEnabled()) {
             _ = @import("meta_routes.zig").generateAndSaveAutoTitle(d, run.session_id, false);
@@ -284,7 +291,11 @@ fn turnRunWorker(job: *TurnJob) void {
             error.SessionNotFound => "session not found",
             else => "turn execution failed",
         };
-        run.pushEvent(.{ .type = .@"error", .message = msg });
+        run.pushEvent(.{
+            .type = .@"error",
+            .message = msg,
+            .reason = if (err == error.Cancelled) "cancelled" else null,
+        });
         const st: protocol.RunStatus = if (err == error.Cancelled) .cancelled else .failed;
         d.runs.completeRun(run, st);
         d.notify.emitRun("run_failed", run.session_id, run.run_id, null, @tagName(st));
@@ -294,10 +305,29 @@ fn turnRunWorker(job: *TurnJob) void {
     }
 }
 
-fn onRunApproval(raw: *anyopaque, session_id: []const u8, run_id: []const u8, cmd_opt: ?[]const u8) void {
+/// Wires daemon-wide `run_phase`, `approval_required`, and non-user `approval_resolved`
+/// callbacks onto `run` (shared by turns, `/loop`, and cron runs, `#64`).
+pub fn wireRunCallbacks(d: *daemon_mod.Daemon, run: *runs_mod.SessionRun) void {
+    run.on_event_ctx = d;
+    run.onPhaseFn = onRunPhase;
+    run.onApprovalFn = onRunApproval;
+    run.onApprovalResolvedFn = onRunApprovalResolved;
+}
+
+fn onRunPhase(raw: *anyopaque, session_id: []const u8, run_id: []const u8, phase: []const u8) void {
     const d: *daemon_mod.Daemon = @ptrCast(@alignCast(raw));
-    d.notify.emitApproval("approval_required", session_id, run_id, cmd_opt, "pending");
+    d.notify.emitRun("run_phase", session_id, run_id, phase, "running");
+}
+
+fn onRunApproval(raw: *anyopaque, session_id: []const u8, run_id: []const u8, approval_id_opt: ?[]const u8, cmd_opt: ?[]const u8) void {
+    const d: *daemon_mod.Daemon = @ptrCast(@alignCast(raw));
+    d.notify.emitApproval("approval_required", session_id, run_id, approval_id_opt, cmd_opt, "pending");
     d.notify.maybeNotify(.approval_needed, session_id, run_id, cmd_opt, 0, true, d.isVaultLocked());
+}
+
+fn onRunApprovalResolved(raw: *anyopaque, session_id: []const u8, run_id: []const u8, approval_id_opt: ?[]const u8, status_opt: ?[]const u8) void {
+    const d: *daemon_mod.Daemon = @ptrCast(@alignCast(raw));
+    d.notify.emitApproval("approval_resolved", session_id, run_id, approval_id_opt, null, status_opt);
 }
 
 /// Handles `POST /sessions/:id/turns`: starts a daemon-owned run and attaches SSE (`#47`).

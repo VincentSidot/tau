@@ -9,6 +9,8 @@ pub const logging = @import("log.zig");
 pub const wire = @import("wire.zig");
 /// Zero-allocation stack-buffer formatting helpers (tokens, bytes, durations).
 pub const fmt = @import("fmt.zig");
+/// UTF-8 character-safe byte-cap truncation helper (`#64`).
+pub const truncateUtf8 = fmt.truncateUtf8;
 /// Minimal zero-allocation PNG signature and `IHDR` dimension parser.
 pub const png_meta = @import("png_meta.zig");
 /// Generation stop diagnostics (`StopReason`, `LoopMetrics`, `#30`).
@@ -591,12 +593,14 @@ pub const TurnEvent = struct {
     max_steps_reached: ?bool = null,
     /// Classified step kind (`tool_start`/`tool_end`, `#50`) or denoising step number (`image_step`, `#55`).
     step: ?timeline.StepValue = null,
-    /// 0-based image index in a multi-image generation (`image_step`, `#55`).
+    /// 0-based image index in a multi-image generation (`image_step`/`image_stage`, `#55`, `#66`).
     image: ?u32 = null,
-    /// Total image count in a multi-image generation (`image_step`, `#55`).
+    /// Total image count in a multi-image generation (`image_step`/`image_stage`, `#55`, `#66`).
     images: ?u32 = null,
-    /// Optional base64/data-URI denoising preview frame (`image_step`, `#55`).
-    preview: ?[]const u8 = null,
+    /// Live image pipeline stage (`"queued"|"waiting"|"encode"|"denoise"|"decode"`, `#66`).
+    stage: ?[]const u8 = null,
+    /// Optional denoising preview object matching Neutrino `#171` (`{mime,w,h,b64}`, `#66`).
+    preview: ?timeline.ImagePreview = null,
 };
 
 /// Discriminator for `TurnEvent` SSE payloads.
@@ -619,6 +623,7 @@ pub const EventKind = enum {
     image_version,
     image_audit,
     image_kept,
+    image_stage,
     image_step,
     @"error",
 };

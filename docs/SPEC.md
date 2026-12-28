@@ -95,6 +95,7 @@ Par défaut sur Unix domain socket (`$XDG_RUNTIME_DIR/tau/taud.sock`, perms `060
 | `POST /sessions/:id/rollback` | Déplace `head` sur un `node_id` antérieur |
 | `POST /sessions/:id/compact` | Compact chirurgical : résume, repart du nœud `pinned` (`n1`), purge l'ancien namespace |
 | `GET /tools` | Liste les outils actifs (core + `.zon` + MCP) |
+| `GET /search` | Recherche cross-sessions (`q`, `project?`, `kind?` ∈ `user\|assistant\|tool\|title`, `regex?`, `limit?`, `cursor?`) — `match_ranges` (`start`, `end`) sont des offsets en octets UTF-8 dans `snippet` |
 
 ---
 

@@ -329,7 +329,7 @@ const TurnStreamState = struct {
                 }
                 self.app.mu.unlock(self.app.io);
             },
-            .progress, .steer_applied, .approval_required, .approval_resolved, .resync, .image_plan, .image_version, .image_audit, .image_kept, .image_step, .tool_end, .task_progress, .task_done => {},
+            .progress, .steer_applied, .approval_required, .approval_resolved, .resync, .image_plan, .image_version, .image_audit, .image_kept, .image_stage, .image_step, .tool_end, .task_progress, .task_done => {},
         }
     }
 

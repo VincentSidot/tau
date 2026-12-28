@@ -81,6 +81,20 @@ pub const AgentMeta = struct {
     cached_tokens: u32 = 0,
 };
 
+/// Callback invoked by `TaskManager` on lifecycle transitions (`task_started`,
+/// `task_progress`, `task_done`) so the daemon can publish `/events` (`#64`).
+pub const TaskEventHook = struct {
+    ctx: *anyopaque,
+    onEventFn: *const fn (
+        ctx: *anyopaque,
+        ev_type: []const u8,
+        session_id: []const u8,
+        task_id: []const u8,
+        goal_opt: ?[]const u8,
+        status_opt: ?[]const u8,
+    ) void,
+};
+
 /// Delivery outcome for `TaskManager.sendMessage`.
 pub const SendMessageOutcome = enum {
     delivered,
@@ -111,6 +125,8 @@ pub const TaskEntry = struct {
     inbox: std.ArrayList([]u8) = .empty,
     summary: ?[]u8 = null,
     err_msg: ?[]u8 = null,
+    /// Serialized JSONL history of the sub-agent's turns for `POST /tasks/:id/extend` (`#64`).
+    history_jsonl: ?[]u8 = null,
     created_ts: i64 = 0,
     finished_ts: ?i64 = null,
     /// Monotonic completion order set in `finishEntry` so eviction always drops
@@ -273,6 +289,7 @@ pub const TaskEntry = struct {
         self.inbox.deinit(gpa);
         if (self.summary) |s| gpa.free(s);
         if (self.err_msg) |e| gpa.free(e);
+        if (self.history_jsonl) |h| gpa.free(h);
         if (self.parent_id) |p| gpa.free(p);
         if (self.group_id) |g| gpa.free(g);
         if (self.request_id) |r| gpa.free(r);

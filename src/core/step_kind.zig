@@ -70,7 +70,7 @@ pub fn deriveShortTaskName(gpa: Allocator, goal: []const u8) Allocator.Error![]u
     while (it.next()) |w| {
         if (w.len == 0) continue;
         if (words > 0) try out.append(gpa, ' ');
-        const clip = w[0..@min(w.len, 18)];
+        const clip = protocol.truncateUtf8(w, 18);
         try out.appendSlice(gpa, clip);
         words += 1;
         if (words >= 3 or out.items.len >= 32) break;

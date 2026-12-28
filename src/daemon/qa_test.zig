@@ -114,12 +114,27 @@ test "routes dispatch covers /health, /tools, /tasks, /complete, artifacts PUT/G
     try testing.expect(std.mem.find(u8, r_comp, "200 OK") != null);
     try testing.expect(std.mem.find(u8, r_comp, "accepted") != null);
 
-    // PUT & GET /sessions/:id/artifacts/iters/iter_01.png round-trip
-    const r_put = try test_http.request(gpa, io, ua, "PUT", "/sessions/s-art/artifacts/iters/iter_01.png", "image/png", "PNG!");
+    // Unknown session artifacts must return 404 (`#67`).
+    const r_put_unk = try test_http.request(gpa, io, ua, "PUT", "/sessions/s-art/artifacts/iters/iter_01.png", "image/png", "PNG!");
+    defer gpa.free(r_put_unk);
+    try testing.expect(std.mem.find(u8, r_put_unk, "404") != null);
+
+    // Create a real session, then PUT & GET /sessions/:id/artifacts/iters/iter_01.png round-trip.
+    const r_create = try test_http.postJson(gpa, io, ua, "/sessions", "{\"cwd\":\"/tmp\"}");
+    defer gpa.free(r_create);
+    try testing.expect(std.mem.find(u8, r_create, "201 Created") != null);
+    const id_key = "\"id\":\"";
+    const id_start = (std.mem.find(u8, r_create, id_key) orelse return error.TestUnexpectedResult) + id_key.len;
+    const id_end = std.mem.findScalarPos(u8, r_create, id_start, '"') orelse return error.TestUnexpectedResult;
+    const sid = r_create[id_start..id_end];
+
+    const art_path = try gpa.print("/sessions/{s}/artifacts/iters/iter_01.png", .{sid});
+    defer gpa.free(art_path);
+    const r_put = try test_http.request(gpa, io, ua, "PUT", art_path, "image/png", "PNG!");
     defer gpa.free(r_put);
     try testing.expect(std.mem.find(u8, r_put, "200 OK") != null);
 
-    const r_get = try test_http.get(gpa, io, ua, "/sessions/s-art/artifacts/iters/iter_01.png");
+    const r_get = try test_http.get(gpa, io, ua, art_path);
     defer gpa.free(r_get);
     try testing.expect(std.mem.find(u8, r_get, "200 OK") != null);
     try testing.expect(std.mem.endsWith(u8, r_get, "PNG!"));

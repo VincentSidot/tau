@@ -503,7 +503,7 @@ fn handleVram(st: *ChatState, arg_opt: ?[]const u8) void {
 }
 
 fn handleTasks(st: *ChatState) void {
-    const path = st.gpa.print("/tasks?session={s}", .{st.session_id}) catch return;
+    const path = st.gpa.print("/tasks?session_id={s}", .{st.session_id}) catch return;
     defer st.gpa.free(path);
     var resp = http.requestJson(st.gpa, st.io, st.endpoint, "GET", path, null) catch |err| {
         chat.reportErr(st.io, err);
