@@ -102,6 +102,16 @@ pub const Color = packed struct(u32) {
         return @as(u32, @bitCast(self)) == @as(u32, @bitCast(other));
     }
 
+    /// The bytes of this color, for a picture. `null` when it belongs to the terminal.
+    pub fn toRgb(self: Color) ?[3]u8 {
+        return switch (self.tag) {
+            .default => null,
+            .rgb => .{ self.r, self.g, self.b },
+            .ansi16 => ansi16_palette[self.r & 15],
+            .indexed256 => index256ToRgb(self.r),
+        };
+    }
+
     /// Degrades this color cleanly to fit within `depth`.
     pub fn degrade(self: Color, depth: ColorDepth) Color {
         return switch (depth) {
@@ -444,6 +454,8 @@ pub const Theme = struct {
     accent_soft: Style = .{ .fg = Color.hex(0xB3B3AE) },
     border: Style = .{ .fg = Color.hex(0x505050) },
     border_focus: Style = .{ .fg = Color.hex(0x8A8A85) },
+    /// The mark in the background: never as strong as a word.
+    mark: Style = .{ .fg = Color.hex(0x50504E) },
     selection: Style = .{ .bg = Color.hex(0xF5F5F2), .fg = Color.hex(0x050505), .attrs = .{ .bold = true } },
     status_bar: Style = .{ .fg = Color.hex(0x8A8A85) },
     panel_bg: Style = .{},
@@ -491,6 +503,7 @@ pub const Theme = struct {
         .accent_soft = .{ .fg = Color.hex(0x43433F) },
         .border = .{ .fg = Color.hex(0x929290) },
         .border_focus = .{ .fg = Color.hex(0x5E5E59) },
+        .mark = .{ .fg = Color.hex(0xA9A9A4) },
         .selection = .{ .bg = Color.hex(0x0A0A0A), .fg = Color.hex(0xECECE9), .attrs = .{ .bold = true } },
         .status_bar = .{ .fg = Color.hex(0x5E5E59) },
         .success = .{ .fg = Color.hex(0x0E4A1B) },
@@ -528,6 +541,7 @@ pub const Theme = struct {
         t.accent_soft = .{};
         t.border = .{ .fg = .bright_black };
         t.border_focus = .{};
+        t.mark = .{ .fg = .bright_black };
         t.selection = .{ .attrs = .{ .reverse = true, .bold = true } };
         t.status_bar = .{ .attrs = .{ .dim = true } };
         t.success = .{ .fg = .green };
@@ -564,6 +578,7 @@ pub const Theme = struct {
         .accent_soft = .{},
         .border = .{ .attrs = .{ .dim = true } },
         .border_focus = .{ .attrs = .{ .bold = true } },
+        .mark = .{ .attrs = .{ .dim = true } },
         .selection = .{ .attrs = .{ .reverse = true, .bold = true } },
         .status_bar = .{ .attrs = .{ .dim = true } },
         .success = .{ .attrs = .{ .bold = true } },
@@ -725,18 +740,21 @@ fn rgbTo16(r: u8, g: u8, b: u8) u4 {
     return best;
 }
 
-fn index256To16(idx: u8) u4 {
-    if (idx < 16) return @intCast(idx);
+fn index256ToRgb(idx: u8) [3]u8 {
+    if (idx < 16) return ansi16_palette[idx];
     if (idx >= 232) {
         const gray: u8 = 8 + (idx - 232) * 10;
-        return rgbTo16(gray, gray, gray);
+        return .{ gray, gray, gray };
     }
     const cube = idx - 16;
-    const ri = cube / 36;
-    const gi = (cube / 6) % 6;
-    const bi = cube % 6;
     const levels = [6]u8{ 0, 95, 135, 175, 215, 255 };
-    return rgbTo16(levels[ri], levels[gi], levels[bi]);
+    return .{ levels[cube / 36], levels[(cube / 6) % 6], levels[cube % 6] };
+}
+
+fn index256To16(idx: u8) u4 {
+    if (idx < 16) return @intCast(idx);
+    const c = index256ToRgb(idx);
+    return rgbTo16(c[0], c[1], c[2]);
 }
 
 // ---- Unit tests ------------------------------------------------------------

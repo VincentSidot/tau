@@ -63,6 +63,14 @@ pub const Surface = struct {
         self.screen.back.items[@as(usize, gy) * @as(usize, self.screen.cols) + @as(usize, gx)] = cell;
     }
 
+    /// The cell written so far at `(x, y)`; an empty one outside of the bounds.
+    pub fn getCell(self: Surface, x: u16, y: u16) Cell {
+        const gx = self.clip.x + x;
+        const gy = self.clip.y + y;
+        if (x >= self.clip.w or y >= self.clip.h or gx >= self.screen.cols or gy >= self.screen.rows) return .{};
+        return self.screen.back.items[@as(usize, gy) * @as(usize, self.screen.cols) + @as(usize, gx)];
+    }
+
     /// Highlights the cell at `(x, y)` in reverse video (used for mouse text selection).
     pub fn invertCell(self: Surface, x: u16, y: u16) void {
         if (x >= self.clip.w or y >= self.clip.h) return;
@@ -240,6 +248,17 @@ pub const Surface = struct {
             };
             self.screen.back_placement_count += 1;
         }
+    }
+
+    /// Records a placement as it is, without clipping: `p.col` and `p.row` count from this
+    /// surface. For drawings kept at their own size (`Placement.native`) or already cut.
+    pub fn placeImage(self: Surface, p: graphics.Placement) void {
+        if (self.screen.back_placement_count >= max_placements) return;
+        var abs = p;
+        abs.col += self.clip.x;
+        abs.row += self.clip.y;
+        self.screen.back_placements[self.screen.back_placement_count] = abs;
+        self.screen.back_placement_count += 1;
     }
 
     /// Suppresses any previously queued Kitty Graphics placements that overlap `local`
@@ -459,6 +478,11 @@ pub const Screen = struct {
             self.pending_escapes.clearRetainingCapacity();
         }
 
+        // Clearing may drop pictures too: it goes before the uploads.
+        if (self.force_full_redraw) {
+            try self.out.appendSlice(self.gpa, "\x1b[0m\x1b[2J\x1b[H");
+        }
+
         // Flush any queued Kitty image uploads / evictions first.
         if (self.kitty_graphics and self.pending_uploads.items.len > 0) {
             try self.out.appendSlice(self.gpa, self.pending_uploads.items);
@@ -482,10 +506,6 @@ pub const Screen = struct {
                     }
                 }
             }
-        }
-
-        if (self.force_full_redraw) {
-            try self.out.appendSlice(self.gpa, "\x1b[0m\x1b[2J\x1b[H");
         }
 
         var cur_x: u16 = std.math.maxInt(u16);

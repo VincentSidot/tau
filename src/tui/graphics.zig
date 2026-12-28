@@ -81,6 +81,12 @@ pub const Placement = struct {
     rows: u16,
     crop: CropRect = .{},
     z_index: i32 = 0,
+    /// Keeps the picture at its own size in pixels: a hairline stays a hairline.
+    /// `cols` and `rows` then only say which cells it touches.
+    native: bool = false,
+    /// Shift inside the first cell, in pixels.
+    dx: u8 = 0,
+    dy: u8 = 0,
 
     /// Equality comparison used by `Screen` placement diffing.
     pub fn eql(self: Placement, other: Placement) bool {
@@ -91,6 +97,9 @@ pub const Placement = struct {
             self.cols == other.cols and
             self.rows == other.rows and
             self.z_index == other.z_index and
+            self.native == other.native and
+            self.dx == other.dx and
+            self.dy == other.dy and
             self.crop.eql(other.crop);
     }
 };
@@ -263,14 +272,16 @@ pub fn appendTransmitFile(
 
 /// Emits cursor positioning + Kitty placement (`a=p,C=1,q=2`) for `p`.
 pub fn appendPlace(gpa: Allocator, out: *std.ArrayList(u8), p: Placement) Allocator.Error!void {
-    try out.print(gpa, "\x1b[{d};{d}H\x1b_Ga=p,i={d},p={d},c={d},r={d},C=1,q=2", .{
+    try out.print(gpa, "\x1b[{d};{d}H\x1b_Ga=p,i={d},p={d}", .{
         @as(u32, p.row) + 1,
         @as(u32, p.col) + 1,
         p.image_id,
         p.placement_id,
-        p.cols,
-        p.rows,
     });
+    if (!p.native) try out.print(gpa, ",c={d},r={d}", .{ p.cols, p.rows });
+    try out.appendSlice(gpa, ",C=1,q=2");
+    if (p.dx > 0) try out.print(gpa, ",X={d}", .{p.dx});
+    if (p.dy > 0) try out.print(gpa, ",Y={d}", .{p.dy});
     if (p.crop.isCropped()) {
         try out.print(gpa, ",x={d},y={d},w={d},h={d}", .{ p.crop.x, p.crop.y, p.crop.w, p.crop.h });
     }

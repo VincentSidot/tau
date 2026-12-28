@@ -24,6 +24,8 @@ pub const math_font = @import("math_font.zig");
 pub const math_png = @import("math_png.zig");
 /// Fuzzy-filterable selection popup/palette widget (`/slash`, `@file`, pickers).
 pub const select = @import("select.zig");
+/// The horizon line: the mark of tau, light enough to live behind the words.
+pub const horizon = @import("horizon.zig");
 /// Aspect-ratio-aware `ImageView` widget (Kitty Graphics + half-block `▀` / card fallback).
 pub const image = @import("image.zig");
 /// Telemetry & chrome widgets (`StatusBar`, adaptive `StackedBar`, `VuMeter`, `Spinner`).

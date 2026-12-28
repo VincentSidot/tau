@@ -19,6 +19,8 @@ pub const term = @import("term.zig");
 pub const guard = @import("guard.zig");
 /// Zero-allocation 2-pass widget-driven intrinsic layout engine with `comptime` named slots.
 pub const layout = @import("layout.zig");
+/// Small flat drawings, their PNG, and the cache of those the terminal already has.
+pub const bitmap = @import("bitmap.zig");
 /// `comptime` keybinding DSL with conflict checking and auto-generated legends.
 pub const keymap = @import("keymap.zig");
 /// `std.Io`-native async-ready `App(Model)` runtime and headless `TestHarness(Model)`.
@@ -38,6 +40,7 @@ test {
     _ = term;
     _ = guard;
     _ = layout;
+    _ = bitmap;
     _ = keymap;
     _ = app;
     _ = widgets;
