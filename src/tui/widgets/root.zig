@@ -12,6 +12,8 @@ const layout = @import("../layout.zig");
 pub const editor = @import("editor.zig");
 /// Which parts of a text were dictated.
 pub const passages = @import("passages.zig");
+/// Where each sign of a text falls in a box.
+pub const flow = @import("flow.zig");
 /// Virtualized scrollable viewport with styled runs, scrollbar, and smooth Kitty image scroll cropping.
 pub const scroll_view = @import("scroll_view.zig");
 /// Streaming-friendly Markdown, fenced code block, and diff renderer into `ScrollView`.

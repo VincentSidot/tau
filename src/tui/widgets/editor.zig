@@ -8,7 +8,6 @@ const std = @import("std");
 const protocol = @import("protocol");
 const style = @import("../style.zig");
 const clampUtf8Boundary = protocol.clampUtf8Boundary;
-const unicode = @import("../unicode.zig");
 const input = @import("../input.zig");
 const buffer = @import("../buffer.zig");
 const layout = @import("../layout.zig");
@@ -17,6 +16,7 @@ const clipboard = @import("../clipboard.zig");
 const attachments_mod = @import("attachments.zig");
 const passages_mod = @import("passages.zig");
 const Passage = passages_mod.Passage;
+const Flow = @import("flow.zig").Flow;
 const Passages = passages_mod.Passages;
 const isWordChar = passages_mod.isWordByte;
 
@@ -519,55 +519,38 @@ pub const Editor = struct {
         const active_att = self.activePreviewAttachment();
         const active_id: ?u32 = if (active_att) |a| a.id else null;
 
-        var vrow: u16 = 0;
-        var col: u16 = 0;
-        var byte_pos: usize = 0;
         var active_chip_end: usize = 0;
         var active_chip_id: ?u32 = null;
 
-        var it = unicode.GraphemeIterator.init(self.text.items);
-        while (it.next()) |cluster| {
-            const cur_byte = byte_pos;
-            byte_pos = it.pos;
-
-            if (cur_byte >= active_chip_end) {
+        var flow: Flow = .init(self.text.items, text_area.width());
+        while (flow.next()) |sign| {
+            if (sign.at >= active_chip_end) {
                 active_chip_id = null;
-                if (self.attachments.chipStartingAt(self.text.items, cur_byte)) |span| {
+                if (self.attachments.chipStartingAt(self.text.items, sign.at)) |span| {
                     active_chip_end = span.end;
                     active_chip_id = span.attachment_id;
                 }
             }
-
-            if (cluster.first_cp == '\n') {
-                vrow +|= 1;
-                col = 0;
-                continue;
-            }
-            if (cluster.width == 0) continue;
-            if (col +| cluster.width > text_area.width()) {
-                vrow +|= 1;
-                col = 0;
-            }
-            if (vrow >= scroll_y and vrow < scroll_y +| vis_rows) {
-                const screen_y = vrow - scroll_y;
+            if (sign.w == 0) continue;
+            if (sign.row >= scroll_y and sign.row < scroll_y +| vis_rows) {
+                const screen_y = sign.row - scroll_y;
                 const cell_style = if (active_chip_id) |cid|
                     (if (active_id != null and active_id.? == cid) theme.selection else theme.code_inline)
                 else
-                    self.wordStyle(theme, cur_byte, surf.screen.kitty_graphics);
-                _ = text_area.putText(col, screen_y, cluster.bytes, cell_style);
+                    self.wordStyle(theme, sign.at, surf.screen.kitty_graphics);
+                _ = text_area.putText(sign.col, screen_y, sign.bytes, cell_style);
 
                 // Record or expand screen-space hitbox for this chip row.
                 if (active_chip_id) |cid| {
                     recordChipHit(
                         mut_self,
                         cid,
-                        text_area.clip.x + col,
+                        text_area.clip.x + sign.col,
                         text_area.clip.y + screen_y,
-                        cluster.width,
+                        sign.w,
                     );
                 }
             }
-            col +|= cluster.width;
         }
 
         if (self.focused) {
@@ -605,45 +588,16 @@ pub const Editor = struct {
     }
 
     fn countVisualLines(self: *const Editor, max_w: u16) u16 {
-        if (self.text.items.len == 0 or max_w == 0) return 1;
-        var lines: u16 = 1;
-        var col: u16 = 0;
-        var it = unicode.GraphemeIterator.init(self.text.items);
-        while (it.next()) |cluster| {
-            if (cluster.first_cp == '\n') {
-                lines +|= 1;
-                col = 0;
-                continue;
-            }
-            if (cluster.width == 0) continue;
-            if (col +| cluster.width > max_w) {
-                lines +|= 1;
-                col = 0;
-            }
-            col +|= cluster.width;
-        }
-        return lines;
+        if (max_w == 0) return 1;
+        var flow: Flow = .init(self.text.items, max_w);
+        while (flow.next()) |_| continue;
+        return flow.row +| 1;
     }
 
     fn locateCursor(self: *const Editor, max_w: u16) struct { row: u16, col: u16 } {
-        var row: u16 = 0;
-        var col: u16 = 0;
-        const prefix = self.text.items[0..@min(self.cursor, self.text.items.len)];
-        var it = unicode.GraphemeIterator.init(prefix);
-        while (it.next()) |cluster| {
-            if (cluster.first_cp == '\n') {
-                row +|= 1;
-                col = 0;
-                continue;
-            }
-            if (cluster.width == 0) continue;
-            if (col +| cluster.width > max_w) {
-                row +|= 1;
-                col = 0;
-            }
-            col +|= cluster.width;
-        }
-        return .{ .row = row, .col = col };
+        var flow: Flow = .init(self.text.items, max_w);
+        while (flow.next()) |s| if (s.at + s.bytes.len > self.cursor) return .{ .row = s.row, .col = s.col };
+        return .{ .row = flow.row, .col = flow.col };
     }
 
     fn removeRange(self: *Editor, gpa: Allocator, start: usize, end: usize) Allocator.Error!void {

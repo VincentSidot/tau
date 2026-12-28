@@ -197,6 +197,17 @@ pub const Horizon = struct {
 /// Widest sheet of moments: some terminals refuse larger pictures.
 const sheet_px: u32 = 1200;
 
+/// First column the large ball takes when the line ends at `x1`: words stop before it.
+pub fn bigFrom(surf: buffer.Surface, x1: u16) u16 {
+    if (surf.screen.kitty_graphics) return Geometry.of(surf, .{ .x0 = 0, .x1 = x1, .row = 0, .big = true }).col;
+    return @intFromFloat(@max(0, @floor(@as(f32, @floatFromInt(x1)) - 49 * cellScale(surf))));
+}
+
+/// Dots per unit of the field when the ball is made of characters.
+fn cellScale(surf: buffer.Surface) f32 {
+    return @min(@as(f32, @floatFromInt(surf.height())) * 4 * 0.27 / 80, @as(f32, @floatFromInt(surf.width())) * 2 * 0.00255);
+}
+
 fn keyOf(parts: anytype) u64 {
     var h = std.hash.Wyhash.init(0);
     std.hash.autoHash(&h, parts);
@@ -461,9 +472,11 @@ fn renderCells(surf: buffer.Surface, theme: style.Theme, line: Line) void {
         .ask, .failed, .done => true,
         .rest, .think, .read, .run, .write => false,
     };
-    const len = line.x1 - line.x0;
+    // The large ball brings its own end of the line.
+    const x1 = if (line.big) @max(line.x0 + 1, bigFrom(surf, line.x1)) else line.x1;
+    const len = x1 - line.x0;
     if (line.voice) |v| {
-        drawVoice(surf, theme, line.x0, line.x1, line.row, v);
+        drawVoice(surf, theme, line.x0, x1, line.row, v);
         return if (line.big) ballInCells(surf, theme, line);
     }
     surf.drawHLine(line.x0, line.row, len, '⠤', if (loud) hue else theme.mark);
@@ -506,7 +519,7 @@ fn stepOf(height: f32) usize {
 
 /// The large ball in braille, eight dots a cell, only where nothing is written.
 fn ballInCells(surf: buffer.Surface, theme: style.Theme, line: Line) void {
-    const k = @min(@as(f32, @floatFromInt(surf.height())) * 4 * 0.27 / 80, @as(f32, @floatFromInt(surf.width())) * 2 * 0.00255);
+    const k = cellScale(surf);
     const Pen = struct {
         surf: buffer.Surface,
         st: style.Style,
@@ -537,9 +550,7 @@ fn ballInCells(surf: buffer.Surface, theme: style.Theme, line: Line) void {
                 0x2800...0x28FF => cell.glyph - 0x2800,
                 else => return,
             };
-            // The dots of the line itself make way for the ball.
-            const kept = if (old == 0x24) 0 else old;
-            p.surf.putChar(col, row, 0x2800 + (kept | bits[y % 4][x % 2]), p.st);
+            p.surf.putChar(col, row, 0x2800 + (old | bits[y % 4][x % 2]), p.st);
         }
     };
     const moments = Moments.of(line);

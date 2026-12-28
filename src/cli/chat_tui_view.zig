@@ -228,7 +228,8 @@ pub const Page = struct {
     }
 
     fn writingRoom(p: *Page) u16 {
-        return p.edge -| (text_x + tui.widgets.horizon.ball_cols + 1);
+        const ball = if (p.starting) tui.widgets.horizon.bigFrom(p.surf, p.edge) else p.edge -| tui.widgets.horizon.ball_cols;
+        return ball -| (text_x + 1);
     }
 
     fn write(p: *Page, y: u16, rows: u16) void {
