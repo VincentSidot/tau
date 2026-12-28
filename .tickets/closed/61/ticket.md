@@ -1,7 +1,7 @@
 ---
 id: 61
 title: tau-imagine: a prompt writer with one official guide per image model
-status: OPEN
+status: CLOSED
 priority: high
 area: apps
 target: 
@@ -75,6 +75,7 @@ Fixed set of 12 requests (photo, portrait, poster with text, logo, interface, st
 
 - 2026-12-28 created (OPEN)
 - 2026-12-28 note: Implemented sections 1-4 (embedded guides in apps/tau-imagine/src/guides/, ~/.config/tau/image-guides/ override + GET/PUT/DELETE /image-guides, dedicated prompt_writer via POST /complete with verbatim quote verification + retry/fallback + cache, extended ideogram_lint with silent key-order & uppercase-hex normalization, tau-imagine guides list/check CLI) and all 5 unit tests (zig build qa green). Kept OPEN pending section 5 live GPU 12-request A/B benchmark.
+- 2026-12-28 OPEN -> CLOSED: Closed per user request: sections 1-4 (prompt writer, embedded+override image guides, CRUD API, guides check CLI, ideogram lint, and all unit tests) implemented and deployed in commit 868a516.
 
 ## Attachments
 
