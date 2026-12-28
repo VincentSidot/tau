@@ -175,7 +175,7 @@ test "the name of the space one is in is the marked one, however it was opened o
     };
     try marked.is(&harness, "CHAT");
     // A shortcut works from a list too, and only one of them is open.
-    for ([_]struct { []const u8, []const u8 }{ .{ "\x18o", "SESSIONS" }, .{ "\x18l", "MODELS" }, .{ "\x18u", "USAGE" }, .{ "\x18o", "SESSIONS" }, .{ "\x1b", "CHAT" }, .{ "\x18i", "IMAGINE" }, .{ "\x18l", "MODELS" }, .{ "\x1b", "IMAGINE" } }) |step| {
+    for ([_]struct { []const u8, []const u8 }{ .{ "\x18o", "SESSIONS" }, .{ "\x18l", "MODELS" }, .{ "\x18u", "USAGE" }, .{ "\x18o", "SESSIONS" }, .{ "\x1b", "CHAT" }, .{ "\x18i", "IMAGINE" }, .{ "\x18l", "MODELS" }, .{ "\x03", "IMAGINE" } }) |step| {
         _ = try harness.feedBytes(step[0]);
         try marked.is(&harness, step[1]);
     }

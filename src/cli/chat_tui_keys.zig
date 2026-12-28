@@ -235,6 +235,12 @@ pub fn handleKey(
         return;
     }
 
+    if (k.isCtrlC() and chat_spaces.isOver(self)) {
+        chat_spaces.close(self);
+        ctx.markDirty();
+        return;
+    }
+
     // 3. Interactive `/model` picker modal takes priority when open.
     if (self.model_ui.handleKey(self, k, ctx)) return;
 
@@ -261,7 +267,7 @@ pub fn handleKey(
             ctx.markDirty();
             return;
         }
-        if (!k.isCtrlC()) return;
+        return;
     }
 
     // When the Agent Inspector panel is open and focused, route navigation/steer/cancel keys to it.
