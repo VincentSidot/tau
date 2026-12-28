@@ -34,11 +34,20 @@ pub const McpMode = enum {
     both,
 };
 
+/// Pooling scope for an MCP server configured in `mcp.zon` (`#58`).
+/// - `.cwd`: one pooled child process per `(name, cwd, exec)` (default, project-scoped).
+/// - `.global`: one pooled child process shared across all sessions/directories by `(name, exec)`.
+pub const McpScope = enum {
+    cwd,
+    global,
+};
+
 /// Schema for one entry in `mcp.zon` (stdio MCP server, e.g. `kerr`).
 pub const McpServerSpec = struct {
     name: []const u8,
     exec: []const []const u8,
     mode: McpMode = .direct,
+    scope: McpScope = .cwd,
 };
 
 /// Root schema for `mcp.zon`.

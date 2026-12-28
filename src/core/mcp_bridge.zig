@@ -80,7 +80,11 @@ pub const McpBridge = struct {
         errdefer b.deinit(gpa);
 
         for (servers) |srv| {
-            var client = mcp.Client.connect(gpa, io, srv.exec, cwd) catch |err| {
+            const effective_cwd: []const u8 = switch (srv.scope) {
+                .global => "",
+                .cwd => cwd,
+            };
+            var client = mcp.Client.connect(gpa, io, srv.exec, effective_cwd) catch |err| {
                 log.warn("mcp server '{s}' connect failed: {t}", .{ srv.name, err });
                 continue;
             };
@@ -157,7 +161,11 @@ pub const McpBridge = struct {
                 const res = self.clients.items[e.client_idx].callToolMultimodal(e.remote_name, arguments_json) catch |err| {
                     return .{ .output = try gpa.print("error: mcp tool '{s}' failed: {t}", .{ name, err }), .exit_code = 1 };
                 };
-                return .{ .output = res.output, .images = res.images, .exit_code = 0 };
+                return .{
+                    .output = res.output,
+                    .images = res.images,
+                    .exit_code = if (res.is_error) 1 else 0,
+                };
             }
         }
         return .{ .output = try gpa.print("error: unknown mcp tool '{s}'", .{name}), .exit_code = 1 };

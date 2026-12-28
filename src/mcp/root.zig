@@ -25,6 +25,8 @@ pub const ToolInfo = struct {
 pub const CallResult = struct {
     output: []u8,
     images: [][]u8 = &.{},
+    /// True when the MCP server flagged a tool-level error via `result.isError: true` (`#58`).
+    is_error: bool = false,
 
     /// Releases owned text output and any `data:<mime>;base64,...` image URIs.
     pub fn deinit(self: *CallResult, gpa: Allocator) void {
@@ -202,6 +204,11 @@ pub const Client = struct {
         const res = parsed.value.object.get("result") orelse return error.ProtocolError;
         if (res != .object) return error.ProtocolError;
 
+        const is_error: bool = if (res.object.get("isError")) |ie|
+            (ie == .bool and ie.bool)
+        else
+            false;
+
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(self.gpa);
         var imgs: std.ArrayList([]u8) = .empty;
@@ -248,6 +255,7 @@ pub const Client = struct {
         return .{
             .output = text_owned,
             .images = try imgs.toOwnedSlice(self.gpa),
+            .is_error = is_error,
         };
     }
 
@@ -384,7 +392,34 @@ test "MCP callToolMultimodal extracts text and image content blocks" {
 
     var res = try client.callToolMultimodal("crop", "{}");
     defer res.deinit(gpa);
+    try std.testing.expect(!res.is_error);
     try std.testing.expectEqualStrings("crop ok", res.output);
     try std.testing.expectEqual(@as(usize, 1), res.images.len);
     try std.testing.expectEqualStrings("data:image/png;base64,AAAA", res.images[0]);
+}
+
+test "MCP callToolMultimodal propagates result.isError without protocol error (#58)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const mock_script =
+        \\while IFS= read -r line; do
+        \\  case "$line" in
+        \\    *'"method":"initialize"'*)
+        \\      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05"}}\n'
+        \\      ;;
+        \\    *'"method":"tools/call"'*)
+        \\      printf '{"jsonrpc":"2.0","id":2,"result":{"isError":true,"content":[{"type":"text","text":"dlp_violation"}]}}\n'
+        \\      ;;
+        \\  esac
+        \\done
+    ;
+
+    var client = try Client.connect(gpa, io, &.{ "/bin/sh", "-c", mock_script }, "/tmp");
+    defer client.deinit();
+
+    var res = try client.callToolMultimodal("knowledge", "{}");
+    defer res.deinit(gpa);
+    try std.testing.expect(res.is_error);
+    try std.testing.expectEqualStrings("dlp_violation", res.output);
 }

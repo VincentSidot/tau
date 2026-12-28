@@ -171,15 +171,18 @@ pub fn runCompact(
     errdefer gpa.free(summary);
 
     const cmp = try engine.store.commitCompact(session_id, summary);
+    var head_id = cmp.node_id;
     errdefer {
-        gpa.free(cmp.node_id);
+        gpa.free(head_id);
         gpa.free(cmp.old_ns);
         gpa.free(cmp.new_ns);
     }
 
+    try reinjectMcpInstructions(engine, gpa, session_id, &cfg, owned_refs.refs.cwd, &head_id);
+
     const evicted = client.evictNamespace(gpa, cmp.old_ns);
     const comp_num = engine.ctx_tracker.recordCompaction(session_id);
-    syncVoidCompactionView(engine, gpa, session_id, comp_num, cmp.node_id, cmp.old_ns, cmp.new_ns, 0, 0);
+    syncVoidCompactionView(engine, gpa, session_id, comp_num, head_id, cmp.old_ns, cmp.new_ns, 0, 0);
     if (cfg.on_compact_hooks.len > 0) {
         const hook_body = try std.json.Stringify.valueAlloc(gpa, .{
             .hook = "on_compact",
@@ -192,7 +195,7 @@ pub fn runCompact(
         try engine.tools_reg.runNotifyHooks(gpa, cfg.on_compact_hooks, owned_refs.refs.cwd, hook_body);
     }
     return .{
-        .head = cmp.node_id,
+        .head = head_id,
         .old_namespace = cmp.old_ns,
         .new_namespace = cmp.new_ns,
         .evicted_cache = evicted,
@@ -283,7 +286,14 @@ pub fn commitModelCompact(
         gpa.free(cmp.new_ns);
     }
 
-    // 4. Re-append `:keep-last` clean turns under the new `.compact` head.
+    var cfg = try engine.tools_reg.loadConfig(gpa, owned_refs.refs.cwd);
+    defer cfg.deinit();
+
+    // 4. Re-inject MCP server instructions immediately after the `.compact` summary
+    // on the fresh KV namespace, before any preserved `:keep-last` turns (`#58`).
+    try reinjectMcpInstructions(engine, gpa, session_id, &cfg, owned_refs.refs.cwd, &head_id);
+
+    // 5. Re-append `:keep-last` clean turns under the new head.
     for (kept_turns.items) |km| {
         const next_id = try engine.store.appendNode(session_id, .{
             .id = "",
@@ -298,8 +308,6 @@ pub fn commitModelCompact(
     const comp_num = engine.ctx_tracker.recordCompaction(session_id);
     syncVoidCompactionView(engine, gpa, session_id, comp_num, head_id, cmp.old_ns, cmp.new_ns, kept_imgs.items.len, kept_turns.items.len);
 
-    var cfg = try engine.tools_reg.loadConfig(gpa, owned_refs.refs.cwd);
-    defer cfg.deinit();
     if (cfg.on_compact_hooks.len > 0) {
         const hook_body = try std.json.Stringify.valueAlloc(gpa, .{
             .hook = "on_compact",
@@ -320,6 +328,28 @@ pub fn commitModelCompact(
         .evicted_cache = evicted,
         .summary = full_summary,
     };
+}
+
+fn reinjectMcpInstructions(
+    engine: *core.Engine,
+    gpa: Allocator,
+    session_id: []const u8,
+    cfg: *const tools.config.LoadedConfig,
+    cwd: []const u8,
+    head_id: *[]u8,
+) core.Error!void {
+    if (cfg.mcp_servers.len == 0) return;
+    var mcp_bridge = try McpBridge.fromPool(gpa, &engine.mcp_pool, cfg.mcp_servers, cwd);
+    defer mcp_bridge.deinit(gpa);
+    if (mcp_bridge.instructions.items.len == 0) return;
+
+    const inst_id = try engine.store.appendNode(session_id, .{
+        .id = "",
+        .kind = .system,
+        .content = mcp_bridge.instructions.items,
+    });
+    gpa.free(head_id.*);
+    head_id.* = inst_id;
 }
 
 fn collectKeptImages(

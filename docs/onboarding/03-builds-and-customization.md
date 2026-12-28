@@ -53,7 +53,23 @@ Execution contract: JSON args on `stdin`, `TAU_SESSION_ID` / `TAU_CWD` in env, `
 ```
 
 ### MCP Servers (`mcp.zon`)
-Zero-dep JSON-RPC 2.0 MCP stdio servers (`initialize`, `tools/list`, server `instructions` capture, multimodal `tools/call` supporting both `text` and `image` content blocks). Inspect merged tools anytime:
+Zero-dep JSON-RPC 2.0 MCP stdio servers (`initialize`, `tools/list`, server `instructions` capture & post-compaction re-injection, multimodal `tools/call` supporting `text` + `image` content blocks and `result.isError` propagation).
+
+```zig
+// ~/.config/tau/mcp.zon (or project override in <cwd>/.tau/mcp.zon)
+.{
+    .servers = .{
+        .{
+            .name = "kerr",
+            .exec = .{ "kerr", "mcp" },
+            .mode = .eval,     // .direct (default) | .eval (Lisp mcp/* only) | .both
+            .scope = .global,  // .cwd (default, per-dir child) | .global (one shared warm child)
+        },
+    },
+}
+```
+
+Inspect merged tools anytime:
 
 ```sh
 tau tools --cwd /path/to/project --json

@@ -5,6 +5,8 @@ const std = @import("std");
 const llm = @import("llm");
 const tools = @import("tools");
 const core = @import("root.zig");
+const compact_mod = @import("compact.zig");
+const eval_ctx_mod = @import("eval_ctx.zig");
 const eval_bridge = core.eval_bridge_mod;
 
 test "VoidFS /void/ mount works transparently through core read/edit tools without touching disk (#20)" {
@@ -557,4 +559,174 @@ test "hardened runCompact replaces oversized tool outputs and runs cut_off_retry
     try std.testing.expect(cmock.saw_placeholder);
     try std.testing.expect(cmock.saw_reasoning_off);
     try std.testing.expectEqualStrings("- Goal: done\n- Files: clean", out.summary);
+}
+
+test "runCompact and commitModelCompact re-inject MCP instructions after summary (#58)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_path);
+
+    const tau_dir = try gpa.print("{s}/.tau", .{root_path});
+    defer gpa.free(tau_dir);
+    try std.Io.Dir.cwd().createDirPath(io, tau_dir);
+
+    const write_file = struct {
+        fn w(io_: std.Io, path: []const u8, body: []const u8) !void {
+            var f = try std.Io.Dir.cwd().createFile(io_, path, .{ .truncate = true });
+            defer f.close(io_);
+            var buf: [1024]u8 = undefined;
+            var wr = f.writer(io_, &buf);
+            try wr.interface.writeAll(body);
+            try wr.interface.flush();
+        }
+    }.w;
+
+    const script_path = try gpa.print("{s}/mock_mcp.sh", .{root_path});
+    defer gpa.free(script_path);
+    try write_file(io, script_path,
+        \\cid=2
+        \\while IFS= read -r line; do
+        \\  case "$line" in
+        \\    *'"method":"initialize"'*)
+        \\      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","instructions":"Essential rule X"}}\n'
+        \\      ;;
+        \\    *'"method":"tools/list"'*)
+        \\      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"knowledge","description":"KB","inputSchema":{"type":"object","properties":{}}}]}}\n'
+        \\      ;;
+        \\    *'"method":"tools/call"'*)
+        \\      cid=$((cid + 1))
+        \\      printf '%s%d%s\n' '{"jsonrpc":"2.0","id":' "$cid" ',"result":{"isError":true,"content":[{"type":"text","text":"dlp_violation"}]}}'
+        \\      ;;
+        \\  esac
+        \\done
+        \\
+    );
+
+    const mcp_zon_path = try gpa.print("{s}/.tau/mcp.zon", .{root_path});
+    defer gpa.free(mcp_zon_path);
+    const mcp_zon_body = try gpa.print(
+        \\.{{
+        \\    .servers = .{{
+        \\        .{{
+        \\            .name = "kerr",
+        \\            .exec = .{{ "/bin/sh", "{s}" }},
+        \\            .mode = .eval,
+        \\            .scope = .global,
+        \\        }},
+        \\    }},
+        \\}}
+        \\
+    ,
+        .{script_path},
+    );
+    defer gpa.free(mcp_zon_body);
+    try write_file(io, mcp_zon_path, mcp_zon_body);
+
+    var eng = try core.Engine.init(gpa, io, root_path, null);
+    defer eng.deinit();
+    const sid = try eng.store.createSession(root_path, "qwen4-35b-a3b", "System prompt");
+    defer gpa.free(sid);
+
+    // Verify eval `(mcp/call ...)` surfaces `isError: true` as `:ok false` with `:error "dlp_violation"`.
+    {
+        var cfg = try eng.tools_reg.loadConfig(gpa, root_path);
+        defer cfg.deinit();
+        try std.testing.expectEqual(@as(usize, 1), cfg.mcp_servers.len);
+        try std.testing.expectEqual(tools.config.McpScope.global, cfg.mcp_servers[0].scope);
+
+        var bridge = try core.mcp_bridge_mod.McpBridge.fromPool(gpa, &eng.mcp_pool, cfg.mcp_servers, root_path);
+        defer bridge.deinit(gpa);
+        const vfs = try eng.workspaces.getOrCreate(sid);
+        var noop_mock: llm.MockClient = .{ .replies = &.{} };
+        var cancel0 = std.atomic.Value(bool).init(false);
+        var er = try eval_bridge.execEval(.{
+            .engine = &eng,
+            .gpa = gpa,
+            .cfg = &cfg,
+            .mcp_bridge = &bridge,
+            .vfs = vfs,
+            .session_id = sid,
+            .session_cwd = root_path,
+            .client = noop_mock.client(),
+            .cancel_flag = &cancel0,
+        }, "{\"code\":\"(mcp/call \\\"kerr\\\" \\\"knowledge\\\" {})\"}");
+        defer er.deinit(gpa);
+        try std.testing.expectEqual(@as(i32, 0), er.exit_code);
+        try std.testing.expect(std.mem.find(u8, er.output, ":ok false") != null);
+        try std.testing.expect(std.mem.find(u8, er.output, "dlp_violation") != null);
+    }
+
+    // Turn 1: injects MCP instructions right after immutable position-0 system prompt.
+    var replies = [_]llm.MockReply{
+        .{ .content = "First answer." },
+        .{ .content = "Compacted summary from runCompact." },
+    };
+    var mock: llm.MockClient = .{ .replies = &replies };
+    var cancel = std.atomic.Value(bool).init(false);
+    var t1 = try eng.runTurn(gpa, sid, .{ .content = "Hello" }, mock.client(), null, &cancel);
+    defer t1.deinit(gpa);
+
+    // 1. Test `runCompact`: branch must be [system(n1), compact, system(MCP instructions)].
+    var cmp1 = try eng.runCompact(gpa, sid, .{}, mock.client(), &cancel);
+    defer cmp1.deinit(gpa);
+
+    {
+        var branch1 = try eng.store.linearizeHead(sid);
+        defer branch1.deinit();
+        var non_meta: [8]@import("protocol").SessionNode = undefined;
+        var n_len: usize = 0;
+        for (branch1.nodes) |n| {
+            if (n.kind == .meta) continue;
+            non_meta[n_len] = n;
+            n_len += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 3), n_len);
+        try std.testing.expectEqual(@import("protocol").NodeKind.system, non_meta[0].kind);
+        try std.testing.expectEqualStrings("System prompt", non_meta[0].content.?);
+        try std.testing.expectEqual(@import("protocol").NodeKind.compact, non_meta[1].kind);
+        try std.testing.expectEqual(@import("protocol").NodeKind.system, non_meta[2].kind);
+        try std.testing.expect(std.mem.find(u8, non_meta[2].content.?, "Essential rule X") != null);
+    }
+
+    // Append a fresh user/assistant turn so `:keep-last 1` preserves it after MCP instructions.
+    const usr2 = try eng.store.appendNode(sid, .{ .id = "", .kind = .user, .content = "Recent user turn" });
+    defer gpa.free(usr2);
+    const asst2 = try eng.store.appendNode(sid, .{ .id = "", .kind = .assistant, .content = "Recent assistant turn" });
+    defer gpa.free(asst2);
+
+    // 2. Test `commitModelCompact`: branch must be [system(n1), compact, system(MCP instructions), user, assistant].
+    var model_summary = "Model-driven summary".*;
+    const pending: eval_ctx_mod.PendingCompact = .{
+        .summary = &model_summary,
+        .keep_last = 1,
+    };
+    var cmp2 = try compact_mod.commitModelCompact(&eng, gpa, sid, &pending, mock.client());
+    defer cmp2.deinit(gpa);
+
+    {
+        var branch2 = try eng.store.linearizeHead(sid);
+        defer branch2.deinit();
+        var non_meta: [8]@import("protocol").SessionNode = undefined;
+        var n_len: usize = 0;
+        for (branch2.nodes) |n| {
+            if (n.kind == .meta) continue;
+            non_meta[n_len] = n;
+            n_len += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 5), n_len);
+        try std.testing.expectEqual(@import("protocol").NodeKind.system, non_meta[0].kind);
+        try std.testing.expectEqualStrings("System prompt", non_meta[0].content.?);
+        try std.testing.expectEqual(@import("protocol").NodeKind.compact, non_meta[1].kind);
+        try std.testing.expect(std.mem.find(u8, non_meta[1].content.?, "Model-driven summary") != null);
+        try std.testing.expectEqual(@import("protocol").NodeKind.system, non_meta[2].kind);
+        try std.testing.expect(std.mem.find(u8, non_meta[2].content.?, "Essential rule X") != null);
+        try std.testing.expectEqual(@import("protocol").NodeKind.user, non_meta[3].kind);
+        try std.testing.expectEqualStrings("Recent user turn", non_meta[3].content.?);
+        try std.testing.expectEqual(@import("protocol").NodeKind.assistant, non_meta[4].kind);
+        try std.testing.expectEqualStrings("Recent assistant turn", non_meta[4].content.?);
+    }
 }
