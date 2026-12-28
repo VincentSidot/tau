@@ -208,6 +208,14 @@ pub const MemStore = struct {
         return false;
     }
 
+    /// Returns `true` when RAM-only `--private` session `sid` exists.
+    pub fn hasSession(self: *const MemStore, sid: []const u8) bool {
+        for (self.entries.items) |e| {
+            if (std.mem.eql(u8, e.id, sid)) return true;
+        }
+        return false;
+    }
+
     fn findMut(self: *MemStore, sid: []const u8) ?*MemSession {
         for (self.entries.items) |*e| {
             if (std.mem.eql(u8, e.id, sid)) return e;

@@ -76,7 +76,36 @@ pub fn writeArtifact(st: *store.Store, sid: []const u8, rel: []const u8, bytes: 
     if (protocol.isPrivateSessionId(sid)) {
         return st.mem.putArtifact(st.gpa, sid, rel, bytes);
     }
-    const mode = try resolveDiskModeLocked(st, sid);
+    const mode = try resolveDiskModeLocked(st, sid, true);
+    try writeDiskArtifactLocked(st, sid, mode, rel, bytes);
+}
+
+/// Atomically allocates the next sequential `ref_rNN.png` for `sid` and writes `bytes`
+/// under a single `Store.mu` lock so a concurrent delete leaves nothing behind (`#67`).
+pub fn uploadNextRef(st: *store.Store, sid: []const u8, bytes: []const u8) store.Error!u32 {
+    try store_io.validateSessionId(sid);
+    if (bytes.len > max_artifact_bytes) return error.ArtifactQuotaExceeded;
+
+    st.mu.lockUncancelable(st.io);
+    defer st.mu.unlock(st.io);
+
+    if (protocol.isPrivateSessionId(sid)) {
+        if (!st.mem.hasSession(sid)) return error.SessionNotFound;
+        const next_n = try nextRefNumberLocked(st, sid);
+        var rel_buf: [64]u8 = undefined;
+        const rel = std.mem.print(&rel_buf, "refs/ref_r{d:0>2}.png", .{next_n}) catch return error.InvalidSessionId;
+        try st.mem.putArtifact(st.gpa, sid, rel, bytes);
+        return next_n;
+    }
+    const mode = try resolveDiskModeLocked(st, sid, true);
+    const next_n = try nextRefNumberLocked(st, sid);
+    var rel_buf: [64]u8 = undefined;
+    const rel = std.mem.print(&rel_buf, "refs/ref_r{d:0>2}.png", .{next_n}) catch return error.InvalidSessionId;
+    try writeDiskArtifactLocked(st, sid, mode, rel, bytes);
+    return next_n;
+}
+
+fn writeDiskArtifactLocked(st: *store.Store, sid: []const u8, mode: DiskMode, rel: []const u8, bytes: []const u8) store.Error!void {
     const root = st.gpa.print("{s}/{s}.artifacts", .{ st.dir_path, sid }) catch return error.OutOfMemory;
     defer st.gpa.free(root);
     try ensureArtifactDirs0700(st.gpa, st.io, root, rel);
@@ -118,7 +147,7 @@ fn readArtifactLocked(st: *store.Store, gpa: Allocator, sid: []const u8, rel: []
     if (protocol.isPrivateSessionId(sid)) {
         return st.mem.getArtifactAlloc(gpa, sid, rel);
     }
-    const mode = try resolveDiskModeLocked(st, sid);
+    const mode = try resolveDiskModeLocked(st, sid, false);
     const plain_path = gpa.print("{s}/{s}.artifacts/{s}", .{ st.dir_path, sid, rel }) catch return error.OutOfMemory;
     defer gpa.free(plain_path);
 
@@ -161,6 +190,15 @@ pub fn nextRefNumber(st: *store.Store, sid: []const u8) store.Error!u32 {
     st.mu.lockUncancelable(st.io);
     defer st.mu.unlock(st.io);
 
+    if (protocol.isPrivateSessionId(sid)) {
+        if (!st.mem.hasSession(sid)) return error.SessionNotFound;
+    } else {
+        _ = try resolveDiskModeLocked(st, sid, false);
+    }
+    return nextRefNumberLocked(st, sid);
+}
+
+fn nextRefNumberLocked(st: *store.Store, sid: []const u8) store.Error!u32 {
     var names: std.ArrayList([]u8) = .empty;
     defer {
         for (names.items) |n| st.gpa.free(n);
@@ -180,14 +218,17 @@ pub fn nextRefNumber(st: *store.Store, sid: []const u8) store.Error!u32 {
     return max_n + 1;
 }
 
-/// Renders the full JSON manifest for `GET /sessions/:id/artifacts`, enforcing vault lock (`423`).
+/// Renders the full JSON manifest for `GET /sessions/:id/artifacts`, enforcing session
+/// existence (`404`) and vault lock (`423`) (`#53`, `#67`).
 pub fn listArtifactsJson(st: *store.Store, gpa: Allocator, sid: []const u8) store.Error![]u8 {
     try store_io.validateSessionId(sid);
     st.mu.lockUncancelable(st.io);
     defer st.mu.unlock(st.io);
 
-    if (!protocol.isPrivateSessionId(sid)) {
-        const mode = try resolveDiskModeLocked(st, sid);
+    if (protocol.isPrivateSessionId(sid)) {
+        if (!st.mem.hasSession(sid)) return error.SessionNotFound;
+    } else {
+        const mode = try resolveDiskModeLocked(st, sid, false);
         if (mode == .encrypted and !st.vault.unlocked) return error.VaultLocked;
     }
 
@@ -386,7 +427,12 @@ pub fn deleteOrphanArtifact(st: *store.Store, sid: []const u8) store.Error!bool 
 
 const DiskMode = enum { encrypted, plain };
 
-fn resolveDiskModeLocked(st: *store.Store, sid: []const u8) store.Error!DiskMode {
+/// Proves the on-disk storage mode for `sid` under `st.mu` (`#67`).
+/// - Unknown or deleted sessions ALWAYS return `error.SessionNotFound` (`404`).
+/// - With a vault initialized, writes NEVER fall back to cleartext: locked vault
+///   refuses with `error.VaultLocked` (`423`), and pre-vault cleartext sessions
+///   stay readable and are transparently encrypted on their next write.
+fn resolveDiskModeLocked(st: *store.Store, sid: []const u8, for_write: bool) store.Error!DiskMode {
     if (try vault_io.isEncryptedSession(st.gpa, st.io, st.dir_path, sid)) {
         if (!st.vault.unlocked) return error.VaultLocked;
         return .encrypted;
@@ -395,10 +441,16 @@ fn resolveDiskModeLocked(st: *store.Store, sid: []const u8) store.Error!DiskMode
     defer st.gpa.free(plain_refs);
     if (std.Io.Dir.cwd().openFile(st.io, plain_refs, .{ .mode = .read_only })) |f| {
         f.close(st.io);
+        if (for_write and st.vault.initialized) {
+            if (!st.vault.unlocked) return error.VaultLocked;
+            try vault_io.migrateOneSessionLocked(st, sid);
+            return .encrypted;
+        }
         return .plain;
-    } else |err| log.debug("plain refs probe skipped for {s}: {t}", .{ sid, err });
-    if (st.vault.initialized and !st.vault.unlocked) return error.VaultLocked;
-    return .plain;
+    } else |err| switch (err) {
+        error.FileNotFound => return error.SessionNotFound,
+        else => return error.IoFailed,
+    }
 }
 
 fn sessionRefsExistLocked(st: *store.Store, sid: []const u8) store.Error!bool {

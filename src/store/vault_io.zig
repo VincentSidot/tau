@@ -385,7 +385,9 @@ pub fn migratePlainSessionsLocked(st: *store.Store) store.Error!protocol.vault.V
     return .{ .migrated = migrated, .skipped = skipped, .failed = failed };
 }
 
-fn migrateOneSessionLocked(st: *store.Store, sid: []const u8) store.Error!void {
+/// Atomically encrypts a single cleartext session (`<sid>.refs.json`, `<sid>.jsonl`,
+/// `<sid>.media/*`, and `<sid>.artifacts/*`) under a fresh `DEK_session`. Caller MUST hold `st.mu`.
+pub fn migrateOneSessionLocked(st: *store.Store, sid: []const u8) store.Error!void {
     var refs = try store_io.loadRefsFile(st.gpa, st.io, st.dir_path, sid);
     defer refs.deinit();
     var nodes = try store_io.loadAllNodesFile(st.gpa, st.io, st.dir_path, sid);
