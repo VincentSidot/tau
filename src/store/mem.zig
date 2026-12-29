@@ -393,6 +393,22 @@ pub const MemStore = struct {
         return false;
     }
 
+    /// Returns `true` when `--private` session `sid` has any stored media entry (`#104`).
+    pub fn hasAnyMedia(self: *const MemStore, sid: []const u8) bool {
+        for (self.entries.items) |e| {
+            if (std.mem.eql(u8, e.id, sid)) return e.media.count() > 0;
+        }
+        return false;
+    }
+
+    /// Returns `true` when `--private` session `sid` has any stored artifact entry (`#104`).
+    pub fn hasAnyArtifact(self: *const MemStore, sid: []const u8) bool {
+        for (self.entries.items) |e| {
+            if (std.mem.eql(u8, e.id, sid)) return e.artifacts.count() > 0;
+        }
+        return false;
+    }
+
     fn findMut(self: *MemStore, sid: []const u8) ?*MemSession {
         for (self.entries.items) |*e| {
             if (std.mem.eql(u8, e.id, sid)) return e;

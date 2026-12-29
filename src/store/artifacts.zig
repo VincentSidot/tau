@@ -260,6 +260,32 @@ pub fn artifactsDirPathAlloc(gpa: Allocator, dir_path: []const u8, sid: []const 
     return gpa.print("{s}/{s}.artifacts", .{ dir_path, sid }) catch return error.OutOfMemory;
 }
 
+/// Returns `true` when `sid` has any stored artifact or uploaded reference image (plain, encrypted, or RAM, `#104`).
+pub fn hasAnyArtifact(st: *store.Store, sid: []const u8) bool {
+    st.mu.lockUncancelable(st.io);
+    defer st.mu.unlock(st.io);
+    if (protocol.isPrivateSessionId(sid)) return st.mem.hasAnyArtifact(sid);
+    const root = st.gpa.print("{s}/{s}.artifacts", .{ st.dir_path, sid }) catch return false;
+    defer st.gpa.free(root);
+    var dir = std.Io.Dir.cwd().openDir(st.io, root, .{ .iterate = true }) catch return false;
+    defer dir.close(st.io);
+    var it = dir.iterate();
+    while (it.next(st.io) catch null) |entry| {
+        if (entry.kind == .file and !std.mem.endsWith(u8, entry.name, ".tmp")) return true;
+        if (entry.kind == .directory) {
+            const sub_path = st.gpa.print("{s}/{s}", .{ root, entry.name }) catch continue;
+            defer st.gpa.free(sub_path);
+            var sdir = std.Io.Dir.cwd().openDir(st.io, sub_path, .{ .iterate = true }) catch continue;
+            defer sdir.close(st.io);
+            var sit = sdir.iterate();
+            while (sit.next(st.io) catch null) |se| {
+                if (se.kind == .file and !std.mem.endsWith(u8, se.name, ".tmp")) return true;
+            }
+        }
+    }
+    return false;
+}
+
 /// Best-effort recursive removal of `adir` (`<dir_path>/<sid>.artifacts`).
 pub fn deleteArtifactsDirPath(st: *store.Store, sid: []const u8, adir: []const u8) void {
     std.Io.Dir.cwd().deleteTree(st.io, adir) catch |err| {

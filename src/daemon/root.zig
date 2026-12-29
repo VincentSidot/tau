@@ -16,6 +16,8 @@ pub const grants_mod = @import("grants.zig");
 pub const runs_mod = @import("runs.zig");
 /// Daemon-wide `/events` hub and notification manager (`#56`).
 pub const notify_mod = @import("notify.zig");
+/// Automatic cleanup of abandoned empty sessions older than 24 h (`#104`).
+pub const empty_reaper = @import("empty_reaper.zig");
 /// Background SSE relay for upstream Neutrino `/v1/vram/events` (`#64`).
 pub const vram_relay_mod = @import("vram_relay.zig");
 /// Daemon-owned curated image LoRA choices (`~/.config/tau/image-loras.zon`, `#69`).
@@ -128,6 +130,9 @@ pub const Daemon = struct {
     notify: notify_mod.NotificationManager,
     voice_hub: voice_ws_mod.VoiceHub = .{},
     mcp_cfg_hashes: std.StringHashMapUnmanaged(u64) = .empty,
+    session_event_streams: std.StringHashMapUnmanaged(u32) = .empty,
+    last_empty_reap_s: i64 = 0,
+    test_now_s: ?i64 = null,
     default_folder: ?[]u8 = null,
     vram_relay: ?*vram_relay_mod.VramRelay = null,
     reaper_thread: ?std.Thread = null,
@@ -212,6 +217,11 @@ pub const Daemon = struct {
             var hit = self.mcp_cfg_hashes.keyIterator();
             while (hit.next()) |k| self.gpa.free(k.*);
             self.mcp_cfg_hashes.deinit(self.gpa);
+        }
+        {
+            var sit = self.session_event_streams.keyIterator();
+            while (sit.next()) |k| self.gpa.free(k.*);
+            self.session_event_streams.deinit(self.gpa);
         }
         if (self.default_folder) |df| {
             self.gpa.free(df);
@@ -512,6 +522,68 @@ pub const Daemon = struct {
         }
     }
 
+    /// Returns current Unix timestamp in seconds (or `test_now_s` override in deterministic tests).
+    pub fn currentUnixSec(self: *Daemon) i64 {
+        if (self.test_now_s) |t| return t;
+        return @intCast(@divTrunc(std.Io.Clock.real.now(self.io).nanoseconds, std.time.ns_per_s));
+    }
+
+    /// Marks an open per-session `/events` SSE stream on `sid` so background reapers skip it (`#104`).
+    pub fn enterSessionEventStream(self: *Daemon, sid: []const u8) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.session_event_streams.getPtr(sid)) |cnt| {
+            cnt.* += 1;
+            return;
+        }
+        const key = self.gpa.dupe(u8, sid) catch return;
+        self.session_event_streams.put(self.gpa, key, 1) catch self.gpa.free(key);
+    }
+
+    /// Unmarks a closed per-session `/events` SSE stream on `sid` (`#104`).
+    pub fn leaveSessionEventStream(self: *Daemon, sid: []const u8) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.session_event_streams.getPtr(sid)) |cnt| {
+            if (cnt.* > 1) {
+                cnt.* -= 1;
+                return;
+            }
+        }
+        if (self.session_event_streams.fetchRemove(sid)) |kv| {
+            self.gpa.free(kv.key);
+        }
+    }
+
+    /// Returns `true` when at least one `GET /sessions/:id/events` stream is open for `sid` (`#104`).
+    pub fn hasSessionEventStream(self: *Daemon, sid: []const u8) bool {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return (self.session_event_streams.get(sid) orelse 0) > 0;
+    }
+
+    /// Runs an immediate empty-session reap sweep (used on vault unlock and tests, `#104`).
+    pub fn reapEmptySessionsNow(self: *Daemon) usize {
+        if (self.isVaultLocked()) return 0;
+        const now_s = self.currentUnixSec();
+        self.mu.lockUncancelable(self.io);
+        self.last_empty_reap_s = now_s;
+        self.mu.unlock(self.io);
+        return empty_reaper.reapEmptySessionsAt(self, now_s);
+    }
+
+    /// Runs an empty-session reap sweep on startup and then once every 24 h (`#104`).
+    pub fn reapEmptySessionsIfDue(self: *Daemon) usize {
+        if (self.isVaultLocked()) return 0;
+        const now_s = self.currentUnixSec();
+        self.mu.lockUncancelable(self.io);
+        const due = self.last_empty_reap_s == 0 or (now_s - self.last_empty_reap_s >= empty_reaper.empty_session_ttl_s);
+        if (due) self.last_empty_reap_s = now_s;
+        self.mu.unlock(self.io);
+        if (!due) return 0;
+        return empty_reaper.reapEmptySessionsAt(self, now_s);
+    }
+
     /// Deletes any `--private` session idle for at least `config.private_idle_ttl_s` with
     /// no active turn, no SSE subscriber, and no open voice WebSocket (`#91`).
     pub fn reapIdlePrivateSessions(self: *Daemon) usize {
@@ -550,6 +622,7 @@ pub const Daemon = struct {
     }
 
     fn privateReaperWorker(self: *Daemon) void {
+        _ = self.reapEmptySessionsIfDue();
         const ttl_ms: i64 = if (self.config.private_idle_ttl_s > 0) self.config.private_idle_ttl_s * 1000 else 30_000;
         const step_ms: i64 = @min(@as(i64, 30_000), @max(@as(i64, 500), ttl_ms));
         while (!self.stop_flag.load(.acquire)) {
@@ -564,6 +637,7 @@ pub const Daemon = struct {
             self.mu.unlock(self.io);
             if (self.stop_flag.load(.acquire)) break;
             self.flushHeldApprovals();
+            _ = self.reapEmptySessionsIfDue();
             if (self.config.private_idle_ttl_s > 0) _ = self.reapIdlePrivateSessions();
         }
     }
@@ -596,8 +670,8 @@ pub const Daemon = struct {
     pub fn serveForever(self: *Daemon) void {
         self.ensureRuntimeHooks();
         self.startVramRelay();
-        self.startPrivateReaper();
         autonomy_routes.startScheduler(self);
+        self.startPrivateReaper();
         signal_stop.install(self.server.socket.handle);
         defer signal_stop.clear();
         while (!signal_stop.stop_flag.load(.acquire) and !self.stop_flag.load(.acquire)) {
@@ -619,8 +693,8 @@ pub const Daemon = struct {
     pub fn serveUntilStopped(self: *Daemon) void {
         self.ensureRuntimeHooks();
         self.startVramRelay();
-        self.startPrivateReaper();
         autonomy_routes.startScheduler(self);
+        self.startPrivateReaper();
         while (!self.stop_flag.load(.acquire)) {
             const stream = self.server.accept(self.io) catch |err| {
                 if (self.stop_flag.load(.acquire)) break;
@@ -791,6 +865,7 @@ test {
     _ = @import("folders_87_test.zig");
     _ = @import("folders_titles_95_96_test.zig");
     _ = @import("private_91_test.zig");
+    _ = @import("empty_reaper_test.zig");
     _ = @import("progress_100_test.zig");
     _ = @import("media_routes.zig");
     _ = @import("vault_routes.zig");

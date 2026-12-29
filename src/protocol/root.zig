@@ -209,6 +209,8 @@ pub const SessionRefs = struct {
     /// True once the automatic title has had its one-time post-turn-3 second look (`#96`).
     title_auto_refined: ?bool = null,
     project: ?[]const u8 = null,
+    /// Origin of `project` (`"manual"` via PATCH, `"mode"` from mode default_project, or `null` for legacy refs, `#104`).
+    project_source: ?[]const u8 = null,
     ui_pinned: ?bool = null,
     archived: ?bool = null,
     kind: ?[]const u8 = null,

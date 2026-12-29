@@ -40,6 +40,7 @@ pub const MetadataPatch = struct {
     title: FieldPatch([]const u8) = .keep,
     title_source: FieldPatch([]const u8) = .keep,
     project: FieldPatch([]const u8) = .keep,
+    project_source: FieldPatch([]const u8) = .keep,
     pinned: FieldPatch(bool) = .keep,
     archived: FieldPatch(bool) = .keep,
     kind: FieldPatch([]const u8) = .keep,
@@ -81,6 +82,11 @@ pub fn parsePatchJson(arena: Allocator, raw: []const u8) PatchError!MetadataPatc
     }
     if (obj.get("project")) |v| {
         patch.project = try parseStrField(arena, v, max_project_len);
+        patch.project_source = switch (patch.project) {
+            .set => .{ .set = "manual" },
+            .clear => .clear,
+            .keep => .keep,
+        };
     }
     if (obj.get("pinned") orelse obj.get("ui_pinned")) |v| {
         patch.pinned = try parseBoolField(v);
@@ -154,6 +160,11 @@ pub fn applyPatch(refs: protocol.SessionRefs, patch: MetadataPatch) protocol.Ses
         .keep => {},
         .clear => next.project = null,
         .set => |v| next.project = v,
+    }
+    switch (patch.project_source) {
+        .keep => {},
+        .clear => next.project_source = null,
+        .set => |v| next.project_source = v,
     }
     switch (patch.pinned) {
         .keep => {},

@@ -184,6 +184,7 @@ pub fn handleCreateSession(
             .mode = if (parsed.mode) |m| .{ .set = m } else .keep,
             .profile = if (eff_profile) |pr| .{ .set = pr } else .keep,
             .project = if (def_proj) |dp| .{ .set = dp } else .keep,
+            .project_source = if (def_proj != null) .{ .set = "mode" } else .keep,
         }) catch |err| {
             log.debug("initial session mode/profile patch skipped: {t}", .{err});
         };
@@ -581,6 +582,11 @@ pub fn handleSessionEvents(
         return;
     };
     check_refs.deinit();
+
+    const sid_guard = try d.gpa.dupe(u8, sid);
+    defer d.gpa.free(sid_guard);
+    d.enterSessionEventStream(sid_guard);
+    defer d.leaveSessionEventStream(sid_guard);
 
     var cursor: u64 = 0;
     if (routes.queryParam(query, "after")) |raw_after| {

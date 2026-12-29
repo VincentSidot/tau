@@ -562,6 +562,16 @@ pub const CronScheduler = struct {
         return count;
     }
 
+    /// Returns `true` when `session_id` has any scheduled job (active, paused, or finished, `#104`).
+    pub fn hasAnyJob(self: *CronScheduler, session_id: []const u8) bool {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        for (self.jobs.items) |j| {
+            if (std.mem.eql(u8, j.session_id, session_id)) return true;
+        }
+        return false;
+    }
+
     /// Advances turn counters for `:every-turns` jobs on `session_id` and schedules any that reached their cadence.
     pub fn onSessionTurnCompleted(self: *CronScheduler, session_id: []const u8) void {
         const now_ms = nowUnixMs(self.io);

@@ -242,6 +242,22 @@ pub fn mediaDirPathAlloc(gpa: Allocator, dir_path: []const u8, sid: []const u8) 
     return mediaDirPath(gpa, dir_path, sid) catch return error.OutOfMemory;
 }
 
+/// Returns `true` when `sid` has any uploaded/externalized sidecar media file (plain, encrypted, or RAM, `#104`).
+pub fn hasAnyMedia(st: *store.Store, sid: []const u8) bool {
+    st.mu.lockUncancelable(st.io);
+    defer st.mu.unlock(st.io);
+    if (protocol.isPrivateSessionId(sid)) return st.mem.hasAnyMedia(sid);
+    const mdir = mediaDirPath(st.gpa, st.dir_path, sid) catch return false;
+    defer st.gpa.free(mdir);
+    var dir = std.Io.Dir.cwd().openDir(st.io, mdir, .{ .iterate = true }) catch return false;
+    defer dir.close(st.io);
+    var it = dir.iterate();
+    while (it.next(st.io) catch null) |entry| {
+        if (entry.kind == .file and !std.mem.endsWith(u8, entry.name, ".tmp")) return true;
+    }
+    return false;
+}
+
 /// Collects 64-char hex SHA-256 digests of `sid`'s media that are NOT shared by any
 /// other active private session (or disk session `<other>.media/<sha>.*`), so `DELETE`
 /// can ask Neutrino to drop them (`DELETE /v1/media/:sha256`, `#91`).

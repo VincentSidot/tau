@@ -188,6 +188,7 @@ fn handleUnlock(
         try routes.respondStoreError(d.gpa, req, err);
         return;
     };
+    _ = d.reapEmptySessionsNow();
 
     const synced = d.engine.syncVaultKeyToNeutrino(d.activeLlmClient());
     try handleStatus(d, req, synced);
