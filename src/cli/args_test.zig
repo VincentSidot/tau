@@ -101,4 +101,14 @@ test "parseArgs covers fork, distill, compact, vault, skills, watch, and chat --
     const c30 = try parseArgs(&.{ "chat", "--desktop=pip", "--desktop-socket", "/tmp/d.sock" });
     try std.testing.expectEqual(protocol.desktop.DesktopMode.pip, c30.chat.desktop_mode.?);
     try std.testing.expectEqualStrings("/tmp/d.sock", c30.chat.desktop_socket.?);
+
+    // Each option of a conversation starts one.
+    const c31 = try parseArgs(&.{ "chat", "--voice", "amy", "--speed", "1.1", "--thinking", "low", "--hold", "--once" });
+    const talk = c31.chat.talk.?;
+    try std.testing.expectEqualStrings("amy", talk.voice.?);
+    try std.testing.expect(talk.pace.? == 110 and !talk.hands_free.? and talk.once and talk.lang == null);
+    try std.testing.expectEqualStrings("low", c31.chat.reasoning.?);
+    try std.testing.expect((try parseArgs(&.{ "chat", "--talk" })).chat.talk.?.hands_free == null);
+    try std.testing.expect((try parseArgs(&.{"chat"})).chat.talk == null);
+    for ([_][]const u8{ "0.4", "2", "nan", "fast" }) |n| try std.testing.expectError(error.InvalidNumber, parseArgs(&.{ "chat", "--speed", n }));
 }

@@ -97,6 +97,7 @@ In `tau chat`:
 - A thread works in the folder `tau chat` was started from, or in `--cwd`. When the daemon runs on a computer that does not have it, it is the daemon's own default folder.
 - Dictation is written down by the daemon (`POST /v1/audio/transcriptions`) from what `pw-cat`, `parec` or `sox` records; no sound is kept. Dictated words are underlined with dots, and typed again once corrected; a message says which ones it has (`dictated`). Over SSH there is none: the microphone is on the other side.
 - A conversation goes through `GET /sessions/:id/voice` of the daemon, which hears, decides and speaks; `tau chat` only records and plays. It needs a voice engine behind the daemon (`tau` says so when there is none).
+- `tau chat --talk [--voice amy] [--lang fr] [--speed 1.1] [--hold] [--thinking low] [--persona <text>] [--once]` starts with a conversation, in a new thread or in the one of `-s`; any of the options of the voice is enough. `--once` leaves after one answer and writes it on the standard output. What is changed during a conversation (voice, language, pace, hands free) is kept in `$XDG_STATE_HOME/tau/talk.json` (`~/.local/state/tau/talk.json`).
 - From 150 columns a second panel stands on the right: the film or the cloud, else the agents, the pictures, the step under way with its command and what came out, or tau at rest.
 - Pictures need the Kitty graphics protocol; elsewhere (tmux, plain terminals) they are drawn with quarter blocks, also when large (a move then draws the cells again, which is heavier over SSH).
 

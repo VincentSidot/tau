@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const protocol = @import("protocol");
+const Speaking = @import("talk_choices.zig").Asked;
 /// Vault CLI subcommand options and runner (`#32`).
 pub const vault_cmd = @import("vault_cmd.zig");
 
@@ -157,6 +158,8 @@ pub const Command = union(enum) {
         plain: bool = false,
         desktop_mode: ?protocol.desktop.DesktopMode = null,
         desktop_socket: ?[]const u8 = null,
+        /// It starts with a conversation.
+        talk: ?Speaking = null,
     },
     vault: struct {
         conn: ConnOpts = .{},
@@ -712,6 +715,7 @@ fn parseEventsArgs(rest: []const []const u8) ParseError!Command {
 }
 
 fn parseChatArgs(rest: []const []const u8) ParseError!Command {
+    var talk: ?Speaking = null;
     var conn: ConnOpts = .{};
     var sid: ?[]const u8 = null;
     var cwd: ?[]const u8 = null;
@@ -763,6 +767,8 @@ fn parseChatArgs(rest: []const []const u8) ParseError!Command {
             private = true;
         } else if (std.mem.eql(u8, f, "--plain")) {
             plain = true;
+        } else if (try Speaking.parse(&talk, rest, &i)) {
+            continue;
         } else if (std.mem.eql(u8, f, "--help") or std.mem.eql(u8, f, "-h")) {
             return .help;
         } else {
@@ -785,6 +791,7 @@ fn parseChatArgs(rest: []const []const u8) ParseError!Command {
         .plain = plain,
         .desktop_mode = desktop_mode,
         .desktop_socket = desktop_socket,
+        .talk = talk,
     } };
 }
 

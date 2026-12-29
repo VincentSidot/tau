@@ -9,6 +9,7 @@ const http = @import("http");
 const tui = @import("tui");
 const render = @import("render.zig");
 const Doors = @import("doors.zig").Doors;
+const Speaking = @import("talk_choices.zig").Asked;
 /// Thin client-side IPC bridge to `tau-desktop` (`#41`).
 pub const chat_desktop = @import("chat_desktop.zig");
 /// Raw-mode interactive TUI frontend for `tau chat`.
@@ -45,6 +46,10 @@ pub const ChatOptions = struct {
     desktop_socket: ?[]const u8 = null,
     doors: Doors = .{},
     term_env: tui.term.TermEnv = .{},
+    /// It starts with a conversation.
+    talk: ?Speaking = null,
+    /// Where the choices of a conversation are kept.
+    choices: ?[]const u8 = null,
 };
 
 /// Signal-safe `SIGINT` flag so `Ctrl+C` cancels an active turn without killing `tau chat`.
@@ -103,6 +108,8 @@ pub const ChatState = struct {
     event_cursor: u64 = 0,
     term_env: tui.term.TermEnv = .{},
     doors: Doors = .{},
+    talk: ?Speaking = null,
+    choices: ?[]const u8 = null,
     /// The session is one of tau-imagine: it gets what is said, and draws.
     draws: bool = false,
 
@@ -167,10 +174,17 @@ pub const ChatState = struct {
 /// Launches the interactive `tau chat` frontend (raw-mode TUI on a TTY,
 /// line-oriented REPL fallback when piped) and returns a POSIX exit code.
 pub fn run(gpa: Allocator, io: std.Io, opts: ChatOptions) u8 {
+    const is_tty = std.Io.File.stdin().isTty(io) catch false;
+    if (opts.talk) |t| {
+        if (!is_tty) {
+            render.writeStderr(io, "tau chat: a conversation needs a terminal\n");
+            return 2;
+        }
+        if (t.voice) |v| if (!hasVoice(gpa, io, opts.endpoint, v)) return 2;
+    }
     var state = initState(gpa, io, opts) orelse return 1;
     defer state.deinit();
 
-    const is_tty = std.Io.File.stdin().isTty(io) catch false;
     if (is_tty) {
         const rc = chat_tui.runInteractive(&state);
         finishSession(&state);
@@ -212,6 +226,23 @@ pub fn run(gpa: Allocator, io: std.Io, opts: ChatOptions) u8 {
 
     finishSession(&state);
     return 0;
+}
+
+/// Whether the daemon has the voice `name`; says which ones it has when it does not.
+fn hasVoice(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, name: []const u8) bool {
+    const Known = struct { voices: []const struct { id: []const u8 } = &.{} };
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    // What is wrong with the daemon is said by what comes next.
+    const known = http.getLeaky(Known, arena.allocator(), io, endpoint, "/voices") catch return true;
+    for (known.voices) |v| if (std.mem.eql(u8, v.id, name)) return true;
+    render.writeStderr(io, "tau chat: no voice has this name, there is:");
+    for (known.voices) |v| {
+        render.writeStderr(io, " ");
+        render.writeStderr(io, v.id);
+    }
+    render.writeStderr(io, "\n");
+    return false;
 }
 
 fn finishSession(st: *const ChatState) void {
@@ -312,6 +343,8 @@ fn initState(gpa: Allocator, io: std.Io, opts: ChatOptions) ?ChatState {
         .desktop_mode = opts.desktop_mode,
         .term_env = opts.term_env,
         .doors = opts.doors,
+        .talk = opts.talk,
+        .choices = opts.choices,
     };
     st.setOwnedOpt(&st.desktop_socket, opts.desktop_socket) catch {
         st.deinit();

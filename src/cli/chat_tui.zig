@@ -27,6 +27,7 @@ const chat_side = @import("chat_side.zig");
 const chat_start = @import("chat_start.zig");
 const chat_tui_keys = @import("chat_tui_keys.zig");
 const chat_tui_view = @import("chat_tui_view.zig");
+const render = @import("render.zig");
 const sound = @import("sound.zig");
 const chat_look = @import("chat_look.zig");
 const chat_reel = @import("chat_reel.zig");
@@ -585,6 +586,7 @@ pub const ChatTuiModel = struct {
 
         chat_look.clock(self, ctx);
         chat_dictate.clock(self, ctx);
+        if (self.state.talk != null and !self.talking.recalled) chat_talk.begin(self, ctx) catch |err| log.warn("no conversation: {t}", .{err});
         chat_talk.clock(self, ctx);
         const moving = self.isMoving();
         if (moving and self.tick_count % 2 == 0) {
@@ -707,7 +709,7 @@ pub fn runInteractive(st: *chat.ChatState) u8 {
     chat_agents.reloadSessionHistory(&model);
     chat_perms.refreshBadge(st.gpa, st.io, st, &model.sandbox_badge);
     model.speaker.open(st.io, st.term_env.sound, st.term_env.remote);
-    if (chat_start.isShown(&model)) chat_films.play(&model, .opening);
+    if (st.talk == null and chat_start.isShown(&model)) chat_films.play(&model, .opening);
 
     tui.app.App(ChatTuiModel).run(st.gpa, st.io, &model, .{
         .term_opts = termOptions(st.term_env),
@@ -718,7 +720,19 @@ pub fn runInteractive(st: *chat.ChatState) u8 {
         log.warn("tau chat TUI failed: {t}", .{err});
         return 1;
     };
-    return 0;
+    const asked = st.talk orelse return 0;
+    if (!asked.once) return 0;
+    // What tau said, for whoever called; or why it did not.
+    if (model.talking.turn > 0) {
+        render.writeStdout(st.io, std.mem.trim(u8, model.talking.answer.items, " \n"));
+        render.writeStdout(st.io, "\n");
+        return 0;
+    }
+    if (model.toast_len > 0) {
+        render.writeStderr(st.io, model.toast_buf[0..model.toast_len]);
+        render.writeStderr(st.io, "\n");
+    }
+    return 1;
 }
 
 test {

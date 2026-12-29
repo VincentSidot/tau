@@ -120,3 +120,46 @@ test "a line that ends says why, and what comes late is dropped" {
     try line.tells(.{ .heard = try gpa.dupe(u8, "late") });
     try std.testing.expectEqual(0, model.talking.heard.items.len);
 }
+
+test "asked for on the command line, it starts by itself, and leaves after one answer" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var state = try chat_test.makeMockState(gpa, io, "s-talk-once");
+    defer state.deinit();
+    state.talk = .{ .voice = "two", .pace = 80, .once = true };
+    var model = Model.init(gpa, &state);
+    defer model.deinit(io);
+    model.enable_network = false;
+    var harness = try tui.app.TestHarness(Model).init(gpa, io, &model, 100, 30, false);
+    defer harness.deinit();
+    harness.start();
+    const line: Line = .{ .model = &model, .harness = &harness };
+    _ = try harness.send(.{ .tick = 1 });
+    try std.testing.expect(model.talking.isOn() and model.talking.pace == 80);
+
+    var voices: talk.Voices = .{ .len = 2 };
+    voices.list[0] = .{ .id = .of("one"), .lang = .of("fr"), .label = .of("One") };
+    voices.list[1] = .{ .id = .of("two"), .lang = .of("fr"), .label = .of("Two") };
+    try line.tells(.{ .ready = voices });
+    try std.testing.expectEqual(1, model.talking.voices.now);
+    try line.tells(.{ .heard = try gpa.dupe(u8, "why") });
+    try line.tells(.turn);
+    try line.says("Because.");
+    try line.tells(.{ .phase = .speaking });
+    model.streaming = false;
+    _ = try harness.send(.{ .tick = 2 });
+    try std.testing.expect(model.talking.done_ms == null);
+    try line.tells(.{ .phase = .listening });
+    _ = try harness.send(.{ .tick = 3 });
+    try std.testing.expect(!harness.should_quit);
+    model.talking.done_ms.? -= 2000;
+    _ = try harness.send(.{ .tick = 4 });
+    try std.testing.expect(harness.should_quit);
+    try std.testing.expectEqualStrings("Because.", model.talking.answer.items);
+
+    // A voice that is not there any more leaves its place to another one.
+    model.talking.voice = .of("three");
+    try line.tells(.{ .ready = voices });
+    try std.testing.expectEqual(0, model.talking.voice.len);
+    try chat_test.expectOnPage(gpa, &harness, &.{"The voice you had is gone"});
+}

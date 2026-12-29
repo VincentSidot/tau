@@ -184,7 +184,10 @@ pub fn take(m: *Model, t: Topic, out: dropdown.Outcome, ctx: *Ctx) Allocator.Err
             .voice, .tongue, .hands, .tools, .guard, .effort, .folder, .memory, .shape, .painter, .check => {},
         },
         .take => |i| switch (t) {
-            .voice => m.talking.voices.now = i,
+            .voice => {
+                m.talking.voices.now = i;
+                m.talking.voice = m.talking.voices.list[i].id;
+            },
             .pace => m.talking.pace = paces[i].n,
             .hands => m.talking.hands = i == 0,
             .tongue => m.talking.lang = .of(tongues[i].value),

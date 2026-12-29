@@ -10,6 +10,7 @@ const chat_tui = @import("chat_tui.zig");
 const dictation = @import("dictation.zig");
 const lyrics = @import("lyrics.zig");
 const talk = @import("talk.zig");
+const talk_choices = @import("talk_choices.zig");
 
 const Allocator = std.mem.Allocator;
 const Model = chat_tui.ChatTuiModel;
@@ -24,6 +25,8 @@ const log = std.log.scoped(.talk);
 const silent_after_ms = 1500;
 /// The longest wait of a keyboard before it repeats a key.
 const key_held_ms = 700;
+/// Between two sentences the voice of tau may rest for so long.
+const rests_ms = 1500;
 
 /// What the page shows now.
 pub const Scene = enum {
@@ -76,6 +79,8 @@ pub const Talking = struct {
     /// Percent of the usual pace.
     pace: u8 = 100,
     voices: talk.Voices = .{},
+    /// The one that was chosen, by its name; nothing is the one of the daemon.
+    voice: talk.Short = .of(""),
     /// What one speaks, by its code; nothing is the language of the voice.
     lang: talk.Short = .of(""),
     /// The thread is in sight instead of the cloud.
@@ -106,6 +111,10 @@ pub const Talking = struct {
     /// The settings the daemon has: of the voice, and of the turns.
     told_voice: []u8 = &.{},
     told_turn: []u8 = &.{},
+    /// The choices of the last time were taken.
+    recalled: bool = false,
+    /// Since when the answer is over, for a conversation of one question.
+    done_ms: ?i64 = null,
 
     /// There is a conversation, or there is about to be one.
     pub fn isOn(self: *const Talking) bool {
@@ -148,6 +157,7 @@ pub fn toggle(m: *Model, ctx: *Ctx) Allocator.Error!void {
     if (m.imagine.on or m.state.draws) return m.setToast(.info, "One talks in a thread, F1 goes there");
     if (m.shell_running) return m.setToast(.info, "A command runs here, esc stops it");
     const t = &m.talking;
+    recall(m);
     m.speaker.hush(false);
     m.toast_len = 0;
     m.picked = .nothing;
@@ -189,6 +199,28 @@ pub fn toggle(m: *Model, ctx: *Ctx) Allocator.Error!void {
     try keep(m, voice, turn);
 }
 
+/// Starts the conversation that was asked for on the command line.
+pub fn begin(m: *Model, ctx: *Ctx) Allocator.Error!void {
+    recall(m);
+    try toggle(m, ctx);
+    // No finger is on the key.
+    m.talking.key_down = false;
+    m.talking.key_ms = 0;
+}
+
+/// How it was the last time, and what the command line asks for.
+fn recall(m: *Model) void {
+    const t = &m.talking;
+    if (t.recalled) return;
+    t.recalled = true;
+    var c: talk_choices.Choices = if (m.state.choices) |path| .read(m.gpa, m.state.io, path) else .{};
+    if (m.state.talk) |asked| c = c.with(asked);
+    t.voice = c.voice;
+    t.lang = c.lang;
+    t.pace = c.pace;
+    t.hands = c.hands_free;
+}
+
 /// Hangs up. A turn under way goes on in writing.
 pub fn end(m: *Model) void {
     const t = &m.talking;
@@ -217,11 +249,15 @@ fn voiceSettings(m: *const Model) Allocator.Error![]u8 {
     errdefer out.deinit(m.gpa);
     try out.print(m.gpa, "\"hands_free\":{},\"approvals\":\"ask\",\"speed\":{d}.{d:0>2}", .{ t.hands, t.pace / 100, t.pace % 100 });
     var lang = t.lang;
+    var voice = t.voice;
     if (t.voices.len > 0) {
         const v = &t.voices.list[t.voices.now];
-        try out.appendSlice(m.gpa, ",\"voice\":");
-        try protocol.appendJsonString(m.gpa, &out, v.id.slice());
+        voice = v.id;
         if (lang.len == 0) lang = v.lang;
+    }
+    if (voice.len > 0) {
+        try out.appendSlice(m.gpa, ",\"voice\":");
+        try protocol.appendJsonString(m.gpa, &out, voice.slice());
     }
     if (lang.len > 0) {
         try out.appendSlice(m.gpa, ",\"lang\":");
@@ -268,6 +304,10 @@ pub fn settle(m: *Model) Allocator.Error!void {
     const turn = try turnSettings(m);
     defer m.gpa.free(turn);
     const same_voice = std.mem.eql(u8, voice, t.told_voice);
+    if (!same_voice) if (m.state.choices) |path| {
+        const c: talk_choices.Choices = .{ .voice = t.voice, .lang = t.lang, .pace = t.pace, .hands_free = t.hands };
+        c.write(m.gpa, m.state.io, path);
+    };
     if (same_voice and std.mem.eql(u8, turn, t.told_turn)) return;
     // A `start` without the settings of the turns would drop them.
     const message = if (same_voice)
@@ -294,14 +334,23 @@ pub fn take(m: *Model, told: talk.Told, ctx: *Ctx) Allocator.Error!void {
         },
         .ready => |v| {
             const first = t.on == .wake;
-            const had = t.voices.len > 0;
-            const wanted = t.voices.now;
+            const before = try voiceSettings(m);
+            defer m.gpa.free(before);
+            const same = std.mem.eql(u8, before, t.told_voice);
             t.voices = v;
-            if (had and wanted < v.len) t.voices.now = wanted;
+            const known = for (v.slice(), 0..) |*x, i| {
+                if (std.mem.eql(u8, x.id.slice(), t.voice.slice())) break i;
+            } else null;
+            if (known) |i| t.voices.now = i;
+            const gone = known == null and t.voice.len > 0 and v.len > 0;
+            if (gone) {
+                t.voice = .of("");
+                m.setToast(.info, "The voice you had is gone, this is another one");
+            }
             t.on = .live;
             if (!first) return;
             t.ready_ms = m.now_ms;
-            if (!had) {
+            if (same and !gone) {
                 // Now one knows which voice speaks: that changes nothing for tau.
                 const voice = try voiceSettings(m);
                 m.gpa.free(t.told_voice);
@@ -441,6 +490,7 @@ fn lastWord(text: []const u8) []const u8 {
 /// Time goes by, with or without a sound.
 pub fn clock(m: *Model, ctx: *Ctx) void {
     const t = &m.talking;
+    if (m.state.talk) |a| if (a.once and isDone(m)) return ctx.quit();
     if (!t.isOn()) return;
     if (t.live) |l| if (t.on == .live and !t.muted and m.now_ms - t.ready_ms > silent_after_ms) {
         if (l.hasSound()) {
@@ -465,6 +515,16 @@ pub fn clock(m: *Model, ctx: *Ctx) void {
     if (!m.focus or t.face == null or m.tick_count % every != 0 or m.now_ms - t.moved_ms < 70) return;
     move(m);
     ctx.markDirty();
+}
+
+/// The one question has its answer, to the last word, or there is no conversation any more.
+fn isDone(m: *Model) bool {
+    const t = &m.talking;
+    if (!t.isOn()) return t.recalled;
+    const busy = t.turn == 0 or m.streaming or m.approval_modal.open or t.phase == .speaking or t.phase == .thinking or
+        (if (t.live) |l| l.isSpeaking() else t.speaking);
+    if (busy) t.done_ms = null else if (t.done_ms == null) t.done_ms = m.now_ms;
+    return !busy and m.now_ms - t.done_ms.? >= rests_ms;
 }
 
 /// The window has the keys no more: neither will it have the release.
