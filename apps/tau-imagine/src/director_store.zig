@@ -299,6 +299,8 @@ pub const AuditRecord = struct {
     verdicts: []const AuditVerdict = &.{},
     /// Sorted unique IDs of active checklist items that failed (excluding left defects).
     failed_ids: []const []const u8 = &.{},
+    /// Active checklist IDs not judged because the audit was cut or incomplete (`#121`).
+    unjudged_ids: ?[]const []const u8 = null,
     summary: []const u8 = "",
     recommended_op: []const u8 = "edit",
     /// Present ONLY for pairwise comparisons (`#57.3`): iteration number compared against.
@@ -314,6 +316,7 @@ pub const PairwiseToolResponse = struct {
     accepted: bool,
     verdicts: []const AuditVerdict = &.{},
     failed_ids: []const []const u8 = &.{},
+    unjudged_ids: ?[]const []const u8 = null,
     summary: []const u8 = "",
     recommended_op: []const u8 = "edit",
     compared_with: u32,
@@ -863,6 +866,9 @@ pub fn rebuildTrackerFromArtifacts(
                     .ignore_unknown_fields = true,
                 }) catch continue;
                 loaded_any_audit = true;
+                if (rec.value.unjudged_ids) |uj| {
+                    if (uj.len > 0) continue;
+                }
                 if (rec.value.compared_with != null) {
                     if (rec.value.winner) |w| {
                         if (rec.value.n != w) continue;
@@ -883,6 +889,9 @@ pub fn rebuildTrackerFromArtifacts(
             const rec = std.json.parseFromSlice(AuditRecord, a, raw, .{
                 .ignore_unknown_fields = true,
             }) catch continue;
+            if (rec.value.unjudged_ids) |uj| {
+                if (uj.len > 0) continue;
+            }
             if (rec.value.compared_with != null) {
                 if (rec.value.winner) |w| {
                     if (rec.value.n != w) continue;
