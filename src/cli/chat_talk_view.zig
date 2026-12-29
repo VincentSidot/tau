@@ -42,6 +42,7 @@ pub fn words(p: *Page) void {
     const t = &m.talking;
     p.top = p.h - 2 - word_rows;
     if (m.picked == .choice) {
+        p.top = @max(2, p.h - 2 - @max(word_rows, chat_start.sentenceRows(p)));
         _ = chat_start.sentence(p, p.top);
         return;
     }

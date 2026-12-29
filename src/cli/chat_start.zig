@@ -246,6 +246,15 @@ pub fn render(p: *Page) bool {
 
 /// "tau uses every tool, asks first, …", from the row `first`: returns the row of its last line.
 pub fn sentence(p: *Page, first: u16) u16 {
+    return lay(p, first, true);
+}
+
+/// Rows the sentence takes on this page.
+pub fn sentenceRows(p: *Page) u16 {
+    return lay(p, 0, false) + 1;
+}
+
+fn lay(p: *Page, first: u16, draw: bool) u16 {
     const m = p.m;
     const t = p.theme;
     const edge = @min(p.w - 8, 66);
@@ -257,16 +266,19 @@ pub fn sentence(p: *Page, first: u16) u16 {
         var room: chat_sentence.Room = .{};
         const words = chat_sentence.wordsOf(m, part, &room);
         const n: u16 = @intCast(width(words));
-        x += p.surf.putText(x, y, chat_sentence.lead(part, i == 0), t.muted);
+        const lead = chat_sentence.lead(part, i == 0);
+        x += if (draw) p.surf.putText(x, y, lead, t.muted) else @as(u16, @intCast(width(lead)));
         if (x + n > edge) {
             y += 1;
             x = text_x;
         }
+        defer x += n;
+        if (!draw) continue;
         const shown = m.menu.open and m.picked == .choice and m.picked.choice == i;
         _ = p.surf.putText(x, y, words, if (shown) t.fill(.write) else under);
         m.word_places[i] = .{ .x = x, .y = y, .w = n, .h = 1 };
-        x += n;
     }
+    if (!draw) return y;
     _ = p.surf.putText(x, y, ".", t.muted);
     if (m.picked == .choice) {
         const at = m.word_places[m.picked.choice];

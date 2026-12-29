@@ -74,6 +74,9 @@ test "a conversation goes in the thread, and its keys never reach the line" {
         try chat_test.expectOnPage(gpa, &harness, &.{"[One]"});
         _ = try harness.feedBytes(" \x1b[B\r");
         try std.testing.expectEqual(1, model.talking.voices.now);
+        _ = try harness.feedBytes("\t\r\x1b[B\r");
+        try std.testing.expectEqualStrings("en", model.talking.lang.slice());
+        if (size[0] > 44) try chat_test.expectOnPage(gpa, &harness, &.{"in English"});
         _ = try harness.feedBytes("\t \x1b[27u");
         try std.testing.expect(model.talking.isOn());
         _ = try harness.feedBytes("\t\r\x1b[B\r\x1b[27u");

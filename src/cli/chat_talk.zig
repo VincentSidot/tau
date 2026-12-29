@@ -76,6 +76,8 @@ pub const Talking = struct {
     /// Percent of the usual pace.
     pace: u8 = 100,
     voices: talk.Voices = .{},
+    /// What one speaks, by its code; nothing is the language of the voice.
+    lang: talk.Short = .of(""),
     /// The thread is in sight instead of the cloud.
     thread: bool = false,
 
@@ -214,13 +216,16 @@ fn voiceSettings(m: *const Model) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(m.gpa);
     try out.print(m.gpa, "\"hands_free\":{},\"approvals\":\"ask\",\"speed\":{d}.{d:0>2}", .{ t.hands, t.pace / 100, t.pace % 100 });
-    if (t.voices.len == 0) return out.toOwnedSlice(m.gpa);
-    const v = &t.voices.list[t.voices.now];
-    try out.appendSlice(m.gpa, ",\"voice\":");
-    try protocol.appendJsonString(m.gpa, &out, v.id.slice());
-    if (v.lang.len > 0) {
+    var lang = t.lang;
+    if (t.voices.len > 0) {
+        const v = &t.voices.list[t.voices.now];
+        try out.appendSlice(m.gpa, ",\"voice\":");
+        try protocol.appendJsonString(m.gpa, &out, v.id.slice());
+        if (lang.len == 0) lang = v.lang;
+    }
+    if (lang.len > 0) {
         try out.appendSlice(m.gpa, ",\"lang\":");
-        try protocol.appendJsonString(m.gpa, &out, v.lang.slice());
+        try protocol.appendJsonString(m.gpa, &out, lang.slice());
     }
     return out.toOwnedSlice(m.gpa);
 }

@@ -16,10 +16,10 @@ const dropdown = tui.widgets.dropdown;
 const Option = dropdown.Option;
 
 /// What one part of a sentence is about.
-pub const Topic = enum { voice, pace, hands, tools, guard, effort, memory, drafts, shape, painter, check, rounds };
+pub const Topic = enum { voice, tongue, pace, hands, tools, guard, effort, memory, drafts, shape, painter, check, rounds };
 
 /// Most parts a sentence has.
-pub const max_parts = 6;
+pub const max_parts = 7;
 
 /// A value of a setting: what the command takes, the words of the sentence, and the list.
 const Way = struct { value: []const u8, words: []const u8, hint: []const u8 = "" };
@@ -46,6 +46,15 @@ const hearings = [_]Way{
     .{ .value = "free", .words = "listens all the time", .hint = "it knows when you are done" },
     .{ .value = "hold", .words = "listens while you hold space", .hint = "in a noisy room" },
 };
+const tongues = [_]Way{
+    .{ .value = "", .words = "in its own language", .hint = "the one of the voice" },
+    .{ .value = "en", .words = "in English" },
+    .{ .value = "fr", .words = "in French" },
+    .{ .value = "de", .words = "in German" },
+    .{ .value = "es", .words = "in Spanish" },
+    .{ .value = "it", .words = "in Italian" },
+    .{ .value = "pt", .words = "in Portuguese" },
+};
 const memories = [_]Way{
     .{ .value = "keep", .words = "keeps this thread" },
     .{ .value = "private", .words = "keeps nothing", .hint = "gone when you leave it" },
@@ -59,7 +68,7 @@ pub const Room = struct {
 
 /// The parts of the sentence as it is now.
 pub fn topics(m: *const Model) []const Topic {
-    if (m.talking.isOn()) return &.{ .voice, .pace, .hands, .tools, .guard, .effort };
+    if (m.talking.isOn()) return &.{ .voice, .tongue, .pace, .hands, .tools, .guard, .effort };
     if (!m.imagine.on) return &.{ .tools, .guard, .effort, .memory };
     return if (m.imagine.check) &.{ .drafts, .shape, .painter, .check, .rounds } else &.{ .drafts, .shape, .painter, .check };
 }
@@ -73,7 +82,7 @@ pub fn lead(t: Topic, first: bool) []const u8 {
         .drafts => "tau draws ",
         .guard, .check => ", ",
         .effort => ", thinks ",
-        .shape => " ",
+        .shape, .tongue => " ",
         .painter => " with ",
         .memory, .rounds => " and ",
     };
@@ -101,7 +110,7 @@ pub fn wordsOf(m: *const Model, t: Topic, room: *Room) []const u8 {
             1 => "retouches once",
             else => std.mem.print(&room.text, "retouches up to {d} times", .{n}) catch "retouches",
         } else "retouches as many times as it wants",
-        .hands, .tools, .guard, .effort, .memory => "",
+        .tongue, .hands, .tools, .guard, .effort, .memory => "",
     };
 }
 
@@ -145,7 +154,7 @@ pub fn choices(m: *const Model, t: Topic, room: *Room) dropdown.Choices {
             o[1] = .{ .name = "you choose", .hint = "it shows the drafts and stops there", .on = !ui.check };
             return .{ .options = o[0..2] };
         },
-        .hands, .tools, .guard, .effort, .memory => return .{ .options = &.{} },
+        .tongue, .hands, .tools, .guard, .effort, .memory => return .{ .options = &.{} },
     }
 }
 
@@ -158,12 +167,13 @@ pub fn take(m: *Model, t: Topic, out: dropdown.Outcome, ctx: *Ctx) Allocator.Err
             .pace => m.talking.pace = @intCast(n),
             .drafts => ui.drafts = @intCast(n),
             .rounds => ui.rounds = @intCast(n),
-            .voice, .hands, .tools, .guard, .effort, .memory, .shape, .painter, .check => {},
+            .voice, .tongue, .hands, .tools, .guard, .effort, .memory, .shape, .painter, .check => {},
         },
         .take => |i| switch (t) {
             .voice => m.talking.voices.now = i,
             .pace => m.talking.pace = paces[i].n,
             .hands => m.talking.hands = i == 0,
+            .tongue => m.talking.lang = .of(tongues[i].value),
             .tools => try chat_agents.handleSlashTui(m, .{ .allow = tools[i].value }, ctx),
             .guard => try chat_agents.handleSlashTui(m, .{ .guard = guards[i].value }, ctx),
             .effort => try chat_agents.handleSlashTui(m, .{ .reasoning = efforts[i].value }, ctx),
@@ -203,6 +213,7 @@ const round_ways = [_]struct { n: ?u8, name: []const u8, hint: []const u8 = "" }
 fn waysOf(t: Topic) ?[]const Way {
     return switch (t) {
         .hands => &hearings,
+        .tongue => &tongues,
         .tools => &tools,
         .guard => &guards,
         .effort => &efforts,
@@ -214,6 +225,7 @@ fn waysOf(t: Topic) ?[]const Way {
 fn current(m: *const Model, t: Topic) []const u8 {
     return switch (t) {
         .hands => if (m.talking.hands) "free" else "hold",
+        .tongue => m.talking.lang.slice(),
         .tools => m.state.tool_mode orelse m.state.allowed_tools_csv orelse "all",
         .guard => m.sandbox_badge.guardSlice(),
         .effort => m.state.reasoning orelse "default",
