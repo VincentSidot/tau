@@ -226,23 +226,28 @@ test "#71.1+#71.5: each image_step leaves TurnRelay in <100 ms during a 1 s draw
     );
     try std.testing.expect(nowMs(io) - t_req < 100);
 
-    // 2. While generate_image runs for ~1 s on worker thread, daemon streams 5 image_steps every 100 ms.
+    // 2. While generate_image runs for ~1 s on worker thread, daemon streams 5 image_steps + image_done (`#89.6`).
     var step_emit_ts: [5]i64 = undefined;
     var step_idx: usize = 0;
     while (step_idx < 5) : (step_idx += 1) {
         sleepMs(io, 100);
         step_emit_ts[step_idx] = nowMs(io);
-        const line = try gpa.print("{{\"type\":\"image_step\",\"call_id\":\"c1\",\"image\":0,\"images\":1,\"step\":{d},\"steps\":5}}", .{step_idx + 1});
+        const line = try gpa.print("{{\"type\":\"image_step\",\"call_id\":\"c1\",\"image\":0,\"images\":2,\"step\":{d},\"steps\":5}}", .{step_idx + 1});
         defer gpa.free(line);
         studio.TurnRelay.onLine(&relay, line);
     }
+    const done_emit_ts = nowMs(io);
+    studio.TurnRelay.onLine(&relay, "{\"type\":\"image_done\",\"call_id\":\"c1\",\"image\":0,\"images\":2,\"media\":\"media:draft0.png\",\"w\":512,\"h\":512,\"seed\":7}");
 
-    // All 5 image_steps MUST already have been forwarded (< 100 ms latency each!) BEFORE the 1 s draw finishes.
-    try std.testing.expectEqual(@as(usize, 6), cap.events.items.len);
+    // All 5 image_steps + image_done MUST already have been forwarded (< 100 ms latency each!) BEFORE the 1 s draw finishes.
+    try std.testing.expectEqual(@as(usize, 7), cap.events.items.len);
     for (0..5) |i| {
         const latency_ms = cap.events.items[i + 1].ts_ms - step_emit_ts[i];
         try std.testing.expect(latency_ms < 100);
     }
+    try std.testing.expect(cap.events.items[6].ts_ms - done_emit_ts < 100);
+    try std.testing.expect(std.mem.find(u8, cap.events.items[6].line, "\"type\":\"image_done\"") != null);
+    try std.testing.expect(std.mem.find(u8, cap.events.items[6].line, "\"media\":\"media:draft0.png\"") != null);
 
     // 3. Daemon sends tool_end + turn_done -> turn_done waits for worker and stays strictly last!
     studio.TurnRelay.onLine(&relay, "{\"type\":\"tool_end\",\"call_id\":\"c1\",\"name\":\"generate_image\",\"exit_code\":0}");

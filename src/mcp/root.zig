@@ -55,6 +55,7 @@ pub const Error = error{
     OutOfMemory,
     SpawnFailed,
     IoFailed,
+    Timeout,
     ProtocolError,
     ServerError,
 };
@@ -69,28 +70,51 @@ pub const Client = struct {
     read_buf: [4096]u8 = undefined,
     read_pos: usize = 0,
     read_end: usize = 0,
+    /// Optional deadline (monotonic ns) enforced by `readLine` during bounded startup (`#86`).
+    read_deadline_ns: ?i96 = null,
     /// Optional server-provided instructions (e.g. `kerr` essential knowledge).
     instructions: ?[]u8 = null,
     /// Optional instruction revision from `initialize` `result._meta` (`#62`).
     instructions_rev: ?[]u8 = null,
+    /// Optional server title from `initialize` `result.serverInfo.title` (`#86`).
+    server_title: ?[]u8 = null,
+    /// Optional server description from `initialize` `result.serverInfo.description` (`#86`).
+    server_description: ?[]u8 = null,
     /// Set to `true` when `notifications/tools/list_changed` is observed from the server (`#62`).
     tools_list_changed: bool = false,
 
     /// Spawns `argv` in `cwd` and completes the MCP `initialize` handshake.
     pub fn connect(gpa: Allocator, io: std.Io, argv: []const []const u8, cwd: []const u8) Error!Client {
-        var child = std.process.spawn(io, .{
+        return connectWithTimeout(gpa, io, argv, cwd, null);
+    }
+
+    /// Spawns `argv` in `cwd` and completes `initialize`, aborting with `error.Timeout`
+    /// if `timeout_ms` elapses before the handshake finishes (`#86`).
+    pub fn connectWithTimeout(
+        gpa: Allocator,
+        io: std.Io,
+        argv: []const []const u8,
+        cwd: []const u8,
+        timeout_ms: ?u64,
+    ) Error!Client {
+        const child = std.process.spawn(io, .{
             .argv = argv,
             .cwd = if (cwd.len > 0) .{ .path = cwd } else .inherit,
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .ignore,
         }) catch return error.SpawnFailed;
-        errdefer child.kill(io);
+
+        const deadline_ns: ?i96 = if (timeout_ms) |ms|
+            std.Io.Clock.awake.now(io).nanoseconds + @as(i96, @intCast(ms)) * std.time.ns_per_ms
+        else
+            null;
 
         var c: Client = .{
             .gpa = gpa,
             .io = io,
             .child = child,
+            .read_deadline_ns = deadline_ns,
         };
         errdefer c.deinit();
 
@@ -114,6 +138,16 @@ pub const Client = struct {
                             c.instructions = try gpa.dupe(u8, iv.string);
                         }
                     }
+                    if (res.object.get("serverInfo")) |siv| {
+                        if (siv == .object) {
+                            if (siv.object.get("title")) |tv| {
+                                if (tv == .string and tv.string.len > 0) c.server_title = try gpa.dupe(u8, tv.string);
+                            }
+                            if (siv.object.get("description")) |dv| {
+                                if (dv == .string and dv.string.len > 0) c.server_description = try gpa.dupe(u8, dv.string);
+                            }
+                        }
+                    }
                     c.instructions_rev = try extractInstructionsRev(gpa, res.object, null);
                 }
             }
@@ -133,6 +167,14 @@ pub const Client = struct {
         if (self.instructions_rev) |rev| {
             self.gpa.free(rev);
             self.instructions_rev = null;
+        }
+        if (self.server_title) |t| {
+            self.gpa.free(t);
+            self.server_title = null;
+        }
+        if (self.server_description) |d| {
+            self.gpa.free(d);
+            self.server_description = null;
         }
         if (self.child.stdin) |f| {
             f.close(self.io);
@@ -415,6 +457,20 @@ pub const Client = struct {
         errdefer out.deinit(self.gpa);
         while (true) {
             if (self.read_pos >= self.read_end) {
+                if (self.read_deadline_ns) |dl| {
+                    if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
+                        const now = std.Io.Clock.awake.now(self.io).nanoseconds;
+                        if (now >= dl) return error.Timeout;
+                        const rem_ms: i32 = @intCast(@min(@as(i96, std.math.maxInt(i32)), @divTrunc(dl - now + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
+                        var pfds = [_]std.posix.pollfd{.{
+                            .fd = stdout_f.handle,
+                            .events = std.posix.POLL.IN,
+                            .revents = 0,
+                        }};
+                        const prc = std.posix.poll(&pfds, @max(rem_ms, 1)) catch return error.IoFailed;
+                        if (prc == 0) return error.Timeout;
+                    }
+                }
                 const n = stdout_f.readStreaming(self.io, &.{&self.read_buf}) catch return error.IoFailed;
                 if (n == 0) {
                     if (out.items.len == 0) return error.IoFailed;

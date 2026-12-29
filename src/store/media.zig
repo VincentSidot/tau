@@ -130,28 +130,67 @@ pub fn externalizeImagesLocked(
             continue;
         };
 
-        if (is_private) {
-            var digest: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
-            const hex = std.fmt.bytesToHex(digest, .lower);
-            const filename = a.print("{s}.{s}", .{ hex, parsed.ext }) catch return error.OutOfMemory;
-            try st.mem.putMedia(st.gpa, sid, filename, raw);
-            out[idx] = a.print("{s}{s}", .{ media_ref_prefix, filename }) catch return error.OutOfMemory;
-        } else if (session_dek) |dek| {
-            const enc_name = vault_mod.encryptedMediaFilename(a, dek, raw, parsed.ext) catch return error.OutOfMemory;
-            try vault_io.writeEncryptedMediaFile(st.gpa, st.io, st.dir_path, sid, dek, enc_name, raw);
-            out[idx] = a.print("{s}{s}", .{ media_ref_prefix, enc_name }) catch return error.OutOfMemory;
-        } else {
-            var digest: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
-            const hex = std.fmt.bytesToHex(digest, .lower);
-            const filename = a.print("{s}.{s}", .{ hex, parsed.ext }) catch return error.OutOfMemory;
-            try writeSidecarAtomic(st.gpa, st.io, st.dir_path, sid, filename, raw);
-            out[idx] = a.print("{s}{s}", .{ media_ref_prefix, filename }) catch return error.OutOfMemory;
-        }
+        out[idx] = try storeRawMediaLocked(st, a, sid, is_private, session_dek, parsed.ext, raw);
     }
 
     return .{ .arena = arena, .images = out };
+}
+
+/// Persists raw image bytes directly as content-addressed session media (`#89`),
+/// returning an owned `"media:<filename>"` reference identical to `externalizeImagesLocked`.
+/// Handles plain disk sessions, encrypted vault sessions (`.enc`), and RAM-only `--private` sessions.
+pub fn putMediaBytes(
+    st: *store.Store,
+    gpa: Allocator,
+    sid: []const u8,
+    ext: []const u8,
+    raw: []const u8,
+) store.Error![]u8 {
+    try store_io.validateSessionId(sid);
+    if (raw.len == 0 or raw.len > max_media_bytes) return error.IoFailed;
+
+    st.mu.lockUncancelable(st.io);
+    defer st.mu.unlock(st.io);
+    const is_private = protocol.isPrivateSessionId(sid);
+    const is_encrypted = !is_private and try vault_io.isEncryptedSession(st.gpa, st.io, st.dir_path, sid);
+    const session_dek: ?[vault_mod.key_len]u8 = if (is_encrypted)
+        try vault_io.resolveSessionDek(&st.vault, st.gpa, st.io, st.dir_path, sid)
+    else
+        null;
+    return storeRawMediaLocked(st, gpa, sid, is_private, session_dek, ext, raw);
+}
+
+fn storeRawMediaLocked(
+    st: *store.Store,
+    a: Allocator,
+    sid: []const u8,
+    is_private: bool,
+    session_dek: ?[vault_mod.key_len]u8,
+    ext: []const u8,
+    raw: []const u8,
+) store.Error![]u8 {
+    if (is_private) {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        const filename = a.print("{s}.{s}", .{ hex, ext }) catch return error.OutOfMemory;
+        defer a.free(filename);
+        try st.mem.putMedia(st.gpa, sid, filename, raw);
+        return a.print("{s}{s}", .{ media_ref_prefix, filename }) catch return error.OutOfMemory;
+    }
+    if (session_dek) |dek| {
+        const enc_name = vault_mod.encryptedMediaFilename(a, dek, raw, ext) catch return error.OutOfMemory;
+        defer a.free(enc_name);
+        try vault_io.writeEncryptedMediaFile(st.gpa, st.io, st.dir_path, sid, dek, enc_name, raw);
+        return a.print("{s}{s}", .{ media_ref_prefix, enc_name }) catch return error.OutOfMemory;
+    }
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    const filename = a.print("{s}.{s}", .{ hex, ext }) catch return error.OutOfMemory;
+    defer a.free(filename);
+    try writeSidecarAtomic(st.gpa, st.io, st.dir_path, sid, filename, raw);
+    return a.print("{s}{s}", .{ media_ref_prefix, filename }) catch return error.OutOfMemory;
 }
 
 /// Reads raw bytes for `filename` from `<sid>.media/` (or RAM for `--private`).

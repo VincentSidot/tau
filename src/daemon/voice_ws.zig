@@ -20,6 +20,7 @@ const routes = @import("routes.zig");
 const turn_routes = @import("turn_routes.zig");
 const voice_ts = @import("voice_turn_settings.zig");
 const voice_playback = @import("voice_playback.zig");
+const mcp_routes = @import("mcp_routes.zig");
 
 const log = std.log.scoped(.voice);
 const Allocator = std.mem.Allocator;
@@ -110,13 +111,14 @@ pub const VoiceHub = struct {
     conns: std.StringHashMapUnmanaged(*ActiveVoiceConn) = .empty,
 
     /// Registers `conn` for `sid`, notifying and closing any previous connection on `sid`.
+    /// Returns `true` when `sid` newly entered the live voice set (`false` on same-session takeover, `#84`).
     pub fn register(
         self: *VoiceHub,
         gpa: Allocator,
         io: std.Io,
         sid: []const u8,
         conn: *ActiveVoiceConn,
-    ) Allocator.Error!void {
+    ) Allocator.Error!bool {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
         if (self.conns.getEntry(sid)) |entry| {
@@ -125,15 +127,17 @@ pub const VoiceHub = struct {
             // Notify and close while `mu` is held so `old`'s `defer unregister()`
             // cannot unwind its stack frame before `notifyReplacedAndClose` finishes.
             old.notifyReplacedAndClose();
-            return;
+            return false;
         }
         const key_dup = try gpa.dupe(u8, sid);
         errdefer gpa.free(key_dup);
         try self.conns.put(gpa, key_dup, conn);
+        return true;
     }
 
     /// Removes `conn` from the hub if it is still the registered connection for `sid`.
-    pub fn unregister(self: *VoiceHub, gpa: Allocator, io: std.Io, sid: []const u8, conn: *ActiveVoiceConn) void {
+    /// Returns `true` when `sid` left the live voice set (`false` when already replaced, `#84`).
+    pub fn unregister(self: *VoiceHub, gpa: Allocator, io: std.Io, sid: []const u8, conn: *ActiveVoiceConn) bool {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
         if (self.conns.getEntry(sid)) |entry| {
@@ -141,8 +145,31 @@ pub const VoiceHub = struct {
                 const key = entry.key_ptr.*;
                 _ = self.conns.remove(sid);
                 gpa.free(key);
+                return true;
             }
         }
+        return false;
+    }
+
+    /// Returns a sorted owned list of session IDs with an active voice WebSocket (`#84`).
+    pub fn listActiveAlloc(self: *VoiceHub, gpa: Allocator, io: std.Io) Allocator.Error![][]u8 {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        var out: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (out.items) |s| gpa.free(s);
+            out.deinit(gpa);
+        }
+        var it = self.conns.keyIterator();
+        while (it.next()) |k| {
+            try out.append(gpa, try gpa.dupe(u8, k.*));
+        }
+        std.mem.sort([]u8, out.items, {}, struct {
+            fn lessThan(_: void, a: []u8, b: []u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lessThan);
+        return out.toOwnedSlice(gpa);
     }
 
     /// Forces all active voice WebSockets closed during daemon shutdown.
@@ -208,10 +235,13 @@ pub fn handleVoiceWs(
         .client_fd = client_fd,
         .ws = &ws,
     };
-    try d.voice_hub.register(d.gpa, d.io, sid_copy, &active_conn);
+    const entered_voice = try d.voice_hub.register(d.gpa, d.io, sid_copy, &active_conn);
+    if (entered_voice) d.notify.emitVoiceState(sid_copy, true);
     defer {
         active_conn.closed.store(true, .release);
-        d.voice_hub.unregister(d.gpa, d.io, sid_copy, &active_conn);
+        if (d.voice_hub.unregister(d.gpa, d.io, sid_copy, &active_conn)) {
+            d.notify.emitVoiceState(sid_copy, false);
+        }
     }
 
     var backend_ctx: DaemonVoiceBackend = .{
@@ -284,23 +314,55 @@ pub fn handleVoiceWs(
                 const cm = voice_ts.extractControlMsg(obj);
 
                 if (std.mem.eql(u8, cm.type, "start")) {
-                    var ts = voice_ts.parseFromControlObject(d.gpa, obj, false) catch |err| switch (err) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        error.BadTurnSettings => {
-                            if (sess_opt == null) start_rejected = true;
+                    const has_settings = backend_ctx.hasTurnSettings();
+                    if (obj.get("turn")) |tv| {
+                        if (tv == .null and has_settings) {
                             _ = active_conn.sendText("{\"type\":\"error\",\"code\":\"bad_turn_settings\",\"message\":\"invalid turn settings\"}");
                             continue;
-                        },
-                    };
-                    if (ts.reasoning_effort == null) {
+                        }
+                        var ts = voice_ts.parseFromControlObject(d.gpa, obj, false) catch |err| switch (err) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            error.BadTurnSettings => {
+                                if (sess_opt == null) start_rejected = true;
+                                _ = active_conn.sendText("{\"type\":\"error\",\"code\":\"bad_turn_settings\",\"message\":\"invalid turn settings\"}");
+                                continue;
+                            },
+                        };
+                        if (try mcp_routes.validateAllowedMcpForSession(d, d.gpa, sid_copy, ts.allowedToolsSlice())) |bad_msg| {
+                            d.gpa.free(bad_msg);
+                            ts.deinit(d.gpa);
+                            if (sess_opt == null) start_rejected = true;
+                            _ = active_conn.sendText("{\"type\":\"error\",\"code\":\"bad_turn_settings\",\"message\":\"unknown MCP server in allowed_tools\"}");
+                            continue;
+                        }
+                        if (ts.reasoning_effort == null) {
+                            if (cm.thinking) |th| {
+                                if (th.len > 0 and voice_ts.isValidReasoningEffort(th)) {
+                                    ts.reasoning_effort = try d.gpa.dupe(u8, th);
+                                }
+                            }
+                        }
+                        backend_ctx.replaceTurnSettings(ts);
+                    } else if (has_settings) {
+                        if (cm.thinking) |th| {
+                            if (th.len > 0) {
+                                if (!voice_ts.isValidReasoningEffort(th)) {
+                                    _ = active_conn.sendText("{\"type\":\"error\",\"code\":\"bad_turn_settings\",\"message\":\"invalid turn settings\"}");
+                                    continue;
+                                }
+                                try backend_ctx.setReasoningEffort(th);
+                            }
+                        }
+                    } else {
+                        var ts: voice_ts.TurnSettings = .{};
                         if (cm.thinking) |th| {
                             if (th.len > 0 and voice_ts.isValidReasoningEffort(th)) {
                                 ts.reasoning_effort = try d.gpa.dupe(u8, th);
                             }
                         }
+                        backend_ctx.replaceTurnSettings(ts);
                     }
                     start_rejected = false;
-                    backend_ctx.replaceTurnSettings(ts);
                     if (sess_opt == null) {
                         sess_opt = startSession(d, &backend_ctx, &sink_ctx, cm) catch {
                             _ = active_conn.sendText("{\"type\":\"error\",\"code\":\"init_failed\",\"message\":\"failed to start voice session\"}");
@@ -311,13 +373,19 @@ pub fn handleVoiceWs(
                         _ = s.warmSync();
                     }
                 } else if (std.mem.eql(u8, cm.type, "turn_settings")) {
-                    const ts = voice_ts.parseFromControlObject(d.gpa, obj, true) catch |err| switch (err) {
+                    var ts = voice_ts.parseFromControlObject(d.gpa, obj, true) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         error.BadTurnSettings => {
                             _ = active_conn.sendText("{\"type\":\"error\",\"code\":\"bad_turn_settings\",\"message\":\"invalid turn settings\"}");
                             continue;
                         },
                     };
+                    if (try mcp_routes.validateAllowedMcpForSession(d, d.gpa, sid_copy, ts.allowedToolsSlice())) |bad_msg| {
+                        d.gpa.free(bad_msg);
+                        ts.deinit(d.gpa);
+                        _ = active_conn.sendText("{\"type\":\"error\",\"code\":\"bad_turn_settings\",\"message\":\"unknown MCP server in allowed_tools\"}");
+                        continue;
+                    }
                     backend_ctx.replaceTurnSettings(ts);
                     if (sess_opt) |s| {
                         s.setThinking("");
@@ -546,152 +614,11 @@ const UpstreamHealthCheck = struct {
     aux: UpstreamHealthAux = .{},
 };
 
-const DirectTtsStream = struct {
-    gpa: Allocator,
-    io: std.Io,
-    stream: std.Io.net.Stream,
-    closed: std.atomic.Value(bool) = .init(false),
-
-    fn open(
-        gpa: Allocator,
-        io: std.Io,
-        base_url: []const u8,
-        voice_name: []const u8,
-        lang: []const u8,
-        speed: f32,
-        style: ?voice.splitter.VoiceStyle,
-    ) ?*@This() {
-        if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return null;
-        const hp = protocol.parseHostPort(base_url) catch return null;
-        const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch return null;
-        const stream = addr.connect(io, .{ .mode = .stream }) catch return null;
-        const fd = stream.socket.handle;
-
-        var req_buf: [512]u8 = undefined;
-        const req_head = if (style) |st|
-            std.mem.print(
-                &req_buf,
-                "POST /v1/audio/speech/stream?voice={s}&lang={s}&speed={d:.2}&style={s} HTTP/1.1\r\nHost: {s}:{d}\r\nUpgrade: neutrino-tts-stream\r\nConnection: Upgrade\r\n\r\n",
-                .{ voice_name, lang, speed, st.asStr(), hp.host, hp.port },
-            ) catch {
-                stream.close(io);
-                return null;
-            }
-        else
-            std.mem.print(
-                &req_buf,
-                "POST /v1/audio/speech/stream?voice={s}&lang={s}&speed={d:.2} HTTP/1.1\r\nHost: {s}:{d}\r\nUpgrade: neutrino-tts-stream\r\nConnection: Upgrade\r\n\r\n",
-                .{ voice_name, lang, speed, hp.host, hp.port },
-            ) catch {
-                stream.close(io);
-                return null;
-            };
-        if (!protocol.wire.writeAllRawFd(fd, req_head)) {
-            stream.close(io);
-            return null;
-        }
-
-        var hdr_buf: [1024]u8 = undefined;
-        var hlen: usize = 0;
-        while (hlen < hdr_buf.len) {
-            var b: [1]u8 = undefined;
-            const rc = std.posix.system.read(fd, &b, 1);
-            const err = std.posix.errno(rc);
-            if (err == .INTR) continue;
-            if (err != .SUCCESS or rc == 0) {
-                stream.close(io);
-                return null;
-            }
-            hdr_buf[hlen] = b[0];
-            hlen += 1;
-            if (hlen >= 4 and std.mem.eql(u8, hdr_buf[hlen - 4 .. hlen], "\r\n\r\n")) break;
-        }
-        const status = protocol.wire.parseHttpStatus(hdr_buf[0..hlen]) orelse {
-            stream.close(io);
-            return null;
-        };
-        if (status != 101) {
-            stream.close(io);
-            return null;
-        }
-
-        const handle = gpa.create(@This()) catch {
-            stream.close(io);
-            return null;
-        };
-        handle.* = .{ .gpa = gpa, .io = io, .stream = stream };
-        return handle;
-    }
-
-    fn asStream(self: *@This()) voice.backend.TtsStream {
-        return .{
-            .ctx = self,
-            .sendTextFn = sendText,
-            .sendFinishFn = sendFinish,
-            .readFrameFn = readFrame,
-            .abortFn = abort,
-            .closeFn = close,
-        };
-    }
-
-    fn sendText(raw: *anyopaque, text: []const u8, src_end: u32) bool {
-        const self: *@This() = @ptrCast(@alignCast(raw));
-        if (self.closed.load(.acquire) or text.len == 0) return false;
-        var hdr: [9]u8 = undefined;
-        hdr[0] = 0x01;
-        std.mem.writeInt(u32, hdr[1..5], @intCast(text.len), .little);
-        std.mem.writeInt(u32, hdr[5..9], src_end, .little);
-        const fd = self.stream.socket.handle;
-        return protocol.wire.writeAllRawFd(fd, &hdr) and protocol.wire.writeAllRawFd(fd, text);
-    }
-
-    fn sendFinish(raw: *anyopaque) bool {
-        const self: *@This() = @ptrCast(@alignCast(raw));
-        if (self.closed.load(.acquire)) return false;
-        var hdr: [9]u8 = undefined;
-        hdr[0] = 0x02;
-        std.mem.writeInt(u32, hdr[1..5], 0, .little);
-        std.mem.writeInt(u32, hdr[5..9], 0, .little);
-        return protocol.wire.writeAllRawFd(self.stream.socket.handle, &hdr);
-    }
-
-    fn readFrame(raw: *anyopaque, gpa: Allocator, scratch: *std.ArrayList(u8)) ?voice.backend.TtsFrame {
-        const self: *@This() = @ptrCast(@alignCast(raw));
-        if (self.closed.load(.acquire)) return null;
-        const fd = self.stream.socket.handle;
-        var hdr: [9]u8 = undefined;
-        if (!protocol.wire.readExactRawFd(fd, &hdr)) return null;
-        const tag = hdr[0];
-        const len = std.mem.readInt(u32, hdr[1..5], .little);
-        const spoken_src_end = std.mem.readInt(u32, hdr[5..9], .little);
-        if (len > (4 << 20)) return null;
-        scratch.clearRetainingCapacity();
-        if (len > 0) {
-            scratch.resize(gpa, len) catch return null;
-            if (!protocol.wire.readExactRawFd(fd, scratch.items)) return null;
-        }
-        return .{ .tag = tag, .spoken_src_end = spoken_src_end, .payload = scratch.items };
-    }
-
-    fn abort(raw: *anyopaque) void {
-        const self: *@This() = @ptrCast(@alignCast(raw));
-        if (!self.closed.swap(true, .acq_rel)) {
-            shutdownSocket(self.stream.socket.handle);
-        }
-    }
-
-    fn close(raw: *anyopaque) void {
-        const self: *@This() = @ptrCast(@alignCast(raw));
-        abort(raw);
-        self.stream.close(self.io);
-        self.gpa.destroy(self);
-    }
-};
-
 const DaemonVoiceBackend = struct {
     daemon: *daemon_mod.Daemon,
     sid: []const u8,
     settings_mu: std.Io.Mutex = .init,
+    has_turn_settings: bool = false,
     turn_settings: voice_ts.TurnSettings = .{},
 
     fn deinit(self: *@This()) void {
@@ -700,12 +627,25 @@ const DaemonVoiceBackend = struct {
         self.settings_mu.unlock(self.daemon.io);
     }
 
+    fn hasTurnSettings(self: *@This()) bool {
+        self.settings_mu.lockUncancelable(self.daemon.io);
+        defer self.settings_mu.unlock(self.daemon.io);
+        return self.has_turn_settings;
+    }
+
     fn replaceTurnSettings(self: *@This(), next: voice_ts.TurnSettings) void {
         self.settings_mu.lockUncancelable(self.daemon.io);
         var old = self.turn_settings;
         self.turn_settings = next;
+        self.has_turn_settings = true;
         self.settings_mu.unlock(self.daemon.io);
         old.deinit(self.daemon.gpa);
+    }
+
+    fn setReasoningEffort(self: *@This(), re: []const u8) Allocator.Error!void {
+        self.settings_mu.lockUncancelable(self.daemon.io);
+        defer self.settings_mu.unlock(self.daemon.io);
+        try self.turn_settings.setReasoningEffort(self.daemon.gpa, re);
     }
 
     fn snapshotTurnSettings(self: *@This(), gpa: Allocator) Allocator.Error!voice_ts.TurnSettings {
@@ -837,7 +777,7 @@ const DaemonVoiceBackend = struct {
         style: ?voice.splitter.VoiceStyle,
     ) ?voice.backend.TtsStream {
         const self: *@This() = @ptrCast(@alignCast(raw));
-        const h = DirectTtsStream.open(gpa, self.daemon.io, self.daemon.config.neutrino_url, voice_name, lang, speed, style) orelse return null;
+        const h = voice_playback.DirectTtsStream.open(gpa, self.daemon.io, self.daemon.config.neutrino_url, voice_name, lang, speed, style) orelse return null;
         return h.asStream();
     }
 
@@ -913,9 +853,14 @@ const DaemonVoiceBackend = struct {
         else
             voice.voices.spoken_turn_note;
 
+        const is_task_wakeup = params.source != null and std.mem.eql(u8, params.source.?, "task");
+        const full_dict = [_]protocol.DictatedSpan{.{ .start = 0, .end = params.content.len }};
+        const eff_dict: ?[]const protocol.DictatedSpan = if (!is_task_wakeup and params.content.len > 0) &full_dict else null;
+
         const turn_req: protocol.TurnRequest = .{
             .content = params.content,
             .note = eff_note,
+            .dictated = eff_dict,
             .branch = ts.branch,
             .images = params.images,
             .tool_mode = ts.tool_mode,

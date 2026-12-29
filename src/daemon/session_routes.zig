@@ -9,6 +9,7 @@ const core = @import("core");
 const daemon_mod = @import("root.zig");
 const routes = @import("routes.zig");
 const turn_routes = @import("turn_routes.zig");
+const folder_routes = @import("folder_routes.zig");
 
 const log = std.log.scoped(.routes);
 const Allocator = std.mem.Allocator;
@@ -89,12 +90,6 @@ pub fn handleCreateSession(
     };
     defer parsed.deinit();
 
-    if (try d.engine.validateClientTools(d.gpa, parsed.cwd, parsed.client_tools)) |reason| {
-        defer d.gpa.free(reason);
-        try routes.respondError(d.gpa, req, .bad_request, reason);
-        return;
-    }
-
     var owned_mode: ?core.modes_mod.OwnedMode = null;
     defer if (owned_mode) |*om| om.deinit();
     if (parsed.mode) |mid| {
@@ -103,6 +98,22 @@ pub fn handleCreateSession(
             try routes.respondError(d.gpa, req, if (err == error.NotFound) .not_found else .bad_request, msg);
             return;
         };
+    }
+
+    const mode_cwd: ?[]const u8 = if (owned_mode) |om| om.mode.cwd else null;
+    const resolved_cwd = folder_routes.resolveSessionCreateCwd(d, d.gpa, parsed.cwd, mode_cwd) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try routes.respondError(d.gpa, req, .bad_request, folder_routes.dirErrorMessage(err));
+            return;
+        },
+    };
+    defer d.gpa.free(resolved_cwd);
+
+    if (try d.engine.validateClientTools(d.gpa, resolved_cwd, parsed.client_tools)) |reason| {
+        defer d.gpa.free(reason);
+        try routes.respondError(d.gpa, req, .bad_request, reason);
+        return;
     }
 
     var cached_model_buf: [128]u8 = undefined;
@@ -130,7 +141,7 @@ pub fn handleCreateSession(
         d.gpa,
         d.io,
         d.config.global_config_dir,
-        parsed.cwd,
+        resolved_cwd,
         base_system,
         eff_skills,
     );
@@ -145,7 +156,7 @@ pub fn handleCreateSession(
         null;
 
     d.mu.lockUncancelable(d.io);
-    const sid = d.engine.store.createSessionWithMode(parsed.cwd, model, system_prompt, parsed.client_tools, mode_opt) catch |err| {
+    const sid = d.engine.store.createSessionWithMode(resolved_cwd, model, system_prompt, parsed.client_tools, mode_opt) catch |err| {
         d.mu.unlock(d.io);
         try routes.respondStoreError(d.gpa, req, err);
         return;
@@ -434,10 +445,24 @@ pub fn handleSteer(
     defer parsed.deinit();
 
     const raw_msg = parsed.value.content orelse parsed.value.message orelse "";
+    if (parsed.value.dictated) |ds| {
+        if (protocol.dictated.validateSpans(raw_msg, ds)) |bad_msg| {
+            try routes.respondError(d.gpa, req, .bad_request, bad_msg);
+            return;
+        }
+    }
     const trimmed = std.mem.trim(u8, raw_msg, " \t\r\n");
     if (trimmed.len == 0) {
         try routes.respondError(d.gpa, req, .bad_request, "message must not be empty");
         return;
+    }
+
+    var shifted_dict: ?[]protocol.DictatedSpan = null;
+    defer if (shifted_dict) |sd| d.gpa.free(sd);
+    if (parsed.value.dictated) |ds| {
+        if (ds.len > 0) {
+            shifted_dict = try protocol.dictated.shiftSpansForTrim(d.gpa, raw_msg, trimmed, ds);
+        }
     }
 
     // Ignore late-arriving steer requests once no turn is active so they never leak into the next turn.
@@ -447,7 +472,7 @@ pub fn handleSteer(
     }
 
     const vfs = try d.engine.workspaces.getOrCreate(sid);
-    vfs.pushAgentInboxWithNote("main", "user", trimmed, parsed.value.note) catch |err| {
+    vfs.pushAgentInboxFull("main", "user", trimmed, parsed.value.note, shifted_dict) catch |err| {
         log.warn("steer inbox write failed for {s}: {t}", .{ sid, err });
         try routes.respondError(d.gpa, req, .internal_server_error, "failed to queue steer message");
         return;
@@ -900,84 +925,4 @@ pub fn handleListApprovals(
         };
     }
     try routes.respondJson(d.gpa, req, .ok, protocol.ApprovalsListResponse{ .approvals = items });
-}
-
-/// Handles `GET /sessions/:id/permissions` and `POST /sessions/:id/permissions` (`#26`):
-/// inspects or updates AFK mode, guard policy (`ask|auto|strict`), or revokes a RAM session grant.
-pub fn handlePermissions(
-    d: *daemon_mod.Daemon,
-    req: *std.http.Server.Request,
-    sid: []const u8,
-    method: std.http.Method,
-) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
-    var owned_refs = d.engine.store.loadRefs(sid) catch |err| {
-        try routes.respondStoreError(d.gpa, req, err);
-        return;
-    };
-    defer owned_refs.deinit();
-
-    if (method == .POST) {
-        const body = (try routes.readBody(d.gpa, req)) orelse {
-            try routes.respondError(d.gpa, req, .payload_too_large, "request body too large");
-            return;
-        };
-        defer d.gpa.free(body);
-        const parsed = std.json.parseFromSlice(protocol.PermissionsUpdateRequest, d.gpa, body, .{ .ignore_unknown_fields = true }) catch {
-            try routes.respondError(d.gpa, req, .bad_request, "invalid JSON payload");
-            return;
-        };
-        defer parsed.deinit();
-        var guard_opt: ?@import("tools").permissions.GuardMode = null;
-        if (parsed.value.guard) |gs| {
-            guard_opt = @import("tools").permissions.GuardMode.parse(gs) orelse {
-                try routes.respondError(d.gpa, req, .bad_request, "invalid guard mode (expected ask|auto|strict|disabled)");
-                return;
-            };
-        }
-        try d.engine.perms.updateSettings(
-            sid,
-            owned_refs.refs.cwd,
-            parsed.value.afk,
-            guard_opt,
-            parsed.value.revoke,
-            parsed.value.grant,
-            parsed.value.grant_project,
-        );
-    }
-
-    // Apply the session's active profile guard (if any) before reading effective status (`#57.2`).
-    var owned_profile: ?core.modes_mod.OwnedProfile = if (owned_refs.refs.profile) |pid|
-        core.modes_mod.getProfile(d.gpa, d.io, d.config.global_config_dir, owned_refs.refs.model, pid) catch null
-    else
-        null;
-    defer if (owned_profile) |*op| op.deinit();
-    try d.engine.perms.setProfileGuard(
-        sid,
-        owned_refs.refs.cwd,
-        if (owned_profile) |op| op.profile.guard else null,
-    );
-
-    try core.judge_mod.syncVoidPermissions(&d.engine, d.gpa, sid, owned_refs.refs.cwd);
-    const flags = try d.engine.perms.statusFlags(sid, owned_refs.refs.cwd);
-    const text = try d.engine.perms.formatPermissionsAlloc(d.gpa, sid, owned_refs.refs.cwd);
-    defer d.gpa.free(text);
-
-    const PermsResp = struct {
-        session_id: []const u8,
-        profile: []const u8,
-        guard: []const u8,
-        guard_source: []const u8,
-        guard_ignored: ?[]const u8 = null,
-        afk: bool,
-        text: []const u8,
-    };
-    try routes.respondJson(d.gpa, req, .ok, PermsResp{
-        .session_id = sid,
-        .profile = flags.profile.name(),
-        .guard = flags.guard.label(),
-        .guard_source = flags.guard_source.label(),
-        .guard_ignored = if (flags.guard_ignored) |ig| ig.label() else null,
-        .afk = flags.afk,
-        .text = text,
-    });
 }

@@ -383,6 +383,10 @@ pub fn putMode(
         try buf.appendSlice(gpa, ",\n    .default_project = ");
         try appendZonString(gpa, &buf, dp);
     }
+    if (req.cwd) |c| {
+        try buf.appendSlice(gpa, ",\n    .cwd = ");
+        try appendZonString(gpa, &buf, c);
+    }
     try buf.appendSlice(gpa, ",\n}\n");
     try writeFileAtomic0600(gpa, io, fpath, buf.items);
 }
@@ -609,6 +613,7 @@ const ModeZonFile = struct {
     model: ?[]const u8 = null,
     profile: ?[]const u8 = null,
     default_project: ?[]const u8 = null,
+    cwd: ?[]const u8 = null,
 };
 
 const ProfileZonFile = struct {
@@ -644,6 +649,7 @@ fn loadModeFile(a: Allocator, io: std.Io, id: []const u8, path: []const u8) Mode
         .model = parsed.model,
         .profile = parsed.profile,
         .default_project = parsed.default_project,
+        .cwd = parsed.cwd,
     };
 }
 

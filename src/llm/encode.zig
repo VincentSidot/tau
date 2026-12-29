@@ -129,7 +129,7 @@ pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: llm.C
             },
             .user => {
                 try out.appendSlice(gpa, "{\"role\":\"user\",\"content\":");
-                const merged_note = try formatUserWithNoteAlloc(gpa, node.content, node.note);
+                const merged_note = try formatUserForLlmAlloc(gpa, node.content, node.note, node.dictated);
                 defer if (merged_note) |mn| gpa.free(mn);
                 const eff_content: ?[]const u8 = if (merged_note) |mn| mn else node.content;
                 try appendMultimodalContent(gpa, out, eff_content, node.images, skip_images, &seen_images);
@@ -195,6 +195,62 @@ pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: llm.C
         }
     }
     try out.appendSlice(gpa, "]}");
+}
+
+fn formatUserForLlmAlloc(
+    gpa: Allocator,
+    content_opt: ?[]const u8,
+    note_opt: ?[]const u8,
+    dictated_opt: ?[]const protocol.DictatedSpan,
+) Allocator.Error!?[]u8 {
+    const note = std.mem.trim(u8, note_opt orelse "", " \t\r\n");
+    const content = content_opt orelse "";
+    const has_dictated = if (dictated_opt) |ds|
+        ds.len > 0 and content.len > 0 and protocol.dictated.validateSpans(content, ds) == null
+    else
+        false;
+
+    if (!has_dictated) {
+        return formatUserWithNoteAlloc(gpa, content_opt, note_opt);
+    }
+
+    const spans = dictated_opt.?;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, content);
+    try out.appendSlice(gpa, "\n\n[SPEECH-TO-TEXT NOTICE:\n");
+    if (protocol.dictated.isAllDictated(content, spans)) {
+        try out.appendSlice(
+            gpa,
+            "This entire message was dictated via speech recognition.\n" ++
+                "Understand the likely meaning (a word may stand for another that sounds alike, " ++
+                "especially names, commands, paths, numbers, and technical terms), use the thread context " ++
+                "to settle it, do not comment on obvious recognition mistakes, and ask only if the doubt " ++
+                "would change what you do. Before any irreversible action that rests on a doubtful word, " ++
+                "check it with the user first.\n]",
+        );
+    } else {
+        try out.appendSlice(
+            gpa,
+            "Only these passages were dictated via speech recognition (everything else in the message was typed and is exact):\n",
+        );
+        for (spans) |sp| {
+            try out.appendSlice(gpa, "- ");
+            try protocol.appendJsonString(gpa, &out, content[sp.start..sp.end]);
+            try out.append(gpa, '\n');
+        }
+        try out.appendSlice(
+            gpa,
+            "Understand the likely meaning of the dictated passages (a word may stand for another that sounds alike, " ++
+                "especially names, commands, paths, numbers, and technical terms), use the typed text and the thread context " ++
+                "to settle it, do not comment on obvious recognition mistakes, and ask only if the doubt would change what you do. " ++
+                "Before any irreversible action that rests on a doubtful word, check it with the user first.\n]",
+        );
+    }
+    if (note.len > 0) {
+        try out.print(gpa, "\n\n[NOTE FOR MODEL (not written by the user):\n{s}\n]", .{note});
+    }
+    return try out.toOwnedSlice(gpa);
 }
 
 fn formatUserWithNoteAlloc(

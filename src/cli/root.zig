@@ -212,6 +212,7 @@ fn runDaemon(
         .endpoint = endpoint,
         .sessions_dir = sessions_dir,
         .global_config_dir = cfg_dir,
+        .home_dir = environ_map.get("HOME"),
         .neutrino_url = neutrino_url,
         .default_model = default_model,
     }) catch |err| {

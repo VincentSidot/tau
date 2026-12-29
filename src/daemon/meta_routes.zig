@@ -4,8 +4,10 @@
 const std = @import("std");
 const protocol = @import("protocol");
 const store_mod = @import("store");
+const core = @import("core");
 const daemon_mod = @import("root.zig");
 const routes = @import("routes.zig");
+const folder_routes = @import("folder_routes.zig");
 
 const log = std.log.scoped(.routes);
 const Allocator = std.mem.Allocator;
@@ -26,7 +28,7 @@ pub fn handlePatchSession(
     defer arena.deinit();
     const a = arena.allocator();
 
-    const patch = store_mod.meta.parsePatchJson(a, body) catch |err| switch (err) {
+    var patch = store_mod.meta.parsePatchJson(a, body) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidUtf8 => {
             try routes.respondError(d.gpa, req, .bad_request, "invalid UTF-8 in metadata field");
@@ -42,10 +44,39 @@ pub fn handlePatchSession(
         },
     };
 
+    var cwd_changed = false;
+    switch (patch.cwd) {
+        .set => |raw_cwd| {
+            if (d.isSessionBusy(sid)) {
+                try routes.respondError(d.gpa, req, .conflict, "cannot change working folder while a turn is running");
+                return;
+            }
+            const canon = folder_routes.resolveAndValidateDir(d, a, raw_cwd) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    try routes.respondError(d.gpa, req, .bad_request, folder_routes.dirErrorMessage(err));
+                    return;
+                },
+            };
+            var cur_refs = d.engine.store.loadRefs(sid) catch |err| {
+                try routes.respondStoreError(d.gpa, req, err);
+                return;
+            };
+            defer cur_refs.deinit();
+            patch.cwd = .{ .set = canon };
+            if (!std.mem.eql(u8, cur_refs.refs.cwd, canon)) {
+                patch.cwd_notice_pending = .{ .set = true };
+                cwd_changed = true;
+            }
+        },
+        .keep, .clear => {},
+    }
+
     d.engine.store.patchMetadata(sid, patch) catch |err| {
         try routes.respondStoreError(d.gpa, req, err);
         return;
     };
+    if (cwd_changed) d.engine.perms.resetSession(sid);
     var refs = d.engine.store.loadRefs(sid) catch |err| {
         try routes.respondStoreError(d.gpa, req, err);
         return;
@@ -143,4 +174,84 @@ pub fn generateAndSaveAutoTitle(d: *daemon_mod.Daemon, sid: []const u8, force: b
     const saved = d.engine.store.setAutoTitleIfNotManual(sid, cleaned, force) catch false;
     if (saved) d.notify.emitSession("session_updated", sid, cleaned);
     return saved;
+}
+
+/// Handles `GET /sessions/:id/permissions` and `POST /sessions/:id/permissions` (`#26`):
+/// inspects or updates AFK mode, guard policy (`ask|auto|strict`), or revokes a RAM session grant.
+pub fn handlePermissions(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    sid: []const u8,
+    method: std.http.Method,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    var owned_refs = d.engine.store.loadRefs(sid) catch |err| {
+        try routes.respondStoreError(d.gpa, req, err);
+        return;
+    };
+    defer owned_refs.deinit();
+
+    if (method == .POST) {
+        const body = (try routes.readBody(d.gpa, req)) orelse {
+            try routes.respondError(d.gpa, req, .payload_too_large, "request body too large");
+            return;
+        };
+        defer d.gpa.free(body);
+        const parsed = std.json.parseFromSlice(protocol.PermissionsUpdateRequest, d.gpa, body, .{ .ignore_unknown_fields = true }) catch {
+            try routes.respondError(d.gpa, req, .bad_request, "invalid JSON payload");
+            return;
+        };
+        defer parsed.deinit();
+        var guard_opt: ?@import("tools").permissions.GuardMode = null;
+        if (parsed.value.guard) |gs| {
+            guard_opt = @import("tools").permissions.GuardMode.parse(gs) orelse {
+                try routes.respondError(d.gpa, req, .bad_request, "invalid guard mode (expected ask|auto|strict|disabled)");
+                return;
+            };
+        }
+        try d.engine.perms.updateSettings(
+            sid,
+            owned_refs.refs.cwd,
+            parsed.value.afk,
+            guard_opt,
+            parsed.value.revoke,
+            parsed.value.grant,
+            parsed.value.grant_project,
+        );
+    }
+
+    // Apply the session's active profile guard (if any) before reading effective status (`#57.2`).
+    var owned_profile: ?core.modes_mod.OwnedProfile = if (owned_refs.refs.profile) |pid|
+        core.modes_mod.getProfile(d.gpa, d.io, d.config.global_config_dir, owned_refs.refs.model, pid) catch null
+    else
+        null;
+    defer if (owned_profile) |*op| op.deinit();
+    try d.engine.perms.setProfileGuard(
+        sid,
+        owned_refs.refs.cwd,
+        if (owned_profile) |op| op.profile.guard else null,
+    );
+
+    try core.judge_mod.syncVoidPermissions(&d.engine, d.gpa, sid, owned_refs.refs.cwd);
+    const flags = try d.engine.perms.statusFlags(sid, owned_refs.refs.cwd);
+    const text = try d.engine.perms.formatPermissionsAlloc(d.gpa, sid, owned_refs.refs.cwd);
+    defer d.gpa.free(text);
+
+    const PermsResp = struct {
+        session_id: []const u8,
+        profile: []const u8,
+        guard: []const u8,
+        guard_source: []const u8,
+        guard_ignored: ?[]const u8 = null,
+        afk: bool,
+        text: []const u8,
+    };
+    try routes.respondJson(d.gpa, req, .ok, PermsResp{
+        .session_id = sid,
+        .profile = flags.profile.name(),
+        .guard = flags.guard.label(),
+        .guard_source = flags.guard_source.label(),
+        .guard_ignored = if (flags.guard_ignored) |ig| ig.label() else null,
+        .afk = flags.afk,
+        .text = text,
+    });
 }

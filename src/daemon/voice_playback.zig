@@ -11,7 +11,11 @@
 //!   daemon shutdown via `std.Io.Condition` (zero sleep polling).
 
 const std = @import("std");
+const builtin = @import("builtin");
+const protocol = @import("protocol");
 const voice = @import("voice");
+
+const Allocator = std.mem.Allocator;
 
 /// Tunable playback-completion timing parameters (`#80` production defaults).
 pub const PlaybackConfig = struct {
@@ -151,6 +155,153 @@ pub const PlaybackTracker = struct {
                 },
             }
         }
+    }
+};
+
+/// Direct full-duplex upgraded TTS stream client talking to Neutrino `/v1/audio/speech/stream`.
+pub const DirectTtsStream = struct {
+    gpa: Allocator,
+    io: std.Io,
+    stream: std.Io.net.Stream,
+    closed: std.atomic.Value(bool) = .init(false),
+
+    /// Connects and upgrades to Neutrino's live TTS stream endpoint, returning `null` if unavailable.
+    pub fn open(
+        gpa: Allocator,
+        io: std.Io,
+        base_url: []const u8,
+        voice_name: []const u8,
+        lang: []const u8,
+        speed: f32,
+        style: ?voice.splitter.VoiceStyle,
+    ) ?*@This() {
+        if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return null;
+        const hp = protocol.parseHostPort(base_url) catch return null;
+        const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch return null;
+        const stream = addr.connect(io, .{ .mode = .stream }) catch return null;
+        const fd = stream.socket.handle;
+
+        var req_buf: [512]u8 = undefined;
+        const req_head = if (style) |st|
+            std.mem.print(
+                &req_buf,
+                "POST /v1/audio/speech/stream?voice={s}&lang={s}&speed={d:.2}&style={s} HTTP/1.1\r\nHost: {s}:{d}\r\nUpgrade: neutrino-tts-stream\r\nConnection: Upgrade\r\n\r\n",
+                .{ voice_name, lang, speed, st.asStr(), hp.host, hp.port },
+            ) catch {
+                stream.close(io);
+                return null;
+            }
+        else
+            std.mem.print(
+                &req_buf,
+                "POST /v1/audio/speech/stream?voice={s}&lang={s}&speed={d:.2} HTTP/1.1\r\nHost: {s}:{d}\r\nUpgrade: neutrino-tts-stream\r\nConnection: Upgrade\r\n\r\n",
+                .{ voice_name, lang, speed, hp.host, hp.port },
+            ) catch {
+                stream.close(io);
+                return null;
+            };
+        if (!protocol.wire.writeAllRawFd(fd, req_head)) {
+            stream.close(io);
+            return null;
+        }
+
+        var hdr_buf: [1024]u8 = undefined;
+        var hlen: usize = 0;
+        while (hlen < hdr_buf.len) {
+            var b: [1]u8 = undefined;
+            const rc = std.posix.system.read(fd, &b, 1);
+            const err = std.posix.errno(rc);
+            if (err == .INTR) continue;
+            if (err != .SUCCESS or rc == 0) {
+                stream.close(io);
+                return null;
+            }
+            hdr_buf[hlen] = b[0];
+            hlen += 1;
+            if (hlen >= 4 and std.mem.eql(u8, hdr_buf[hlen - 4 .. hlen], "\r\n\r\n")) break;
+        }
+        const status = protocol.wire.parseHttpStatus(hdr_buf[0..hlen]) orelse {
+            stream.close(io);
+            return null;
+        };
+        if (status != 101) {
+            stream.close(io);
+            return null;
+        }
+
+        const handle = gpa.create(@This()) catch {
+            stream.close(io);
+            return null;
+        };
+        handle.* = .{ .gpa = gpa, .io = io, .stream = stream };
+        return handle;
+    }
+
+    /// Returns a `voice.backend.TtsStream` vtable backed by `self`.
+    pub fn asStream(self: *@This()) voice.backend.TtsStream {
+        return .{
+            .ctx = self,
+            .sendTextFn = sendText,
+            .sendFinishFn = sendFinish,
+            .readFrameFn = readFrame,
+            .abortFn = abort,
+            .closeFn = close,
+        };
+    }
+
+    fn sendText(raw: *anyopaque, text: []const u8, src_end: u32) bool {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (self.closed.load(.acquire) or text.len == 0) return false;
+        var hdr: [9]u8 = undefined;
+        hdr[0] = 0x01;
+        std.mem.writeInt(u32, hdr[1..5], @intCast(text.len), .little);
+        std.mem.writeInt(u32, hdr[5..9], src_end, .little);
+        const fd = self.stream.socket.handle;
+        return protocol.wire.writeAllRawFd(fd, &hdr) and protocol.wire.writeAllRawFd(fd, text);
+    }
+
+    fn sendFinish(raw: *anyopaque) bool {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (self.closed.load(.acquire)) return false;
+        var hdr: [9]u8 = undefined;
+        hdr[0] = 0x02;
+        std.mem.writeInt(u32, hdr[1..5], 0, .little);
+        std.mem.writeInt(u32, hdr[5..9], 0, .little);
+        return protocol.wire.writeAllRawFd(self.stream.socket.handle, &hdr);
+    }
+
+    fn readFrame(raw: *anyopaque, gpa: Allocator, scratch: *std.ArrayList(u8)) ?voice.backend.TtsFrame {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (self.closed.load(.acquire)) return null;
+        const fd = self.stream.socket.handle;
+        var hdr: [9]u8 = undefined;
+        if (!protocol.wire.readExactRawFd(fd, &hdr)) return null;
+        const tag = hdr[0];
+        const len = std.mem.readInt(u32, hdr[1..5], .little);
+        const spoken_src_end = std.mem.readInt(u32, hdr[5..9], .little);
+        if (len > (4 << 20)) return null;
+        scratch.clearRetainingCapacity();
+        if (len > 0) {
+            scratch.resize(gpa, len) catch return null;
+            if (!protocol.wire.readExactRawFd(fd, scratch.items)) return null;
+        }
+        return .{ .tag = tag, .spoken_src_end = spoken_src_end, .payload = scratch.items };
+    }
+
+    fn abort(raw: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (!self.closed.swap(true, .acq_rel)) {
+            if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
+                _ = std.posix.system.shutdown(self.stream.socket.handle, std.posix.SHUT.RDWR);
+            }
+        }
+    }
+
+    fn close(raw: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        abort(raw);
+        self.stream.close(self.io);
+        self.gpa.destroy(self);
     }
 };
 

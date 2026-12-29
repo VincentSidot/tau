@@ -194,6 +194,9 @@ const ImageStreamEnvelope = struct {
     stream: bool = false,
     session_id: ?[]u8 = null,
     call_id: ?[]u8 = null,
+    req_images: u32 = 1,
+    req_w: ?u32 = null,
+    req_h: ?u32 = null,
     clean_body: []u8,
 
     fn deinit(self: *ImageStreamEnvelope, gpa: Allocator) void {
@@ -212,6 +215,9 @@ fn parseImageStreamEnvelope(gpa: Allocator, raw_body: []const u8) Allocator.Erro
 
     var obj = parsed.value.object;
     const is_stream: bool = if (obj.get("stream")) |sv| (sv == .bool and sv.bool) else false;
+    const req_images: u32 = @max(@as(u32, 1), jsonU32(obj.get("n")) orelse 1);
+    const req_w: ?u32 = jsonU32(obj.get("width"));
+    const req_h: ?u32 = jsonU32(obj.get("height"));
     var sid_copy: ?[]u8 = null;
     errdefer if (sid_copy) |s| gpa.free(s);
     var cid_copy: ?[]u8 = null;
@@ -239,6 +245,9 @@ fn parseImageStreamEnvelope(gpa: Allocator, raw_body: []const u8) Allocator.Erro
         .stream = is_stream,
         .session_id = sid_copy,
         .call_id = cid_copy,
+        .req_images = req_images,
+        .req_w = req_w,
+        .req_h = req_h,
         .clean_body = clean,
     };
 }
@@ -273,7 +282,11 @@ fn handleImageProxyStream(
         req: *std.http.Server.Request,
         stream_buf: *[4096]u8,
         run: ?*daemon_mod.runs_mod.SessionRun,
+        session_id: ?[]const u8,
         call_id: ?[]const u8,
+        last_images_count: u32,
+        req_w: ?u32,
+        req_h: ?u32,
         bw_ptr: *std.http.BodyWriter,
         has_bw: bool = false,
         status: u16 = 200,
@@ -319,6 +332,22 @@ fn handleImageProxyStream(
         fn onDataLine(raw: *anyopaque, data: []const u8) bool {
             const self: *@This() = @ptrCast(@alignCast(raw));
             if (isCancelled(raw)) return false;
+            if (self.run) |r| {
+                if (r.status == .running) {
+                    publishImageEventToRun(
+                        self.daemon,
+                        self.gpa,
+                        r,
+                        self.session_id,
+                        self.call_id,
+                        data,
+                        &self.last_images_count,
+                        self.req_w,
+                        self.req_h,
+                        &self.warned_malformed,
+                    );
+                }
+            }
             if (self.has_bw) {
                 self.bw_ptr.writer.print("data: {s}\n\n", .{data}) catch {
                     self.failed = true;
@@ -332,9 +361,6 @@ fn handleImageProxyStream(
                     self.failed = true;
                     return false;
                 };
-            }
-            if (self.run) |r| {
-                if (r.status == .running) publishImageEventToRun(self.gpa, r, self.call_id, data, &self.warned_malformed);
             }
             return !isCancelled(raw);
         }
@@ -358,7 +384,11 @@ fn handleImageProxyStream(
         .req = req,
         .stream_buf = &stream_buf,
         .run = run,
+        .session_id = env.session_id,
         .call_id = env.call_id,
+        .last_images_count = env.req_images,
+        .req_w = env.req_w,
+        .req_h = env.req_h,
         .bw_ptr = &bw_storage,
     };
     const res = @import("llm").image_api.streamImagePost(
@@ -393,10 +423,15 @@ fn handleImageProxyStream(
 }
 
 fn publishImageEventToRun(
+    d: *daemon_mod.Daemon,
     gpa: Allocator,
     run: *daemon_mod.runs_mod.SessionRun,
+    session_id: ?[]const u8,
     call_id: ?[]const u8,
     data: []const u8,
+    last_images_count: *u32,
+    req_w: ?u32,
+    req_h: ?u32,
     warned_malformed: *bool,
 ) void {
     const parsed = std.json.parseFromSlice(std.json.Value, gpa, data, .{}) catch |err| {
@@ -417,6 +452,10 @@ fn publishImageEventToRun(
     const obj = parsed.value.object;
     const ev_type: []const u8 = if (obj.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
 
+    if (jsonU32(obj.get("images"))) |cnt| {
+        if (cnt > 0) last_images_count.* = cnt;
+    }
+
     if (std.mem.eql(u8, ev_type, "stage")) {
         const stg: []const u8 = if (obj.get("stage")) |sv| (if (sv == .string) sv.string else "") else "";
         if (stg.len == 0) return;
@@ -428,6 +467,51 @@ fn publishImageEventToRun(
             .image = img_idx,
             .images = img_cnt,
             .stage = stg,
+        });
+        return;
+    }
+
+    if (std.mem.eql(u8, ev_type, "image")) {
+        const sid = session_id orelse return;
+        const raw_b64_val = obj.get("b64_json") orelse return;
+        if (raw_b64_val != .string or raw_b64_val.string.len == 0) return;
+        const dec = decodeImagePayload(gpa, raw_b64_val.string) catch |err| {
+            std.log.scoped(.daemon).warn("image_done base64 decode failed: {t}", .{err});
+            return;
+        };
+        defer gpa.free(dec.raw);
+
+        const media_ref = d.engine.store.putMedia(gpa, sid, dec.ext, dec.raw) catch |err| {
+            std.log.scoped(.daemon).warn("image_done store.putMedia failed for {s}: {t}", .{ sid, err });
+            return;
+        };
+        defer gpa.free(media_ref);
+
+        const img_idx = jsonU32(obj.get("image")) orelse jsonU32(obj.get("index")) orelse 0;
+        const img_cnt = jsonU32(obj.get("images")) orelse @max(last_images_count.*, img_idx + 1);
+        var w_opt = jsonU32(obj.get("w")) orelse jsonU32(obj.get("width"));
+        var h_opt = jsonU32(obj.get("h")) orelse jsonU32(obj.get("height"));
+        if (w_opt == null or h_opt == null) {
+            if (protocol.png_meta.parsePngInfo(dec.raw)) |pinfo| {
+                if (w_opt == null) w_opt = pinfo.width;
+                if (h_opt == null) h_opt = pinfo.height;
+            } else |_| {
+                if (w_opt == null) w_opt = req_w;
+                if (h_opt == null) h_opt = req_h;
+            }
+        }
+        const seed_opt = jsonI64(obj.get("seed"));
+
+        if (call_id) |cid| run.recordCompletedImage(cid, img_idx, media_ref);
+        run.pushEvent(.{
+            .type = .image_done,
+            .call_id = call_id,
+            .image = img_idx,
+            .images = img_cnt,
+            .media = media_ref,
+            .w = w_opt,
+            .h = h_opt,
+            .seed = seed_opt,
         });
         return;
     }
@@ -473,6 +557,54 @@ fn publishImageEventToRun(
         .steps = steps_n,
         .preview = preview_opt,
     });
+}
+
+const DecodedImagePayload = struct {
+    ext: []const u8,
+    raw: []u8,
+};
+
+fn decodeImagePayload(gpa: Allocator, b64_or_uri: []const u8) !DecodedImagePayload {
+    var ext_hint: ?[]const u8 = null;
+    var b64_slice = std.mem.trim(u8, b64_or_uri, " \t\r\n");
+    if (std.mem.startsWith(u8, b64_slice, "data:image/")) {
+        if (std.mem.find(u8, b64_slice, ";base64,")) |pos| {
+            const sub = b64_slice["data:image/".len..pos];
+            if (std.ascii.eqlIgnoreCase(sub, "png")) {
+                ext_hint = "png";
+            } else if (std.ascii.eqlIgnoreCase(sub, "jpeg") or std.ascii.eqlIgnoreCase(sub, "jpg")) {
+                ext_hint = "jpg";
+            } else if (std.ascii.eqlIgnoreCase(sub, "webp")) {
+                ext_hint = "webp";
+            } else if (std.ascii.eqlIgnoreCase(sub, "gif")) {
+                ext_hint = "gif";
+            }
+            b64_slice = std.mem.trim(u8, b64_slice[pos + ";base64,".len ..], " \t\r\n");
+        }
+    }
+    const decoded_len = try std.base64.standard.Decoder.calcSizeForSlice(b64_slice);
+    if (decoded_len == 0 or decoded_len > store.media.max_media_bytes) return error.InvalidImage;
+    const raw = try gpa.alloc(u8, decoded_len);
+    errdefer gpa.free(raw);
+    try std.base64.standard.Decoder.decode(raw, b64_slice);
+    const ext = ext_hint orelse inferImageExt(raw);
+    return .{ .ext = ext, .raw = raw };
+}
+
+fn inferImageExt(raw: []const u8) []const u8 {
+    if (protocol.png_meta.hasSignature(raw)) return "png";
+    if (raw.len >= 3 and raw[0] == 0xff and raw[1] == 0xd8 and raw[2] == 0xff) return "jpg";
+    if (raw.len >= 12 and std.mem.eql(u8, raw[0..4], "RIFF") and std.mem.eql(u8, raw[8..12], "WEBP")) return "webp";
+    if (raw.len >= 4 and std.mem.eql(u8, raw[0..4], "GIF8")) return "gif";
+    return "png";
+}
+
+fn jsonI64(v_opt: ?std.json.Value) ?i64 {
+    const v = v_opt orelse return null;
+    return switch (v) {
+        .integer => |n| n,
+        else => null,
+    };
 }
 
 fn jsonU32(v_opt: ?std.json.Value) ?u32 {
@@ -546,6 +678,10 @@ pub fn handleSessionMedia(
     const bytes = d.engine.store.readMedia(d.gpa, sid, filename) catch |err| switch (err) {
         error.SessionNotFound, error.NodeNotFound => {
             try routes.respondError(d.gpa, req, .not_found, "media file not found");
+            return;
+        },
+        error.VaultLocked => {
+            try routes.respondError(d.gpa, req, .locked, "session vault is locked");
             return;
         },
         error.OutOfMemory => return error.OutOfMemory,

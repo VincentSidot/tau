@@ -34,6 +34,7 @@ pub const client_tool_defs = [_]protocol.ClientToolDef{
         \\{"type":"object","properties":{"request":{"type":"string","description":"Canonical user brief"},"checklist":{"type":"array","minItems":1,"maxItems":6,"items":{"type":"object","properties":{"id":{"type":"string","description":"Short stable ID e.g. c1, c2"},"text":{"type":"string","description":"Atomic Yes/No requirement"}},"required":["id","text"]}},"drafts":{"type":"integer","minimum":1,"maximum":8},"check":{"type":"boolean"},"rounds":{"anyOf":[{"type":"null"},{"type":"integer","minimum":0,"maximum":50},{"type":"string","enum":["null","unlimited"]}]}},"required":["request","checklist"]}
         ,
         .timeout_ms = 0,
+        .step = "image",
     },
     .{
         .name = "leave_defect",
@@ -42,6 +43,7 @@ pub const client_tool_defs = [_]protocol.ClientToolDef{
         \\{"type":"object","properties":{"id":{"type":"string","description":"Checklist item ID to mark as left/ignored (e.g. c2)"}},"required":["id"]}
         ,
         .timeout_ms = 0,
+        .step = "image",
     },
     .{
         .name = "generate_image",
@@ -50,6 +52,7 @@ pub const client_tool_defs = [_]protocol.ClientToolDef{
         \\{"type":"object","properties":{"brief":{"type":"string","description":"Short director brief expanded by the model's prompt writer"},"prompt":{"type":"string","description":"Ready-to-draw full prompt (skips the prompt writer)"},"model":{"type":"string","description":"Optional model id: \"auto\", \"qwen-image-2.1-turbo\", or \"ideogram-4.6\""},"aspect":{"type":"string","enum":["1:1","16:9","9:16","4:3","3:4","3:2","2:3","21:9"],"description":"Aspect ratio preset"},"tier":{"type":"string","enum":["draft","full"],"description":"Size tier (draft=small preview, full=large final)"},"seed":{"type":"integer","description":"Optional deterministic seed"},"n":{"type":"integer","description":"Optional draft batch count 1..8 (single VRAM window)"},"steps":{"type":"integer","description":"Optional denoising steps"},"acceleration":{"type":"string","enum":["quality","draft"],"description":"\"draft\" enables DiCache fast preview; \"quality\" runs full exact DiT"},"rgba":{"type":"boolean","description":"Transparent RGBA output (Qwen-Image-2.1 only)"},"loras":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"strength":{"type":"number"}},"required":["id"]},"description":"Optional compatible LoRAs"}}}
         ,
         .timeout_ms = 0,
+        .step = "image",
     },
     .{
         .name = "edit_image",
@@ -58,6 +61,7 @@ pub const client_tool_defs = [_]protocol.ClientToolDef{
         \\{"type":"object","properties":{"brief":{"type":"string","description":"Short edit brief expanded by the model's edit guide"},"prompt":{"type":"string","description":"Ready-to-draw edit prompt (skips the prompt writer)"},"sources":{"type":"array","items":{"type":"string"},"description":"Source artifact IDs: \"0\" (base), \"1\"..\"N\" (iteration), \"ref_rNN\", or file path"},"region":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"integer","minimum":0,"maximum":1000},"description":"Optional 0-1000 [y0,x0,y1,x1] local retouch region"},"model":{"type":"string","description":"Optional model id"},"aspect":{"type":"string","enum":["1:1","16:9","9:16","4:3","3:4","3:2","2:3","21:9"]},"tier":{"type":"string","enum":["draft","full"]},"denoise":{"type":"number","description":"Optional img2img denoise strength 0.05..1.0 for refinement passes"},"seed":{"type":"integer","description":"Optional deterministic seed"},"steps":{"type":"integer","description":"Optional denoising steps"},"acceleration":{"type":"string","enum":["quality","draft"]},"loras":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"strength":{"type":"number"}},"required":["id"]}}},"required":["sources"]}
         ,
         .timeout_ms = 0,
+        .step = "image",
     },
     .{
         .name = "inspect_region",
@@ -66,6 +70,7 @@ pub const client_tool_defs = [_]protocol.ClientToolDef{
         \\{"type":"object","properties":{"source":{"type":"string","description":"Artifact id: \"0\" (base), \"1\"..\"N\" (iteration), or \"ref_rNN\""},"bbox":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"integer","minimum":0,"maximum":1000},"description":"[y_min, x_min, y_max, x_max] on a 0-1000 grid, top-left origin"},"question":{"type":"string","description":"What you are checking"}},"required":["source","bbox"]}
         ,
         .timeout_ms = 0,
+        .step = "image",
     },
     .{
         .name = "compare_images",
@@ -74,6 +79,7 @@ pub const client_tool_defs = [_]protocol.ClientToolDef{
         \\{"type":"object","properties":{"sources":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string"},"description":"Two artifact IDs [A, B], e.g. [\"0\", \"2\"] or [\"1\", \"2\"]"},"note":{"type":"string","description":"What you are comparing"}},"required":["sources"]}
         ,
         .timeout_ms = 0,
+        .step = "image",
     },
     .{
         .name = "search_reference",
@@ -82,6 +88,7 @@ pub const client_tool_defs = [_]protocol.ClientToolDef{
         \\{"type":"object","properties":{"goal":{"type":"string","description":"What factual or visual detail is needed"},"query":{"type":"string","description":"Precise search query for one entity/subject"},"mode":{"type":"string","enum":["text","visual"],"description":"\"text\" for web facts, \"visual\" for image search + download"},"max_images":{"type":"integer","minimum":1,"maximum":4,"description":"Max candidate reference images to download (default 2)"}},"required":["goal","query"]}
         ,
         .timeout_ms = 0,
+        .step = "search",
     },
     .{
         .name = "audit_image",
@@ -90,6 +97,7 @@ pub const client_tool_defs = [_]protocol.ClientToolDef{
         \\{"type":"object","properties":{"source":{"type":"string","description":"Iteration to audit (e.g. \"1\", \"2\")"},"compare_with":{"type":"string","description":"Optional second iteration for randomized blind pairwise A/B comparison"},"request":{"type":"string","description":"Current user brief (including latest directives)"},"checklist":{"type":"array","items":{"type":"string"},"description":"Atomic Yes/No DSG checklist items to verify"},"mode":{"type":"string","enum":["generate","edit"],"description":"\"edit\" includes source 0 alongside the candidate to detect unrequested drift"}},"required":["source","request"]}
         ,
         .timeout_ms = 0,
+        .step = "image",
     },
     .{
         .name = "refine_image",
@@ -98,6 +106,7 @@ pub const client_tool_defs = [_]protocol.ClientToolDef{
         \\{"type":"object","properties":{"source":{"type":"string","description":"Winning iteration ID (e.g. \"2\")"},"model":{"type":"string","description":"Optional target refiner model (default qwen-image-2.1-turbo)"},"denoise":{"type":"number","description":"Low-denoise strength 0.15..0.55 (default 0.32)"},"width":{"type":"integer","description":"Target width multiple of 16"},"height":{"type":"integer","description":"Target height multiple of 16"}},"required":["source"]}
         ,
         .timeout_ms = 0,
+        .step = "image",
     },
     .{
         .name = "finish_imagine",
@@ -106,6 +115,7 @@ pub const client_tool_defs = [_]protocol.ClientToolDef{
         \\{"type":"object","properties":{"source":{"type":"string","description":"Winning iteration ID (e.g. \"2\")"},"summary":{"type":"string","description":"Concise summary of the final image"},"reason":{"type":"string","enum":["accepted","no_progress","round_limit","step_limit","cancelled"],"description":"Optional turn stop reason (defaults to tracked audit outcome)"}},"required":["source","summary"]}
         ,
         .timeout_ms = 0,
+        .step = "image",
     },
     .{
         .name = "compose_layers",
@@ -114,6 +124,7 @@ pub const client_tool_defs = [_]protocol.ClientToolDef{
         \\{"type":"object","properties":{"background":{"type":"string","description":"Background artifact ID (\"0\", \"1\"..\"N\", or \"ref_rNN\")"},"layers":{"type":"array","items":{"type":"object","properties":{"source":{"type":"string"},"x":{"type":"integer","minimum":0,"maximum":1000,"description":"Top-left X on 0-1000 grid"},"y":{"type":"integer","minimum":0,"maximum":1000,"description":"Top-left Y on 0-1000 grid"},"scale":{"type":"number","description":"Scale factor 0.05..2.0 (default 1.0)"}},"required":["source"]}},"harmonize_denoise":{"type":"number","description":"Optional low-denoise harmonization pass 0.10..0.45 (omit for pure lossless CPU composite)"},"prompt":{"type":"string","description":"Optional harmonization lighting/atmosphere description"}},"required":["background","layers"]}
         ,
         .timeout_ms = 0,
+        .step = "image",
     },
     .{
         .name = "extract_layout_json",
@@ -122,6 +133,7 @@ pub const client_tool_defs = [_]protocol.ClientToolDef{
         \\{"type":"object","properties":{"source":{"type":"string","description":"Reference artifact ID (\"0\", \"1\"..\"N\", or \"ref_rNN\")"},"goal":{"type":"string","description":"Optional adaptation goal (e.g. keep layout, swap product/text)"}},"required":["source"]}
         ,
         .timeout_ms = 0,
+        .step = "image",
     },
     .{
         .name = "merge_candidates",
@@ -130,6 +142,7 @@ pub const client_tool_defs = [_]protocol.ClientToolDef{
         \\{"type":"object","properties":{"sources":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string"},"description":"Two iteration/ref IDs [A, B] to merge"},"instructions":{"type":"string","description":"Explicit role-tagged merge instructions (what to take from Picture 1 vs Picture 2)"},"model":{"type":"string","description":"Optional target model (default qwen-image-2.1-turbo)"},"seed":{"type":"integer"}},"required":["sources","instructions"]}
         ,
         .timeout_ms = 0,
+        .step = "image",
     },
     .{
         .name = "lock_asset",
@@ -138,6 +151,7 @@ pub const client_tool_defs = [_]protocol.ClientToolDef{
         \\{"type":"object","properties":{"source":{"type":"string","description":"Artifact ID to lock (e.g. \"2\")"},"label":{"type":"string","description":"Short alphanumeric asset name (e.g. \"hero\", \"product\")"},"notes":{"type":"string","description":"What identity traits must remain invariant"}},"required":["source","label"]}
         ,
         .timeout_ms = 0,
+        .step = "image",
     },
     .{
         .name = "taste_memory",
@@ -146,6 +160,7 @@ pub const client_tool_defs = [_]protocol.ClientToolDef{
         \\{"type":"object","properties":{"action":{"type":"string","enum":["read","like","dislike"]},"note":{"type":"string","description":"Style cue or negative preference to record (for like/dislike)"}},"required":["action"]}
         ,
         .timeout_ms = 0,
+        .step = "image",
     },
 };
 

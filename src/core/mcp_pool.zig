@@ -64,6 +64,65 @@ pub const PoolToolEntry = struct {
     }
 };
 
+/// Live status of one configured MCP server reported by `GET /mcp` (`#86`).
+pub const ServerState = enum {
+    ready,
+    asleep,
+    failed,
+
+    /// Wire string representation.
+    pub fn asStr(self: ServerState) []const u8 {
+        return switch (self) {
+            .ready => "ready",
+            .asleep => "asleep",
+            .failed => "failed",
+        };
+    }
+};
+
+/// One sanitized MCP tool entry returned by `GET /mcp` (`#86`).
+pub const PublicToolSummary = struct {
+    name: []const u8,
+    description: []const u8,
+};
+
+/// One sanitized MCP server entry returned by `GET /mcp` (zero secrets/exec/env/paths, `#86`).
+pub const PublicServerInfo = struct {
+    name: []const u8,
+    title: ?[]const u8 = null,
+    description: ?[]const u8 = null,
+    mode: []const u8,
+    state: []const u8,
+    @"error": ?[]const u8 = null,
+    tools: []const PublicToolSummary = &.{},
+};
+
+/// Arena-owned list of sanitized MCP server summaries for `GET /mcp` (`#86`).
+pub const OwnedMcpInspection = struct {
+    arena: std.heap.ArenaAllocator,
+    servers: []PublicServerInfo,
+    changed: bool = false,
+
+    /// Releases all arena memory.
+    pub fn deinit(self: *OwnedMcpInspection) void {
+        self.arena.deinit();
+    }
+};
+
+/// Options for `McpPool.inspectServers` (`#86`).
+pub const InspectOptions = struct {
+    /// When `true`, starts asleep/stale servers with per-server `timeout_ms`.
+    start_missing: bool = false,
+    /// Per-server startup & discovery timeout in milliseconds.
+    timeout_ms: u64 = 5000,
+};
+
+/// Optional daemon hook notified whenever MCP server state or catalog changes (`#86`).
+pub const EventHook = struct {
+    ctx: *anyopaque,
+    onChangedFn: *const fn (ctx: *anyopaque, reason: []const u8, server_name: ?[]const u8) void,
+};
+
 const PooledServer = struct {
     key: []u8,
     name: []u8,
@@ -75,6 +134,9 @@ const PooledServer = struct {
     /// other servers or `markReload()` (`#62`).
     call_mu: std.Io.Mutex = .init,
     client: ?mcp.Client = null,
+    title: ?[]u8 = null,
+    description: ?[]u8 = null,
+    last_error: ?[]u8 = null,
     instructions: ?[]u8 = null,
     instructions_rev: ?[]u8 = null,
     tools: std.ArrayList(PoolToolEntry) = .empty,
@@ -84,6 +146,9 @@ const PooledServer = struct {
 
     fn deinit(self: *PooledServer, gpa: Allocator) void {
         if (self.client) |*c| c.deinit();
+        if (self.title) |t| gpa.free(t);
+        if (self.description) |d| gpa.free(d);
+        if (self.last_error) |e| gpa.free(e);
         if (self.instructions) |ins| gpa.free(ins);
         if (self.instructions_rev) |rev| gpa.free(rev);
         if (self.source_meta_key) |sk| gpa.free(sk);
@@ -115,10 +180,25 @@ pub const McpPool = struct {
     io: std.Io,
     mu: std.Io.Mutex = .init,
     servers: std.ArrayList(*PooledServer) = .empty,
+    event_hook: ?EventHook = null,
 
     /// Initializes an empty MCP server pool.
     pub fn init(gpa: Allocator, io: std.Io) McpPool {
         return .{ .gpa = gpa, .io = io };
+    }
+
+    /// Installs an optional lifecycle change callback for `/events` (`#86`).
+    pub fn setEventHook(self: *McpPool, hook: ?EventHook) void {
+        self.mu.lockUncancelable(self.io);
+        self.event_hook = hook;
+        self.mu.unlock(self.io);
+    }
+
+    fn emitChanged(self: *McpPool, reason: []const u8, server_name: ?[]const u8) void {
+        self.mu.lockUncancelable(self.io);
+        const hook = self.event_hook;
+        self.mu.unlock(self.io);
+        if (hook) |h| h.onChangedFn(h.ctx, reason, server_name);
     }
 
     /// Terminates every live MCP stdio child process and frees all pool state.
@@ -136,16 +216,123 @@ pub const McpPool = struct {
     /// new session without interrupting any calls currently in progress (`#62`).
     /// Returns the number of matching pooled server instances marked.
     pub fn markReload(self: *McpPool, server_name: []const u8) usize {
-        self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
         var marked: usize = 0;
-        for (self.servers.items) |srv| {
-            if (std.mem.eql(u8, srv.name, server_name)) {
-                srv.needs_reload.store(true, .release);
-                marked += 1;
+        {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            for (self.servers.items) |srv| {
+                if (std.mem.eql(u8, srv.name, server_name)) {
+                    srv.needs_reload.store(true, .release);
+                    marked += 1;
+                }
             }
         }
+        if (marked > 0) self.emitChanged("reload", server_name);
         return marked;
+    }
+
+    /// Inspects configured MCP servers for `cwd` without starting asleep servers unless
+    /// `opts.start_missing` is `true` (in which case missing servers start concurrently
+    /// with per-server `opts.timeout_ms`, `#86`). Never exposes `exec`, `env`, or paths.
+    pub fn inspectServers(
+        self: *McpPool,
+        gpa: Allocator,
+        specs: []const tools.config.McpServerSpec,
+        cwd: []const u8,
+        opts: InspectOptions,
+    ) Allocator.Error!OwnedMcpInspection {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+
+        var changed = false;
+        if (opts.start_missing and specs.len > 0) {
+            const StartJob = struct {
+                pool: *McpPool,
+                srv: *PooledServer,
+                timeout_ms: u64,
+                did_change: std.atomic.Value(bool) = .init(false),
+
+                fn run(job: *@This()) void {
+                    job.srv.call_mu.lockUncancelable(job.pool.io);
+                    defer job.srv.call_mu.unlock(job.pool.io);
+                    if (job.srv.client != null and job.srv.discovered and !job.srv.needs_reload.load(.acquire)) return;
+                    job.pool.connectAndDiscoverWithTimeoutLocked(job.srv, job.timeout_ms) catch |err| {
+                        log.warn("mcp start '{s}' failed: {t}", .{ job.srv.name, err });
+                    };
+                    job.did_change.store(true, .release);
+                }
+            };
+
+            const jobs = try a.alloc(StartJob, specs.len);
+            const threads = try a.alloc(?std.Thread, specs.len);
+            for (specs, 0..) |spec, i| {
+                const srv = try self.ensureServer(spec, cwd);
+                srv.call_mu.lockUncancelable(self.io);
+                srv.mode = spec.mode;
+                srv.call_mu.unlock(self.io);
+                jobs[i] = .{ .pool = self, .srv = srv, .timeout_ms = opts.timeout_ms };
+                threads[i] = std.Thread.spawn(.{}, StartJob.run, .{&jobs[i]}) catch blk: {
+                    StartJob.run(&jobs[i]);
+                    break :blk null;
+                };
+            }
+            for (threads) |th_opt| {
+                if (th_opt) |th| th.join();
+            }
+            for (jobs) |*j| {
+                if (j.did_change.load(.acquire)) changed = true;
+            }
+        }
+
+        const out = try a.alloc(PublicServerInfo, specs.len);
+        for (specs, 0..) |spec, i| {
+            const effective_cwd: []const u8 = switch (spec.scope) {
+                .global => "",
+                .cwd => cwd,
+            };
+            const srv_opt = try self.findExistingServer(spec, effective_cwd);
+            var state: ServerState = .asleep;
+            var title_opt: ?[]const u8 = spec.title;
+            var desc_opt: ?[]const u8 = spec.description;
+            var err_opt: ?[]const u8 = null;
+            var pub_tools: []PublicToolSummary = &.{};
+
+            if (srv_opt) |srv| {
+                srv.call_mu.lockUncancelable(self.io);
+                defer srv.call_mu.unlock(self.io);
+                if (srv.client != null and srv.discovered) {
+                    state = .ready;
+                } else if (srv.last_error != null) {
+                    state = .failed;
+                    err_opt = try a.dupe(u8, srv.last_error.?);
+                }
+                if (title_opt == null and srv.title != null) title_opt = try a.dupe(u8, srv.title.?);
+                if (desc_opt == null and srv.description != null) desc_opt = try a.dupe(u8, srv.description.?);
+                if (srv.tools.items.len > 0) {
+                    const list = try a.alloc(PublicToolSummary, srv.tools.items.len);
+                    for (srv.tools.items, 0..) |t, ti| {
+                        list[ti] = .{
+                            .name = try a.dupe(u8, t.exposed_name),
+                            .description = try a.dupe(u8, t.description),
+                        };
+                    }
+                    pub_tools = list;
+                }
+            }
+
+            out[i] = .{
+                .name = try a.dupe(u8, spec.name),
+                .title = if (title_opt) |t| try a.dupe(u8, t) else null,
+                .description = if (desc_opt) |d| try a.dupe(u8, d) else null,
+                .mode = @tagName(spec.mode),
+                .state = state.asStr(),
+                .@"error" = err_opt,
+                .tools = pub_tools,
+            };
+        }
+
+        return .{ .arena = arena, .servers = out, .changed = changed };
     }
 
     /// Ensures every configured server in `specs` is registered and discovered lazily,
@@ -385,20 +572,55 @@ pub const McpPool = struct {
         return srv;
     }
 
+    fn findExistingServer(self: *McpPool, spec: tools.config.McpServerSpec, effective_cwd: []const u8) Allocator.Error!?*PooledServer {
+        const key = try makeServerKey(self.gpa, spec, effective_cwd);
+        defer self.gpa.free(key);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        for (self.servers.items) |s| {
+            if (std.mem.eql(u8, s.key, key)) return s;
+        }
+        return null;
+    }
+
+    /// Default bounded startup timeout (ms) for lazy MCP connects during turns so a hung server never wedges a turn.
+    pub const default_connect_timeout_ms: u64 = 10_000;
+
     fn connectAndDiscoverLocked(self: *McpPool, srv: *PooledServer) !void {
+        return self.connectAndDiscoverWithTimeoutLocked(srv, default_connect_timeout_ms);
+    }
+
+    fn connectAndDiscoverWithTimeoutLocked(self: *McpPool, srv: *PooledServer, timeout_ms: ?u64) !void {
         var argv_buf: [32][]const u8 = undefined;
         const n = @min(srv.exec.len, argv_buf.len);
         for (srv.exec[0..n], 0..) |a, i| argv_buf[i] = a;
-        var client = try mcp.Client.connect(self.gpa, self.io, argv_buf[0..n], srv.cwd);
+        var client = mcp.Client.connectWithTimeout(self.gpa, self.io, argv_buf[0..n], srv.cwd, timeout_ms) catch |err| {
+            self.recordFailureLocked(srv, err);
+            return err;
+        };
         errdefer client.deinit();
 
-        const list = try client.listTools();
+        const list = client.listTools() catch |err| {
+            self.recordFailureLocked(srv, err);
+            return err;
+        };
         defer {
             for (list) |*t| t.deinit(self.gpa);
             self.gpa.free(list);
         }
+        // Clear startup deadline now that handshake + tools/list succeeded.
+        client.read_deadline_ns = null;
+
         if (srv.instructions) |old| self.gpa.free(old);
         srv.instructions = if (client.instructions) |ins| try self.gpa.dupe(u8, ins) else null;
+        if (srv.title) |old| self.gpa.free(old);
+        srv.title = if (client.server_title) |t| try self.gpa.dupe(u8, t) else null;
+        if (srv.description) |old| self.gpa.free(old);
+        srv.description = if (client.server_description) |d| try self.gpa.dupe(u8, d) else null;
+        if (srv.last_error) |old| {
+            self.gpa.free(old);
+            srv.last_error = null;
+        }
         if (client.instructions_rev) |rev| {
             const rev_dup = try self.gpa.dupe(u8, rev);
             if (srv.instructions_rev) |old| self.gpa.free(old);
@@ -431,6 +653,25 @@ pub const McpPool = struct {
         srv.client = client;
         srv.discovered = true;
         srv.needs_reload.store(false, .release);
+        self.emitChanged("ready", srv.name);
+    }
+
+    fn recordFailureLocked(self: *McpPool, srv: *PooledServer, err: anyerror) void {
+        const msg: []const u8 = switch (err) {
+            error.Timeout => "startup timed out",
+            error.SpawnFailed => "failed to start server process",
+            error.ProtocolError => "invalid MCP protocol response",
+            error.ServerError => "server returned error",
+            error.IoFailed => "server closed connection",
+            else => "connection failed",
+        };
+        if (self.gpa.dupe(u8, msg)) |dup| {
+            if (srv.last_error) |old| self.gpa.free(old);
+            srv.last_error = dup;
+        } else |alloc_err| {
+            log.debug("mcp error message dupe failed: {t}", .{alloc_err});
+        }
+        self.emitChanged("failed", srv.name);
     }
 };
 

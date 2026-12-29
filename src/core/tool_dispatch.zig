@@ -221,6 +221,84 @@ pub fn findClientTool(client_tools: []const protocol.ClientToolDef, name: []cons
     return null;
 }
 
+/// Returns true iff one `allowed_tools` entry (`"read"`, `"mcp_kerr_knowledge"`,
+/// or server wildcard `"mcp:kerr"`) permits `name` (`#86`).
+pub fn matchesAllowedEntry(allowed: []const u8, name: []const u8) bool {
+    if (std.mem.startsWith(u8, allowed, "mcp:")) {
+        const srv = allowed["mcp:".len..];
+        if (srv.len == 0) return false;
+        if (!std.mem.startsWith(u8, name, "mcp_")) return false;
+        const rest = name["mcp_".len..];
+        return std.mem.startsWith(u8, rest, srv) and rest.len > srv.len and rest[srv.len] == '_';
+    }
+    return std.mem.eql(u8, allowed, name);
+}
+
+/// Validates any `"mcp:<server>"` wildcard entries in `allowed_opt` against configured `mcp_servers`.
+/// Returns the first unknown (or empty) server name, or `null` when all entries are valid (`#86`).
+pub fn findUnknownAllowedMcpServer(
+    allowed_opt: ?[]const []const u8,
+    mcp_servers: []const tools.config.McpServerSpec,
+) ?[]const u8 {
+    const list = allowed_opt orelse return null;
+    for (list) |entry| {
+        if (!std.mem.startsWith(u8, entry, "mcp:")) continue;
+        const srv = entry["mcp:".len..];
+        if (srv.len == 0) return "";
+        var found = false;
+        for (mcp_servers) |ms| {
+            if (std.mem.eql(u8, ms.name, srv)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return srv;
+    }
+    return null;
+}
+
+/// Expands any `"mcp:<server>"` entries in `allowed_opt` into the concrete exposed
+/// MCP tool names discovered on `bridge` (for upstream Neutrino `allowed_tools` masking, `#86`).
+/// Returns `null` when no expansion is needed (caller uses `allowed_opt` directly).
+pub fn expandAllowedToolsForLlm(
+    gpa: Allocator,
+    allowed_opt: ?[]const []const u8,
+    bridge: *const McpBridge,
+) Allocator.Error!?[]const []const u8 {
+    const list = allowed_opt orelse return null;
+    var has_wildcard = false;
+    for (list) |entry| {
+        if (std.mem.startsWith(u8, entry, "mcp:")) {
+            has_wildcard = true;
+            break;
+        }
+    }
+    if (!has_wildcard) return null;
+
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(gpa);
+    for (list) |entry| {
+        if (std.mem.startsWith(u8, entry, "mcp:")) {
+            for (bridge.entries.items) |be| {
+                if (be.mode == .eval) continue;
+                if (matchesAllowedEntry(entry, be.exposed_name)) {
+                    var dup = false;
+                    for (out.items) |prev| {
+                        if (std.mem.eql(u8, prev, be.exposed_name)) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) try out.append(gpa, be.exposed_name);
+                }
+            }
+        } else {
+            try out.append(gpa, entry);
+        }
+    }
+    return try out.toOwnedSlice(gpa);
+}
+
 /// Returns true iff `name` is permitted to execute under the turn's `tool_mode`
 /// and `allowed_tools` policy (defense-in-depth independent of server-side logit masking).
 pub fn isToolAllowed(tool_mode: ?[]const u8, allowed_tools: ?[]const []const u8, name: []const u8) bool {
@@ -229,7 +307,7 @@ pub fn isToolAllowed(tool_mode: ?[]const u8, allowed_tools: ?[]const []const u8,
     }
     if (allowed_tools) |list| {
         for (list) |allowed| {
-            if (std.mem.eql(u8, allowed, name)) return true;
+            if (matchesAllowedEntry(allowed, name)) return true;
         }
         return false;
     }
@@ -293,6 +371,104 @@ fn notifyStalenessAfterHostTool(
     } else if (std.mem.eql(u8, name, "bash")) {
         vfs.notifyPostBash();
     }
+}
+
+/// Resolved per-turn model-only metadata (`note` + `dictated` spans, `#70`, `#85`).
+pub const ResolvedTurnMeta = struct {
+    note: ?[]const u8 = null,
+    dictated: ?[]const protocol.DictatedSpan = null,
+    owned_note: ?[]u8 = null,
+    owned_dictated: ?[]protocol.DictatedSpan = null,
+
+    /// Releases any inherited owned copies.
+    pub fn deinit(self: *ResolvedTurnMeta, gpa: Allocator) void {
+        if (self.owned_note) |n| gpa.free(n);
+        if (self.owned_dictated) |d| gpa.free(d);
+    }
+};
+
+/// Resolves per-turn `note` (`#70`) and `dictated` spans (`#85`):
+/// - Explicit `req.note` / `req.dictated` always win.
+/// - On retry/edit via `from_node_id`: `note` inherits from the source node when omitted;
+///   `dictated` inherits when `content` is unchanged (retry) and resets on edited content unless supplied.
+pub fn resolveTurnMeta(
+    engine: *core.Engine,
+    gpa: Allocator,
+    session_id: []const u8,
+    req: protocol.TurnRequest,
+) Allocator.Error!ResolvedTurnMeta {
+    var out: ResolvedTurnMeta = .{};
+    errdefer out.deinit(gpa);
+
+    if (req.note) |raw_note| {
+        const tr = std.mem.trim(u8, raw_note, " \t\r\n");
+        if (tr.len > 0) out.note = tr;
+    }
+    if (req.dictated) |ds| {
+        if (ds.len > 0) out.dictated = ds;
+    }
+
+    const need_note = req.note == null;
+    const need_dictated = req.dictated == null;
+    if (req.from_node_id) |src_nid| {
+        if (need_note or need_dictated) {
+            if (engine.store.loadAllNodes(session_id)) |all_val| {
+                var all_nodes = all_val;
+                defer all_nodes.deinit();
+                for (all_nodes.nodes) |n| {
+                    if (!std.mem.eql(u8, n.id, src_nid)) continue;
+                    if (need_note) {
+                        if (n.note) |old_note| {
+                            const tr = std.mem.trim(u8, old_note, " \t\r\n");
+                            if (tr.len > 0) {
+                                out.owned_note = try gpa.dupe(u8, tr);
+                                out.note = out.owned_note;
+                            }
+                        }
+                    }
+                    if (need_dictated) {
+                        // Retry (identical content) keeps prior dictated spans; an edit with new content uses only its own.
+                        if (n.dictated) |old_ds| {
+                            if (old_ds.len > 0 and std.mem.eql(u8, n.content orelse "", req.content)) {
+                                out.owned_dictated = try gpa.dupe(protocol.DictatedSpan, old_ds);
+                                out.dictated = out.owned_dictated;
+                            }
+                        }
+                    }
+                    break;
+                }
+            } else |err| {
+                std.log.scoped(.core).debug("failed loading nodes for from_node_id inheritance: {t}", .{err});
+            }
+        }
+    }
+
+    // Consume one-shot `cwd` change notice into the model-only `note` field (never into user `content`, `#87`).
+    if (engine.store.loadRefs(session_id)) |refs_val| {
+        var refs = refs_val;
+        defer refs.deinit();
+        if (refs.refs.cwd_notice_pending orelse false) {
+            const cwd_msg = try gpa.print("The working folder is now {s}.", .{refs.refs.cwd});
+            errdefer gpa.free(cwd_msg);
+            if (out.note) |prev| {
+                const merged = try gpa.print("{s}\n{s}", .{ prev, cwd_msg });
+                gpa.free(cwd_msg);
+                if (out.owned_note) |old| gpa.free(old);
+                out.owned_note = merged;
+                out.note = merged;
+            } else {
+                out.owned_note = cwd_msg;
+                out.note = cwd_msg;
+            }
+            engine.store.patchMetadata(session_id, .{ .cwd_notice_pending = .clear }) catch |err| {
+                std.log.scoped(.core).debug("clearing cwd_notice_pending skipped: {t}", .{err});
+            };
+        }
+    } else |err| {
+        std.log.scoped(.core).debug("checking cwd_notice_pending skipped: {t}", .{err});
+    }
+
+    return out;
 }
 
 /// Resolves the model-only `note` for a user turn: uses explicit `req.note` when provided,

@@ -14,6 +14,8 @@ pub const max_project_len: usize = 96;
 pub const max_kind_len: usize = 48;
 /// Maximum UTF-8 byte length for `mode` and `profile`.
 pub const max_mode_profile_len: usize = 64;
+/// Maximum UTF-8 byte length for `cwd` (`#87`).
+pub const max_cwd_len: usize = 4096;
 
 /// Errors returned while validating a `PATCH /sessions/:id` payload.
 pub const PatchError = error{
@@ -43,6 +45,8 @@ pub const MetadataPatch = struct {
     kind: FieldPatch([]const u8) = .keep,
     mode: FieldPatch([]const u8) = .keep,
     profile: FieldPatch([]const u8) = .keep,
+    cwd: FieldPatch([]const u8) = .keep,
+    cwd_notice_pending: FieldPatch(bool) = .keep,
 };
 
 /// Optional query filters for `GET /sessions` (`#49`).
@@ -92,6 +96,17 @@ pub fn parsePatchJson(arena: Allocator, raw: []const u8) PatchError!MetadataPatc
     }
     if (obj.get("profile")) |v| {
         patch.profile = try parseStrField(arena, v, max_mode_profile_len);
+    }
+    if (obj.get("cwd")) |v| {
+        switch (v) {
+            .string => |s| {
+                if (!std.unicode.utf8ValidateSlice(s)) return error.InvalidUtf8;
+                if (s.len == 0) return error.InvalidType;
+                if (s.len > max_cwd_len) return error.FieldTooLong;
+                patch.cwd = .{ .set = try arena.dupe(u8, s) };
+            },
+            else => return error.InvalidType,
+        }
     }
     return patch;
 }
@@ -161,6 +176,15 @@ pub fn applyPatch(refs: protocol.SessionRefs, patch: MetadataPatch) protocol.Ses
         .keep => {},
         .clear => next.profile = null,
         .set => |v| next.profile = v,
+    }
+    switch (patch.cwd) {
+        .keep, .clear => {},
+        .set => |v| next.cwd = v,
+    }
+    switch (patch.cwd_notice_pending) {
+        .keep => {},
+        .clear => next.cwd_notice_pending = null,
+        .set => |v| next.cwd_notice_pending = v,
     }
     return next;
 }

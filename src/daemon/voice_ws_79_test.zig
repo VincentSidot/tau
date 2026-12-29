@@ -405,3 +405,113 @@ test "#79: voice WS enforces tool_mode=none, single allowed_tools, mid-turn turn
     try std.testing.expect(!inspect.calls.items[call_before_chat].encoded_has_tools);
     try std.testing.expectEqualStrings("none", inspect.calls.items[call_before_chat].tool_mode.?);
 }
+
+test "#88: second start without turn keeps active limits, thinking updates only effort, and turn:null is refused" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sess_dir = try gpa.print(".zig-cache/tmp/{s}/sessions", .{tmp.sub_path});
+    defer gpa.free(sess_dir);
+
+    var mock_audio = try ws_test.MockNeutrinoAudio.start(io);
+    mock_audio.models_cold = false;
+    mock_audio.tts_duration_ms = 100;
+    mock_audio.stt_text = "run ls";
+    const audio_th = try std.Thread.spawn(.{}, ws_test.MockNeutrinoAudio.runLoop, .{mock_audio});
+    defer mock_audio.stopAndDestroy(audio_th);
+    const neutrino_url = try gpa.print("http://127.0.0.1:{d}", .{mock_audio.port()});
+    defer gpa.free(neutrino_url);
+
+    var inspect: InspectLlm = .{ .gpa = gpa, .io = io };
+    defer inspect.deinit();
+
+    var d = try daemon_mod.Daemon.bind(gpa, io, .{
+        .endpoint = .{ .tcp = .{ .host = "127.0.0.1", .port = 0 } },
+        .sessions_dir = sess_dir,
+        .neutrino_url = neutrino_url,
+        .llm_override = llm.mock.callbackClient(InspectLlm, &inspect, InspectLlm.complete),
+        .auto_title = false,
+    });
+    const d_port = d.server.socket.address.getPort();
+    const d_th = try std.Thread.spawn(.{}, daemon_mod.Daemon.serveUntilStopped, .{&d});
+    defer {
+        d.requestStop();
+        d_th.join();
+        d.deinit();
+    }
+
+    const sid = try createTestSession(gpa, io, d_port, "{\"cwd\":\".\"}");
+    defer gpa.free(sid);
+    const ws_path = try gpa.print("/sessions/{s}/voice", .{sid});
+    defer gpa.free(ws_path);
+    const voiced = ws_test.makeVoicedBytes();
+
+    var ws = try ws_test.WsTestClient.connect(io, d_port, ws_path);
+    defer ws.close();
+
+    // 1. Start with allowed_tools: ["read"] -> second start changing voice/hands_free/thinking without `turn` keeps `["read"]`!
+    try ws.sendText("{\"type\":\"start\",\"voice\":\"amy\",\"hands_free\":false,\"turn\":{\"tool_mode\":\"auto\",\"allowed_tools\":[\"read\"],\"reasoning_effort\":\"low\"}}");
+    {
+        const r0 = try readUntilTextContaining(&ws, gpa, "\"type\":\"ready\"");
+        defer gpa.free(r0);
+        try std.testing.expect(std.mem.find(u8, r0, "\"allowed_tools\":[\"read\"]") != null);
+        const idle_0 = try readUntilTextContaining(&ws, gpa, "\"state\":\"idle\"");
+        gpa.free(idle_0);
+    }
+
+    // Change voice + hands_free + thinking WITHOUT `turn`.
+    try ws.sendText("{\"type\":\"start\",\"voice\":\"gaspard\",\"hands_free\":false,\"thinking\":\"high\"}");
+    {
+        const r1 = try readUntilTextContaining(&ws, gpa, "\"type\":\"ready\"");
+        defer gpa.free(r1);
+        try std.testing.expect(std.mem.find(u8, r1, "\"voice\":\"gaspard\"") != null);
+        try std.testing.expect(std.mem.find(u8, r1, "\"allowed_tools\":[\"read\"]") != null);
+        try std.testing.expect(std.mem.find(u8, r1, "\"reasoning_effort\":\"high\"") != null);
+    }
+
+    // "turn": null while settings are active MUST return bad_turn_settings and keep `["read"]`!
+    try ws.sendText("{\"type\":\"start\",\"voice\":\"jm\",\"turn\":null}");
+    {
+        const err_f = try readUntilTextContaining(&ws, gpa, "\"type\":\"error\"");
+        defer gpa.free(err_f);
+        try std.testing.expect(std.mem.find(u8, err_f, "\"code\":\"bad_turn_settings\"") != null);
+    }
+
+    // Next turn MUST still have allowed_tools: ["read"] and reasoning_effort: "high".
+    inspect.setScript(&.{.{ .text = "Still restricted." }});
+    try triggerPttUtterance(&ws, &voiced);
+    {
+        const idle_1 = try readUntilTextContaining(&ws, gpa, "\"state\":\"idle\"");
+        gpa.free(idle_1);
+    }
+    try std.testing.expectEqual(@as(usize, 1), inspect.callCount());
+    try std.testing.expectEqual(@as(usize, 1), inspect.calls.items[0].allowed_tools.?.len);
+    try std.testing.expectEqualStrings("read", inspect.calls.items[0].allowed_tools.?[0]);
+    try std.testing.expectEqualStrings("high", inspect.calls.items[0].reasoning_effort.?);
+
+    // 2. Same with tool_mode: "none" followed by start {voice} without turn -> stays tool_mode: "none".
+    try ws.sendText("{\"type\":\"turn_settings\",\"turn\":{\"tool_mode\":\"none\"}}");
+    {
+        const r2 = try readUntilTextContaining(&ws, gpa, "\"type\":\"ready\"");
+        defer gpa.free(r2);
+        try std.testing.expect(std.mem.find(u8, r2, "\"tool_mode\":\"none\"") != null);
+    }
+    try ws.sendText("{\"type\":\"start\",\"voice\":\"amy\"}");
+    {
+        const r3 = try readUntilTextContaining(&ws, gpa, "\"type\":\"ready\"");
+        defer gpa.free(r3);
+        try std.testing.expect(std.mem.find(u8, r3, "\"voice\":\"amy\"") != null);
+        try std.testing.expect(std.mem.find(u8, r3, "\"tool_mode\":\"none\"") != null);
+    }
+    inspect.setScript(&.{.{ .text = "Still chat only." }});
+    try triggerPttUtterance(&ws, &voiced);
+    {
+        const idle_2 = try readUntilTextContaining(&ws, gpa, "\"state\":\"idle\"");
+        gpa.free(idle_2);
+    }
+    try std.testing.expectEqual(@as(usize, 2), inspect.callCount());
+    try std.testing.expectEqual(@as(usize, 0), inspect.calls.items[1].tools_len);
+    try std.testing.expectEqualStrings("none", inspect.calls.items[1].tool_mode.?);
+}

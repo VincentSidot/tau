@@ -784,4 +784,10 @@ test "studio #54: browser disconnect mid-turn still executes client_tool and pos
     const d2 = try ensureDetachTrue(gpa, "{\"content\":\"hi\",\"detach\":false}");
     defer gpa.free(d2);
     try std.testing.expectEqualStrings("{\"content\":\"hi\",\"detach\":false}", d2);
+
+    // `#85`: prepareTurnBodyWithImage forwards `dictated` unchanged alongside `content`.
+    const fwd_dict = try prepareTurnBody(gpa, "{\"content\":\"draw a cat\",\"dictated\":[{\"start\":0,\"end\":10}]}", .{});
+    defer gpa.free(fwd_dict);
+    try std.testing.expect(std.mem.find(u8, fwd_dict, "\"content\":\"draw a cat\"") != null);
+    try std.testing.expect(std.mem.find(u8, fwd_dict, "\"dictated\":[{\"start\":0,\"end\":10}]") != null);
 }

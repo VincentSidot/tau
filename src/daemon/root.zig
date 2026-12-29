@@ -64,6 +64,8 @@ pub const Config = struct {
     endpoint: protocol.Endpoint,
     sessions_dir: []const u8,
     global_config_dir: ?[]const u8 = null,
+    /// Optional explicit home directory override (`$HOME` when running `tau daemon`, `#87`).
+    home_dir: ?[]const u8 = null,
     neutrino_url: []const u8 = protocol.default_neutrino_url,
     default_model: []const u8 = "qwen4-35b-a3b",
     /// Optional LLM override used by unit tests (`null` uses `HttpClient`).
@@ -114,6 +116,8 @@ pub const Daemon = struct {
     runs: runs_mod.RunRegistry,
     notify: notify_mod.NotificationManager,
     voice_hub: voice_ws_mod.VoiceHub = .{},
+    mcp_cfg_hashes: std.StringHashMapUnmanaged(u64) = .empty,
+    default_folder: ?[]u8 = null,
     vram_relay: ?*vram_relay_mod.VramRelay = null,
     hooks_installed: std.atomic.Value(bool) = .init(false),
     stop_flag: std.atomic.Value(bool) = .init(false),
@@ -183,6 +187,15 @@ pub const Daemon = struct {
             self.io.sleep(.fromMilliseconds(10), .awake) catch break;
         }
         self.voice_hub.deinit(self.gpa);
+        {
+            var hit = self.mcp_cfg_hashes.keyIterator();
+            while (hit.next()) |k| self.gpa.free(k.*);
+            self.mcp_cfg_hashes.deinit(self.gpa);
+        }
+        if (self.default_folder) |df| {
+            self.gpa.free(df);
+            self.default_folder = null;
+        }
         self.runs.deinit();
         self.notify.deinit();
         self.pending_calls.deinit(self.gpa);
@@ -286,8 +299,9 @@ pub const Daemon = struct {
     /// True when a turn/distill/compact is currently executing on `sid`.
     pub fn isSessionBusy(self: *Daemon, sid: []const u8) bool {
         self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
-        return self.active_cancels.contains(sid);
+        const direct = self.active_cancels.contains(sid);
+        self.mu.unlock(self.io);
+        return direct or self.runs.hasActiveRunForSession(sid);
     }
 
     /// Unregisters the cancellation flag once the turn finishes and wakes any waiting handoff.
@@ -416,13 +430,22 @@ pub const Daemon = struct {
         if (any_active) _ = self.activeLlmClient().cancelUpstream();
     }
 
-    /// Installs `TaskManager` lifecycle hooks pointing at this daemon's final address (`#64`).
+    /// Installs `TaskManager` and `McpPool` lifecycle hooks pointing at this daemon's final address (`#64`, `#86`).
     pub fn ensureRuntimeHooks(self: *Daemon) void {
         if (self.hooks_installed.swap(true, .acq_rel)) return;
         self.engine.tasks.setEventHook(.{
             .ctx = self,
             .onEventFn = onTaskLifecycleEvent,
         });
+        self.engine.mcp_pool.setEventHook(.{
+            .ctx = self,
+            .onChangedFn = onMcpPoolChanged,
+        });
+    }
+
+    fn onMcpPoolChanged(raw: *anyopaque, reason: []const u8, server_name: ?[]const u8) void {
+        const self: *Daemon = @ptrCast(@alignCast(raw));
+        self.notify.emitMcpChanged(reason, server_name);
     }
 
     fn onTaskLifecycleEvent(
@@ -634,6 +657,8 @@ test {
     _ = routes;
     _ = client_tools;
     _ = runs_mod;
+    _ = @import("runs_test.zig");
+    _ = @import("media_89_test.zig");
     _ = notify_mod;
     _ = vram_relay_mod;
     _ = @import("mode_routes.zig");
@@ -645,6 +670,9 @@ test {
     _ = @import("voice_ws_79_test.zig");
     _ = @import("voice_ws_80_test.zig");
     _ = @import("voice_ws_82_test.zig");
+    _ = @import("mcp_86_test.zig");
+    _ = @import("dictated_85_test.zig");
+    _ = @import("folders_87_test.zig");
     _ = @import("media_routes.zig");
     _ = @import("vault_routes.zig");
     _ = grants_mod;

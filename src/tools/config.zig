@@ -50,6 +50,10 @@ pub const McpServerSpec = struct {
     exec: []const []const u8,
     mode: McpMode = .direct,
     scope: McpScope = .cwd,
+    /// Optional human-friendly title exposed by `GET /mcp` (`#86`).
+    title: ?[]const u8 = null,
+    /// Optional human-friendly description exposed by `GET /mcp` (`#86`).
+    description: ?[]const u8 = null,
     /// Optional MCP `params._meta` key for session attribution (e.g. `"kerr/source"`, `#62`).
     /// Opt-in: nothing is sent when `null`, and never sent for private (`p-*`) sessions.
     source: ?[]const u8 = null,

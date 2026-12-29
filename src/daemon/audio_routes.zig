@@ -361,7 +361,7 @@ pub fn handleLlmTelemetry(
             "\"vis_vram_mib\":{d},\"stt_vram_mib\":{d},\"tts_vram_mib\":{d}," ++
             "\"jev_vram_mib\":{d},\"img_vram_mib\":{d}," ++
             "\"aux_vram_mib\":{d},\"aux_pinned_mib\":{d}," ++
-            "\"ram_used_mib\":{d},\"ram_total_mib\":{d}}}\n",
+            "\"ram_used_mib\":{d},\"ram_total_mib\":{d}",
         .{
             h.max_ctx,
             h.kv_used_tokens,
@@ -393,6 +393,17 @@ pub fn handleLlmTelemetry(
             h.ram_total_mib,
         },
     );
+    const active_voice = try d.voice_hub.listActiveAlloc(d.gpa, d.io);
+    defer {
+        for (active_voice) |s| d.gpa.free(s);
+        d.gpa.free(active_voice);
+    }
+    try out.appendSlice(d.gpa, ",\"voice\":[");
+    for (active_voice, 0..) |sid, i| {
+        if (i > 0) try out.append(d.gpa, ',');
+        try protocol.appendJsonString(d.gpa, &out, sid);
+    }
+    try out.appendSlice(d.gpa, "]}\n");
     try req.respond(out.items, .{ .status = .ok, .extra_headers = &json_headers });
 }
 

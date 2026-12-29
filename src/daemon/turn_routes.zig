@@ -8,6 +8,7 @@ const core = @import("core");
 const daemon_mod = @import("root.zig");
 const routes = @import("routes.zig");
 const runs_mod = @import("runs.zig");
+const mcp_routes = @import("mcp_routes.zig");
 
 const log = std.log.scoped(.routes);
 const Allocator = std.mem.Allocator;
@@ -81,7 +82,7 @@ pub const RunClientBridge = struct {
         cancel_flag: *const std.atomic.Value(bool),
     ) Allocator.Error!core.ClientToolOutput {
         const self: *RunClientBridge = @ptrCast(@alignCast(ctx));
-        return self.daemon.pending_calls.awaitResultWithGrace(
+        var res = try self.daemon.pending_calls.awaitResultWithGrace(
             gpa,
             self.daemon.io,
             self.run.session_id,
@@ -92,6 +93,23 @@ pub const RunClientBridge = struct {
             &self.run.subscribers,
             self.no_sub_grace_ms,
         );
+        errdefer res.deinit(gpa);
+
+        // Preserve any pictures already finished via `image_done` as a partial result when
+        // the drawing was stopped/cancelled before the tool posted its final `tool_result` (`#89`).
+        const completed = try self.run.takeCompletedImagesAlloc(gpa, call_id);
+        if (completed.len > 0) {
+            if (res.images.len == 0) {
+                const msg = try gpa.print("partial result: drawing stopped after {d} completed image(s)", .{completed.len});
+                gpa.free(res.output);
+                res.output = msg;
+                res.images = completed;
+            } else {
+                for (completed) |m| gpa.free(m);
+                gpa.free(completed);
+            }
+        }
+        return res;
     }
 
     /// Returns the generic `core.ClientToolBridge` vtable backed by this bridge.
@@ -391,12 +409,25 @@ pub fn handleTurn(
     var parsed_owned = true;
     defer if (parsed_owned) parsed.deinit();
 
+    if (parsed.value.dictated) |ds| {
+        if (protocol.dictated.validateSpans(parsed.value.content, ds)) |bad_msg| {
+            try routes.respondError(d.gpa, req, .bad_request, bad_msg);
+            return;
+        }
+    }
+
     // Verify the session exists before committing to a 200 SSE response.
     var check_refs = d.engine.store.loadRefs(sid) catch |err| {
         try routes.respondStoreError(d.gpa, req, err);
         return;
     };
-    check_refs.deinit();
+    defer check_refs.deinit();
+
+    if (try mcp_routes.validateAllowedMcpForCwd(d, d.gpa, check_refs.refs.cwd, parsed.value.allowed_tools)) |bad_msg| {
+        defer d.gpa.free(bad_msg);
+        try routes.respondError(d.gpa, req, .bad_request, bad_msg);
+        return;
+    }
 
     const is_enc_or_priv = protocol.isPrivateSessionId(sid) or d.engine.store.vaultFlags().initialized;
     const detach = parsed.value.detach;
@@ -456,6 +487,9 @@ pub fn startDetachedVoiceTurnRun(
     var copied = req_in;
     copied.content = try a.dupe(u8, req_in.content);
     if (req_in.note) |nt| copied.note = try a.dupe(u8, nt);
+    if (req_in.dictated) |ds| {
+        if (ds.len > 0) copied.dictated = try a.dupe(protocol.DictatedSpan, ds);
+    }
     if (req_in.branch) |br| copied.branch = try a.dupe(u8, br);
     if (req_in.tool_mode) |tm| copied.tool_mode = try a.dupe(u8, tm);
     if (req_in.allowed_tools) |at| {

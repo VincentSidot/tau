@@ -104,6 +104,8 @@ pub const ModeSpec = struct {
     profile: ?[]const u8 = null,
     /// Optional default project tag when creating a session in this mode.
     default_project: ?[]const u8 = null,
+    /// Optional default working folder for sessions created in this mode (`#87`).
+    cwd: ?[]const u8 = null,
 };
 
 /// Response body for `GET /modes`.
@@ -130,6 +132,7 @@ pub const ModePutRequest = struct {
     model: ?[]const u8 = null,
     profile: ?[]const u8 = null,
     default_project: ?[]const u8 = null,
+    cwd: ?[]const u8 = null,
 };
 
 /// Request body for `PUT /profiles/:model/:id`.

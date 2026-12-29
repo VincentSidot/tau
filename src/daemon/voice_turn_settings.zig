@@ -66,6 +66,13 @@ pub const TurnSettings = struct {
         if (self.allowed_tools) |list| return list;
         return null;
     }
+
+    /// Replaces only `reasoning_effort` in place, keeping all other limits intact (`#88`).
+    pub fn setReasoningEffort(self: *TurnSettings, gpa: Allocator, re: []const u8) Allocator.Error!void {
+        const dup = try gpa.dupe(u8, re);
+        if (self.reasoning_effort) |old| gpa.free(old);
+        self.reasoning_effort = dup;
+    }
 };
 
 /// Returns `true` iff `tm` is a recognized `TurnRequest.tool_mode` value.

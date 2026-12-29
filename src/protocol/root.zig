@@ -23,6 +23,10 @@ pub const prompts = @import("prompts.zig");
 pub const desktop = @import("desktop.zig");
 /// Named modes and per-model execution profiles wire types (`#52`).
 pub const modes = @import("modes.zig");
+/// Dictated UTF-8 byte spans validation and trim-shifting helpers (`#85`).
+pub const dictated = @import("dictated.zig");
+/// Re-exported dictated byte range type (`#85`).
+pub const DictatedSpan = dictated.DictatedSpan;
 /// Daemon-wide events and notification wire types (`#56`).
 pub const notify = @import("notify.zig");
 /// Encrypted-at-rest session vault & Neutrino L3 KV key wire types (`#32`).
@@ -113,6 +117,8 @@ pub const SessionNode = struct {
     content: ?[]const u8 = null,
     /// Optional model-only context note kept separate from user `content` (`#70`).
     note: ?[]const u8 = null,
+    /// Optional UTF-8 byte ranges inside `content` produced by speech recognition (`#85`).
+    dictated: ?[]const DictatedSpan = null,
     reasoning: ?[]const u8 = null,
     images: []const []const u8 = &.{},
     tool_calls: []const ToolCall = &.{},
@@ -153,6 +159,8 @@ pub const ClientToolDef = struct {
     parameters_json: []const u8 = "{\"type\":\"object\",\"properties\":{}}",
     /// Timeout in milliseconds (`0` disables timeout and waits until result, cancel, or SSE close).
     timeout_ms: u32 = default_client_tool_timeout_ms,
+    /// Optional explicit timeline `StepKind` wire name (e.g. `"image"`, `"search"`, `#83`).
+    step: ?[]const u8 = null,
 };
 
 /// Returns `true` for daemon-owned orchestration builtins that `client_tools` may never shadow.
@@ -196,6 +204,9 @@ pub const SessionRefs = struct {
     /// Optional named mode & per-model profile persisted in refs (`#52`).
     mode: ?[]const u8 = null,
     profile: ?[]const u8 = null,
+    /// One-shot flag indicating `cwd` changed via `PATCH /sessions/:id` and the next turn
+    /// should inform the model via a model-only `note` (`#87`).
+    cwd_notice_pending: ?bool = null,
 };
 
 /// Summary entry returned by `POST /sessions`, `PATCH /sessions/:id`, and `GET /sessions`.
@@ -245,7 +256,7 @@ pub const SessionDetailResponse = struct {
 
 /// Request body for `POST /sessions`.
 pub const CreateSessionRequest = struct {
-    cwd: []const u8,
+    cwd: ?[]const u8 = null,
     system: ?[]const u8 = null,
     /// Optional voice/assistant persona system prompt alias (used when `system` is omitted).
     persona: ?[]const u8 = null,
@@ -322,6 +333,8 @@ pub const TurnRequest = struct {
     content: []const u8,
     /// Optional note for the model kept separate from user `content` (`#70`).
     note: ?[]const u8 = null,
+    /// Optional UTF-8 byte ranges inside `content` produced by speech recognition (`#85`).
+    dictated: ?[]const DictatedSpan = null,
     /// Optional source user node ID when retrying/editing a prior message so its `note`
     /// is inherited unless a new `note` is explicitly provided (`#70.6`).
     from_node_id: ?[]const u8 = null,
@@ -465,11 +478,12 @@ pub const MessageTaskRequest = struct {
     message: []const u8,
 };
 
-/// Request body for `POST /sessions/:id/steer` (accepts `content` or legacy `message` plus optional `note`, `#70`).
+/// Request body for `POST /sessions/:id/steer` (accepts `content` or legacy `message` plus optional `note` and `dictated`, `#70`, `#85`).
 pub const SteerRequest = struct {
     content: ?[]const u8 = null,
     message: ?[]const u8 = null,
     note: ?[]const u8 = null,
+    dictated: ?[]const DictatedSpan = null,
 };
 
 /// Snapshot describing a delegated background sub-agent task (including live progress).
@@ -615,6 +629,14 @@ pub const TurnEvent = struct {
     stage: ?[]const u8 = null,
     /// Optional denoising preview object matching Neutrino `#171` (`{mime,w,h,b64}`, `#66`).
     preview: ?timeline.ImagePreview = null,
+    /// Sidecar session media reference (`"media:..."`, never raw bytes, on `image_done`, `#89`).
+    media: ?[]const u8 = null,
+    /// Pixel width of a finished picture (`image_done`, `#89`).
+    w: ?u32 = null,
+    /// Pixel height of a finished picture (`image_done`, `#89`).
+    h: ?u32 = null,
+    /// Seed used for a finished picture (`image_done`, `#89`).
+    seed: ?i64 = null,
 };
 
 /// Discriminator for `TurnEvent` SSE payloads.
@@ -639,6 +661,7 @@ pub const EventKind = enum {
     image_kept,
     image_stage,
     image_step,
+    image_done,
     @"error",
 };
 
@@ -947,6 +970,7 @@ test {
     _ = prompts;
     _ = desktop;
     _ = modes;
+    _ = dictated;
     _ = notify;
     _ = vault;
 }

@@ -233,12 +233,14 @@ pub fn commitModelCompact(
         kind: protocol.NodeKind,
         content: []u8,
         note: ?[]u8 = null,
+        dictated: ?[]protocol.DictatedSpan = null,
     };
     var kept_turns: std.ArrayList(KeptMsg) = .empty;
     defer {
         for (kept_turns.items) |km| {
             gpa.free(km.content);
             if (km.note) |n| gpa.free(n);
+            if (km.dictated) |d| gpa.free(d);
         }
         kept_turns.deinit(gpa);
     }
@@ -258,10 +260,16 @@ pub fn commitModelCompact(
                 if (n.content) |c| {
                     const note_dup: ?[]u8 = if (n.note) |nt| try gpa.dupe(u8, nt) else null;
                     errdefer if (note_dup) |nd| gpa.free(nd);
+                    const dict_dup: ?[]protocol.DictatedSpan = if (n.dictated) |ds|
+                        (if (ds.len > 0) try gpa.dupe(protocol.DictatedSpan, ds) else null)
+                    else
+                        null;
+                    errdefer if (dict_dup) |dd| gpa.free(dd);
                     try kept_turns.append(gpa, .{
                         .kind = .user,
                         .content = try gpa.dupe(u8, c),
                         .note = note_dup,
+                        .dictated = dict_dup,
                     });
                     collected_user += 1;
                 }
@@ -310,6 +318,7 @@ pub fn commitModelCompact(
             .kind = km.kind,
             .content = km.content,
             .note = km.note,
+            .dictated = km.dictated,
         });
         gpa.free(head_id);
         head_id = next_id;

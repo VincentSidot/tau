@@ -266,16 +266,14 @@ test "streaming image proxy #55/#66: exact Neutrino #171 fixture (stages, object
     d.runs.completeRun(run, .done);
     run.streamToWriter(gpa, &run_out.writer, null, null, null, 0, false, null);
     const out_s = run_out.written();
-    try std.testing.expect(std.mem.find(u8, out_s, "\"type\":\"image_stage\"") != null);
-    try std.testing.expect(std.mem.find(u8, out_s, "\"stage\":\"queued\"") != null);
-    try std.testing.expect(std.mem.find(u8, out_s, "\"stage\":\"waiting\"") != null);
-    try std.testing.expect(std.mem.find(u8, out_s, "\"stage\":\"denoise\"") != null);
-    try std.testing.expect(std.mem.find(u8, out_s, "\"stage\":\"decode\"") != null);
-    try std.testing.expect(std.mem.find(u8, out_s, "\"type\":\"image_step\"") != null);
-    try std.testing.expect(std.mem.find(u8, out_s, "\"mime\":\"image/png\"") != null);
-    try std.testing.expect(std.mem.find(u8, out_s, "\"w\":128") != null);
-    try std.testing.expect(std.mem.find(u8, out_s, "\"b64\":\"UDJfQkFTRTY0\"") != null);
-    try std.testing.expect(std.mem.find(u8, out_s, "UDFfQkFTRTY0") == null);
+    // Under `#89`, once `image` finishes, `image_done` replaces the prior `image_stage` and `image_step`
+    // entries of `(c1, 0)` on replay, naming `media:...` only (never raw base64 bytes).
+    try std.testing.expect(std.mem.find(u8, out_s, "\"type\":\"image_done\"") != null);
+    try std.testing.expect(std.mem.find(u8, out_s, "\"media\":\"media:") != null);
+    try std.testing.expect(std.mem.find(u8, out_s, "\"seed\":42") != null);
+    try std.testing.expect(std.mem.find(u8, out_s, "\"type\":\"image_stage\"") == null);
+    try std.testing.expect(std.mem.find(u8, out_s, "\"type\":\"image_step\"") == null);
+    try std.testing.expect(std.mem.find(u8, out_s, "AAAA") == null);
 
     // Verify `TurnEvent` round-trips cleanly with object `preview`.
     const step_line = "{\"type\":\"image_step\",\"call_id\":\"c1\",\"image\":0,\"images\":1,\"step\":3,\"steps\":3,\"preview\":{\"mime\":\"image/png\",\"w\":128,\"h\":96,\"b64\":\"UDJfQkFTRTY0\"}}";

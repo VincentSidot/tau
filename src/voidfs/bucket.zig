@@ -1,6 +1,7 @@
 //! Bounded in-RAM file bucket, signed message logs, line slicing, and NFA grep helpers (`#20`).
 
 const std = @import("std");
+const protocol = @import("protocol");
 const lisp = @import("lisp");
 
 const Allocator = std.mem.Allocator;
@@ -129,12 +130,15 @@ pub const SignedMsg = struct {
     text: []u8,
     /// Optional model-only context note attached to a live steer (`#70`).
     note: ?[]u8 = null,
+    /// Optional dictated UTF-8 byte spans inside `text` (`#85`).
+    dictated: ?[]protocol.DictatedSpan = null,
 
-    /// Releases owned sender ID, message text, and optional note.
+    /// Releases owned sender ID, message text, optional note, and optional dictated spans.
     pub fn deinit(self: *SignedMsg, gpa: Allocator) void {
         gpa.free(self.from);
         gpa.free(self.text);
         if (self.note) |n| gpa.free(n);
+        if (self.dictated) |d| gpa.free(d);
     }
 };
 

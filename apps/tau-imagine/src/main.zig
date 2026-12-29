@@ -728,6 +728,17 @@ fn runCliTurn(
                         writeStderr(self.io, msg);
                     }
                 },
+                .image_done => {
+                    if (!self.json) {
+                        var buf: [160]u8 = undefined;
+                        const msg = std.mem.print(&buf, "[image] {d}/{d} ready ({s})\n", .{
+                            (ev.image orelse 0) + 1,
+                            ev.images orelse 1,
+                            ev.media orelse "media",
+                        }) catch "";
+                        writeStderr(self.io, msg);
+                    }
+                },
                 .tool_end => {
                     if (!self.json) {
                         var buf: [160]u8 = undefined;

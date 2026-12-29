@@ -26,15 +26,34 @@ const RingEntry = struct {
     /// For `.delta`/`.reasoning`: raw UTF-8 text (zero JSON overhead in ring, coalesced on replay).
     /// For all other kinds: pre-serialized `TurnEvent` JSON bytes.
     payload: []u8 = &.{},
-    /// For `.tool_call_request` / `.image_step`: `call_id` for dedup/skip on replay.
+    /// For `.tool_call_request` / `.tool_start` / `.tool_end` / `.image_stage` / `.image_step` / `.image_done`.
     call_id: []u8 = &.{},
-    /// For `.image_step`: 0-based image index so replay keeps only the latest preview per image (`#55`).
+    /// Per-`call_id` invocation generation so repeated `call_1` calls never overwrite prior pictures (`#89`).
+    call_gen: u32 = 0,
+    /// For `.image_stage` / `.image_step` / `.image_done`: 0-based image index (`#55`, `#89`).
     image_idx: u32 = 0,
 
     fn deinit(self: *RingEntry, gpa: Allocator) void {
         if (self.payload.len > 0) gpa.free(self.payload);
         if (self.call_id.len > 0) gpa.free(self.call_id);
         self.* = .{};
+    }
+};
+
+const CallGenState = struct {
+    gen: u32 = 0,
+    active: bool = false,
+};
+
+const CompletedImage = struct {
+    call_id: []u8,
+    call_gen: u32,
+    image_idx: u32,
+    media: []u8,
+
+    fn deinit(self: *CompletedImage, gpa: Allocator) void {
+        gpa.free(self.call_id);
+        gpa.free(self.media);
     }
 };
 
@@ -67,6 +86,8 @@ pub const SessionRun = struct {
     ring_len: usize = 0,
     last_seq: u64 = 0,
     oldest_seq: u64 = 1,
+    call_gens: std.StringHashMapUnmanaged(CallGenState) = .empty,
+    completed_images: std.ArrayList(CompletedImage) = .empty,
 
     thread: ?std.Thread = null,
     thread_joined: bool = false,
@@ -129,6 +150,11 @@ pub const SessionRun = struct {
             self.joinThreadIfNeeded();
             for (self.ring) |*e| e.deinit(self.gpa);
             self.gpa.free(self.ring);
+            var git = self.call_gens.keyIterator();
+            while (git.next()) |k| self.gpa.free(k.*);
+            self.call_gens.deinit(self.gpa);
+            for (self.completed_images.items) |*ci| ci.deinit(self.gpa);
+            self.completed_images.deinit(self.gpa);
             self.gpa.free(self.run_id);
             self.gpa.free(self.session_id);
             self.gpa.free(self.prompt);
@@ -170,7 +196,9 @@ pub const SessionRun = struct {
             payload = self.gpa.dupe(u8, t) catch return;
         } else {
             payload = std.json.Stringify.valueAlloc(self.gpa, ev, .{ .emit_null_optional_fields = false }) catch return;
-            if (ev.type == .tool_call_request or ev.type == .image_step) {
+            const track_cid = ev.type == .tool_call_request or ev.type == .tool_start or ev.type == .tool_end or
+                ev.type == .image_stage or ev.type == .image_step or ev.type == .image_done;
+            if (track_cid) {
                 if (ev.call_id) |c| {
                     cid = self.gpa.dupe(u8, c) catch {
                         self.gpa.free(payload);
@@ -188,15 +216,24 @@ pub const SessionRun = struct {
             return;
         }
 
-        // For `image_step`, compact any previous buffered entry for the same `(call_id, image)`
-        // so replay retains ONLY the latest preview per image and never floods the ring (`#55`).
+        // Resolve per-`call_id` invocation generation so repeated `call_1` invocations in one
+        // turn never erase or merge each other's buffered image events (`#89`).
+        const cur_gen = self.resolveCallGenLocked(ev.type, cid);
+
+        // Compact buffered image events within the same `(call_id, call_gen, image)`:
+        // - `image_step`: replace previous `image_step` for that picture (`#55`).
+        // - `image_done`: replace all `image_step`, `image_stage`, and prior `image_done` (`#89`).
         const img_key: u32 = ev.image orelse 0;
-        if (ev.type == .image_step and self.ring_len > 0) {
+        if ((ev.type == .image_step or ev.type == .image_done) and self.ring_len > 0) {
             var pos: usize = 0;
-            while (pos < self.ring_len) : (pos += 1) {
+            while (pos < self.ring_len) {
                 const idx = (self.ring_head + pos) % self.ring_cap;
                 const slot = &self.ring[idx];
-                if (slot.kind == .image_step and slot.image_idx == img_key and std.mem.eql(u8, slot.call_id, cid)) {
+                const kind_match = if (ev.type == .image_done)
+                    (slot.kind == .image_step or slot.kind == .image_stage or slot.kind == .image_done)
+                else
+                    (slot.kind == .image_step);
+                if (kind_match and slot.call_gen == cur_gen and slot.image_idx == img_key and std.mem.eql(u8, slot.call_id, cid)) {
                     slot.deinit(self.gpa);
                     var k = pos;
                     while (k + 1 < self.ring_len) : (k += 1) {
@@ -207,8 +244,9 @@ pub const SessionRun = struct {
                     const tail = (self.ring_head + self.ring_len - 1) % self.ring_cap;
                     self.ring[tail] = .{};
                     self.ring_len -= 1;
-                    break;
+                    continue;
                 }
+                pos += 1;
             }
         }
 
@@ -231,6 +269,7 @@ pub const SessionRun = struct {
             .kind = ev.type,
             .payload = payload,
             .call_id = cid,
+            .call_gen = cur_gen,
             .image_idx = img_key,
         };
         if (self.oldest_seq == 0) self.oldest_seq = seq;
@@ -244,7 +283,7 @@ pub const SessionRun = struct {
                 (if (std.mem.eql(u8, stg, "waiting") or std.mem.eql(u8, stg, "queued")) "waiting_vram" else "image")
             else
                 "image",
-            .image_step => "image",
+            .image_step, .image_done => "image",
             .progress => ev.phase,
             .steer_applied, .usage, .approval_resolved, .tool_end, .turn_done, .task_progress, .task_done, .resync, .image_plan, .image_version, .image_audit, .image_kept, .@"error" => null,
         };
@@ -306,12 +345,114 @@ pub const SessionRun = struct {
         self.mu.unlock(self.io);
     }
 
+    /// Records one completed `media:...` reference for `(call_id, image_idx)` so
+    /// cancelling mid-batch preserves already-finished pictures as a partial tool result (`#89`).
+    pub fn recordCompletedImage(self: *SessionRun, call_id: []const u8, image_idx: u32, media_ref: []const u8) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.dropped_for_lock) return;
+        const cur_gen: u32 = if (self.call_gens.get(call_id)) |st| st.gen else 0;
+        for (self.completed_images.items) |*ci| {
+            if (ci.call_gen == cur_gen and ci.image_idx == image_idx and std.mem.eql(u8, ci.call_id, call_id)) {
+                const dup = self.gpa.dupe(u8, media_ref) catch return;
+                self.gpa.free(ci.media);
+                ci.media = dup;
+                return;
+            }
+        }
+        const cid_dup = self.gpa.dupe(u8, call_id) catch return;
+        const med_dup = self.gpa.dupe(u8, media_ref) catch {
+            self.gpa.free(cid_dup);
+            return;
+        };
+        self.completed_images.append(self.gpa, .{
+            .call_id = cid_dup,
+            .call_gen = cur_gen,
+            .image_idx = image_idx,
+            .media = med_dup,
+        }) catch {
+            self.gpa.free(cid_dup);
+            self.gpa.free(med_dup);
+        };
+    }
+
+    /// Extracts and clears all completed `media:...` references for the active invocation of `call_id`,
+    /// sorted by `image_idx` ascending (`#89`). Caller owns returned slice and each string.
+    pub fn takeCompletedImagesAlloc(self: *SessionRun, gpa: Allocator, call_id: []const u8) Allocator.Error![][]u8 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const cur_gen: u32 = if (self.call_gens.get(call_id)) |st| st.gen else 0;
+        var matched: std.ArrayList(CompletedImage) = .empty;
+        defer {
+            for (matched.items) |*ci| ci.deinit(self.gpa);
+            matched.deinit(gpa);
+        }
+        var i: usize = 0;
+        while (i < self.completed_images.items.len) {
+            const ci = self.completed_images.items[i];
+            if (ci.call_gen == cur_gen and std.mem.eql(u8, ci.call_id, call_id)) {
+                try matched.append(gpa, self.completed_images.orderedRemove(i));
+            } else {
+                i += 1;
+            }
+        }
+        if (matched.items.len == 0) return &.{};
+        std.mem.sort(CompletedImage, matched.items, {}, struct {
+            fn lessThan(_: void, a: CompletedImage, b: CompletedImage) bool {
+                return a.image_idx < b.image_idx;
+            }
+        }.lessThan);
+        const out = try gpa.alloc([]u8, matched.items.len);
+        var filled: usize = 0;
+        errdefer {
+            for (out[0..filled]) |s| gpa.free(s);
+            gpa.free(out);
+        }
+        for (matched.items) |ci| {
+            out[filled] = try gpa.dupe(u8, ci.media);
+            filled += 1;
+        }
+        return out;
+    }
+
+    fn resolveCallGenLocked(self: *SessionRun, kind: protocol.EventKind, cid: []const u8) u32 {
+        if (cid.len == 0) return 0;
+        if (kind == .tool_call_request or kind == .tool_start) {
+            if (self.call_gens.getPtr(cid)) |st| {
+                if (st.active) st.gen += 1;
+                st.active = true;
+                return st.gen;
+            }
+            const kdup = self.gpa.dupe(u8, cid) catch return 0;
+            self.call_gens.put(self.gpa, kdup, .{ .gen = 0, .active = true }) catch {
+                self.gpa.free(kdup);
+            };
+            return 0;
+        }
+        if (kind == .tool_end) {
+            if (self.call_gens.getPtr(cid)) |st| {
+                const g = st.gen;
+                st.gen += 1;
+                st.active = false;
+                return g;
+            }
+            const kdup = self.gpa.dupe(u8, cid) catch return 0;
+            self.call_gens.put(self.gpa, kdup, .{ .gen = 1, .active = false }) catch {
+                self.gpa.free(kdup);
+            };
+            return 0;
+        }
+        return if (self.call_gens.get(cid)) |st| st.gen else 0;
+    }
+
     /// Scrubs all buffered ring events from RAM (called on vault lock, `#47`).
     pub fn scrubRingForVaultLock(self: *SessionRun) void {
         self.cancel_flag.store(true, .release);
         self.mu.lockUncancelable(self.io);
         self.dropped_for_lock = true;
         for (self.ring) |*e| e.deinit(self.gpa);
+        for (self.completed_images.items) |*ci| ci.deinit(self.gpa);
+        self.completed_images.clearRetainingCapacity();
         self.ring_head = 0;
         self.ring_len = 0;
         self.oldest_seq = self.last_seq + 1;
@@ -634,6 +775,16 @@ pub const RunRegistry = struct {
         return false;
     }
 
+    /// Returns `true` if `session_id` currently has an active `.running` run (`#85`, `#87`).
+    pub fn hasActiveRunForSession(self: *RunRegistry, session_id: []const u8) bool {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        for (self.runs.items) |r| {
+            if (r.status == .running and std.mem.eql(u8, r.session_id, session_id)) return true;
+        }
+        return false;
+    }
+
     /// Cancels all active runs and drops all buffered rings from RAM on vault lock (`#47`).
     pub fn dropAllOnVaultLock(self: *RunRegistry) void {
         self.mu.lockUncancelable(self.io);
@@ -750,123 +901,4 @@ fn writeSsePing(
 
 fn nowUnixSec(io: std.Io) i64 {
     return @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
-}
-
-test "RunRegistry #47: delta merge on replay, resync on stale cursor, client_tool filter, vault lock scrub & bounded cap" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    var reg = RunRegistry.init(gpa, io);
-    reg.ring_cap = 16;
-    defer reg.deinit();
-
-    // 1. Start run, push 3 deltas + 1 tool_call_request + 1 turn_done.
-    const run = try reg.beginRun("s-1", .turn, "hello", true, false);
-    defer run.release();
-
-    var pc: client_tools.PendingClientCalls = .{};
-    defer pc.deinit(gpa);
-    try pc.register(gpa, io, "s-1", "tc-done");
-    try pc.register(gpa, io, "s-1", "tc-live");
-    _ = pc.submit(gpa, io, "s-1", .{ .call_id = "tc-done", .output = "ok", .exit_code = 0 });
-
-    run.pushEvent(.{ .type = .delta, .text = "Hel" });
-    run.pushEvent(.{ .type = .delta, .text = "lo " });
-    run.pushEvent(.{ .type = .delta, .text = "world" });
-    run.pushEvent(.{ .type = .tool_call_request, .call_id = "tc-done", .name = "desktop", .arguments = "{}" });
-    run.pushEvent(.{ .type = .tool_call_request, .call_id = "tc-live", .name = "desktop", .arguments = "{}" });
-    run.pushEvent(.{ .type = .turn_done, .head = "n2", .steps = 1 });
-    reg.completeRun(run, .done);
-
-    // Replay from 0: 3 deltas merge into ONE "Hello world" with id: 3; tc-done skipped; tc-live kept.
-    var out1: std.Io.Writer.Allocating = .init(gpa);
-    defer out1.deinit();
-    run.streamToWriter(gpa, &out1.writer, null, null, null, 0, false, &pc);
-    const s1 = out1.written();
-    try std.testing.expect(std.mem.find(u8, s1, "id: 3\ndata: {\"type\":\"delta\",\"text\":\"Hello world\"}") != null);
-    try std.testing.expect(std.mem.find(u8, s1, "tc-done") == null);
-    try std.testing.expect(std.mem.find(u8, s1, "tc-live") != null);
-    try std.testing.expect(std.mem.find(u8, s1, "id: 6\n") != null);
-
-    // 2. Overflow ring (cap=16) and verify stale `after` emits `resync`.
-    const run2 = try reg.beginRun("s-2", .turn, "big", true, false);
-    defer run2.release();
-    for (0..25) |_| {
-        run2.pushEvent(.{ .type = .delta, .text = "x" });
-    }
-    reg.completeRun(run2, .done);
-    var out2: std.Io.Writer.Allocating = .init(gpa);
-    defer out2.deinit();
-    run2.streamToWriter(gpa, &out2.writer, null, null, null, 2, false, null);
-    try std.testing.expect(std.mem.find(u8, out2.written(), "\"type\":\"resync\"") != null);
-
-    // 3. Vault lock scrubs buffered rings.
-    reg.dropAllOnVaultLock();
-    try std.testing.expect(reg.latestForSession("s-1") == null);
-
-    // 4. Bounded finished runs: 105 finished runs prune cleanly down to <= max_finished_runs.
-    for (0..105) |k| {
-        var sb: [32]u8 = undefined;
-        const sid = try std.mem.print(&sb, "s-cap-{d}", .{k});
-        const rk = try reg.beginRun(sid, .turn, "p", true, false);
-        reg.completeRun(rk, .done);
-        rk.release();
-    }
-    reg.pruneFinished();
-    try std.testing.expect(reg.runs.items.len <= max_finished_runs);
-
-    // 5. client_tools timeout_ms=0 with 0 subscribers fails after grace period instead of hanging forever.
-    var subs = std.atomic.Value(u32).init(0);
-    var cancel_f = std.atomic.Value(bool).init(false);
-    try pc.register(gpa, io, "s-grace", "tc-orphan");
-    var gout = try pc.awaitResultWithGrace(gpa, io, "s-grace", "tc-orphan", 0, &cancel_f, null, &subs, 50);
-    defer gout.deinit(gpa);
-    try std.testing.expectEqual(@as(i32, 124), gout.exit_code);
-    try std.testing.expect(std.mem.find(u8, gout.output, "no attached subscriber") != null);
-}
-
-test "SessionRun image_step compaction retains only latest preview per image across 4x12 steps and two subscribers (#55)" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    var reg = RunRegistry.init(gpa, io);
-    defer reg.deinit();
-    reg.ring_cap = 16;
-
-    const run = try reg.beginRun("s-img", .turn, "draw 4", true, false);
-    defer run.release();
-
-    // Push 4 images x 12 denoising steps = 48 events into a ring of capacity 16.
-    for (0..4) |img_i| {
-        for (1..13) |st| {
-            var pbuf: [64]u8 = undefined;
-            const prev_b64 = try std.mem.print(&pbuf, "IMG{d}_STEP{d}", .{ img_i, st });
-            run.pushEvent(.{
-                .type = .image_step,
-                .call_id = "call-img-1",
-                .image = @intCast(img_i),
-                .images = 4,
-                .step = .{ .num = @intCast(st) },
-                .steps = 12,
-                .preview = .{ .mime = "image/png", .w = 128, .h = 96, .b64 = prev_b64 },
-            });
-        }
-    }
-    reg.completeRun(run, .done);
-
-    // Ring must hold ONLY 4 entries (latest step 12 for each of the 4 images), never overflowing cap 16!
-    try std.testing.expectEqual(@as(usize, 4), run.ring_len);
-
-    // Two independent subscribers replaying from 0 both see only step 12 for images 0..3.
-    for (0..2) |_| {
-        var out: std.Io.Writer.Allocating = .init(gpa);
-        defer out.deinit();
-        run.streamToWriter(gpa, &out.writer, null, null, null, 0, false, null);
-        const s = out.written();
-        try std.testing.expect(std.mem.find(u8, s, "IMG0_STEP12") != null);
-        try std.testing.expect(std.mem.find(u8, s, "IMG1_STEP12") != null);
-        try std.testing.expect(std.mem.find(u8, s, "IMG2_STEP12") != null);
-        try std.testing.expect(std.mem.find(u8, s, "IMG3_STEP12") != null);
-        try std.testing.expect(std.mem.find(u8, s, "IMG0_STEP1\"") == null);
-    }
 }

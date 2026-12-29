@@ -17,6 +17,8 @@ const vault_routes = @import("vault_routes.zig");
 const notify_mod = @import("notify.zig");
 const grants = @import("grants.zig");
 const voice_ws = @import("voice_ws.zig");
+const mcp_routes = @import("mcp_routes.zig");
+const folder_routes = @import("folder_routes.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -93,6 +95,11 @@ pub fn dispatch(
         return;
     }
 
+    if (method == .GET and std.mem.eql(u8, path, "/mcp")) {
+        try mcp_routes.handleListMcp(d, req, query);
+        return;
+    }
+
     if (method == .POST and std.mem.startsWith(u8, path, "/mcp/")) {
         const rest = path["/mcp/".len..];
         if (std.mem.endsWith(u8, rest, "/reload")) {
@@ -102,9 +109,7 @@ pub fn dispatch(
                 return;
             }
             const name = try protocol.urlDecode(ra, raw_name);
-            const marked = d.engine.mcp_pool.markReload(name);
-            const ReloadResp = struct { ok: bool = true, marked: usize };
-            try respondJson(ra, req, .ok, ReloadResp{ .marked = marked });
+            try mcp_routes.handleReloadMcp(d, req, name);
             return;
         }
     }
@@ -293,6 +298,10 @@ pub fn dispatch(
         if (try grants.dispatchShare(d, req, path, query)) return;
     }
 
+    if (std.mem.eql(u8, path, "/folders") or std.mem.eql(u8, path, "/folders/default")) {
+        if (try folder_routes.dispatch(d, req, method, path, query)) return;
+    }
+
     if (std.mem.eql(u8, path, "/modes") or std.mem.startsWith(u8, path, "/modes/")) {
         if (try mode_routes.dispatchModes(d, req, method, path)) return;
     }
@@ -454,7 +463,7 @@ pub fn dispatch(
                 return;
             }
             if (std.mem.eql(u8, action, "permissions") and (method == .GET or method == .POST)) {
-                try session_routes.handlePermissions(d, req, sid, method);
+                try meta_routes.handlePermissions(d, req, sid, method);
                 return;
             }
             if (method == .PATCH and std.mem.eql(u8, action, "heard")) {

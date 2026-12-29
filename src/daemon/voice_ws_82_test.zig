@@ -223,3 +223,126 @@ test "#82: spoken WS turn attaches spoken note without mutating system prompt or
     try std.testing.expect(r_voice_mode.last_user_note == null);
     try std.testing.expect(std.mem.find(u8, r_voice_mode.body, "Your reply will be spoken aloud") == null);
 }
+
+fn fetchTelemetryVoiceList(gpa: Allocator, io: std.Io, port: u16) ![]u8 {
+    const raw = try ws_test.sendHttpSimple(gpa, io, port, "GET /llm/telemetry HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    defer gpa.free(raw);
+    return try gpa.dupe(u8, test_http.bodyOf(raw).?);
+}
+
+test "#84: GET /events announces voice_started/voice_ended and GET /llm/telemetry lists active voice sessions with zero gap on replacement" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sess_dir = try gpa.print(".zig-cache/tmp/{s}/sessions", .{tmp.sub_path});
+    defer gpa.free(sess_dir);
+
+    var mock_llm: llm.MockClient = .{ .replies = &.{.{ .content = "ok" }} };
+    var d = try daemon_mod.Daemon.bind(gpa, io, .{
+        .endpoint = .{ .tcp = .{ .host = "127.0.0.1", .port = 0 } },
+        .sessions_dir = sess_dir,
+        .llm_override = mock_llm.client(),
+        .auto_title = false,
+    });
+    const d_port = d.server.socket.address.getPort();
+    const d_th = try std.Thread.spawn(.{}, daemon_mod.Daemon.serveUntilStopped, .{&d});
+    defer {
+        d.requestStop();
+        d_th.join();
+        d.deinit();
+    }
+
+    // Initially empty voice list.
+    {
+        const tel0 = try fetchTelemetryVoiceList(gpa, io, d_port);
+        defer gpa.free(tel0);
+        try std.testing.expect(std.mem.find(u8, tel0, "\"voice\":[]") != null);
+    }
+
+    const sid1 = try createSession(gpa, io, d_port, "{\"cwd\":\".\",\"mode\":\"chat\"}");
+    defer gpa.free(sid1);
+    const sid2 = try createSession(gpa, io, d_port, "{\"cwd\":\".\",\"mode\":\"chat\"}");
+    defer gpa.free(sid2);
+    const path1 = try gpa.print("/sessions/{s}/voice", .{sid1});
+    defer gpa.free(path1);
+    const path2 = try gpa.print("/sessions/{s}/voice", .{sid2});
+    defer gpa.free(path2);
+
+    // 1. Connect WS on sid1 -> telemetry lists sid1, /events has voice_started.
+    var ws1a = try ws_test.WsTestClient.connect(io, d_port, path1);
+    try io.sleep(.fromMilliseconds(30), .awake);
+    {
+        const tel1 = try fetchTelemetryVoiceList(gpa, io, d_port);
+        defer gpa.free(tel1);
+        const want = try gpa.print("\"{s}\"", .{sid1});
+        defer gpa.free(want);
+        try std.testing.expect(std.mem.find(u8, tel1, want) != null);
+    }
+
+    // 2. Replace ws1a with ws1b on same session -> zero gap, no voice_ended!
+    var ws1b = try ws_test.WsTestClient.connect(io, d_port, path1);
+    try io.sleep(.fromMilliseconds(50), .awake);
+    ws1a.close();
+    try io.sleep(.fromMilliseconds(50), .awake);
+    {
+        const tel_rep = try fetchTelemetryVoiceList(gpa, io, d_port);
+        defer gpa.free(tel_rep);
+        const want = try gpa.print("\"{s}\"", .{sid1});
+        defer gpa.free(want);
+        try std.testing.expect(std.mem.find(u8, tel_rep, want) != null);
+    }
+
+    // 3. Connect second concurrent session sid2 -> telemetry lists BOTH sid1 and sid2.
+    var ws2 = try ws_test.WsTestClient.connect(io, d_port, path2);
+    try io.sleep(.fromMilliseconds(30), .awake);
+    {
+        const tel_both = try fetchTelemetryVoiceList(gpa, io, d_port);
+        defer gpa.free(tel_both);
+        try std.testing.expect(std.mem.find(u8, tel_both, sid1) != null);
+        try std.testing.expect(std.mem.find(u8, tel_both, sid2) != null);
+    }
+
+    // 4. Close both (line lost) -> voice list returns to [], and /events has exact started/ended pairs.
+    ws1b.close();
+    ws2.close();
+    var empty_ok = false;
+    for (0..40) |_| {
+        const tel_end = try fetchTelemetryVoiceList(gpa, io, d_port);
+        const is_empty = std.mem.find(u8, tel_end, "\"voice\":[]") != null;
+        gpa.free(tel_end);
+        if (is_empty) {
+            empty_ok = true;
+            break;
+        }
+        try io.sleep(.fromMilliseconds(20), .awake);
+    }
+    try std.testing.expect(empty_ok);
+
+    // Inspect replayed /events ring: exact 1 voice_started + 1 voice_ended per session (no spurious ended on takeover!).
+    var resync = false;
+    var last_seq: u64 = 0;
+    const frames = try d.notify.collectReplay(gpa, 0, false, &resync, &last_seq);
+    defer {
+        for (frames) |f| gpa.free(f.json);
+        gpa.free(frames);
+    }
+    var s1_start: usize = 0;
+    var s1_end: usize = 0;
+    var s2_start: usize = 0;
+    var s2_end: usize = 0;
+    for (frames) |f| {
+        if (std.mem.find(u8, f.json, "\"type\":\"voice_started\"") != null) {
+            if (std.mem.find(u8, f.json, sid1) != null) s1_start += 1;
+            if (std.mem.find(u8, f.json, sid2) != null) s2_start += 1;
+        } else if (std.mem.find(u8, f.json, "\"type\":\"voice_ended\"") != null) {
+            if (std.mem.find(u8, f.json, sid1) != null) s1_end += 1;
+            if (std.mem.find(u8, f.json, sid2) != null) s2_end += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), s1_start);
+    try std.testing.expectEqual(@as(usize, 1), s1_end);
+    try std.testing.expectEqual(@as(usize, 1), s2_start);
+    try std.testing.expectEqual(@as(usize, 1), s2_end);
+}

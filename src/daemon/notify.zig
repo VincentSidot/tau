@@ -155,6 +155,27 @@ pub const NotificationManager = struct {
         }, null);
     }
 
+    /// Publishes a `voice_started` or `voice_ended` event on `GET /events` (`#84`).
+    pub fn emitVoiceState(self: *NotificationManager, session_id: []const u8, started: bool) void {
+        const ts_ms = nowUnixMs(self.io);
+        self.publishEvent(.{
+            .ts_ms = ts_ms,
+            .type = if (started) "voice_started" else "voice_ended",
+            .session_id = session_id,
+        }, null);
+    }
+
+    /// Publishes an `mcp_changed` event on `GET /events` (`#86`).
+    pub fn emitMcpChanged(self: *NotificationManager, reason: []const u8, server_name: ?[]const u8) void {
+        const ts_ms = nowUnixMs(self.io);
+        self.publishEvent(.{
+            .ts_ms = ts_ms,
+            .type = "mcp_changed",
+            .status = reason,
+            .summary = server_name,
+        }, null);
+    }
+
     /// Publishes a `cron_done` event on `/events` (summary redacted when vault locked).
     pub fn emitCronDone(
         self: *NotificationManager,

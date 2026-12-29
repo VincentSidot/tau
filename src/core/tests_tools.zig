@@ -358,3 +358,44 @@ test "Sub-agent exploration enforces eff_allowed and pre_tool hooks (#8)" {
     try std.testing.expectEqual(@as(u32, 2), listed.items[0].steps);
     try std.testing.expectEqual(@as(usize, 0), eng.tasks.eventCount());
 }
+
+test "#83: ClientToolDef.step classifies custom client tools in timeline without changing LLM tool schemas" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const store_dir = "/tmp/tau-client-step-83";
+    try std.Io.Dir.cwd().deleteTree(io, store_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, store_dir) catch |err| log.warn("cleanup failed: {t}", .{err});
+
+    var eng = try core.Engine.init(gpa, io, store_dir, null);
+    defer eng.deinit();
+
+    const ctools = [_]protocol.ClientToolDef{
+        .{ .name = "leave_defect", .description = "Accept defect", .step = "image" },
+        .{ .name = "taste_memory", .description = "Taste memory", .step = "image" },
+    };
+    const sid = try eng.store.createSessionWithClientTools(".", "mock", "sys", &ctools);
+    defer gpa.free(sid);
+
+    const calls = [_]protocol.ToolCall{
+        .{ .id = "c1", .name = "leave_defect", .arguments = "{\"id\":\"c2\"}" },
+    };
+    const replies = [_]llm.MockReply{
+        .{ .tool_calls = &calls },
+        .{ .content = "Done." },
+    };
+    var mock: llm.MockClient = .{ .replies = &replies, .io = io };
+    var cancel = std.atomic.Value(bool).init(false);
+    var out = try eng.runTurn(gpa, sid, .{ .content = "Leave c2" }, mock.client(), null, &cancel);
+    defer out.deinit(gpa);
+
+    var branch = try eng.store.linearizeBranch(sid, null);
+    defer branch.deinit();
+    var saw_image_step = false;
+    for (branch.nodes) |n| {
+        if (n.kind == .tool and std.mem.eql(u8, n.tool_name orelse "", "leave_defect")) {
+            try std.testing.expectEqual(@as(?protocol.StepKind, .image), n.step);
+            saw_image_step = true;
+        }
+    }
+    try std.testing.expect(saw_image_step);
+}

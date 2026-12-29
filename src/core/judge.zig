@@ -183,6 +183,20 @@ pub const SessionPermPool = struct {
         if (self.global_config_dir) |g| self.gpa.free(g);
     }
 
+    /// Drops cached session/project permissions for `session_id` (called when `cwd` changes
+    /// so former-folder grants do not follow and the new folder's `.tau/permissions.zon` is read fresh, `#87`).
+    pub fn resetSession(self: *SessionPermPool, session_id: []const u8) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        for (self.entries.items, 0..) |e, i| {
+            if (std.mem.eql(u8, e.session_id, session_id)) {
+                var removed = self.entries.swapRemove(i);
+                removed.deinit(self.gpa);
+                return;
+            }
+        }
+    }
+
     /// Formats `/void/self/permissions` text for `session_id` (lazily loading global + project `.zon`).
     pub fn formatPermissionsAlloc(self: *SessionPermPool, gpa: Allocator, session_id: []const u8, cwd: []const u8) Allocator.Error![]u8 {
         self.mu.lockUncancelable(self.io);

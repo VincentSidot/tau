@@ -285,7 +285,12 @@ pub fn buildCreateSessionBody(
         try protocol.appendJsonString(gpa, &out, ct.name);
         try out.appendSlice(gpa, ",\"description\":");
         try protocol.appendJsonString(gpa, &out, ct.description);
-        try out.print(gpa, ",\"parameters\":{s},\"timeout_ms\":{d}}}", .{ ct.parameters_json, ct.timeout_ms });
+        try out.print(gpa, ",\"parameters\":{s},\"timeout_ms\":{d}", .{ ct.parameters_json, ct.timeout_ms });
+        if (ct.step) |st| {
+            try out.appendSlice(gpa, ",\"step\":");
+            try protocol.appendJsonString(gpa, &out, st);
+        }
+        try out.append(gpa, '}');
     }
     try out.appendSlice(gpa, "]}");
     return out.toOwnedSlice(gpa);
@@ -303,7 +308,7 @@ pub fn defaultTasteDir(gpa: Allocator, environ_map: *const std.process.Environ.M
     return gpa.dupe(u8, "/tmp/tau-imagine");
 }
 
-test "buildCreateSessionBody produces valid JSON with all 15 client_tools" {
+test "buildCreateSessionBody produces valid JSON with all 15 client_tools and non-other step kinds (#83)" {
     const gpa = std.testing.allocator;
     const body = try buildCreateSessionBody(gpa, "/tmp", "sys prompt", null);
     defer gpa.free(body);
@@ -312,4 +317,13 @@ test "buildCreateSessionBody produces valid JSON with all 15 client_tools" {
     defer parsed.deinit();
     const ct = parsed.value.object.get("client_tools").?;
     try std.testing.expectEqual(@as(usize, 15), ct.array.items.len);
+
+    // Every tool tau-imagine declares must declare a valid non-.other StepKind (`#83`).
+    for (art.client_tool_defs, 0..) |def, idx| {
+        const step_name = def.step orelse return error.TestUnexpectedResult;
+        const parsed_kind = protocol.StepKind.parse(step_name) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(parsed_kind != .other);
+        const wire_step = ct.array.items[idx].object.get("step") orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(step_name, wire_step.string);
+    }
 }

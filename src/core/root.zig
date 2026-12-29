@@ -18,7 +18,8 @@ const TaskManager = tasks_mod.TaskManager;
 pub const explore = @import("explore.zig");
 /// Zero-cost FR+EN `thinking=auto` router paired with `neutrino#110` soft budget & entropy (`tau#11`).
 pub const thinking_mod = @import("thinking.zig");
-const tool_dispatch = @import("tool_dispatch.zig");
+/// Tool schema assembly, `client_tools` validation, allow-list enforcement, and host tool dispatch.
+pub const tool_dispatch = @import("tool_dispatch.zig");
 const compact_mod = @import("compact.zig");
 /// Bounded per-session `/void/` workspace pool (`#20` / `#22`).
 pub const workspace_pool_mod = @import("workspace_pool.zig");
@@ -341,15 +342,15 @@ pub const Engine = struct {
             break :blk formatted;
         } else req.content;
 
-        var owned_inherited_note: ?[]u8 = null;
-        defer if (owned_inherited_note) |in| gpa.free(in);
-        const turn_note: ?[]const u8 = try tool_dispatch.resolveTurnNote(self, gpa, session_id, req, &owned_inherited_note);
+        var turn_meta = try tool_dispatch.resolveTurnMeta(self, gpa, session_id, req);
+        defer turn_meta.deinit(gpa);
 
         var last_head = try self.store.appendNodeOnBranch(session_id, target_branch, null, .{
             .id = "",
             .kind = .user,
             .content = turn_content,
-            .note = turn_note,
+            .note = turn_meta.note,
+            .dictated = turn_meta.dictated,
             .images = req.images,
         });
         errdefer gpa.free(last_head);
@@ -364,6 +365,9 @@ pub const Engine = struct {
         else
             try tool_dispatch.buildToolSchemasForTurn(self, gpa, &cfg, &mcp_bridge, owned_refs.refs.client_tools, eff.allowed_tools);
         defer gpa.free(schemas);
+        const expanded_allowed = try tool_dispatch.expandAllowedToolsForLlm(gpa, eff.allowed_tools, &mcp_bridge);
+        defer if (expanded_allowed) |ea| gpa.free(ea);
+        const llm_allowed_tools: ?[]const []const u8 = expanded_allowed orelse eff.allowed_tools;
 
         const max_steps: ?u32 = if (req.max_steps) |m| (if (m > 0) m else null) else null;
         var steps: u32 = 0;
@@ -412,6 +416,7 @@ pub const Engine = struct {
                             .kind = .user,
                             .content = steered.text,
                             .note = steered.note,
+                            .dictated = steered.dictated,
                         });
                         gpa.free(last_head);
                         last_head = steer_node_id;
@@ -440,7 +445,7 @@ pub const Engine = struct {
                 .nodes = resolved.nodes,
                 .tools = schemas,
                 .tool_mode = eff.tool_mode,
-                .allowed_tools = eff.allowed_tools,
+                .allowed_tools = llm_allowed_tools,
                 .reasoning_effort = step_effort,
                 .thinking_budget_tokens = auto_thinking.budget_tokens,
                 .include_entropy = auto_thinking.include_entropy and steps == 0,
@@ -541,7 +546,7 @@ pub const Engine = struct {
                         try cb.registerFn(cb.ctx, tc.id, ct_def.timeout_ms);
                     }
                     if (sink) |s| {
-                        const ct_step = step_kind.classifyTool(tc.name, tc.arguments, null);
+                        const ct_step = step_kind.classifyTool(tc.name, tc.arguments, ct_def.step);
                         s.emit(.{
                             .type = .tool_call_request,
                             .call_id = tc.id,
@@ -592,7 +597,7 @@ pub const Engine = struct {
                 }
 
                 if (tool_dispatch.findClientTool(owned_refs.refs.client_tools, tc.name)) |ct_def| {
-                    const ct_step = step_kind.classifyTool(tc.name, tc.arguments, null);
+                    const ct_step = step_kind.classifyTool(tc.name, tc.arguments, ct_def.step);
                     var ctr = if (client_bridge) |cb|
                         try cb.awaitFn(cb.ctx, gpa, tc.id, ct_def.timeout_ms, cancel_flag)
                     else

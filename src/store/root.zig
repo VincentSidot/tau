@@ -955,6 +955,11 @@ pub const Store = struct {
         return media.readMediaBytes(self, gpa, session_id, filename);
     }
 
+    /// Persists raw image bytes directly as content-addressed session media (`#89`), returning `"media:<file>"`.
+    pub fn putMedia(self: *Store, gpa: Allocator, session_id: []const u8, ext: []const u8, raw_bytes: []const u8) Error![]u8 {
+        return media.putMediaBytes(self, gpa, session_id, ext, raw_bytes);
+    }
+
     /// Resolves `media:<file>` refs on `nodes` for LLM serialization (`neutrino://media/`, `file://`, or inline base64).
     pub fn resolveNodesForLlm(self: *Store, gpa: Allocator, session_id: []const u8, nodes: []const protocol.SessionNode, opts: media.ResolveOptions) Error!media.ResolvedNodes {
         return media.resolveNodesForLlm(self, gpa, session_id, nodes, opts);

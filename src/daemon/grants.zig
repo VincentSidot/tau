@@ -386,8 +386,9 @@ fn handleShareRead(
             }
         }
         var clean = n;
-        // Never expose internal model-only notes on shared links (`#70.4`).
+        // Never expose internal model-only notes or dictated spans on shared links (`#70.4`, `#85`).
         clean.note = null;
+        clean.dictated = null;
         try filtered.append(d.gpa, clean);
     }
 

@@ -319,7 +319,7 @@ pub fn isPeerDisconnected(fd: std.posix.fd_t) bool {
 /// as either a native JSON object or a raw JSON string.
 pub const ParsedCreateSession = struct {
     arena: std.heap.ArenaAllocator,
-    cwd: []const u8,
+    cwd: ?[]const u8 = null,
     system: ?[]const u8 = null,
     persona: ?[]const u8 = null,
     model: ?[]const u8 = null,
@@ -348,12 +348,13 @@ pub fn parseCreateSessionPayload(gpa: Allocator, body: []const u8) error{ Invali
     if (parsed.value != .object) return error.InvalidJson;
     const obj = parsed.value.object;
 
-    const cwd_val = obj.get("cwd") orelse return error.InvalidJson;
-    if (cwd_val != .string) return error.InvalidJson;
-
     var res: ParsedCreateSession = .{
         .arena = arena,
-        .cwd = cwd_val.string,
+    };
+    if (obj.get("cwd")) |v| switch (v) {
+        .string => |s| res.cwd = if (s.len > 0) s else null,
+        .null => {},
+        else => return error.InvalidJson,
     };
     if (obj.get("system")) |v| switch (v) {
         .string => |s| res.system = s,
@@ -443,11 +444,22 @@ pub fn parseCreateSessionPayload(gpa: Allocator, body: []const u8) error{ Invali
                     else => return error.InvalidJson,
                 };
 
+                var step_opt: ?[]const u8 = null;
+                if (to.get("step")) |sv| switch (sv) {
+                    .string => |s| {
+                        if (protocol.StepKind.parse(s) == null) return error.InvalidJson;
+                        step_opt = s;
+                    },
+                    .null => {},
+                    else => return error.InvalidJson,
+                };
+
                 list[i] = .{
                     .name = name_v.string,
                     .description = desc_v.string,
                     .parameters_json = params_json,
                     .timeout_ms = timeout_ms,
+                    .step = step_opt,
                 };
             }
             res.client_tools = list;
@@ -516,7 +528,7 @@ test "parseCreateSessionPayload parses object/string schemas, timeout_ms & rejec
     ;
     var parsed = try parseCreateSessionPayload(gpa, valid_json);
     defer parsed.deinit();
-    try std.testing.expectEqualStrings("/tmp", parsed.cwd);
+    try std.testing.expectEqualStrings("/tmp", parsed.cwd.?);
     try std.testing.expectEqualStrings("qwen4", parsed.model.?);
     try std.testing.expectEqual(@as(usize, 2), parsed.client_tools.len);
     try std.testing.expectEqualStrings("emu_step", parsed.client_tools[0].name);

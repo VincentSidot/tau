@@ -547,6 +547,14 @@ pub fn sseTurnWorker(
                         }
                     }
                 },
+                .image_done => {
+                    const msg = self.gpa.print("[image {d}/{d} ready: {s}]", .{
+                        (ev.image orelse 0) + 1,
+                        ev.images orelse 1,
+                        ev.media orelse "media",
+                    }) catch return;
+                    self.queue.putOneUncancelable(self.io, .{ .custom = .{ .system_note = msg } }) catch self.gpa.free(msg);
+                },
                 .resync, .image_plan, .image_version, .image_audit, .image_kept => {},
                 .usage => {
                     const pt = ev.prompt_tokens orelse 0;
