@@ -31,6 +31,7 @@ const ChatEntry = chat_stream.ChatEntry;
 pub fn settleTurn(self: *ChatTuiModel) void {
     self.streaming = false;
     self.drawing = null;
+    self.work = null;
     for (self.entries.items) |*e| {
         e.settle(self.now_ms);
         e.dropPlaces(self.gpa);
@@ -50,6 +51,16 @@ pub fn handleAsyncEvent(
         var lost = ev;
         lost.deinit(self.gpa);
         return;
+    }
+    switch (ev) {
+        // The model is past what it was reading. The speed of its writing goes on.
+        .reasoning_delta, .text_delta, .tool_start, .tool_end => {
+            if (self.work) |w| if (w.stage != .decode or ev == .tool_start or ev == .tool_end) {
+                self.work = null;
+            };
+            self.still_ms = self.now_ms;
+        },
+        else => {},
     }
     switch (ev) {
         .sessions => |snap| {
@@ -176,8 +187,10 @@ pub fn handleAsyncEvent(
             }
             ctx.markDirty();
         },
-        .live_progress => |lp| {
-            self.agents.recordPrefill(lp);
+        .progress => |how| {
+            var work = how;
+            if (work) |*w| w.follow(self.work, self.now_ms);
+            self.work = work;
             ctx.markDirty();
         },
         .telemetry => |snap| {
@@ -387,6 +400,7 @@ pub fn joinTurn(self: *ChatTuiModel, ctx: *tui.app.Context(CustomEvent)) Allocat
     self.stale = true;
     self.joined = true;
     self.turn_ms = self.now_ms;
+    self.still_ms = self.now_ms;
     _ = try self.ensureActiveAssistant();
     self.agents.beginMainTurn("");
     // What it asked while nobody watched is still to be answered.

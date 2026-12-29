@@ -64,8 +64,6 @@ pub const AgentPanelState = struct {
     main_live_len: usize = 0,
     main_goal_buf: [128]u8 = @splat(0),
     main_goal_len: usize = 0,
-    /// Live upstream prefill progress (`GET /v1/metrics` -> `"live"`), cleared on first token.
-    live_prefill: protocol.LiveProgress = .{},
 
     /// Latest async snapshot of background `delegate_async` tasks for this session.
     tasks_snap: ?OwnedTasksSnapshot = null,
@@ -103,21 +101,10 @@ pub const AgentPanelState = struct {
         self.main_goal_len = n;
         self.main_phase = .thinking;
         self.main_live_len = 0;
-        self.live_prefill = .{};
-    }
-
-    /// Updates or clears the live upstream prefill progress bar.
-    pub fn recordPrefill(self: *AgentPanelState, progress: protocol.LiveProgress) void {
-        if (progress.phase == .prefilling) {
-            self.live_prefill = progress;
-        } else {
-            self.live_prefill = .{};
-        }
     }
 
     /// Updates main turn live phase and rolling 256-byte streaming tail (zero alloc).
     pub fn recordMainDelta(self: *AgentPanelState, phase: protocol.TaskPhase, chunk: []const u8, reset: bool) void {
-        self.live_prefill = .{};
         if (reset or self.main_phase != phase) self.main_live_len = 0;
         self.main_phase = phase;
         if (chunk.len == 0) return;
@@ -139,7 +126,6 @@ pub const AgentPanelState = struct {
     pub fn finishMainTurn(self: *AgentPanelState) void {
         self.main_phase = .idle;
         self.main_live_len = 0;
-        self.live_prefill = .{};
     }
 
     /// Populates `out_buf` with unified views (`main` when active/recent + all session sub-agents).

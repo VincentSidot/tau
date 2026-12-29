@@ -8,6 +8,7 @@ const tui = @import("tui");
 const chat = @import("chat.zig");
 const slash = @import("slash.zig");
 const render = @import("render.zig");
+const chat_doing = @import("chat_doing.zig");
 const chat_entry = @import("chat_entry.zig");
 const chat_agents = @import("chat_agents.zig");
 const chat_models = @import("chat_models.zig");
@@ -215,7 +216,8 @@ pub const ChatAsyncEvent = union(enum) {
     turn_meta: []u8,
     stop_warning: []u8,
     turn_usage: TurnUsageSnapshot,
-    live_progress: protocol.LiveProgress,
+    /// What the model does before its next word; `null` when nothing can be told of it.
+    progress: ?chat_doing.Work,
     telemetry: TelemetrySnapshot,
     tasks_snapshot: chat_agents.OwnedTasksSnapshot,
     turn_error: []u8,
@@ -419,24 +421,8 @@ pub fn sseTurnWorker(
                     self.queue.putOneUncancelable(self.io, .{ .custom = .{ .text_delta = dup } }) catch self.gpa.free(dup);
                 },
                 .progress => {
-                    const stg = protocol.progress_wire.staticStageName(ev.stage orelse "");
-                    const lp: protocol.LiveProgress = .{
-                        .stage = stg,
-                        .done = ev.done orelse (ev.prefill_done orelse 0),
-                        .total = ev.total orelse (ev.prefill_total orelse 0),
-                        .cached = ev.cached orelse (ev.cached_tokens orelse 0),
-                        .tps = ev.tps orelse (ev.live_tps orelse 0.0),
-                        .stage_ms = ev.stage_ms orelse 0,
-                        .phase = if (stg.len > 0) protocol.LivePhase.fromStage(stg) else protocol.LivePhase.parse(ev.phase orelse "idle"),
-                        .prefill_done = ev.prefill_done orelse (ev.done orelse 0),
-                        .prefill_total = ev.prefill_total orelse (ev.total orelse 0),
-                        .cached_tokens = ev.cached_tokens orelse @intCast(@min(ev.cached orelse 0, std.math.maxInt(u32))),
-                        .elapsed_ms = ev.elapsed_ms orelse 0,
-                        .live_tps = ev.live_tps orelse (ev.tps orelse 0.0),
-                    };
-                    self.queue.putOneUncancelable(self.io, .{ .custom = .{ .live_progress = lp } }) catch |err| {
-                        log.debug("live_progress push skipped: {t}", .{err});
-                    };
+                    const how = chat_doing.Work.read(self.gpa, json_line);
+                    self.queue.putOneUncancelable(self.io, .{ .custom = .{ .progress = how } }) catch |err| log.debug("progress not told: {t}", .{err});
                 },
                 .steer_applied => {
                     if (ev.text) |t| {

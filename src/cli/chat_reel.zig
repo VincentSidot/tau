@@ -455,48 +455,6 @@ pub fn duration(buf: *[16]u8, ms: u64) []const u8 {
     return std.mem.print(buf, "{d} s", .{ms / 1000}) catch "";
 }
 
-/// The strip above the line while tau works: the turn so far, what it does now, its clock.
-pub fn renderStrip(
-    surf: tui.buffer.Surface,
-    theme: Theme,
-    steps: []const chat_steps.Step,
-    /// Time spent writing the answer, which is not one of the steps.
-    writing_ms: u64,
-    word: []const u8,
-    detail: []const u8,
-    spent_ms: u64,
-) void {
-    const w = surf.width();
-    if (w < 20 or surf.height() == 0) return;
-    var buf: [16]u8 = undefined;
-    const time = clock(&buf, spent_ms);
-    const room = w - @as(u16, @intCast(time.len)) - 1;
-
-    // It starts short and slows down as it grows, so that a long turn never fills it.
-    const s = spent_ms / 1000;
-    const most: u64 = room -| 14;
-    const reach: usize = @intCast(@min(most, most * (s + 2) / (s + 24)));
-    var times: [256]u64 = undefined;
-    var cells: [256]u16 = undefined;
-    const shown = steps[steps.len -| (times.len - 1)..];
-    for (shown, 0..) |st, i| times[i] = st.ms;
-    times[shown.len] = writing_ms;
-    const count = shown.len + @intFromBool(writing_ms > 0);
-    const n = chat_steps.share(reach, times[0..count], &cells);
-    var x: u16 = 0;
-    for (count - n..count, cells[0..n]) |i, c| {
-        const hue: ?tui.style.Hue = if (i < shown.len) shown[i].kind.hue() else .write;
-        surf.fill(.{ .x = x, .y = 0, .w = c, .h = 1 }, ' ', if (hue) |h| theme.fill(h) else theme.selection);
-        x += c;
-    }
-    if (x > 0) x += 1;
-    x += surf.putText(x, 0, word, theme.accent);
-    if (detail.len > 0 and x + 3 < room) {
-        _ = surf.putText(x + 2, 0, tui.unicode.truncateToWidth(detail, room - x - 3).slice, theme.muted);
-    }
-    _ = surf.putText(w - @as(u16, @intCast(time.len)), 0, time, theme.soft);
-}
-
 fn docText(gpa: Allocator, sv: *const ScrollView) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);

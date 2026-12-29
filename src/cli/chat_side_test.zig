@@ -60,5 +60,5 @@ test "a wide window shows the step, then the drawing, beside the thread" {
 
     _ = try harness.send(.{ .resize = .{ .cols = 80, .rows = 24 } });
     try std.testing.expectEqual(1, model.places.len);
-    try chat_test.expectOnPage(gpa, &harness, &.{ "DRAW", "Steer it, or wait" });
+    try chat_test.expectOnPage(gpa, &harness, &.{ "Drawing a picture", "Steer it, or wait" });
 }

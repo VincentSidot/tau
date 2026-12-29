@@ -12,6 +12,7 @@ const chat_agents = @import("chat_agents.zig");
 const chat_events = @import("chat_events.zig");
 const chat_away = @import("chat_away.zig");
 const chat_dictate = @import("chat_dictate.zig");
+const chat_doing = @import("chat_doing.zig");
 const chat_feed = @import("chat_feed.zig");
 const chat_films = @import("chat_films.zig");
 const chat_models = @import("chat_models.zig");
@@ -129,6 +130,10 @@ pub const ChatTuiModel = struct {
     joined: bool = false,
     /// How far the drawing under way is.
     drawing: ?chat_pictures.Progress = null,
+    /// What the model does before its next word, as tau tells it.
+    work: ?chat_doing.Work = null,
+    /// When the last event of the turn came.
+    still_ms: i64 = 0,
     /// An old session was opened: tau may be at work in it.
     join_wanted: bool = false,
     /// An old session was opened: its pictures are still to be fetched.
@@ -388,8 +393,9 @@ pub const ChatTuiModel = struct {
         if (self.approval_modal.open) return .ask;
         if (self.talking.speaking) return .write;
         if (self.streaming) {
-            if (self.reel.turn.current()) |s| return s.kind.state();
-            return if (self.reel.turn.answer != null) .write else .think;
+            var d: chat_doing.Doing = undefined;
+            chat_doing.now(self, &d);
+            return d.kind.state();
         }
         if (self.shell_running) return .run;
         if (self.model_ui.isLoading()) return .read;
@@ -746,6 +752,7 @@ test {
     _ = @import("sound_codec.zig");
     _ = @import("chat_imagine.zig");
     _ = @import("chat_kit.zig");
+    _ = @import("chat_doing.zig");
     _ = @import("chat_sentence.zig");
     _ = @import("chat_sessions.zig");
     _ = @import("chat_feed.zig");

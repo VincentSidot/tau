@@ -294,6 +294,7 @@ pub fn launchTurn(
     try self.entries.append(self.gpa, .{ .role = .assistant });
     self.agents.beginMainTurn(content);
     self.turn_ms = self.now_ms;
+    self.still_ms = self.now_ms;
     self.ended = null;
     self.scroll.scrollToBottom();
     self.doc_version +%= 1;
@@ -387,6 +388,7 @@ pub fn launchLocalShell(
     self.shell_cancel.store(false, .release);
     self.shell_running = true;
     self.turn_ms = self.now_ms;
+    self.still_ms = self.now_ms;
     self.shell_future = ctx.io.concurrent(chat_shell.runLocalShellWorker, .{
         self.gpa, ctx.io, cwd_dup, cmd_dup, &self.shell_cancel, ctx.queue,
     }) catch {

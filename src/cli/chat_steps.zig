@@ -37,21 +37,6 @@ pub const Kind = enum {
         };
     }
 
-    /// The word next to the strip while it lasts.
-    pub fn word(self: Kind) []const u8 {
-        return switch (self) {
-            .think => "THINK",
-            .read => "READ",
-            .run => "RUN",
-            .edit => "EDIT",
-            .draw => "DRAW",
-            .agent => "SPLIT",
-            .ask => "ASK",
-            .write => "WRITE",
-            .note => "",
-        };
-    }
-
     /// What the line of the mark does meanwhile.
     pub fn state(self: Kind) State {
         return switch (self) {

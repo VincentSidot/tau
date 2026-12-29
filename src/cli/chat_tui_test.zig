@@ -6,6 +6,7 @@
 const std = @import("std");
 const tui = @import("tui");
 const chat = @import("chat.zig");
+const chat_doing = @import("chat_doing.zig");
 const chat_tui = @import("chat_tui.zig");
 
 const Allocator = std.mem.Allocator;
@@ -670,28 +671,28 @@ test "while tau works a strip tells what it reads, does and writes" {
     _ = try harness.feedBytes("Analyze this\r");
     model.streaming = true;
     _ = try harness.render();
-    try expectOnPage(gpa, &harness, &.{ "SENT", "0:00", "Steer it, or wait", "esc stops it" });
+    try expectOnPage(gpa, &harness, &.{ "Reading what you said", "0:00", "Steer it, or wait", "esc stops it" });
 
-    _ = try harness.send(.{ .custom = .{ .live_progress = .{
-        .phase = .prefilling,
-        .prefill_done = 12288,
-        .prefill_total = 40419,
-        .live_tps = 1097.14,
-    } } });
-    try expectOnPage(gpa, &harness, &.{ "READ", "12k of 40k, 1097 a second" });
+    var work: chat_doing.Work = .{ .stage = .prefill, .done = 12288, .total = 40960, .tps = 1000 };
+    _ = try harness.send(.{ .custom = .{ .progress = work } });
+    try expectOnPage(gpa, &harness, &.{ "Rereading the thread", "30 %, 29 s left" });
 
     // The end of the reading and the first word both clear it.
-    _ = try harness.send(.{ .custom = .{ .live_progress = .{ .phase = .decoding } } });
-    try std.testing.expectEqual(@import("protocol").LivePhase.idle, model.agents.live_prefill.phase);
+    _ = try harness.send(.{ .custom = .{ .progress = null } });
+    try expectNotOnPage(gpa, &harness, "Rereading");
     _ = try harness.send(.{ .custom = .{ .tool_start = try .init(gpa, "c1", "bash", "{\"cmd\":\"make check\"}", .run) } });
-    try expectOnPage(gpa, &harness, &.{ "RUN", "Running make check" });
+    try expectOnPage(gpa, &harness, &.{"Running make check"});
+    _ = try harness.send(.{ .custom = .{ .tool_end = .{ .call_id = try gpa.dupe(u8, "c1"), .output = try gpa.dupe(u8, "ok"), .exit_code = 0 } } });
+    try expectOnPage(gpa, &harness, &.{"Reading the result"});
+    work = .{ .stage = .decode, .tps = 118 };
     _ = try harness.send(.{ .custom = .{ .text_delta = try gpa.dupe(u8, "Hello world") } });
-    try expectOnPage(gpa, &harness, &.{ "WRITE", "Hello world", "1 step" });
-    try expectNotOnPage(gpa, &harness, "READ");
+    _ = try harness.send(.{ .custom = .{ .progress = work } });
+    try expectOnPage(gpa, &harness, &.{ "Writing", "118 tokens/s", "Hello world", "1 step" });
+    try expectNotOnPage(gpa, &harness, "Reading");
 
     // Once over, the line at the bottom says it is done, then nothing.
     _ = try harness.send(.{ .custom = .{ .turn_finished = false } });
-    try expectNotOnPage(gpa, &harness, "WRITE");
+    try expectNotOnPage(gpa, &harness, "Writing");
     try std.testing.expectEqual(tui.widgets.horizon.State.done, model.lineState());
 }
 
@@ -715,7 +716,7 @@ test "a drawing takes the place of its preview, and a lost picture says so" {
     defer gpa.free(file);
     _ = try harness.send(.{ .custom = .{ .tool_start = try .init(gpa, "c1", "generate_image", "{}", .image) } });
     _ = try harness.send(.{ .custom = .{ .drawing = .{ .step = 3, .steps = 8 } } });
-    try expectOnPage(gpa, &harness, &.{ "DRAW", "step 3 of 8" });
+    try expectOnPage(gpa, &harness, &.{ "Drawing a picture", "step 3 of 8" });
     for (0..2) |i| {
         const frame = try harness.send(.{ .custom = .{ .picture = .{
             .call_id = try gpa.dupe(u8, "c1"),

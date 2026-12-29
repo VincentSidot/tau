@@ -503,6 +503,7 @@ fn follow(m: *Model, ctx: *Ctx) Allocator.Error!void {
     m.entries.appendAssumeCapacity(.{ .role = .assistant });
     m.agents.beginMainTurn(m.talking.heard.items);
     m.turn_ms = m.now_ms;
+    m.still_ms = m.now_ms;
     m.ended = null;
     m.streaming = true;
     m.stale = false;

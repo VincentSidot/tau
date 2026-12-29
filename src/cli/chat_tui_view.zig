@@ -7,16 +7,15 @@ const tui = @import("tui");
 const chat_tui = @import("chat_tui.zig");
 const chat_tui_keys = @import("chat_tui_keys.zig");
 const chat_dictate = @import("chat_dictate.zig");
+const chat_doing = @import("chat_doing.zig");
 const chat_films = @import("chat_films.zig");
 const chat_models = @import("chat_models.zig");
 const chat_entry = @import("chat_entry.zig");
 const chat_know_view = @import("chat_know_view.zig");
 const chat_look = @import("chat_look.zig");
-const chat_reel = @import("chat_reel.zig");
 const chat_side = @import("chat_side.zig");
 const chat_spaces = @import("chat_spaces.zig");
 const chat_start = @import("chat_start.zig");
-const chat_steps = @import("chat_steps.zig");
 const chat_talk_view = @import("chat_talk_view.zig");
 const dictation = @import("dictation.zig");
 
@@ -383,45 +382,12 @@ pub const Page = struct {
     pub fn stripAt(p: *Page, y: u16, x: u16) void {
         const m = p.m;
         const at = p.surf.sub(.{ .x = x, .y = y, .w = p.far - x, .h = 1 });
-        var buf: [96]u8 = undefined;
-        if (!m.streaming) {
-            const run = m.shell_running;
-            const since = if (run) m.turn_ms else m.model_ui.loading_since_ms;
-            const spent: u64 = @intCast(@max(0, m.now_ms - since));
-            const step: [1]chat_steps.Step = .{.{ .kind = if (run) .run else .write, .from = 0, .to = 0, .ms = @max(1, spent) }};
-            chat_reel.renderStrip(at, p.theme, &step, 0, if (run) "RUN" else "LOAD", "", spent);
-            return;
-        }
-        const turn = &m.reel.turn;
-        const spent: u64 = @intCast(@max(0, m.now_ms - m.turn_ms));
-        const lp = &m.agents.live_prefill;
-        var word: []const u8 = "SENT";
-        var detail: []const u8 = "";
-        var writing_ms: u64 = 0;
-        if (turn.current()) |s| {
-            word = s.kind.word();
-        } else if (turn.answer != null) {
-            word = "WRITE";
-            writing_ms = @max(1, turn.ms -| stepsMs(turn.steps.items));
-        }
-        if (lp.phase == .prefilling and lp.prefill_total > 0) {
-            word = "READ";
-            var a: [20]u8 = undefined;
-            var b: [20]u8 = undefined;
-            detail = std.mem.print(&buf, "{s} of {s}, {d:.0} a second", .{
-                protocol.fmt.formatTokensCompact(&a, @min(lp.prefill_done, lp.prefill_total)),
-                protocol.fmt.formatTokensCompact(&b, lp.prefill_total),
-                lp.live_tps,
-            }) catch "";
-        }
-        if (m.link_lost) {
-            word = "LOST";
-            detail = "the daemon does not answer, trying again";
-        } else if (m.drawing) |d| {
-            word = "DRAW";
-            detail = d.words(&buf);
-        }
-        chat_reel.renderStrip(at, p.theme, turn.steps.items, writing_ms, word, detail, spent);
+        var d: chat_doing.Doing = undefined;
+        if (m.streaming) chat_doing.now(m, &d) else d = if (m.shell_running)
+            .{ .text = "Running a command", .kind = .run, .since_ms = m.turn_ms }
+        else
+            .{ .text = "Loading the model", .kind = .wake, .since_ms = m.model_ui.loading_since_ms };
+        chat_doing.render(at, p.theme, if (x < text_x) text_x - x else 2, &d, m.now_ms);
     }
 
     /// What was said and waits for its moment.
@@ -752,12 +718,6 @@ pub fn drawPicture(p: *Page, surf: Surface, at: tui.buffer.Rect, img: *const cha
     } else if (img.mosaic) |small| {
         surf.drawMosaic(at, small, at.w, at.h, 0);
     } else surf.fill(at, ' ', p.theme.code_block);
-}
-
-fn stepsMs(steps: []const chat_steps.Step) u64 {
-    var n: u64 = 0;
-    for (steps) |s| n += s.ms;
-    return n;
 }
 
 const answers = "answers with ";

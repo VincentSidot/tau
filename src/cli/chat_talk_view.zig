@@ -1,7 +1,9 @@
 //! The page of a conversation: the cloud that both voices shape in front of huge words, and under
 //! it the words that are said. With the thread in sight, only the words.
 
+const std = @import("std");
 const tui = @import("tui");
+const chat_doing = @import("chat_doing.zig");
 const chat_spaces = @import("chat_spaces.zig");
 const chat_start = @import("chat_start.zig");
 const chat_talk = @import("chat_talk.zig");
@@ -120,11 +122,17 @@ pub fn state(p: *Page, y: u16, end: u16) void {
     const t = p.theme;
     const talking = &m.talking;
     const scene = chat_talk.sceneOf(m);
+    var d: chat_doing.Doing = undefined;
+    var said: [160]u8 = undefined;
     const word: []const u8, const st: Style = switch (scene) {
         .wake => .{ " WAKE ", t.fill(.think) },
         .rest => .{ " READY ", t.selection },
         .hear => .{ " LISTEN ", t.selection },
-        .think => .{ " THINK ", t.fill(.think) },
+        .think => if (m.streaming) blk: {
+            chat_doing.now(m, &d);
+            const far = d.farSlice();
+            break :blk .{ std.mem.print(&said, " {s}{s}{s} ", .{ tui.unicode.truncateToWidth(d.text, 40).slice, if (far.len > 0) "  " else "", far }) catch " THINK ", t.fill(d.kind.hue()) };
+        } else .{ " THINK ", t.fill(.think) },
         .speak => .{ " SPEAK ", t.fill(.write) },
         .mute => .{ " MUTED ", t.fill(.bad) },
         .ask => .{ " ALLOW? ", t.fill(.ask) },
