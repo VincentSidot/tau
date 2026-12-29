@@ -907,4 +907,5 @@ test {
     _ = @import("imagine_97_test.zig");
     _ = @import("imagine_101_test.zig");
     _ = @import("imagine_111_test.zig");
+    _ = @import("imagine_112_test.zig");
 }

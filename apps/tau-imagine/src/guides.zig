@@ -21,11 +21,13 @@ const BuiltinGuide = struct {
     raw: []const u8,
 };
 
+const ideogram_schema_fragment: []const u8 = @embedFile("guides/ideogram-4.6.schema.md");
+
 const builtin_guides = [_]BuiltinGuide{
     .{ .id = "qwen-image-2.1.draw", .raw = @embedFile("guides/qwen-image-2.1.draw.md") },
     .{ .id = "qwen-image-2.1.edit", .raw = @embedFile("guides/qwen-image-2.1.edit.md") },
-    .{ .id = "ideogram-4.6.draw", .raw = @embedFile("guides/ideogram-4.6.draw.md") },
-    .{ .id = "ideogram-4.6.edit", .raw = @embedFile("guides/ideogram-4.6.edit.md") },
+    .{ .id = "ideogram-4.6.draw", .raw = @embedFile("guides/ideogram-4.6.draw.md") ++ "\n" ++ ideogram_schema_fragment },
+    .{ .id = "ideogram-4.6.edit", .raw = @embedFile("guides/ideogram-4.6.edit.md") ++ "\n" ++ ideogram_schema_fragment },
     .{ .id = "generic.draw", .raw = @embedFile("guides/generic.draw.md") },
     .{ .id = "generic.edit", .raw = @embedFile("guides/generic.edit.md") },
 };

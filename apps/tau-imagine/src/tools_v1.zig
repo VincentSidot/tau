@@ -9,6 +9,7 @@ const dc = @import("daemon_client.zig");
 const art = @import("artifacts.zig");
 const dstore = @import("director_store.zig");
 const iprefs = @import("image_prefs.zig");
+const ideo_lint = @import("ideogram_lint.zig");
 const pwriter = @import("prompt_writer.zig");
 const plan_helpers = @import("tools_director_plan.zig");
 const sfmt = @import("source_format.zig");
@@ -318,21 +319,17 @@ pub const ToolContext = struct {
         self.prompt_cache.deinit(gpa);
     }
 
-    /// Resolves the live model bound to `self.session_id` via `self.backend.resolveSessionModel` (`#111`).
+    /// Resolves the live model bound to `self.session_id` (`#111`).
     pub fn resolveThreadModel(self: *const ToolContext, gpa: Allocator) Allocator.Error!?[]u8 {
         return self.backend.resolveSessionModel(gpa, self.session_id);
     }
-
-    /// Returns whether `model_id` supports vision (`GET /models`, falling back to `caps.vision`
-    /// when `caps.llm_vision_known` is set), or `null` when unknown (`#111`).
+    /// Returns whether `model_id` supports vision (`GET /models` or `caps.vision`), or `null` when unknown (`#111`).
     pub fn modelSupportsVision(self: *const ToolContext, gpa: Allocator, model_id: ?[]const u8) Allocator.Error!?bool {
         if (model_id) |m| {
             if (try self.backend.getModelVision(gpa, m)) |v| return v;
         }
-        if (self.caps.llm_vision_known) return self.caps.vision;
-        return null;
+        return if (self.caps.llm_vision_known) self.caps.vision else null;
     }
-
     /// Executes a stateless `POST /complete` call scoped to this thread's live model (`#111`).
     pub fn completeForThread(self: *const ToolContext, gpa: Allocator, req: protocol.CompleteRequest) dc.BackendError![]u8 {
         return self.backend.completeForSession(gpa, self.session_id, req);
@@ -683,11 +680,15 @@ fn execGenerateOrEdit(
             .model_id = eff_model,
             .aspect_hint = eff_aspect,
             .is_edit = is_edit,
+            .primary_source_iter = primary_parent_iter,
             .transparent = eff_rgba orelse false,
             .loras = eff_loras,
             .checklist = if (plan_opt) |p| p.record.checklist else &.{},
             .edit_images = if (is_edit) edit_imgs_const else &.{},
         });
+        if (written_opt.?.failure_reason) |reason| {
+            return .{ .output = try gpa.print("error: prompt writer could not produce a valid {s} prompt (0 ms GPU spent): {s}", .{ eff_model orelse "image", reason }), .exit_code = 2 };
+        }
         active_text = written_opt.?.prompt;
         const is_generic_fb = std.mem.startsWith(u8, written_opt.?.guide_id, "generic");
         used_guide = .{
@@ -725,13 +726,13 @@ fn execGenerateOrEdit(
     defer gpa.free(prompt_owned);
 
     if (ctx.caps.isJsonBboxModel(eff_model) or (prompt_owned.len > 0 and prompt_owned[0] == '{')) {
-        var lint = try art.lintIdeogramJson(gpa, prompt_owned);
+        var lint = if (ctx.caps.isJsonBboxModel(eff_model))
+            try ideo_lint.lintAndNormalizeStrict(gpa, prompt_owned)
+        else
+            try ideo_lint.lintAndNormalize(gpa, prompt_owned);
         defer lint.deinit(gpa);
         if (!lint.valid) {
-            return .{
-                .output = try gpa.print("error: Ideogram JSON bbox lint failed (0 ms GPU spent): {s}", .{lint.message}),
-                .exit_code = 2,
-            };
+            return .{ .output = try gpa.print("error: Ideogram JSON bbox lint failed (0 ms GPU spent): {s}\nValid example: {s}", .{ lint.message, ideo_lint.short_valid_example }), .exit_code = 2 };
         }
         if (lint.normalized_json) |nj| {
             gpa.free(prompt_owned);

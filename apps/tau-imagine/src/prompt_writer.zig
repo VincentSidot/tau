@@ -62,6 +62,8 @@ pub const WrittenPrompt = struct {
     guide_version: []u8,
     used_cache: bool = false,
     used_fallback: bool = false,
+    /// Non-null when a strict `json_bbox` prompt could not be written validly after retry (`#112`).
+    failure_reason: ?[]u8 = null,
 
     /// Releases all owned strings.
     pub fn deinit(self: *WrittenPrompt, gpa: Allocator) void {
@@ -69,6 +71,7 @@ pub const WrittenPrompt = struct {
         if (self.aspect) |a| gpa.free(a);
         gpa.free(self.guide_id);
         gpa.free(self.guide_version);
+        if (self.failure_reason) |fr| gpa.free(fr);
     }
 };
 
@@ -80,6 +83,10 @@ pub const WriteRequest = struct {
     model_id: ?[]const u8 = null,
     aspect_hint: ?[]const u8 = null,
     is_edit: bool = false,
+    /// Optional primary iteration index being edited (used to load prior Ideogram JSON if present, `#112`).
+    primary_source_iter: ?u32 = null,
+    /// Optional explicit prior Ideogram JSON of the source image (`#112`; overrides artifact lookup).
+    previous_prompt_json: ?[]const u8 = null,
     transparent: bool = false,
     loras: []const iprefs.LoraRef = &.{},
     checklist: []const dstore.ChecklistItem = &.{},
@@ -88,7 +95,9 @@ pub const WriteRequest = struct {
 
 /// Expands a short `brief` using the resolved model's official guide via a separate
 /// ephemeral `POST /complete` call. Verifies every quoted text from `brief`/`checklist`
-/// appears verbatim (1 retry if missing, then falls back to `brief` as-is).
+/// appears verbatim and, for `json_bbox` models (`#112`), enforces `json_schema` +
+/// `max_tokens = 4096` + full `lintAndNormalizeStrict` with 1 all-faults retry,
+/// never caching invalid output and never falling back to raw prose.
 pub fn writePrompt(
     gpa: Allocator,
     io: std.Io,
@@ -101,9 +110,37 @@ pub fn writePrompt(
     var guide = try guides.resolveGuideForModel(gpa, io, guides_dir, caps, req.model_id, req.is_edit);
     defer guide.deinit();
 
+    const is_json_bbox = caps.isJsonBboxModel(req.model_id);
     const resolved_model = caps.findModel(req.model_id);
     const model_label: []const u8 = if (resolved_model) |m| m.id else (req.model_id orelse "auto");
-    const cache_key = computeCacheKey(req.brief, model_label, guide.doc.id, guide.doc.version, req.is_edit);
+
+    // `#112`: For `json_bbox` edits, load the source iteration's prior Ideogram JSON if one exists.
+    var prev_ver_opt: ?dstore.OwnedVersion = null;
+    defer if (prev_ver_opt) |*pv| pv.deinit();
+    var prev_json: ?[]const u8 = null;
+    if (req.previous_prompt_json) |pj| {
+        const pt = std.mem.trim(u8, pj, " \t\r\n");
+        if (pt.len > 0 and pt[0] == '{') prev_json = pt;
+    } else if (req.is_edit and is_json_bbox) {
+        if (req.primary_source_iter) |iter_n| {
+            if (iter_n > 0) {
+                prev_ver_opt = try dstore.loadVersionRecord(gpa, backend, req.session_id, iter_n);
+                if (prev_ver_opt) |pv| {
+                    const pt = std.mem.trim(u8, pv.record.prompt, " \t\r\n");
+                    if (pt.len > 0 and pt[0] == '{') prev_json = pt;
+                }
+            }
+        }
+    }
+
+    const cache_key = computeCacheKey(
+        req.brief,
+        model_label,
+        guide.doc.id,
+        guide.doc.version,
+        req.is_edit,
+        prev_json orelse "",
+    );
 
     if (cache.find(cache_key)) |hit| {
         return .{
@@ -123,12 +160,14 @@ pub fn writePrompt(
         try extractQuotedTexts(gpa, item.text, &required_quotes);
     }
 
-    const base_user_msg = try buildWriterUserPrompt(gpa, caps, req, required_quotes.items);
+    const base_user_msg = try buildWriterUserPrompt(gpa, caps, req, is_json_bbox, prev_json, required_quotes.items);
     defer gpa.free(base_user_msg);
 
     var attempt: u32 = 0;
     var retry_msg: ?[]u8 = null;
     defer if (retry_msg) |rm| gpa.free(rm);
+    var last_failure: ?[]u8 = null;
+    errdefer if (last_failure) |lf| gpa.free(lf);
 
     while (attempt < 2) : (attempt += 1) {
         const user_msg = retry_msg orelse base_user_msg;
@@ -137,48 +176,91 @@ pub fn writePrompt(
             .prompt = user_msg,
             .images = req.edit_images,
             .reasoning_effort = "low",
-            .max_tokens = 1536,
-        }) catch break;
+            .max_tokens = if (is_json_bbox) 4096 else 1536,
+            .response_format_json = if (is_json_bbox) ideo_lint.writer_response_format_json else null,
+        }) catch |err| {
+            if (is_json_bbox) {
+                if (last_failure) |old| gpa.free(old);
+                last_failure = try gpa.print("prompt writer completion failed ({t})", .{err});
+            }
+            break;
+        };
         defer gpa.free(reply);
 
-        var parsed = parseWriterReply(gpa, reply) orelse continue;
-        defer parsed.deinit(gpa);
+        var attempt_faults: std.ArrayList([]u8) = .empty;
+        defer {
+            for (attempt_faults.items) |f| gpa.free(f);
+            attempt_faults.deinit(gpa);
+        }
 
-        // If Ideogram JSON, normalize silently.
-        var final_prompt = try gpa.dupe(u8, parsed.prompt);
-        errdefer gpa.free(final_prompt);
-        if (caps.isJsonBboxModel(req.model_id) and final_prompt.len > 0 and final_prompt[0] == '{') {
-            var lint = try ideo_lint.lintAndNormalize(gpa, final_prompt);
-            defer lint.deinit(gpa);
-            if (lint.valid) {
-                if (lint.normalized_json) |nj| {
-                    gpa.free(final_prompt);
-                    final_prompt = try gpa.dupe(u8, nj);
+        var parsed_res = try parseWriterReply(gpa, reply, is_json_bbox);
+        var final_prompt: ?[]u8 = null;
+        defer if (final_prompt) |fp| gpa.free(fp);
+        var out_aspect: ?[]u8 = null;
+        defer if (out_aspect) |a| gpa.free(a);
+
+        switch (parsed_res) {
+            .ok => |*pw| {
+                defer pw.deinit(gpa);
+                var cand = try gpa.dupe(u8, pw.prompt);
+                errdefer gpa.free(cand);
+
+                if (is_json_bbox) {
+                    var lint = try ideo_lint.lintAndNormalizeStrict(gpa, cand);
+                    defer lint.deinit(gpa);
+                    if (!lint.valid) {
+                        try attempt_faults.append(gpa, try gpa.dupe(u8, lint.message));
+                    } else if (lint.normalized_json) |nj| {
+                        gpa.free(cand);
+                        cand = try gpa.dupe(u8, nj);
+                    }
+                } else if (cand.len > 0 and cand[0] == '{') {
+                    var lint = try ideo_lint.lintAndNormalize(gpa, cand);
+                    defer lint.deinit(gpa);
+                    if (lint.valid) {
+                        if (lint.normalized_json) |nj| {
+                            gpa.free(cand);
+                            cand = try gpa.dupe(u8, nj);
+                        }
+                    }
                 }
-            }
+
+                for (required_quotes.items) |qt| {
+                    if (std.mem.find(u8, cand, qt) == null) {
+                        try attempt_faults.append(gpa, try gpa.print("missing exact quoted string \"{s}\" (must appear verbatim)", .{qt}));
+                    }
+                }
+
+                if (attempt_faults.items.len == 0) {
+                    final_prompt = cand;
+                    out_aspect = if (pw.aspect) |a| try gpa.dupe(u8, a) else null;
+                } else {
+                    gpa.free(cand);
+                }
+            },
+            .err => |parse_err| {
+                try attempt_faults.append(gpa, parse_err);
+            },
         }
 
-        // Verify EVERY quoted text appears verbatim (case & spelling exact!).
-        var missing: std.ArrayList([]const u8) = .empty;
-        defer missing.deinit(gpa);
-        for (required_quotes.items) |qt| {
-            if (std.mem.find(u8, final_prompt, qt) == null) {
-                try missing.append(gpa, qt);
-            }
-        }
-        if (missing.items.len == 0) {
-            const out_aspect: ?[]u8 = if (parsed.aspect) |a| try gpa.dupe(u8, a) else null;
-            errdefer if (out_aspect) |a| gpa.free(a);
+        if (attempt_faults.items.len == 0 and final_prompt != null) {
+            const fp = final_prompt.?;
+            final_prompt = null;
+            errdefer gpa.free(fp);
+            const oa = out_aspect;
+            out_aspect = null;
+            errdefer if (oa) |a| gpa.free(a);
             try cache.put(gpa, .{
                 .key_hash = cache_key,
-                .prompt = try gpa.dupe(u8, final_prompt),
-                .aspect = if (out_aspect) |a| try gpa.dupe(u8, a) else null,
+                .prompt = try gpa.dupe(u8, fp),
+                .aspect = if (oa) |a| try gpa.dupe(u8, a) else null,
                 .guide_id = try gpa.dupe(u8, guide.doc.id),
                 .guide_version = try gpa.dupe(u8, guide.doc.version),
             });
+            if (last_failure) |lf| gpa.free(lf);
             return .{
-                .prompt = final_prompt,
-                .aspect = out_aspect,
+                .prompt = fp,
+                .aspect = oa,
                 .guide_id = try gpa.dupe(u8, guide.doc.id),
                 .guide_version = try gpa.dupe(u8, guide.doc.version),
                 .used_cache = false,
@@ -186,18 +268,46 @@ pub fn writePrompt(
             };
         }
 
-        gpa.free(final_prompt);
+        // Never cache invalid output! Join ALL faults for the single retry (or final error).
+        var joined: std.ArrayList(u8) = .empty;
+        errdefer joined.deinit(gpa);
+        for (attempt_faults.items, 0..) |f, fi| {
+            if (fi > 0) try joined.append(gpa, '\n');
+            try joined.appendSlice(gpa, f);
+        }
+        if (last_failure) |old| gpa.free(old);
+        last_failure = try joined.toOwnedSlice(gpa);
+
         if (attempt == 0) {
             var mb: std.ArrayList(u8) = .empty;
             defer mb.deinit(gpa);
-            try mb.print(gpa, "{s}\n\nRETRY REQUIRED — your previous prompt dropped these exact quoted strings. Include EVERY SINGLE ONE verbatim, letter for letter:\n", .{base_user_msg});
-            for (missing.items) |m| try mb.print(gpa, "- \"{s}\"\n", .{m});
+            try mb.print(gpa, "{s}\n\nRETRY REQUIRED — your previous reply failed validation. Fix EVERY SINGLE ONE of these faults in one complete valid JSON response:\n{s}\n", .{
+                base_user_msg,
+                last_failure.?,
+            });
             if (retry_msg) |old| gpa.free(old);
             retry_msg = try mb.toOwnedSlice(gpa);
         }
     }
 
-    // Fallback: use the original brief verbatim so no requested text is ever lost.
+    // `#112`: For `json_bbox` models, NEVER cache and NEVER fall back to raw prose/brief!
+    if (is_json_bbox) {
+        const reason = last_failure orelse try gpa.dupe(u8, "could not write a valid Ideogram JSON prompt after retry");
+        last_failure = null;
+        errdefer gpa.free(reason);
+        return .{
+            .prompt = try gpa.dupe(u8, ""),
+            .aspect = null,
+            .guide_id = try gpa.dupe(u8, guide.doc.id),
+            .guide_version = try gpa.dupe(u8, guide.doc.version),
+            .used_cache = false,
+            .used_fallback = false,
+            .failure_reason = reason,
+        };
+    }
+
+    if (last_failure) |lf| gpa.free(lf);
+    // Natural-text fallback: use the original brief verbatim so no requested text is ever lost.
     return .{
         .prompt = try gpa.dupe(u8, req.brief),
         .aspect = if (req.aspect_hint) |a| try gpa.dupe(u8, a) else null,
@@ -281,11 +391,20 @@ fn buildWriterUserPrompt(
     gpa: Allocator,
     caps: *const dc.CapabilitiesInfo,
     req: WriteRequest,
+    is_json_bbox: bool,
+    prev_json: ?[]const u8,
     quotes: []const []const u8,
 ) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     try out.print(gpa, "Brief:\n{s}\n", .{req.brief});
+    if (req.is_edit and is_json_bbox) {
+        if (prev_json) |pj| {
+            try out.print(gpa, "\nPrevious Ideogram JSON of the source image (start from it, keep unchanged elements intact, and update only what the edit brief changes):\n{s}\n", .{pj});
+        } else {
+            try out.appendSlice(gpa, "\nSource image is a photo with no previous Ideogram JSON: inspect the attached picture directly and describe the complete edited result (what stays in place and what the brief changes), using at most 8 elements.\n");
+        }
+    }
     if (req.aspect_hint) |asp| {
         if (iprefs.isExplicit(asp)) try out.print(gpa, "\nRequested aspect: {s}\n", .{asp});
     }
@@ -329,7 +448,12 @@ const ParsedWriter = struct {
     }
 };
 
-fn parseWriterReply(gpa: Allocator, raw: []const u8) ?ParsedWriter {
+const ParseWriterOutcome = union(enum) {
+    ok: ParsedWriter,
+    err: []u8,
+};
+
+fn parseWriterReply(gpa: Allocator, raw: []const u8, strict_json_bbox: bool) Allocator.Error!ParseWriterOutcome {
     var s = std.mem.trim(u8, raw, " \t\r\n");
     if (std.mem.startsWith(u8, s, "```")) {
         if (std.mem.findScalar(u8, s, '\n')) |nl| s = s[nl + 1 ..];
@@ -337,38 +461,55 @@ fn parseWriterReply(gpa: Allocator, raw: []const u8) ?ParsedWriter {
         if (std.mem.endsWith(u8, s, "```")) s = s[0 .. s.len - 3];
         s = std.mem.trim(u8, s, " \t\r\n");
     }
-    if (s.len == 0) return null;
+    if (s.len == 0) {
+        return .{ .err = try gpa.dupe(u8, "empty reply from prompt writer") };
+    }
 
     var parsed = std.json.parseFromSlice(std.json.Value, gpa, s, .{}) catch {
-        // Fallback: if model returned plain prose directly, use it.
-        const dup = gpa.dupe(u8, s) catch return null;
-        return .{ .prompt = dup };
+        if (strict_json_bbox) {
+            return .{ .err = try gpa.dupe(u8, "invalid or truncated JSON reply (must be a complete JSON object {\"prompt\": {...}, \"aspect\": ...})") };
+        }
+        // Natural-text fallback: if model returned plain prose directly, use it.
+        return .{ .ok = .{ .prompt = try gpa.dupe(u8, s) } };
     };
     defer parsed.deinit();
-    if (parsed.value != .object) return null;
+    if (parsed.value != .object) {
+        return .{ .err = try gpa.dupe(u8, "prompt writer reply must be a JSON object") };
+    }
 
-    const pv = parsed.value.object.get("prompt") orelse return null;
-    const prompt_str: []u8 = switch (pv) {
-        .string => |st| gpa.dupe(u8, std.mem.trim(u8, st, " \t\r\n")) catch return null,
-        .object => std.json.Stringify.valueAlloc(gpa, pv, .{}) catch return null,
-        else => return null,
-    };
+    const obj = parsed.value.object;
+    const prompt_str: []u8 = if (obj.get("prompt")) |pv| switch (pv) {
+        .string => |st| try gpa.dupe(u8, std.mem.trim(u8, st, " \t\r\n")),
+        .object => try std.json.Stringify.valueAlloc(gpa, pv, .{}),
+        else => return .{ .err = try gpa.dupe(u8, "prompt writer reply 'prompt' field must be an object or string") },
+    } else if (strict_json_bbox and (obj.get("compositional_deconstruction") != null or obj.get("high_level_description") != null or obj.get("style_description") != null))
+        try std.json.Stringify.valueAlloc(gpa, parsed.value, .{})
+    else
+        return .{ .err = try gpa.dupe(u8, "prompt writer reply JSON missing 'prompt' field") };
+
     if (prompt_str.len == 0) {
         gpa.free(prompt_str);
-        return null;
+        return .{ .err = try gpa.dupe(u8, "prompt writer reply contained empty 'prompt'") };
     }
     errdefer gpa.free(prompt_str);
 
     var asp_opt: ?[]u8 = null;
-    if (parsed.value.object.get("aspect")) |av| {
+    if (obj.get("aspect")) |av| {
         if (av == .string and iprefs.isExplicit(av.string)) {
-            asp_opt = gpa.dupe(u8, av.string) catch null;
+            asp_opt = try gpa.dupe(u8, av.string);
         }
     }
-    return .{ .prompt = prompt_str, .aspect = asp_opt };
+    return .{ .ok = .{ .prompt = prompt_str, .aspect = asp_opt } };
 }
 
-fn computeCacheKey(brief: []const u8, model: []const u8, guide_id: []const u8, guide_ver: []const u8, is_edit: bool) u64 {
+fn computeCacheKey(
+    brief: []const u8,
+    model: []const u8,
+    guide_id: []const u8,
+    guide_ver: []const u8,
+    is_edit: bool,
+    prev_json: []const u8,
+) u64 {
     var h = std.hash.Wyhash.init(0x61_61_0001);
     h.update(brief);
     h.update("\x00");
@@ -378,6 +519,7 @@ fn computeCacheKey(brief: []const u8, model: []const u8, guide_id: []const u8, g
     h.update("\x00");
     h.update(guide_ver);
     h.update(if (is_edit) "\x01" else "\x00");
+    h.update(prev_json);
     return h.final();
 }
 
