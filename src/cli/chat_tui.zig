@@ -22,6 +22,7 @@ const chat_send = @import("chat_send.zig");
 const chat_sentence = @import("chat_sentence.zig");
 const chat_talk = @import("chat_talk.zig");
 const chat_tools = @import("chat_tools.zig");
+const chat_notice = @import("chat_notice.zig");
 const chat_sessions = @import("chat_sessions.zig");
 const chat_spaces = @import("chat_spaces.zig");
 const chat_side = @import("chat_side.zig");
@@ -100,6 +101,8 @@ pub const ChatTuiModel = struct {
     /// Moments of the line, about six a second, only while it moves.
     frame: u32 = 0,
     focus: bool = true,
+    /// The terminal tells its focus.
+    focus_told: bool = false,
     motion: chat_motion.Motion = .all,
     last_key_ms: i64 = 0,
     /// When the last letter was written: it plucks the line.
@@ -531,12 +534,15 @@ pub const ChatTuiModel = struct {
             },
             .custom => |c| try self.handleAsyncEvent(c, ctx),
             .focus_gained => {
+                if (self.focus_told and !self.focus) chat_notice.catchUp(self, ctx);
+                self.focus_told = true;
                 self.focus = true;
                 self.last_key_ms = self.now_ms;
                 ctx.markDirty();
             },
             .focus_lost => {
                 self.focus = false;
+                self.focus_told = true;
                 self.speaker.hush(false);
                 chat_dictate.blur(self, ctx);
                 chat_talk.blur(self);
@@ -761,6 +767,7 @@ test {
     _ = @import("chat_sessions.zig");
     _ = @import("chat_shelf.zig");
     _ = @import("chat_feed.zig");
+    _ = @import("chat_notice.zig");
     _ = @import("chat_folder.zig");
     _ = @import("chat_know_test.zig");
     _ = @import("chat_lend.zig");

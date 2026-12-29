@@ -22,6 +22,7 @@ const chat_feed = @import("chat_feed.zig");
 const chat_folder = @import("chat_folder.zig");
 const chat_facts = @import("chat_facts.zig");
 const chat_know = @import("chat_know.zig");
+const chat_notice = @import("chat_notice.zig");
 const chat_sessions = @import("chat_sessions.zig");
 const chat_tools = @import("chat_tools.zig");
 const chat_shelf = @import("chat_shelf.zig");
@@ -261,6 +262,8 @@ pub const ChatAsyncEvent = union(enum) {
     told_again,
     /// A session has a name, or another one.
     renamed: chat_feed.Renamed,
+    /// What tau announces to all its windows.
+    notices: chat_notice.Told,
     /// A session changed in a way that is not told.
     sessions_changed,
     /// A session was deleted, here or in another window.
@@ -276,7 +279,7 @@ pub const ChatAsyncEvent = union(enum) {
     /// Comes from the turn that is followed, not from the daemon in general.
     pub fn isOfTurn(self: ChatAsyncEvent) bool {
         return switch (self) {
-            .telemetry, .tasks_snapshot, .models_snapshot, .model_action_done, .shell_done, .full_picture, .painters, .kit_refused, .sessions, .toolbox, .folders, .know, .lent, .facts, .conversation, .servers_changed, .told_again, .renamed, .sessions_changed, .session_gone, .session_done, .listening, .dictated, .talk => false,
+            .telemetry, .tasks_snapshot, .models_snapshot, .model_action_done, .shell_done, .full_picture, .painters, .kit_refused, .sessions, .toolbox, .folders, .know, .lent, .facts, .conversation, .servers_changed, .told_again, .renamed, .notices, .sessions_changed, .session_gone, .session_done, .listening, .dictated, .talk => false,
             // Else it is one of a session that was opened.
             .picture => |p| p.call_id.len > 0,
             else => true,
@@ -289,7 +292,7 @@ pub const ChatAsyncEvent = union(enum) {
             inline else => |*v| switch (@TypeOf(v.*)) {
                 []u8 => gpa.free(v.*),
                 chat_entry.ToolCall, ToolEndEvent, chat_perms.ApprovalEvent, chat_perms.ResolvedEvent, chat_shell.ShellResultEvent, chat_pictures.Arrival, chat_pictures.Full, dictation.Heard, talk.Told, chat_feed.Renamed, chat_shelf.Done, chat_lend.Back => v.deinit(gpa),
-                chat_agents.OwnedTasksSnapshot, chat_sessions.Snapshot, chat_tools.Snapshot, chat_folder.Listing, chat_know.Told, chat_kit.Shelf => v.deinit(),
+                chat_agents.OwnedTasksSnapshot, chat_sessions.Snapshot, chat_notice.Told, chat_tools.Snapshot, chat_folder.Listing, chat_know.Told, chat_kit.Shelf => v.deinit(),
                 else => {},
             },
         }

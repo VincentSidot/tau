@@ -1,10 +1,12 @@
 //! What happens in the daemon while `tau chat` is open, as `GET /events` tells it: a conversation
-//! by voice that begins in any window, MCP servers that changed, and sessions that got a name.
+//! by voice that begins in any window, MCP servers that changed, sessions that got a name, and what
+//! it announces.
 
 const std = @import("std");
 const protocol = @import("protocol");
 const http = @import("http");
 const tui = @import("tui");
+const chat_notice = @import("chat_notice.zig");
 const chat_stream = @import("chat_stream.zig");
 
 const Allocator = std.mem.Allocator;
@@ -73,11 +75,14 @@ const Ear = struct {
 
 /// What a line changes here, if it does.
 fn read(gpa: Allocator, line: []const u8) ?Event {
-    const Said = struct { type: []const u8, session_id: ?[]const u8 = null, title: ?[]const u8 = null };
+    const Said = struct { type: []const u8, session_id: ?[]const u8 = null, title: ?[]const u8 = null, notification: ?protocol.notify.NotifyPayload = null };
     const parsed = std.json.parseFromSlice(Said, gpa, line, .{ .ignore_unknown_fields = true }) catch return null;
     defer parsed.deinit();
     if (std.mem.eql(u8, parsed.value.type, "voice_started")) return .conversation;
     if (std.mem.eql(u8, parsed.value.type, "mcp_changed")) return .servers_changed;
+    if (std.mem.eql(u8, parsed.value.type, "notify")) {
+        return .{ .notices = chat_notice.Told.one(gpa, parsed.value.notification orelse return null) catch return null };
+    }
     if (std.mem.eql(u8, parsed.value.type, "session_updated")) {
         // Without a title nothing is known of it: it has none, or the vault is locked.
         const id = parsed.value.session_id orelse return null;
@@ -118,6 +123,9 @@ test "only what changes something here is kept of what the daemon tells" {
     var gone = read(gpa, "{\"seq\":9,\"type\":\"session_deleted\",\"session_id\":\"s-1\"}").?;
     defer gone.deinit(gpa);
     try std.testing.expectEqualStrings("s-1", gone.session_gone.id);
+    var said = read(gpa, "{\"seq\":10,\"type\":\"notify\",\"session_id\":\"s-1\",\"notification\":{\"id\":\"n-1\",\"kind\":\"answer_ready\",\"session_id\":\"s-1\",\"severity\":\"info\",\"title\":\"tau has finished\",\"ts_ms\":5,\"seen\":false}}").?;
+    defer said.notices.deinit();
+    try std.testing.expectEqualStrings("n-1", said.notices.items[0].id);
 }
 
 test "no sound while someone talks with tau in another window" {

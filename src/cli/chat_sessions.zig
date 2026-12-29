@@ -188,6 +188,13 @@ pub const SessionsUi = struct {
         return if (n < all.items.len) all.items[n] else null;
     }
 
+    /// The name of the session `id`, empty when it has none or is not known.
+    pub fn nameOf(self: *const SessionsUi, id: []const u8) []const u8 {
+        const all = self.all orelse return "";
+        for (all.items) |it| if (it.named and std.mem.eql(u8, it.id, id)) return it.name;
+        return "";
+    }
+
     /// How many sessions there are, without the archived ones.
     pub fn total(self: *const SessionsUi) usize {
         return if (self.all) |a| a.items.len else 0;
