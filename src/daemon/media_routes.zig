@@ -706,10 +706,8 @@ pub fn handleSessionMedia(
     defer d.gpa.free(bytes);
 
     const ct = @import("store").media.mimeFromFilename(filename);
-    const cc: []const u8 = if (protocol.isPrivateSessionId(sid))
+    const cc: []const u8 = if (protocol.isPrivateSessionId(sid) or d.engine.store.isSessionEncrypted(sid))
         "no-store"
-    else if (d.engine.store.isSessionEncrypted(sid))
-        "private, max-age=31536000, immutable"
     else
         "public, max-age=31536000, immutable";
     const headers = [_]std.http.Header{
@@ -881,8 +879,7 @@ fn handleServeArtifactFile(
 }
 
 fn artifactCacheControl(d: *daemon_mod.Daemon, sid: []const u8) ?[]const u8 {
-    if (protocol.isPrivateSessionId(sid)) return "no-store";
-    if (d.engine.store.isSessionEncrypted(sid)) return "private, no-cache";
+    if (protocol.isPrivateSessionId(sid) or d.engine.store.isSessionEncrypted(sid)) return "no-store";
     return null;
 }
 

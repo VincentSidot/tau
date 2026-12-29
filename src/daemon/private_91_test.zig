@@ -1,5 +1,5 @@
 //! End-to-end tests for `#91` (private picture sessions):
-//! - Zero disk writes across drafts, retouch, final; `cache-control: no-store` on `p-*` and `private` on vault sessions.
+//! - Zero disk writes across drafts, retouch, final; `cache-control: no-store` on `p-*` and sealed vault sessions (`#124`).
 //! - Shared media/artifact byte deduplication, quota hit mid-batch keeps finished pictures readable, never silently evicts older private sessions.
 //! - `DELETE /sessions/p-*` stops active drawing, returns 404 on session/media/artifacts, evicts Neutrino namespace AND sends `DELETE /v1/media/:sha256` for exclusive media (best-effort when Neutrino unreachable).
 //! - Automatic idle expiration after configured `private_idle_ttl_s`.
@@ -239,19 +239,59 @@ test "#91: private picture session leaves zero files on disk, sends no-store/pri
     try std.testing.expectEqual(@as(usize, 1), d.reapIdlePrivateSessions());
     try std.testing.expectError(error.SessionNotFound, d.engine.store.loadRefs(idle_sid));
 
-    // 6. Vault session answers `cache-control: private` (never `public`) on media and artifacts!
+    // 6. Plain (non-vault) session keeps its immutable cache headers; sealed vault session answers
+    //    `cache-control: no-store` on BOTH `/media/` and `/artifacts/` so the browser never keeps clear copies (`#124`).
+    const plain_sid = try d.engine.store.createSession(tmp_abs, "mock", "sys");
+    defer gpa.free(plain_sid);
+    const plain_mref = try d.engine.store.putMedia(gpa, plain_sid, "png", png1);
+    defer gpa.free(plain_mref);
+    const plain_a_url = try gpa.print("/sessions/{s}/artifacts/iters/iter_01.png", .{plain_sid});
+    defer gpa.free(plain_a_url);
+    const r_pput = try test_http.request(gpa, io, ua, "PUT", plain_a_url, "image/png", png1);
+    defer gpa.free(r_pput);
+    try std.testing.expect(std.mem.find(u8, r_pput, "200 OK") != null);
+    const plain_m_url = try gpa.print("/sessions/{s}/media/{s}", .{ plain_sid, store.media.mediaFilename(plain_mref).? });
+    defer gpa.free(plain_m_url);
+    const r_pm = try test_http.get(gpa, io, ua, plain_m_url);
+    defer gpa.free(r_pm);
+    try std.testing.expect(std.mem.find(u8, r_pm, "200 OK") != null);
+    try std.testing.expect(std.mem.find(u8, r_pm, "cache-control: public, max-age=31536000, immutable") != null);
+    const r_pa = try test_http.get(gpa, io, ua, plain_a_url);
+    defer gpa.free(r_pa);
+    try std.testing.expect(std.mem.find(u8, r_pa, "200 OK") != null);
+    try std.testing.expect(std.mem.find(u8, r_pa, "cache-control: no-store") == null);
+
     try d.engine.store.vaultInit("vault-pass-91", "test", .{ .t = 1, .m = 8, .p = 1 });
     const enc_sid = try d.engine.store.createSession(tmp_abs, "mock", "sys");
     defer gpa.free(enc_sid);
     const enc_mref = try d.engine.store.putMedia(gpa, enc_sid, "png", png1);
     defer gpa.free(enc_mref);
+    const enc_a_url = try gpa.print("/sessions/{s}/artifacts/iters/iter_01.png", .{enc_sid});
+    defer gpa.free(enc_a_url);
+    const r_eput = try test_http.request(gpa, io, ua, "PUT", enc_a_url, "image/png", png1);
+    defer gpa.free(r_eput);
+    try std.testing.expect(std.mem.find(u8, r_eput, "200 OK") != null);
     const enc_m_url = try gpa.print("/sessions/{s}/media/{s}", .{ enc_sid, store.media.mediaFilename(enc_mref).? });
     defer gpa.free(enc_m_url);
     const r_em = try test_http.get(gpa, io, ua, enc_m_url);
     defer gpa.free(r_em);
     try std.testing.expect(std.mem.find(u8, r_em, "200 OK") != null);
-    try std.testing.expect(std.mem.find(u8, r_em, "cache-control: private") != null);
+    try std.testing.expect(std.mem.find(u8, r_em, "cache-control: no-store") != null);
     try std.testing.expect(std.mem.find(u8, r_em, "cache-control: public") == null);
+    try std.testing.expect(std.mem.find(u8, r_em, "max-age=") == null);
+
+    const r_ea = try test_http.get(gpa, io, ua, enc_a_url);
+    defer gpa.free(r_ea);
+    try std.testing.expect(std.mem.find(u8, r_ea, "200 OK") != null);
+    try std.testing.expect(std.mem.find(u8, r_ea, "cache-control: no-store") != null);
+    try std.testing.expect(std.mem.find(u8, r_ea, "cache-control: private") == null);
+
+    const enc_alist_url = try gpa.print("/sessions/{s}/artifacts", .{enc_sid});
+    defer gpa.free(enc_alist_url);
+    const r_ealist = try test_http.get(gpa, io, ua, enc_alist_url);
+    defer gpa.free(r_ealist);
+    try std.testing.expect(std.mem.find(u8, r_ealist, "200 OK") != null);
+    try std.testing.expect(std.mem.find(u8, r_ealist, "cache-control: no-store") != null);
 }
 
 test "#91: DELETE during an active drawing cancels cleanly and deletes the private session" {
