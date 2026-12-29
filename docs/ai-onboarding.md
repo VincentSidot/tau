@@ -8,10 +8,10 @@
 
 ## 1. Environment & Constraints
 
-- **Stack:** Pure-Zig (`0.17.1`, `build.zig.zon`), **single static binary** `tau` (zero libc on Linux, zero external deps beyond `std`) + standalone vertical suite binaries in `apps/` (`tau-assistant`, `tau-imagine`).
+- **Stack:** Pure-Zig (`0.17.1`, `build.zig.zon`), **single static binary** `tau` (zero libc on Linux, zero external deps beyond `std`) + standalone vertical suite binaries in `apps/` (`tau-imagine`, `tau-lang`, `tau-desktop`).
 - **Clear separation (`src/` never imports `apps/*`):**
-  - `tau` owns `tau daemon`, stateless scriptable CLI (`tau`), and `tau chat` — plus all generic AI & session primitives (`/sessions/*`, `client_tools`, `/complete`, `/v1/audio/*`, `/v1/images/*`, `/v1/vision/score`, `/sessions/:id/artifacts*`, `/capabilities`, `/vram`, `/llm/telemetry`).
-  - `apps/tau-assistant` and `apps/tau-imagine` are separate binaries that talk **exclusively** to `tau daemon` (never to `neutrino-serve` directly).
+  - `tau` owns `tau daemon`, stateless scriptable CLI (`tau`), and `tau chat` (including `--talk` hands-free voice) — plus all generic AI & session primitives (`/sessions/*`, `client_tools`, `/complete`, `/v1/audio/*`, `/v1/images/*`, `/v1/vision/score`, `/sessions/:id/artifacts*`, `/capabilities`, `/vram`, `/llm/telemetry`).
+  - Suite apps (`apps/tau-imagine`, `apps/tau-lang`, `apps/tau-desktop`) are separate binaries that talk **exclusively** to `tau daemon` (never to `neutrino-serve` directly).
 - **Backend:** Built for `neutrino` (`neutrino-serve` / Unified AI Daemon, `http://127.0.0.1:13703` default); degrades cleanly to any standard OpenAI-compatible HTTP endpoint.
 
 ---
@@ -22,7 +22,7 @@
 zig version                               # 0.17.1
 zig build                                 # Debug -> zig-out/bin/tau
 zig build -Doptimize=ReleaseSafe          # stripped static release tau
-zig build apps -Doptimize=ReleaseSafe     # standalone zig-out/bin/tau-{assistant,imagine}
+zig build apps -Doptimize=ReleaseSafe     # standalone zig-out/bin/tau-{imagine,lang,desktop}
 zig build -Dtarget=aarch64-macos -Doptimize=ReleaseSafe
 zig build check-targets                   # x86_64-linux-none + aarch64-macos (tau + apps)
 ```
@@ -57,9 +57,8 @@ tau send --no-daemon --neutrino http://127.0.0.1:13703 -s scratch "Hi"
 ```
 
 Interactive & suite apps:
-- `tau chat` — interactive streaming terminal REPL.
+- `tau chat` — interactive streaming terminal TUI (`tau chat --talk --voice amy` for hands-free voice; needs `pw-cat`/`pacat` on Linux or `sox` on macOS, plus `neutrino-serve` built with `voice-1m`).
 - `tau watch` — standalone live multi-agent & dynamic VRAM/RAM terminal dashboard.
-- `tau-assistant --hands-free --voice amy` — standalone voice assistant (needs `pw-cat`/`pacat` on Linux or `sox` on macOS, plus `neutrino-serve` built with `voice-1m`).
 - `tau-imagine "<request>"` / `tau-imagine studio --listen 127.0.0.1:7430` — standalone multimodal Art-Director CLI & Studio Web UI (talks only to `tau daemon`).
 
 ### Live config (merged per turn: `~/.config/tau/` + `<cwd>/.tau/`)
@@ -83,11 +82,10 @@ Read [AGENTS.md](../AGENTS.md) and [docs/SPEC.md](SPEC.md) before modifying code
 - `src/voidfs/` — in-RAM `/void/` VFS & `/proc`-style multi-agent workspace (`/void/manual`, `/void/self`, `/void/agents`, `/void/groups`, refcounted `MediaStore`, staleness-aware `ValueStore`, streaming `history/`).
 - `src/core/` — pure agent loop + `TaskManager` + `thinking=auto` router (no HTTP, no terminal).
 - `src/voice/` — shared host-agnostic voice conversation module (`VoiceSession`, VAD/DSP, Jev EOU/barge-in, `WordFeeder`, `HeardMapper`, voice catalog).
-- `src/devices/` — microphone and loudspeaker of the client machine, through `pw-cat`, `pacat`/`parec` or `sox` (`tau chat` + `tau-assistant`); never opened by unit tests.
+- `src/devices/` — microphone and loudspeaker of the client machine, through `pw-cat`, `pacat`/`parec` or `sox` (`tau chat`); never opened by unit tests.
 - `src/daemon/` — multi-threaded HTTP/1.1 + SSE + WebSocket server + `client_tools` + `/complete`, `/v1/audio/*`, `/voices`, `/sessions/:id/voice`, `/v1/images/*`, `/v1/vision/score`, `/sessions/:id/artifacts*`.
-- `src/tui/` — shared pure-Zig ANSI/input/transcript renderer (`tau chat` + `tau-assistant`).
+- `src/tui/` — shared pure-Zig ANSI/input/transcript renderer (`tau chat` + `tau-lang`).
 - `src/cli/` — stateless CLI (`args.zig`, `http.zig`, `render.zig`, `chat.zig`, `slash.zig`).
-- `apps/tau-assistant/` — standalone voice assistant binary (imports only `protocol`, `http`, `tui`, `voice`, `devices`).
 - `apps/tau-imagine/` — standalone Art-Director CLI & Studio Web UI binary (imports only `protocol`, `http`) + CPU verifier sidecar.
 - `apps/tau-lang/` — standalone non-LLM `tau-lang` CLI & REPL binary (imports only `protocol`, `lisp`, `voidfs`).
 - `apps/tau-desktop/` — standalone client-side Wayland/Hyprland Computer Use driver & local IPC service (imports only `protocol`, `http`).
@@ -98,7 +96,7 @@ Read [AGENTS.md](../AGENTS.md) and [docs/SPEC.md](SPEC.md) before modifying code
 3. Strict kernel isolation: `src/` must never import `apps/*`; `apps/*` must talk only to `tau daemon` (never directly to `neutrino-serve`).
 4. No silent KV invalidation: position-0 system prompt is immutable; enforce restrictions via `allowed_tools` / `tool_mode` in both `core` and `neutrino`.
 5. Lint: `zig build lint` (`zlinter`) — **0 errors, 0 warnings** (`no_hidden_allocations`, `require_errdefer_dealloc`, `no_panic`, `no_global_vars`, custom `no_debug_print` & `no_sse_json_value`).
-6. Allocator & daemon hygiene: per-request `ArenaAllocator`, **0 steady-state heap allocs** in `llm/sse.zig` / `tui/` / `apps/tau-assistant` audio, reap/detach every worker thread, bound daemon caches, `std.Io.Condition` (no sleep-poll), `std.log.scoped(.<module>)` routed away from `stderr` in TUI.
+6. Allocator & daemon hygiene: per-request `ArenaAllocator`, **0 steady-state heap allocs** in `llm/sse.zig` / `tui/` / `voice/` audio, reap/detach every worker thread, bound daemon caches, `std.Io.Condition` (no sleep-poll), `std.log.scoped(.<module>)` routed away from `stderr` in TUI.
 7. Tests: deterministic unit tests (`std.testing.allocator`) required for `core/`, `daemon/`, `store/`, `llm/`, `tui/`, and all `apps/*`.
 
 ### Verification commands

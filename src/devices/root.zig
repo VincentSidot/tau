@@ -1,6 +1,6 @@
 //! What the machine of the person has and a client uses: the microphone, the loudspeaker, the screen.
 //!
-//! Shared by `tau chat` and `tau-assistant`. Knows no terminal, no daemon and no conversation.
+//! Used by `tau chat`. Knows no terminal, no daemon and no conversation.
 
 /// Capture and playback through the small programs of the system.
 pub const audio = @import("audio.zig");

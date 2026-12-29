@@ -45,14 +45,6 @@ pub fn formatBytes(buf: []u8, bytes: u64) []const u8 {
     return std.mem.print(buf, "{d} B", .{bytes}) catch "0 B";
 }
 
-/// Formats a MiB memory value in compact `G`/`M` notation (`21.1G` when `>= 1024`, else `280M`).
-pub fn formatMibShort(buf: []u8, mib: u64) []const u8 {
-    if (mib >= 1024) {
-        return std.mem.print(buf, "{d:.1}G", .{@as(f64, @floatFromInt(mib)) / 1024.0}) catch "?";
-    }
-    return std.mem.print(buf, "{d}M", .{mib}) catch "0M";
-}
-
 /// Formats a millisecond duration (`450ms`, `11.2s`, `2m05s`).
 pub fn formatDurationMs(buf: []u8, ms: u64) []const u8 {
     if (ms < 1_000) {
@@ -125,15 +117,12 @@ test "formatTokens and formatTokensCompact format SI suffixes accurately" {
     try std.testing.expectEqualStrings("1.5M", formatTokensCompact(&buf, 1_500_000));
 }
 
-test "formatBytes, formatMibShort, and formatDuration format expected strings" {
+test "formatBytes and formatDuration format expected strings" {
     var buf: [32]u8 = undefined;
     try std.testing.expectEqualStrings("512 B", formatBytes(&buf, 512));
     try std.testing.expectEqualStrings("2.0 KiB", formatBytes(&buf, 2048));
     try std.testing.expectEqualStrings("1.5 MiB", formatBytes(&buf, 1572864));
     try std.testing.expectEqualStrings("2.0 GiB", formatBytes(&buf, 2 * 1024 * 1024 * 1024));
-
-    try std.testing.expectEqualStrings("280M", formatMibShort(&buf, 280));
-    try std.testing.expectEqualStrings("21.1G", formatMibShort(&buf, 21_606));
 
     try std.testing.expectEqualStrings("450ms", formatDurationMs(&buf, 450));
     try std.testing.expectEqualStrings("11.2s", formatDurationMs(&buf, 11_200));

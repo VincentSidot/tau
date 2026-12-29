@@ -458,7 +458,7 @@ pub const Hue = enum {
     bad,
 };
 
-/// Semantic UI theme shared across widgets and frontends (`tau chat`, `tau-assistant`).
+/// Semantic UI theme shared across widgets and frontends (`tau chat`, `tau-lang`).
 ///
 /// The colors are those of tau studio: a near-black ground, an off-white ink in three
 /// strengths, and flat signal colors used as solid blocks. In a hue style, `fg` is the

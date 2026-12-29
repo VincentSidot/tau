@@ -15,7 +15,6 @@ pub const TtsJob = struct {
     lang_len: usize,
     speed: f32,
     turn_start_ns: i96,
-    enqueue_ns: i96,
     track_heard: bool,
 
     /// Releases owned chunk text memory.
@@ -96,7 +95,6 @@ test "TtsQueue ring FIFO preserves order across wrap-around and growth" {
             .lang_len = 0,
             .speed = 1.0,
             .turn_start_ns = 0,
-            .enqueue_ns = 0,
             .track_heard = false,
         });
     }
@@ -116,7 +114,6 @@ test "TtsQueue ring FIFO preserves order across wrap-around and growth" {
             .lang_len = 0,
             .speed = 1.0,
             .turn_start_ns = 0,
-            .enqueue_ns = 0,
             .track_heard = false,
         });
     }

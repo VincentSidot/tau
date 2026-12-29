@@ -113,7 +113,7 @@ pub const builtin_modes = [_]modes_wire.ModeSpec{
     },
     .{
         .id = "voice",
-        .description = "Concise hands-free spoken assistant mode for tau-assistant.",
+        .description = "Concise hands-free spoken assistant mode for voice sessions (tau chat --talk, tau-studio).",
         .builtin = true,
         .default_project = "general",
         .system_prompt =

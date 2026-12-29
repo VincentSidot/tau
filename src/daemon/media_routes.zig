@@ -2,7 +2,7 @@
 //! HTTP routes for `tau daemon` (`tau#17`).
 //!
 //! Keeps all AI backend communication inside `tau daemon` so downstream `tau-xxx`
-//! apps (`tau-assistant`, `tau-imagine`, etc.) talk exclusively to `tau daemon`.
+//! apps (`tau-imagine`, `tau-desktop`, etc.) talk exclusively to `tau daemon`.
 
 const std = @import("std");
 const protocol = @import("protocol");

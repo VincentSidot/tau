@@ -883,7 +883,6 @@ const usage_text =
     \\  Environment: TAU_SOCKET=<path>, TAU_HOST=<host:port>, TAU_NEUTRINO=<url>.
     \\
     \\Suite apps (separate binaries built via `zig build apps` on top of `tau daemon`):
-    \\  tau-assistant  voice & hands-free assistant
     \\  tau-imagine    multimodal Art-Director CLI & Studio Web UI
     \\  tau-desktop    client-side Wayland/Hyprland Computer Use service
     \\

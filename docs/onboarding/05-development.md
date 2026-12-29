@@ -20,13 +20,12 @@ src/                             # Core single static binary (`tau`)
 ├── voidfs/     # In-RAM /void/ VFS & /proc multi-agent workspace (MediaStore, ValueStore, streaming history)
 ├── core/       # Pure agent loop + TaskManager + thinking=auto router (no HTTP, no terminal)
 ├── voice/      # Shared host-agnostic voice conversation engine (VAD/DSP, EOU/barge-in, WordFeeder, HeardMapper)
-├── devices/    # Microphone & loudspeaker of the client machine, shared by tau chat and tau-assistant
+├── devices/    # Microphone & loudspeaker of the client machine, used by tau chat
 ├── daemon/     # Multi-threaded HTTP/1.1 + SSE + WebSocket server + client_tools + /complete + media/audio/voice
-├── tui/        # Shared pure-Zig ANSI/input/transcript library (tau chat + tau-assistant)
-└── cli/        # Thin stateless CLI, tau chat, and reusable `http` daemon client
+├── tui/        # Shared pure-Zig ANSI/input/transcript library (tau chat + tau-lang)
+└── cli/        # Thin stateless CLI, tau chat (including --talk voice), and reusable `http` daemon client
 
 apps/                            # Standalone suite binaries
-├── apps/tau-assistant/   # Voice & hands-free assistant (imports only protocol, http, tui, voice, devices)
 ├── apps/tau-imagine/     # Art-Director CLI + Studio Web UI (imports only protocol, http) + CPU verifier sidecar
 ├── apps/tau-lang/        # Standalone non-LLM tau-lang CLI & REPL (imports only protocol, lisp, voidfs)
 └── apps/tau-desktop/     # Client-side Wayland/Hyprland Computer Use driver & IPC service (imports only protocol, http)
@@ -54,7 +53,7 @@ git config core.hooksPath .githooks   # enable pre-commit + pre-push hooks
 - **Lint & API:** `zig build fmt` before commit; `zig build lint` (**0 errors, 0 warnings**): `no_hidden_allocations`, `require_errdefer_dealloc`, `no_panic`, `no_literal_only_bool_expression`, `no_redundant_comptime`, `no_global_vars`, `require_doc_comment`, explicit error sets, plus custom `no_debug_print` (`std.log.scoped(.<module>)`, routed away from `stderr` in TUI) and `no_sse_json_value` (typed JSON structs only in SSE).
 - **Allocator lifetimes:**
   - HTTP/RPC handlers (`daemon/routes.zig`): per-request `ArenaAllocator` (`.reset(.retain_capacity)`) + stack `FixedBufferAllocator` for bounded JSON/headers.
-  - Hot loops (`llm/sse.zig`, `tui/` 40 FPS redraw, `apps/tau-assistant` audio & `StyleTagFilter`): **0 steady-state heap allocations**.
+  - Hot loops (`llm/sse.zig`, `tui/` 40 FPS redraw, `voice/` audio & `StyleTagFilter`): **0 steady-state heap allocations**.
   - Preserve sentinel slices (`[:0]u8`) from `currentPathAlloc`/`dupeZ` until `free`.
 - **Daemon hygiene:** join/detach every worker thread on completion, bound all daemon caches/rings, use `std.Io.Condition` (no sleep-poll loops), avoid `O(N²)` rescans and `orderedRemove(0)` on hot queues.
 - **Zero silent KV invalidation:** never mutate position-0 `system` nodes; enforce `allowed_tools` / `tool_mode` in both `core` and `neutrino`.

@@ -145,7 +145,7 @@ pub fn executeToolGuarded(
 /// plus custom `.zon`, direct MCP, and `client_tools`). Legacy top-level orchestration tools
 /// (`fork_distill`, `delegate_async`, `task_status`, `message_task`, `cancel_task`) are omitted
 /// by default so multi-agent orchestration stays unified inside `eval` (`agent/*`), and are
-/// re-exposed only when explicitly named in `allowed_tools` (e.g. `tau-assistant` voice mode).
+/// re-exposed only when explicitly named in `allowed_tools` (e.g. voice mode).
 pub fn buildToolSchemas(
     engine: *const core.Engine,
     gpa: Allocator,

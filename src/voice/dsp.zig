@@ -1,6 +1,6 @@
-//! Pure offline voice DSP & RIFF WAV encoding shared across `tau-assistant`
-//! and `tau daemon` WebSocket voice (`#76`, `#77`):
-//! VU metering, DC-offset removal, silence trimming, peak normalization, and PCM16 WAV framing.
+//! Pure offline voice DSP & RIFF WAV encoding for `tau daemon` WebSocket voice
+//! and client dictation (`#76`, `#77`):
+//! DC-offset removal, silence trimming, peak normalization, and PCM16 WAV framing.
 
 const std = @import("std");
 
@@ -35,20 +35,6 @@ pub fn nowNs(io: std.Io) i96 {
 pub fn elapsedMs(io: std.Io, start_ns: i96) u64 {
     const now = nowNs(io);
     return if (now > start_ns) @intCast(@divTrunc(now - start_ns, std.time.ns_per_ms)) else 0;
-}
-
-/// Computes a smoothed `[0..1000]` VU meter reading from a block of s16 samples.
-pub fn computeVuMilli(samples: []const i16) u32 {
-    if (samples.len == 0) return 0;
-    var sum_sq: f64 = 0.0;
-    for (samples) |s| {
-        const f = @as(f64, @floatFromInt(s)) / 32768.0;
-        sum_sq += f * f;
-    }
-    const rms = @sqrt(sum_sq / @as(f64, @floatFromInt(samples.len)));
-    // Mild log-like boost so normal voice (~0.05..0.25 RMS) fills the bar nicely.
-    const boosted = @min(1.0, @sqrt(rms * 3.0));
-    return @intFromFloat(@round(boosted * 1000.0));
 }
 
 /// Processed PCM samples returned by `processVoicePcm`.

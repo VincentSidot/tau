@@ -9,7 +9,6 @@ const backend_mod = @import("backend.zig");
 const session_mod = @import("session.zig");
 
 const log = std.log.scoped(.voice);
-const Allocator = std.mem.Allocator;
 const VoiceSession = session_mod.VoiceSession;
 
 /// Heap-allocated context transferred to `turnWorkerMain`.
@@ -33,23 +32,10 @@ pub const TurnJobCtx = struct {
     }
 };
 
-const ImagePrepJob = struct {
-    backend: backend_mod.Backend,
-    gpa: Allocator,
-    uri: ?[]u8 = null,
-
-    fn run(self: *@This()) void {
-        if (self.backend.prepareImagesFn) |f| {
-            self.uri = f(self.backend.ctx, self.gpa);
-        }
-    }
-};
-
 const LiveTtsSession = struct {
     sess: *VoiceSession,
     epoch: u64,
     turn_start_ns: i96,
-    tts_req_ns: i96,
     active_style: ?splitter.VoiceStyle = null,
     stream: backend_mod.TtsStream,
     reader_thread: ?std.Thread = null,
@@ -66,7 +52,6 @@ const LiveTtsSession = struct {
         var lbuf: [16]u8 = undefined;
         const vl = sess.copyVoiceLang(&vbuf, &lbuf);
 
-        const req_ns = dsp.nowNs(sess.io);
         const stream = open_fn(sess.backend.ctx, sess.gpa, vl.voice, vl.lang, vl.speed, style) orelse return null;
         const lt = sess.gpa.create(@This()) catch {
             stream.close();
@@ -76,7 +61,6 @@ const LiveTtsSession = struct {
             .sess = sess,
             .epoch = ep,
             .turn_start_ns = turn_start_ns,
-            .tts_req_ns = req_ns,
             .active_style = style,
             .stream = stream,
         };
@@ -118,17 +102,10 @@ const LiveTtsSession = struct {
             const end_ms = sess.writtenSpeechMs();
 
             sess.mu.lockUncancelable(sess.io);
-            sess.active_metrics.pcm_bytes += frame.payload.len;
             if (!got_first_audio) {
                 got_first_audio = true;
                 if (sess.active_metrics.ttfa_ms == null) {
                     sess.active_metrics.ttfa_ms = dsp.elapsedMs(sess.io, self.turn_start_ns);
-                }
-                if (sess.active_metrics.tts_http_first_byte_ms == null) {
-                    sess.active_metrics.tts_http_first_byte_ms = dsp.elapsedMs(sess.io, self.tts_req_ns);
-                }
-                if (sess.active_metrics.tts_queue_wait_ms == null) {
-                    sess.active_metrics.tts_queue_wait_ms = 0;
                 }
             }
             if (spoken_end >= prev_src_end and end_ms > start_ms) {
@@ -196,10 +173,7 @@ const TurnStreamBridge = struct {
 
         switch (ev.type) {
             .reasoning => {
-                if (ev.text) |t| {
-                    self.recordFirstTok();
-                    self.sess.emitEvent(.{ .assistant_reasoning = .{ .text = t } });
-                }
+                if (ev.text != null) self.recordFirstTok();
             },
             .delta => {
                 if (ev.text) |t| {
@@ -215,7 +189,6 @@ const TurnStreamBridge = struct {
                             log.warn("voice assistant text append failed: {t}", .{err});
                         };
                         self.sess.mu.unlock(self.sess.io);
-                        self.sess.emitEvent(.{ .assistant_delta = .{ .text = clean } });
 
                         self.chunks.clearRetainingCapacity();
                         self.wf.pushDelta(self.sess.gpa, clean, &self.chunks) catch return;
@@ -224,22 +197,14 @@ const TurnStreamBridge = struct {
                     }
                 }
             },
-            .tool_start, .tool_call_request => self.handleToolStart(ev.name),
+            .tool_start, .tool_call_request => self.handleToolStart(),
             .@"error" => {
                 self.sess.emitEvent(.{ .@"error" = .{
                     .code = "turn_error",
                     .message = ev.message orelse "turn error",
                 } });
             },
-            .usage, .turn_done => {
-                if (ev.prompt_tokens != null or ev.cached_tokens != null) {
-                    self.sess.emitEvent(.{ .assistant_usage = .{
-                        .prompt_tokens = ev.prompt_tokens orelse 0,
-                        .cached_tokens = ev.cached_tokens orelse 0,
-                    } });
-                }
-            },
-            .progress, .steer_applied, .approval_required, .approval_resolved, .resync, .image_plan, .image_version, .image_audit, .image_kept, .image_stage, .image_step, .image_done, .tool_end, .task_progress, .task_done => {},
+            .usage, .turn_done, .progress, .steer_applied, .approval_required, .approval_resolved, .resync, .image_plan, .image_version, .image_audit, .image_kept, .image_stage, .image_step, .image_done, .tool_end, .task_progress, .task_done => {},
         }
     }
 
@@ -262,7 +227,6 @@ const TurnStreamBridge = struct {
             log.warn("voice tag flush append failed: {t}", .{err});
         };
         self.sess.mu.unlock(self.sess.io);
-        self.sess.emitEvent(.{ .assistant_delta = .{ .text = self.filtered_buf.items } });
         self.wf.setStyle(self.tag_filter.active_style);
         self.chunks.clearRetainingCapacity();
         self.wf.pushDelta(self.sess.gpa, self.filtered_buf.items, &self.chunks) catch return;
@@ -276,12 +240,6 @@ const TurnStreamBridge = struct {
             owned.deinit(self.sess.gpa);
             return;
         }
-        self.sess.mu.lockUncancelable(self.sess.io);
-        if (self.sess.active_metrics.first_chunk_ms == null) {
-            self.sess.active_metrics.first_chunk_ms = dsp.elapsedMs(self.sess.io, self.turn_start_ns);
-            self.sess.active_metrics.chunk0_bytes = ch.text.len;
-        }
-        self.sess.mu.unlock(self.sess.io);
 
         if (self.live_tts) |lt| {
             if (lt.finish_sent or lt.active_style != ch.style) {
@@ -309,7 +267,7 @@ const TurnStreamBridge = struct {
         self.sess.enqueueTts(self.epoch, ch, self.turn_start_ns, true);
     }
 
-    fn handleToolStart(self: *@This(), name_opt: ?[]const u8) void {
+    fn handleToolStart(self: *@This()) void {
         self.flushTagPending();
         self.chunks.clearRetainingCapacity();
         self.wf.finish(self.sess.gpa, &self.chunks) catch |err| {
@@ -338,29 +296,17 @@ const TurnStreamBridge = struct {
             };
             self.wf.cursor = self.wf.raw.items.len;
         }
-        if (name_opt) |n| {
-            self.sess.emitEvent(.{ .assistant_tool = .{ .name = n } });
-        }
     }
 };
 
-/// Executes one voice turn end-to-end: parallel optional image prep + STT/mood,
-/// `heard` emission, LLM turn streaming, live/chunked TTS dispatch, and cleanup.
+/// Executes one voice turn end-to-end: STT/mood, `heard` emission, LLM turn
+/// streaming, live/chunked TTS dispatch, and cleanup.
 pub fn turnWorkerMain(ctx: *TurnJobCtx) void {
     const sess = ctx.sess;
     const ep = ctx.epoch;
     defer ctx.deinit();
 
     const is_wakeup = ctx.source != null and std.mem.eql(u8, ctx.source.?, "task");
-    var img_job: ImagePrepJob = .{ .backend = sess.backend, .gpa = sess.gpa };
-    var img_thread: ?std.Thread = if (!is_wakeup and sess.backend.prepareImagesFn != null)
-        std.Thread.spawn(.{}, ImagePrepJob.run, .{&img_job}) catch null
-    else
-        null;
-    defer {
-        if (img_thread) |t| t.join();
-        if (img_job.uri) |u| sess.gpa.free(u);
-    }
 
     var stt_res_opt: ?backend_mod.SttResult = null;
     defer if (stt_res_opt) |*r| r.deinit(sess.gpa);
@@ -397,11 +343,6 @@ pub fn turnWorkerMain(ctx: *TurnJobCtx) void {
         return;
     }
 
-    if (img_thread) |t| {
-        t.join();
-        img_thread = null;
-    }
-
     const mood_opt: ?backend_mod.MoodInfo = if (!is_wakeup and stt_res_opt != null) stt_res_opt.?.mood else null;
     const mood_active = isMoodCueActive(mood_opt, transcript, ctx.clip.duration_ms);
 
@@ -424,14 +365,6 @@ pub fn turnWorkerMain(ctx: *TurnJobCtx) void {
     sess.emitEvent(.{ .heard = .{
         .text = transcript,
         .final = true,
-        .voice_ms = ctx.clip.duration_ms,
-        .stt_ms = stt_ms,
-        .has_screen = img_job.uri != null,
-        .mood_label = if (mood_opt) |m| m.label else "",
-        .mood_coarse = if (mood_opt) |m| m.coarse else "",
-        .mood_confidence = if (mood_opt) |m| m.confidence else 0.0,
-        .mood_active = mood_active,
-        .is_wakeup = is_wakeup,
         .source = ctx.source,
         .task_id = ctx.task_id,
     } });
@@ -439,24 +372,10 @@ pub fn turnWorkerMain(ctx: *TurnJobCtx) void {
 
     var mood_prefixed: ?[]u8 = null;
     defer if (mood_prefixed) |mp| sess.gpa.free(mp);
-    const user_for_llm: []const u8 = if (mood_active) blk: {
+    const effective_content: []const u8 = if (mood_active) blk: {
         mood_prefixed = sess.gpa.print("[ton vocal: {s}]\n{s}", .{ mood_opt.?.coarse, transcript }) catch break :blk transcript;
         break :blk mood_prefixed.?;
     } else transcript;
-
-    var bundled: ?[]u8 = null;
-    defer if (bundled) |b| sess.gpa.free(b);
-    const effective_content: []const u8 = if (!is_wakeup and sess.backend.bundleUserTextFn != null) blk: {
-        bundled = sess.backend.bundleUserTextFn.?(sess.backend.ctx, sess.gpa, user_for_llm);
-        break :blk bundled orelse user_for_llm;
-    } else user_for_llm;
-
-    var img_arr: [1][]const u8 = undefined;
-    var imgs: []const []const u8 = &.{};
-    if (img_job.uri) |u| {
-        img_arr[0] = u;
-        imgs = &img_arr;
-    }
 
     const turn_start_ns = dsp.nowNs(sess.io);
     var bridge: TurnStreamBridge = .{
@@ -471,7 +390,6 @@ pub fn turnWorkerMain(ctx: *TurnJobCtx) void {
         sess.gpa,
         .{
             .content = effective_content,
-            .images = imgs,
             .reasoning_effort = eff_buf[0..eff_len],
             .approvals = app_buf[0..app_len],
             .source = ctx.source,

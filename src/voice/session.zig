@@ -21,7 +21,7 @@ const turn_mod = @import("turn.zig");
 const log = std.log.scoped(.voice);
 const Allocator = std.mem.Allocator;
 
-/// Shared voice conversation controller reusable across `tau-assistant` and `tau daemon`.
+/// Host-agnostic voice conversation controller used by `tau daemon` (`GET /sessions/:id/voice`).
 pub const VoiceSession = struct {
     gpa: Allocator,
     io: std.Io,
@@ -58,8 +58,6 @@ pub const VoiceSession = struct {
     vad_mu: std.Io.Mutex = .init,
     ring: vad_mod.ContinuousRing,
     ptt_buf: vad_mod.PttBuffer = .{},
-    vu_milli: std.atomic.Value(u32) = .init(0),
-    ptt_dur_ms: std.atomic.Value(u64) = .init(0),
 
     quit_flag: std.atomic.Value(bool) = .init(false),
     hands_free: std.atomic.Value(bool) = .init(false),
@@ -82,7 +80,6 @@ pub const VoiceSession = struct {
     turn_thread: ?std.Thread = null,
     tts_thread: ?std.Thread = null,
     hands_free_thread: ?std.Thread = null,
-    warm_thread: ?std.Thread = null,
     manual_tracker: hands_free_mod.HandsFreeTracker = .{},
 
     /// Allocates and initializes a `VoiceSession` (call `start()` to launch workers).
@@ -139,7 +136,6 @@ pub const VoiceSession = struct {
         self.tts_mu.unlock(self.io);
 
         if (self.hands_free_thread) |t| t.join();
-        if (self.warm_thread) |t| t.join();
         if (self.turn_thread) |t| t.join();
         if (self.tts_thread) |t| t.join();
 
@@ -247,17 +243,6 @@ pub const VoiceSession = struct {
         return self.state;
     }
 
-    /// Returns live VU meter reading in `[0..1000]`.
-    pub fn vuMilli(self: *const VoiceSession) u32 {
-        return self.vu_milli.load(.acquire);
-    }
-
-    /// Returns current listening/recording duration in milliseconds.
-    pub fn listeningMs(self: *VoiceSession) u64 {
-        if (self.ptt_active.load(.acquire)) return self.ptt_dur_ms.load(.acquire);
-        return self.snapshotVad().speech_ms;
-    }
-
     /// Feeds one 16 kHz mono PCM16 microphone frame (typically 20 ms = 320 samples).
     /// Zero steady-state heap allocations in hands-free mode; never written to disk or logs.
     pub fn pushMicPcm(self: *VoiceSession, samples: []const i16) void {
@@ -267,19 +252,13 @@ pub const VoiceSession = struct {
             self.ptt_buf.pushFrame(self.gpa, samples) catch |err| {
                 log.warn("voice ptt frame append failed: {t}", .{err});
             };
-            const vu = self.ptt_buf.last_vu_milli;
-            const dur = self.ptt_buf.durationMs();
             self.vad_mu.unlock(self.io);
-            self.vu_milli.store(vu, .release);
-            self.ptt_dur_ms.store(dur, .release);
             return;
         }
         if (self.hands_free.load(.acquire)) {
             self.vad_mu.lockUncancelable(self.io);
             self.ring.pushFrame(samples);
-            const vu = self.ring.last_vu_milli;
             self.vad_mu.unlock(self.io);
-            self.vu_milli.store(vu, .release);
         }
     }
 
@@ -305,13 +284,10 @@ pub const VoiceSession = struct {
             self.vad_mu.lockUncancelable(self.io);
             self.ptt_buf.reset();
             self.vad_mu.unlock(self.io);
-            self.ptt_dur_ms.store(0, .release);
 
             self.setStateAndEmit(.listening);
         } else {
             if (!self.ptt_active.swap(false, .acq_rel)) return;
-            self.vu_milli.store(0, .release);
-            self.ptt_dur_ms.store(0, .release);
 
             self.vad_mu.lockUncancelable(self.io);
             var clip = self.ptt_buf.finishClip(self.gpa) catch {
@@ -373,7 +349,6 @@ pub const VoiceSession = struct {
             self.vad_mu.lockUncancelable(self.io);
             self.ptt_buf.reset();
             self.vad_mu.unlock(self.io);
-            self.ptt_dur_ms.store(0, .release);
         }
         self.resetVadUtterance();
         self.interruptActive();
@@ -460,16 +435,6 @@ pub const VoiceSession = struct {
         }
     }
 
-    /// Runs model warmup asynchronously (or synchronously via `warmSync()`), emitting
-    /// `.warming` if needed and `.ready` (or `.@"error"` with `"insufficient_memory"` on OOM).
-    pub fn warmAsync(self: *VoiceSession) void {
-        if (self.warm_thread) |t| {
-            t.join();
-            self.warm_thread = null;
-        }
-        self.warm_thread = std.Thread.spawn(.{}, warmWorkerMain, .{self}) catch null;
-    }
-
     /// Runs model warmup synchronously on the caller's thread (used by WebSocket `start` handshake, `#77`, `#93`).
     pub fn warmSync(self: *VoiceSession) backend_mod.WarmStatus {
         const needs_warm = if (self.backend.needsWarmFn) |f| f(self.backend.ctx) else false;
@@ -500,7 +465,7 @@ pub const VoiceSession = struct {
         return std.meta.activeTag(outcome);
     }
 
-    /// Submits a pre-known text prompt directly (used by `--bench-text` and async task wakeups).
+    /// Submits a pre-known text prompt directly (used by async task wakeups and tests).
     pub fn submitText(
         self: *VoiceSession,
         text: []const u8,
@@ -528,16 +493,6 @@ pub const VoiceSession = struct {
             .duration_ms = 0,
             .has_speech = true,
         }, text_dup, src_dup, tid_dup, 0);
-    }
-
-    /// Submits a pre-encoded 16 kHz RIFF WAV buffer directly (used by `--bench-wav`).
-    pub fn submitWav(self: *VoiceSession, wav: []const u8, duration_ms: u64) void {
-        const dup = self.gpa.dupe(u8, wav) catch return;
-        self.launchTurnWorker(.{
-            .wav = dup,
-            .duration_ms = duration_ms,
-            .has_speech = true,
-        }, null, null, null, 0);
     }
 
     /// Replays `raw_text` via TTS without invoking the LLM or adding thread nodes,
@@ -726,7 +681,6 @@ pub const VoiceSession = struct {
     }
 
     fn currentPlayedMs(self: *VoiceSession) u64 {
-        if (self.sink.playedMsFn) |f| return f(self.sink.ctx);
         return self.client_played_ms.load(.acquire);
     }
 
@@ -796,7 +750,6 @@ pub const VoiceSession = struct {
             .lang_len = vl.lang.len,
             .speed = vl.speed,
             .turn_start_ns = turn_start_ns,
-            .enqueue_ns = dsp.nowNs(self.io),
             .track_heard = track_heard,
         };
 
@@ -807,10 +760,6 @@ pub const VoiceSession = struct {
         };
         self.tts_cond.signal(self.io);
         self.tts_mu.unlock(self.io);
-    }
-
-    fn warmWorkerMain(self: *VoiceSession) void {
-        _ = self.warmSync();
     }
 
     fn ttsWorkerMain(self: *VoiceSession) void {
@@ -860,7 +809,6 @@ pub const VoiceSession = struct {
             }
             self.mu.unlock(self.io);
             if (became_idle) {
-                self.emitEvent(.{ .metrics = snap_metrics });
                 self.emitEvent(.{ .state = .idle });
                 logTurnTiming(snap_metrics);
             }
@@ -877,13 +825,6 @@ pub const VoiceSession = struct {
     }
 
     fn processTtsJob(self: *VoiceSession, job: *const tts_queue.TtsJob) void {
-        const q_wait_ms = dsp.elapsedMs(self.io, job.enqueue_ns);
-        self.mu.lockUncancelable(self.io);
-        if (self.active_metrics.tts_queue_wait_ms == null) {
-            self.active_metrics.tts_queue_wait_ms = q_wait_ms;
-        }
-        self.mu.unlock(self.io);
-
         const chunk_start_ms = self.writtenSpeechMs();
         self.setStateIfEpoch(job.epoch, .speaking);
 
@@ -891,7 +832,6 @@ pub const VoiceSession = struct {
             sess: *VoiceSession,
             epoch: u64,
             turn_start_ns: i96,
-            tts_req_ns: i96,
             src_start: usize,
             src_end: usize,
             chunk_start_ms: u64,
@@ -917,14 +857,10 @@ pub const VoiceSession = struct {
                 _ = st.sess.speech_written_bytes.fetchAdd(@intCast(bytes.len), .acq_rel);
                 const end_ms = @max(st.sess.writtenSpeechMs(), st.chunk_start_ms + 80);
                 st.sess.mu.lockUncancelable(st.sess.io);
-                st.sess.active_metrics.pcm_bytes += bytes.len;
                 if (!st.got_first_audio) {
                     st.got_first_audio = true;
                     if (st.sess.active_metrics.ttfa_ms == null) {
                         st.sess.active_metrics.ttfa_ms = dsp.elapsedMs(st.sess.io, st.turn_start_ns);
-                    }
-                    if (st.sess.active_metrics.tts_http_first_byte_ms == null) {
-                        st.sess.active_metrics.tts_http_first_byte_ms = dsp.elapsedMs(st.sess.io, st.tts_req_ns);
                     }
                 }
                 if (st.track_heard and st.sess.epoch.load(.acquire) == st.epoch) {
@@ -955,7 +891,6 @@ pub const VoiceSession = struct {
             .sess = self,
             .epoch = job.epoch,
             .turn_start_ns = job.turn_start_ns,
-            .tts_req_ns = dsp.nowNs(self.io),
             .src_start = job.chunk.src_start,
             .src_end = job.chunk.src_end,
             .chunk_start_ms = chunk_start_ms,

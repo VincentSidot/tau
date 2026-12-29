@@ -7,7 +7,7 @@
 | **OS / Arch** | Linux `x86_64` (pure static ELF, no libc) or macOS `aarch64` |
 | **Zig** | **`0.17.1`** (`build.zig.zon`) |
 | **LLM Backend** | Running `neutrino-serve` (default `http://127.0.0.1:8081`) or any OpenAI-compatible HTTP endpoint |
-| **Audio *(optional, `tau-assistant` only)*** | `pw-cat` (PipeWire) or `pacat` (PulseAudio) on Linux; `sox` on macOS |
+| **Audio *(optional, `tau chat --talk` & dictation)*** | `pw-cat` (PipeWire) or `pacat` (PulseAudio) on Linux; `sox` on macOS |
 
 ```sh
 zig version        # 0.17.1
@@ -20,7 +20,8 @@ zig version        # 0.17.1
 ```sh
 zig build test
 zig build -Doptimize=ReleaseSafe          # -> zig-out/bin/tau (core single static binary)
-zig build apps -Doptimize=ReleaseSafe     # -> zig-out/bin/tau-assistant, zig-out/bin/tau-imagine
+zig build apps -Doptimize=ReleaseSafe     # -> zig-out/bin/tau-{imagine,lang,desktop}
+./tools/install.sh                        # installs tau + apps into ~/.local/bin (removes retired ~/.local/bin/tau-assistant)
 ```
 
 ---
@@ -45,16 +46,16 @@ SID=$(tau new --cwd . --quiet)
 tau send -s "$SID" "Summarize src/core/"
 ```
 
-Interactive REPL:
+Interactive TUI & voice:
 
 ```sh
 tau chat
+tau chat --talk --voice amy
 ```
 
 Standalone suite apps (connected to the same `tau daemon`):
 
 ```sh
-tau-assistant --hands-free --voice amy
 tau-imagine studio --listen 127.0.0.1:7430
 ```
 

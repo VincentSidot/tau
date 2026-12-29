@@ -9,18 +9,10 @@ const wire = protocol.wire;
 
 const Allocator = std.mem.Allocator;
 
-/// One frame received from upgraded full-duplex `POST /v1/audio/speech/stream` (`#80`).
-pub const TtsStreamFrame = http_audio.TtsStreamFrame;
-/// Full-duplex binary client for upgraded `POST /v1/audio/speech/stream` (`#80`).
-pub const TtsStreamClient = http_audio.TtsStreamClient;
 /// Callback invoked for each raw PCM byte chunk streamed by `streamAudioPcm`.
 pub const PcmCallback = http_audio.PcmCallback;
 /// Executes a `POST` with WAV audio bytes (e.g. `POST /v1/audio/transcriptions`).
 pub const postAudioWav = http_audio.postAudioWav;
-/// Parsed result from `POST /v1/audio/decide?preset=<eou|barge_in|mood>`.
-pub const AudioDecideResult = http_audio.AudioDecideResult;
-/// Sends raw `audio/wav` bytes to `POST /v1/audio/decide?preset=<preset>`.
-pub const postAudioDecide = http_audio.postAudioDecide;
 /// Streams raw `s16le` PCM audio from `POST /v1/audio/speech`.
 pub const streamAudioPcm = http_audio.streamAudioPcm;
 
@@ -376,7 +368,7 @@ test "parseHttpStatus parses valid and malformed HTTP status lines" {
     try std.testing.expect(wire.parseHttpStatus("HTTP/1.1 abc OK") == null);
 }
 
-test "http client handles requestJson, chunked SSE streaming, audio decide & DaemonNotRunning" {
+test "http client handles requestJson, chunked SSE streaming, audio WAV upload & DaemonNotRunning" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -389,7 +381,7 @@ test "http client handles requestJson, chunked SSE streaming, audio decide & Dae
     // 2. Spin up an ephemeral loopback TCP server serving 3 requests:
     //    (a) GET /health (Content-Length JSON)
     //    (b) POST /sessions/s1/turns (Transfer-Encoding: chunked SSE)
-    //    (c) POST /v1/audio/decide?preset=eou (JSON)
+    //    (c) POST /v1/audio/transcriptions (JSON)
     const bind_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
     var srv = try bind_addr.listen(io, .{ .reuse_address = true });
     defer srv.deinit(io);
@@ -407,7 +399,7 @@ test "http client handles requestJson, chunked SSE streaming, audio decide & Dae
                     "1d\r\ndata: {\"type\":\"delta\",\"x\":1}\n\r\n" ++
                     "1f\r\ndata: {\"type\":\"turn_done\"}\n\n\r\n" ++
                     "0\r\n\r\n",
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 55\r\nConnection: close\r\n\r\n{\"preset\":\"eou\",\"probability\":0.88,\"elapsed_ms\":8.5}",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"text\":\"hello\"}",
             };
             for (responses) |resp| {
                 const conn = ctx.srv.accept(ctx.io) catch return;
@@ -453,10 +445,11 @@ test "http client handles requestJson, chunked SSE streaming, audio decide & Dae
     try std.testing.expectEqual(@as(usize, 2), col.count);
     try std.testing.expect(col.saw_done);
 
-    // (c) postAudioDecide
-    const dec = try postAudioDecide(gpa, io, ep, "eou", "RIFF");
-    try std.testing.expectApproxEqAbs(@as(f32, 0.88), dec.probability, 0.001);
-    try std.testing.expectApproxEqAbs(@as(f32, 8.5), dec.elapsed_ms, 0.01);
+    // (c) postAudioWav
+    var r3 = try postAudioWav(gpa, io, ep, "/v1/audio/transcriptions", "RIFF", null);
+    defer r3.deinit(gpa);
+    try std.testing.expectEqual(@as(u16, 200), r3.status);
+    try std.testing.expectEqualStrings("{\"text\":\"hello\"}", r3.body);
 }
 
 test {

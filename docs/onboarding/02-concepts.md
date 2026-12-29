@@ -7,15 +7,14 @@
 ### Core binary (`zig-out/bin/tau`)
 - **`tau daemon`** — owns all mutable state and AI backend communication: JSONL session trees, active agent loops, background tasks, MCP stdio servers, and `neutrino-serve` gateways (`/complete`, `/v1/audio/*`, `/v1/images/*`, `/v1/vision/score`, `/sessions/:id/artifacts*`, `/capabilities`, `/vram`, `/llm/telemetry`).
 - **`tau <cmd>`** — stateless CLI talking HTTP/1.1 + SSE over Unix socket or TCP (`--host` / `TAU_HOST`). Shell scripts, editors, `tmux`, and custom UIs share identical sessions.
-- **`tau chat`** — streaming terminal REPL on `src/tui/`.
+- **`tau chat`** — streaming terminal TUI on `src/tui/`, including dictation and full-duplex hands-free voice (`tau chat --talk`, `188–229 ms` warm TTFA) over `GET /sessions/:id/voice`.
 
 `--no-daemon` runs an ephemeral in-process session directly against `--neutrino <url>`.
 
 ### Standalone suite apps (`apps/`, built via `zig build apps`)
-- **`tau-assistant`** (`apps/tau-assistant/`) — full-duplex voice & hands-free TUI (`188–229 ms` warm TTFA) built strictly on `tau daemon` + `src/tui/`.
 - **`tau-imagine`** (`apps/tau-imagine/`) — multimodal Art-Director CLI & embedded Studio Web UI (`tau-imagine studio`) registering its 13 image/layout/audit/refinement tools via `client_tools` on `tau daemon` and consuming `/v1/images/*`, `/v1/vision/score`, `/complete`, and `/sessions/:id/artifacts*`.
 
-Neither suite app ever imports `src/core/`, `src/daemon/`, `src/llm/`, `src/store/`, or talks to `neutrino-serve` directly.
+Suite apps never import `src/core/`, `src/daemon/`, `src/llm/`, `src/store/`, or talk to `neutrino-serve` directly.
 
 ---
 
@@ -57,7 +56,7 @@ Position-0 `system` nodes (`n1`) are immutable. Tool restrictions (`--allowed-to
 | `tau compact` & restart recovery | `cache_namespace` + `cache_policy: "pin"` + L3 disk cache | Fast reload & namespace eviction |
 | `.gpu_vram_mib` custom tools | `POST /v1/vram/budget` | Automatic ~50 ms VRAM handoff & restore |
 | `--reasoning auto` (`tau#11`) | `thinking_budget_tokens` + `include_entropy` | `0.02 ms` lexical router + soft `</think>` cap & escalation |
-| `tau-assistant --hands-free` | `/v1/audio/{transcriptions,speech/stream,decide}` | Streaming TTS, exact `heard_bytes` barge-in, Jev-Tiny EOU & mood |
+| `tau chat --talk` | `/v1/audio/{transcriptions,speech/stream,decide}` | Streaming TTS, exact `heard_bytes` barge-in, Jev-Tiny EOU & mood |
 | `tau-imagine` | `/v1/capabilities`, `/v1/images/{generations,edits}`, `/v1/vision/score` | Dual-model image gen/edit, multi-seed batches, 1-pass `VQAScore` |
 
 Against a plain OpenAI-compatible server, `tau` degrades cleanly to stateless chat completions.

@@ -1,7 +1,7 @@
 //! Standalone `tau-desktop` client-side Computer Use service & CLI (`#41`).
-//! Runs on the user's Linux Wayland/Hyprland PC and serves `tau chat` and
-//! `tau-assistant` over `$XDG_RUNTIME_DIR/tau-desktop.sock` while keeping
-//! `tau daemon` 100% headless and remote-ready.
+//! Runs on the user's Linux Wayland/Hyprland PC and serves `tau chat` over
+//! `$XDG_RUNTIME_DIR/tau-desktop.sock` while keeping `tau daemon` 100%
+//! headless and remote-ready.
 
 const std = @import("std");
 const protocol = @import("protocol");

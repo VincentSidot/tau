@@ -1,9 +1,9 @@
 //! Abstract backend and host-sink contracts for `src/voice/` (`#76`, `#77`).
 //!
 //! `src/voice/` has zero dependency on terminal UI, PipeWire, HTTP client, or
-//! daemon internals. Every host (`tau-assistant`, `tau daemon` WebSocket, or
-//! unit-test mocks) plugs in a `Backend` (STT/Jev/TTS/turn) and a `HostSink`
-//! (24 kHz PCM output, lifecycle events, and live playback position).
+//! daemon internals. Every host (`tau daemon` WebSocket or unit-test mocks)
+//! plugs in a `Backend` (STT/Jev/TTS/turn) and a `HostSink` (24 kHz PCM output
+//! and lifecycle events).
 
 const std = @import("std");
 const protocol = @import("protocol");
@@ -328,8 +328,8 @@ pub const BackendError = error{
     InsufficientMemory,
 };
 
-/// Abstract AI/session backend vtable implemented by `tau-assistant` (over HTTP),
-/// `tau daemon` WebSocket voice (in-process), and unit tests (mock Neutrino).
+/// Abstract AI/session backend vtable implemented by `tau daemon` WebSocket voice
+/// (in-process) and unit tests (mock Neutrino).
 pub const Backend = struct {
     ctx: *anyopaque,
     /// Runs STT + optional vocal mood analysis on a 16 kHz RIFF WAV clip.
@@ -374,26 +374,17 @@ pub const Backend = struct {
     cancelTurnFn: *const fn (ctx: *anyopaque, gpa: Allocator) void,
     /// Records the UTF-8 byte boundary actually heard by the user (`PATCH /sessions/:id/heard`).
     recordHeardFn: *const fn (ctx: *anyopaque, gpa: Allocator, heard_bytes: usize) void,
-    /// Optional pre-turn hook (e.g. desktop screenshot capture in `tau-assistant`), run in parallel with STT.
-    prepareImagesFn: ?*const fn (ctx: *anyopaque, gpa: Allocator) ?[]u8 = null,
-    /// Optional pre-turn text bundler (e.g. pending async-task notes in `tau-assistant`).
-    bundleUserTextFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, user_text: []const u8) ?[]u8 = null,
 };
 
-/// Per-turn hop-by-hop latency breakdown emitted for benchmarking and structured logs.
+/// Per-turn latency breakdown logged on turn completion.
 pub const TurnMetrics = struct {
     eou_ms: u64 = 0,
     stt_ms: ?u64 = null,
     ttft_ms: ?u64 = null,
-    first_chunk_ms: ?u64 = null,
-    chunk0_bytes: usize = 0,
-    tts_queue_wait_ms: ?u64 = null,
-    tts_http_first_byte_ms: ?u64 = null,
     ttfa_ms: ?u64 = null,
-    pcm_bytes: u64 = 0,
 };
 
-/// Events emitted from `VoiceSession` to its host (`tau-assistant` TUI or WebSocket).
+/// Events emitted from `VoiceSession` to its host (WebSocket or test sink).
 pub const VoiceEvent = union(enum) {
     /// Models are being loaded into VRAM (`#77`).
     warming: void,
@@ -403,18 +394,10 @@ pub const VoiceEvent = union(enum) {
     },
     /// Lifecycle state transition (`idle`, `listening`, `transcribing`, `thinking`, `speaking`).
     state: State,
-    /// Transcribed user utterance (and optional vocal mood metadata).
+    /// Transcribed user utterance or synthetic task announcement.
     heard: struct {
         text: []const u8,
         final: bool = true,
-        voice_ms: u64 = 0,
-        stt_ms: ?u64 = null,
-        has_screen: bool = false,
-        mood_label: []const u8 = "",
-        mood_coarse: []const u8 = "",
-        mood_confidence: f32 = 0.0,
-        mood_active: bool = false,
-        is_wakeup: bool = false,
         /// Optional origin of a synthetic voice message (`"task"` for async task reports, `#93`).
         source: ?[]const u8 = null,
         /// Optional async task ID when `source == "task"` (`#93`).
@@ -423,23 +406,6 @@ pub const VoiceEvent = union(enum) {
     /// A daemon `SessionRun` has started for this voice turn (`#77`).
     turn_started: struct {
         run_id: []const u8,
-    },
-    /// Style-tag-filtered assistant text delta (used by TUI; WS skips because `/run/events` carries it).
-    assistant_delta: struct {
-        text: []const u8,
-    },
-    /// Assistant reasoning delta (used by TUI).
-    assistant_reasoning: struct {
-        text: []const u8,
-    },
-    /// Assistant tool call notification (used by TUI).
-    assistant_tool: struct {
-        name: []const u8,
-    },
-    /// Token usage update from the LLM turn (used by TUI).
-    assistant_usage: struct {
-        prompt_tokens: u32 = 0,
-        cached_tokens: u32 = 0,
     },
     /// Maps a speech audio offset (`at_ms`) to UTF-8 byte span `[from..to]` in the reply (`#77`).
     say: struct {
@@ -452,13 +418,6 @@ pub const VoiceEvent = union(enum) {
         heard_bytes: ?usize = null,
         played_ms: u64 = 0,
     },
-    /// Jev EOU / barge-in / mood status diagnostic badge (used by TUI).
-    jev_status: struct {
-        text: []const u8,
-        eou_holding: bool = false,
-    },
-    /// Per-turn latency snapshot emitted on milestones and at turn completion.
-    metrics: TurnMetrics,
     /// Structured error event (`code`, human-readable `message`, and optional failed `component`).
     @"error": struct {
         code: []const u8,
@@ -474,9 +433,6 @@ pub const HostSink = struct {
     onPcmFn: *const fn (ctx: *anyopaque, pcm_bytes: []const u8) bool,
     /// Receives structured lifecycle, transcript, highlight, cut, and error events.
     onEventFn: *const fn (ctx: *anyopaque, ev: VoiceEvent) void,
-    /// Optional query for live playback position in milliseconds (e.g. `audio.Player.playedMs`).
-    /// When `null`, `VoiceSession` uses the most recent value supplied via `setPlayedMs()`.
-    playedMsFn: ?*const fn (ctx: *anyopaque) u64 = null,
     /// Optional notification that all TTS frames for the turn have been delivered (e.g. drain player).
     onSpeechDoneFn: ?*const fn (ctx: *anyopaque) void = null,
 };

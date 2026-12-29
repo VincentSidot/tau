@@ -1,4 +1,4 @@
-//! Zero-C-dependency live desktop screen capture for a spoken turn (`tau chat`, `tau-assistant`).
+//! Zero-C-dependency live desktop screen capture for a spoken turn (`tau chat --talk`).
 //!
 //! Captures the active monitor as a compact JPEG (`<= 1280 px` / half scale,
 //! including mouse cursor) and returns a `data:image/jpeg;base64,...` URI ready

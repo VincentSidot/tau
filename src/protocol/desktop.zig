@@ -1,5 +1,5 @@
 //! Shared client-side Computer Use wire types (`tau-desktop` local IPC and
-//! `desktop` `client_tool` schema registered by `tau chat` / `tau-assistant`).
+//! `desktop` `client_tool` schema registered by `tau chat --desktop`).
 //! Zero Wayland or business logic — pure protocol definitions.
 
 const std = @import("std");

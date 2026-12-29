@@ -28,7 +28,7 @@ pub const ServerError = error{
     OutOfMemory,
 };
 
-/// Local Unix-socket IPC server exposing `tau-desktop` to `tau chat` and `tau-assistant`.
+/// Local Unix-socket IPC server exposing `tau-desktop` to `tau chat`.
 pub const IpcServer = struct {
     gpa: Allocator,
     io: std.Io,

@@ -112,11 +112,8 @@ In `tau chat`:
 
 ## 2. Standalone Suite Apps (`zig build apps`)
 
-Both apps talk **exclusively** to a running `tau daemon` (`--socket`, `--host`, `TAU_SOCKET`, or `TAU_HOST`):
+Suite apps talk **exclusively** to a running `tau daemon` (`--socket`, `--host`, `TAU_SOCKET`, or `TAU_HOST`):
 
-- **`tau-assistant [--hands-free] [--voice amy] [--lang fr] [--speed 1.0] [--thinking auto|off|low|high]`** — full-duplex voice TUI (`Space` = mute/unmute; requires `neutrino-serve` built with `voice-1m` + `pw-cat`/`pacat` on Linux or `sox` on macOS):
-  - Word-in/frame-out VoXtream3 TTS (`188–229 ms` warm TTFA), `[neutral]`/`[warm]`/`[excited]`/`[calm]`/`[serious]` style tags, exact UTF-8 `heard_bytes` barge-in, Jev-Tiny semantic EOU/barge-in/mood, live VRAM/RAM/throughput telemetry bar.
-  - Headless/bench flags: `--bench-text`, `--bench-wav`, `--no-play`, `--once`.
 - **`tau-imagine [options] "<request>"`** & **`tau-imagine studio [--listen 127.0.0.1:7430]`** — multimodal Art-Director CLI & embedded Studio Web UI:
   - Flags: `[-s "$SID"] [--edit <base.png>] [--ref <img.png>] [--model auto|qwen-image-2.1-turbo|ideogram-4.6] [--steps N] [--drafts N] [--rounds N] [--no-check] [--json]`.
   - Registers all 15 Art-Director tools (`set_plan`, `leave_defect`, `generate_image`, `edit_image`, `inspect_region`, `compare_images`, `search_reference`, `audit_image`, `refine_image`, `finish_imagine`, `compose_layers`, `extract_layout_json`, `merge_candidates`, `lock_asset`, `taste_memory`) as `client_tools` on `tau daemon`.
@@ -126,7 +123,7 @@ Both apps talk **exclusively** to a running `tau daemon` (`--socket`, `--host`, 
 ## 3. Verification & Test Suites
 
 ### Deterministic suite (no GPU, no network, `< 2 s`)
-Covers all 10 core modules (`protocol`, `store`, `llm`, `tools`, `mcp`, `core`, `daemon`, `http`, `tui`, `cli`) plus both suite apps (`tau-assistant`, `tau-imagine`): mock agent loops & cancellation, `std.testing.fuzz`, `checkAllAllocationFailures` OOM checks, 40-frame 0-alloc `TuiRenderer`, malformed HTTP & 0-FD-leak daemon tests, `/complete` & artifacts `PUT`/`GET`, multimodal MCP images, and `tau <-> neutrino-serve` wire contracts.
+Covers all core modules (`protocol`, `store`, `llm`, `tools`, `mcp`, `lisp`, `voidfs`, `core`, `voice`, `devices`, `daemon`, `http`, `tui`, `cli`) plus all suite apps (`tau-imagine`, `tau-lang`, `tau-desktop`): mock agent loops & cancellation, `std.testing.fuzz`, `checkAllAllocationFailures` OOM checks, 40-frame 0-alloc `TuiRenderer`, malformed HTTP & 0-FD-leak daemon tests, `/complete` & artifacts `PUT`/`GET`, multimodal MCP images, and `tau <-> neutrino-serve` wire contracts.
 
 ```sh
 zig build test
@@ -152,7 +149,7 @@ tau tree -s "$SID" && tau rm -s "$SID"
 |---|---|
 | Connection refused / missing socket | Neither `tau` nor `tau-*` auto-starts the daemon; run `tau daemon` (or pass `--no-daemon` to `tau`). |
 | `UnknownCommand` on bare prompt | Pass explicit subcommand: `tau send -s <SID> "..."` (or `tau chat`). |
-| No audio in `tau-assistant` | Missing `pw-cat`/`pacat` (Linux) or `sox` (macOS), or `neutrino-serve` not built with `voice-1m`. |
+| No audio in `tau chat --talk` | Missing `pw-cat`/`pacat` (Linux) or `sox` (macOS), or `neutrino-serve` not built with `voice-1m`. |
 | Tool denied unexpectedly | Check `pre_tool` hooks (`exit 2`) in `~/.config/tau/hooks.zon` / `<cwd>/.tau/hooks.zon`, or active `--allowed-tools` / `--tool-mode`. |
 | Wrong Zig compiler version | Check `zig version`; `build.zig.zon` requires `0.17.1`. |
 

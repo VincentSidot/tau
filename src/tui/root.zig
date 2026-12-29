@@ -1,5 +1,5 @@
 //! Shared pure-Zig, `std.Io` async-ready, `comptime`-driven TUI library (`src/tui/`)
-//! powering `tau chat` and standalone suite apps (`apps/tau-assistant`).
+//! powering `tau chat` and standalone suite apps (`apps/tau-lang`).
 
 /// Packed 128-bit TrueColor style primitives, `comptime` SGR/markup compiler, and themes.
 pub const style = @import("style.zig");

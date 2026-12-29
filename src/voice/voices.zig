@@ -1,6 +1,5 @@
-//! Canonical built-in TTS voice catalog, default spoken persona, and reasoning
-//! levels shared by `tau daemon` (`GET /voices`, `GET /sessions/:id/voice`) and
-//! `tau-assistant` (`#76`, `#77`).
+//! Canonical built-in TTS voice catalog and spoken voice prompts used by
+//! `tau daemon` (`GET /voices`, `GET /sessions/:id/voice`, `#76`, `#77`).
 
 const std = @import("std");
 
@@ -18,14 +17,8 @@ pub const catalog = [_]VoiceEntry{
     .{ .id = "jm", .lang = "fr", .label = "JM" },
 };
 
-/// Built-in TTS voice names (ordered for cycling in `tau-assistant`).
-pub const available_voices = [_][]const u8{ "amy", "gaspard", "jm" };
-
 /// Default TTS voice identifier.
 pub const default_voice: []const u8 = "amy";
-
-/// Built-in reasoning effort cycle list.
-pub const thinking_levels = [_][]const u8{ "off", "low", "high" };
 
 /// Per-turn model-only note attached to spoken turns on `GET /sessions/:id/voice`
 /// when the session does not already carry a spoken persona (`#82`).

@@ -1,9 +1,7 @@
 //! Audio & TTS HTTP/1.1 streaming helpers (`POST /v1/audio/speech`,
-//! `POST /v1/audio/speech/stream`, `POST /v1/audio/transcriptions`,
-//! `POST /v1/audio/decide`) shared between `tau` CLI and `apps/tau-assistant`.
+//! `POST /v1/audio/transcriptions`) used by `tau chat` dictation and `bench-talk`.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const protocol = @import("protocol");
 const http = @import("http.zig");
 
@@ -11,126 +9,6 @@ const Allocator = std.mem.Allocator;
 const wire = protocol.wire;
 const ClientError = http.ClientError;
 const HttpResponse = http.HttpResponse;
-
-/// One frame received from upgraded full-duplex `POST /v1/audio/speech/stream` (`#80`).
-pub const TtsStreamFrame = struct {
-    tag: u8, // 0x10 = PCM, 0x11 = DONE, 0x12 = ERR
-    spoken_src_end: u32,
-    payload: []u8,
-};
-
-/// Full-duplex binary client for upgraded `POST /v1/audio/speech/stream` (`#80`).
-pub const TtsStreamClient = struct {
-    io: std.Io,
-    stream: std.Io.net.Stream,
-    closed: std.atomic.Value(bool) = .init(false),
-
-    /// Connects to `tau daemon` and upgrades to the binary word-in / PCM-out TTS stream.
-    pub fn open(
-        io: std.Io,
-        endpoint: protocol.Endpoint,
-        voice: []const u8,
-        lang: []const u8,
-        speed: f32,
-        style: ?[]const u8,
-    ) ClientError!TtsStreamClient {
-        if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.IoFailed;
-        const stream = try http.connectEndpoint(io, endpoint);
-        errdefer stream.close(io);
-        const fd = stream.socket.handle;
-
-        var req_buf: [512]u8 = undefined;
-        const req_head = if (style) |st|
-            std.mem.print(
-                &req_buf,
-                "POST /v1/audio/speech/stream?voice={s}&lang={s}&speed={d:.2}&style={s} HTTP/1.1\r\nHost: localhost\r\nUpgrade: neutrino-tts-stream\r\nConnection: Upgrade\r\n\r\n",
-                .{ voice, lang, speed, st },
-            ) catch return error.IoFailed
-        else
-            std.mem.print(
-                &req_buf,
-                "POST /v1/audio/speech/stream?voice={s}&lang={s}&speed={d:.2} HTTP/1.1\r\nHost: localhost\r\nUpgrade: neutrino-tts-stream\r\nConnection: Upgrade\r\n\r\n",
-                .{ voice, lang, speed },
-            ) catch return error.IoFailed;
-        if (!wire.writeAllRawFd(fd, req_head)) return error.IoFailed;
-
-        // Read response head byte-by-byte until `\r\n\r\n` so zero binary frame bytes are consumed.
-        var hdr_buf: [1024]u8 = undefined;
-        var hlen: usize = 0;
-        while (hlen < hdr_buf.len) {
-            var b: [1]u8 = undefined;
-            const rc = std.posix.system.read(fd, &b, 1);
-            const err = std.posix.errno(rc);
-            if (err == .INTR) continue;
-            if (err != .SUCCESS or rc == 0) return error.IoFailed;
-            hdr_buf[hlen] = b[0];
-            hlen += 1;
-            if (hlen >= 4 and std.mem.eql(u8, hdr_buf[hlen - 4 .. hlen], "\r\n\r\n")) break;
-        }
-        const status = wire.parseHttpStatus(hdr_buf[0..hlen]) orelse return error.MalformedResponse;
-        if (status != 101) return error.HttpError;
-
-        return .{ .io = io, .stream = stream };
-    }
-
-    /// Sends one incremental word delta (`0x01`) with its exclusive source UTF-8 end offset.
-    pub fn sendText(self: *const TtsStreamClient, text: []const u8, src_end: u32) bool {
-        if (self.closed.load(.acquire) or text.len == 0) return false;
-        var hdr: [9]u8 = undefined;
-        hdr[0] = 0x01;
-        std.mem.writeInt(u32, hdr[1..5], @intCast(text.len), .little);
-        std.mem.writeInt(u32, hdr[5..9], src_end, .little);
-        const fd = self.stream.socket.handle;
-        return wire.writeAllRawFd(fd, &hdr) and wire.writeAllRawFd(fd, text);
-    }
-
-    /// Signals end-of-text (`0x02`) so VoXtream3 finishes speaking cleanly to EOS.
-    pub fn sendFinish(self: *const TtsStreamClient) bool {
-        if (self.closed.load(.acquire)) return false;
-        var hdr: [9]u8 = undefined;
-        hdr[0] = 0x02;
-        std.mem.writeInt(u32, hdr[1..5], 0, .little);
-        std.mem.writeInt(u32, hdr[5..9], 0, .little);
-        return wire.writeAllRawFd(self.stream.socket.handle, &hdr);
-    }
-
-    /// Reads the next server frame (`0x10 PCM`, `0x11 DONE`, `0x12 ERR`) into `scratch`.
-    pub fn readFrame(self: *const TtsStreamClient, gpa: Allocator, scratch: *std.ArrayList(u8)) ?TtsStreamFrame {
-        if (self.closed.load(.acquire)) return null;
-        const fd = self.stream.socket.handle;
-        var hdr: [9]u8 = undefined;
-        if (!wire.readExactRawFd(fd, &hdr)) return null;
-        const tag = hdr[0];
-        const len = std.mem.readInt(u32, hdr[1..5], .little);
-        const spoken_src_end = std.mem.readInt(u32, hdr[5..9], .little);
-        if (len > (4 << 20)) return null;
-        scratch.clearRetainingCapacity();
-        if (len > 0) {
-            scratch.resize(gpa, len) catch return null;
-            if (!wire.readExactRawFd(fd, scratch.items)) return null;
-        }
-        return .{
-            .tag = tag,
-            .spoken_src_end = spoken_src_end,
-            .payload = scratch.items,
-        };
-    }
-
-    /// Immediately shuts down the socket (`< 5 ms` barge-in abort on GPU).
-    pub fn abort(self: *TtsStreamClient) void {
-        if (!self.closed.swap(true, .acq_rel)) {
-            if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
-                _ = std.posix.system.shutdown(self.stream.socket.handle, std.posix.SHUT.RDWR);
-            }
-        }
-    }
-
-    /// Closes the underlying socket cleanly.
-    pub fn close(self: *TtsStreamClient) void {
-        self.abort();
-        self.stream.close(self.io);
-    }
-};
 
 /// Callback invoked for each raw PCM byte chunk streamed by `streamAudioPcm`.
 /// Returning `false` aborts the HTTP stream immediately (barge-in).
@@ -213,42 +91,6 @@ pub fn postAudioWav(
     else
         gpa.dupe(u8, raw_body) catch return error.OutOfMemory;
     return .{ .status = status, .body = out_body };
-}
-
-/// Parsed result from `POST /v1/audio/decide?preset=<eou|barge_in|mood>`.
-pub const AudioDecideResult = struct {
-    probability: f32 = 0.0,
-    noul_logit: f32 = 0.0,
-    elapsed_ms: f64 = 0.0,
-};
-
-/// Sends raw `audio/wav` bytes to `POST /v1/audio/decide?preset=<preset>` (`~10 ms` on GPU)
-/// and parses the resulting probability & logit without heap retention.
-pub fn postAudioDecide(
-    gpa: Allocator,
-    io: std.Io,
-    endpoint: protocol.Endpoint,
-    preset: []const u8,
-    wav_bytes: []const u8,
-) ClientError!AudioDecideResult {
-    var pbuf: [64]u8 = undefined;
-    const path = std.mem.print(&pbuf, "/v1/audio/decide?preset={s}", .{preset}) catch return error.IoFailed;
-    var resp = try postAudioWav(gpa, io, endpoint, path, wav_bytes, null);
-    defer resp.deinit(gpa);
-    if (resp.status != 200) return error.MalformedResponse;
-
-    const JsonShape = struct {
-        probability: f32 = 0.0,
-        noul_logit: f32 = 0.0,
-        elapsed_ms: f64 = 0.0,
-    };
-    var parsed = std.json.parseFromSlice(JsonShape, gpa, resp.body, .{ .ignore_unknown_fields = true }) catch return error.MalformedResponse;
-    defer parsed.deinit();
-    return .{
-        .probability = parsed.value.probability,
-        .noul_logit = parsed.value.noul_logit,
-        .elapsed_ms = parsed.value.elapsed_ms,
-    };
 }
 
 /// Streams raw `s16le` PCM audio from `POST /v1/audio/speech`, delivering chunks

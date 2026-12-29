@@ -15,6 +15,8 @@ Usage: tools/install.sh [options]
 
 Builds `tau` and all suite apps (`apps/*`) and atomically installs every binary
 in `zig-out/bin/` into `~/.local/bin` (safe while `tau.service` is running).
+Also removes retired binaries (e.g. `~/.local/bin/tau-assistant`, replaced by
+`tau chat --talk`).
 
 Options:
   --prefix <dir>       Install destination directory (default: ~/.local/bin)
@@ -85,6 +87,14 @@ if [[ "$installed" -eq 0 ]]; then
   echo "install.sh: no executable binaries found in zig-out/bin/" >&2
   exit 1
 fi
+
+# Remove retired binaries that are no longer built.
+for retired in tau-assistant; do
+  if [[ -e "${PREFIX}/${retired}" || -L "${PREFIX}/${retired}" ]]; then
+    rm -f "${PREFIX}/${retired}"
+    printf "  removed  %-18s (retired; use \`tau chat --talk\`)\n" "${PREFIX}/${retired}"
+  fi
+done
 
 echo "==> Installed ${installed} binary(ies) into ${PREFIX}."
 

@@ -35,7 +35,6 @@ const RecordedHost = struct {
     cut_count: usize = 0,
     last_cut_heard: ?usize = null,
     pcm_bytes: usize = 0,
-    eou_holding_seen: bool = false,
     speech_done_count: usize = 0,
 
     fn deinit(self: *@This()) void {
@@ -77,9 +76,6 @@ const RecordedHost = struct {
             .cut => |c| {
                 self.cut_count += 1;
                 self.last_cut_heard = c.heard_bytes;
-            },
-            .jev_status => |j| {
-                if (j.eou_holding) self.eou_holding_seen = true;
             },
             else => {},
         }
@@ -261,7 +257,7 @@ test "#76: hesitation does not end the sentence; completion triggers STT, reply,
     try std.testing.expectEqual(backend_mod.State.listening, sess.currentState());
     try std.testing.expectEqual(@as(usize, 1), mock.eou_calls);
     try std.testing.expectEqual(@as(usize, 0), mock.stt_calls);
-    try std.testing.expect(host.eou_holding_seen);
+    try std.testing.expect(sess.eou_holding);
 
     // User continues speaking (300 ms) then finishes with 440 ms silence -> Jev eou returns 0.88 -> commit!
     for (0..15) |_| sess.pushMicPcm(&voiced);

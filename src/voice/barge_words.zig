@@ -1,7 +1,6 @@
 //! Per-language stop and backchannel cue word lists for smart barge-in (`#81`).
 //!
-//! Single source of truth shared by `tau daemon` (`GET /sessions/:id/voice`)
-//! and `apps/tau-assistant/`. Zero heap allocations.
+//! Used by `tau daemon` (`GET /sessions/:id/voice`). Zero heap allocations.
 
 const std = @import("std");
 

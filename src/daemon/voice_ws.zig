@@ -510,8 +510,6 @@ const WsHostSink = struct {
                 out.append(a, '}') catch return;
                 _ = self.conn.sendText(out.items);
             },
-            // Do NOT send assistant text/reasoning/tools/usage twice: `/sessions/:id/run/events` carries them (`#77`).
-            .assistant_delta, .assistant_reasoning, .assistant_tool, .assistant_usage, .jev_status, .metrics => {},
         }
     }
 };

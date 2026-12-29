@@ -1,6 +1,6 @@
 ---
 id: 43
-title: Computer Use Pass 3: tau-assistant live voice coupling, barge-in kill-switch & Wayland HUD text overlay
+title: Computer Use Pass 3: tau chat --desktop live voice coupling, barge-in kill-switch & Wayland HUD text overlay
 status: OPEN
 priority: medium
 area: apps
@@ -11,11 +11,11 @@ created: 2026-12-28
 
 ## Description
 
-Couple `tau-assistant` (live voice assistant) with `tau-desktop` for hands-free voice-driven PC control, and add a live **Wayland HUD text overlay** so the agent can display readable text/cards directly on screen during live interactions (inspired by OpenAI's live voice+text computer-use HUD) without interfering with user input or polluting its own screenshots.
+Couple `tau chat --desktop` (with live voice `--talk` / `Ctrl+O`) and `tau-desktop` for hands-free voice-driven PC control, and add a live **Wayland HUD text overlay** so the agent can display readable text/cards directly on screen during live interactions (inspired by OpenAI's live voice+text computer-use HUD) without interfering with user input or polluting its own screenshots.
 
 ### Scope
-- **Voice Live Coupling (`apps/tau-assistant/`)**:
-  - Add `--desktop[=live|pip]` mode in `tau-assistant`: uses `voice_desktop` preset, registers `desktop` (+ `browser`) as `client_tools`, and dispatches SSE `tool_call_request` to local `tau-desktop.sock` IPC (unifying/replacing the legacy `grim` spawn in `apps/tau-assistant/src/screen.zig`).
+- **Voice Live Coupling (`tau chat --desktop` + `tau chat --talk`)**:
+  - Combine `--desktop[=live|pip]` with live voice (`--talk` / `Ctrl+O`) in `tau chat`: uses `voice_desktop` preset, registers `desktop` (+ `browser`) as `client_tools`, and dispatches SSE `tool_call_request` to local `tau-desktop.sock` IPC during spoken turns (unifying with `src/devices/screen.zig` capture).
   - Wire **voice barge-in** directly to `tau-desktop`'s kill-switch so speaking "stop" / interrupting immediately aborts any in-flight GUI batch.
   - Spoken confirmations for sensitive/irreversible actions + concise 1–2 sentence spoken progress updates.
 - **Wayland HUD Text Overlay (`hud` action / tool in `tau-desktop`)**:
@@ -23,7 +23,7 @@ Couple `tau-assistant` (live voice assistant) with `tau-desktop` for hands-free 
   - Clean translucent floating card rendering crisp readable text (short answer, highlighted excerpt, code/command snippet, or live step caption) with auto-dismiss TTL or explicit clear/update.
   - **Invisible to the agent's own vision loop**: ensure the HUD never appears in screenshots captured for the model (prefer Hyprland `layerrule = noscreenshare, namespace:tau-hud` and/or synchronous surface hide during the ~10 ms capture window as compositor-agnostic fallback).
 - **Tests**:
-  - Unit tests for `tau-assistant` `tool_call_request` -> IPC -> `tool_result` round-trip, barge-in kill-switch trigger, and HUD layout/wrapping + layer-shell protocol framing.
+  - Unit tests for `tau chat --desktop` spoken-turn `tool_call_request` -> IPC -> `tool_result` round-trip, barge-in kill-switch trigger, and HUD layout/wrapping + layer-shell protocol framing.
 
 ## Log
 

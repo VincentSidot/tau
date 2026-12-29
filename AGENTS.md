@@ -3,7 +3,7 @@
 Minimal, pure-Zig (`0.17.1`), **single static binary** agent kernel built
 *first* for `neutrino`: headless daemon (`tau daemon`) + thin scriptable CLI &
 TUI (`tau` / `tau chat`), accompanied in `apps/` by standalone vertical suite
-binaries (`tau-assistant`, `tau-imagine`) that talk exclusively to `tau daemon`.
+binaries (`tau-imagine`, `tau-lang`, `tau-desktop`) that talk exclusively to `tau daemon`.
 
 Read `docs/SPEC.md` for architecture and contracts, and `docs/STATE.md` for
 current milestone status. For quick agent setup/operation see
@@ -34,11 +34,10 @@ current milestone status. For quick agent setup/operation see
   - `src/voidfs/` — in-RAM `/void/` VFS & `/proc`-style multi-agent workspace (`/void/manual`, `/void/self`, `/void/agents`, `/void/groups`, refcounted `MediaStore`, staleness-aware `ValueStore`, streaming `history/`).
   - `src/core/` — pure agent loop + `TaskManager` + `thinking=auto` router (`Store` + `Llm` + `Tools` -> `Events`); knows neither HTTP nor terminal.
   - `src/voice/` — host-agnostic voice conversation engine (`VoiceSession`, `ContinuousRing` VAD, DSP, Jev EOU & smart barge-in, `WordFeeder`/`StyleTagFilter`/`HeardMapper`, voice catalog); zero terminal, PipeWire, or HTTP dependencies.
-  - `src/devices/` — microphone & loudspeaker of the client machine through its own small programs (`pw-cat`, `pacat`/`parec`, `sox`), shared by `tau chat` and `apps/tau-assistant`; imports only `voice`, never opened by unit tests.
+  - `src/devices/` — microphone & loudspeaker of the client machine through its own small programs (`pw-cat`, `pacat`/`parec`, `sox`), used by `tau chat`; imports only `voice`, never opened by unit tests.
   - `src/daemon/` — HTTP/1.1 + SSE + WebSocket server over Unix socket (or TCP), `client_tools`, `/complete`, `/v1/audio/*`, `/voices`, `/sessions/:id/voice`, `/v1/images/*`, `/v1/vision/score`, `/sessions/:id/artifacts*`.
-  - `src/tui/` — shared pure-Zig `comptime` + `std.Io` TUI engine (128-bit cell diff, 2-pass intrinsic layout, Kitty keyboard & graphics, widgets) used by `tau chat` and `apps/tau-assistant`.
-  - `src/cli/` — stateless CLI client, `tau chat`, `tau watch`, and reusable `http` daemon client; never auto-starts the daemon.
-  - `apps/tau-assistant/` — standalone voice & hands-free assistant binary (imports only `protocol`, `http`, `tui`, `voice`, `devices`).
+  - `src/tui/` — shared pure-Zig `comptime` + `std.Io` TUI engine (128-bit cell diff, 2-pass intrinsic layout, Kitty keyboard & graphics, widgets) used by `tau chat` and `apps/tau-lang`.
+  - `src/cli/` — stateless CLI client, `tau chat` (including `--talk` hands-free voice), `tau watch`, and reusable `http` daemon client; never auto-starts the daemon.
   - `apps/tau-imagine/` — standalone Art-Director CLI & Studio Web UI binary (imports only `protocol`, `http`) + CPU System-1 MCP sidecar (`sidecars/image_verifier/`).
   - `apps/tau-lang/` — standalone non-LLM `tau-lang` CLI & interactive REPL binary (imports only `protocol`, `lisp`, `voidfs`, `tui`, zero duplicated runtime logic).
   - `apps/tau-desktop/` — standalone client-side Wayland/Hyprland Computer Use driver & local IPC service (`tau-desktop.sock`, imports only `protocol`, `http`, keeping `tau daemon` headless & remote-ready).
@@ -48,7 +47,7 @@ current milestone status. For quick agent setup/operation see
   - HTTP requests & daemon RPCs (`daemon/routes.zig`): per-request / per-worker
     `ArenaAllocator` (`.reset(.retain_capacity)`) + stack `FixedBufferAllocator`
     for short JSON/headers/errors.
-  - Hot loops (`llm/sse.zig` per-token, `tui/` 40 FPS redraw, `apps/tau-assistant`
+  - Hot loops (`llm/sse.zig` per-token, `tui/` 40 FPS redraw, `voice/`
     audio frames): **zero steady-state heap allocations** — typed JSON structs
     (never `std.json.Value` per SSE line) + reusable arena/scratch buffers
     (`.reset(.retain_capacity)` / `.clearRetainingCapacity()`).
@@ -80,8 +79,7 @@ Run from repo root (`.zvm` pins Zig `0.17.1`; tickets live in `.tickets/` and ar
 ```sh
 zig build                                 # core single binary zig-out/bin/tau
 zig build -Doptimize=ReleaseSafe          # stripped static release tau binary
-zig build apps -Doptimize=ReleaseSafe     # standalone zig-out/bin/tau-{assistant,imagine,lang,desktop}
-zig build tau-assistant                   # build tau-assistant only
+zig build apps -Doptimize=ReleaseSafe     # standalone zig-out/bin/tau-{imagine,lang,desktop}
 zig build tau-imagine                     # build tau-imagine only
 zig build tau-lang                        # build standalone tau-lang CLI & REPL only
 zig build tau-desktop                     # build standalone tau-desktop Computer Use service only

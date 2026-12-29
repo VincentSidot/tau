@@ -96,14 +96,11 @@ fn handleRecordingEou(
     tracker: *HandsFreeTracker,
 ) void {
     if (vad.silence_ms < 200) {
-        var cleared = false;
         sess.mu.lockUncancelable(sess.io);
         if (sess.eou_holding) {
             sess.eou_holding = false;
-            cleared = true;
         }
         sess.mu.unlock(sess.io);
-        if (cleared) sess.emitEvent(.{ .jev_status = .{ .text = "", .eou_holding = false } });
     }
 
     var should_commit = false;
@@ -114,7 +111,6 @@ fn handleRecordingEou(
         sess.mu.lockUncancelable(sess.io);
         sess.eou_holding = false;
         sess.mu.unlock(sess.io);
-        sess.emitEvent(.{ .jev_status = .{ .text = "EOU timeout -> send", .eou_holding = false } });
     } else if (vad.silence_ms >= 360 and vad.speech_ms >= 220) {
         const first_check = (tracker.eou_checked_voice == null or vad.last_voice_sample != tracker.eou_checked_voice.?);
         const second_check = (!tracker.eou_rechecked and vad.silence_ms >= 1200);
@@ -124,25 +120,18 @@ fn handleRecordingEou(
                 const t0 = dsp.nowNs(sess.io);
                 if (sess.backend.decideFn(sess.backend.ctx, sess.gpa, "eou", wav)) |dec| {
                     const thresh: f32 = if (second_check) 0.40 else 0.50;
-                    var jbuf: [64]u8 = undefined;
                     if (dec.probability >= thresh) {
                         should_commit = true;
                         eou_decision_ms = vad.silence_ms + dsp.elapsedMs(sess.io, t0);
-                        const jmsg = std.mem.print(&jbuf, "EOU ✓ p={d:.2} ({d:.0}ms)", .{ dec.probability, dec.elapsed_ms }) catch "EOU ✓";
                         sess.mu.lockUncancelable(sess.io);
                         sess.eou_holding = false;
                         sess.mu.unlock(sess.io);
-                        sess.emitEvent(.{ .jev_status = .{ .text = jmsg, .eou_holding = false } });
                     } else {
-                        const jmsg = std.mem.print(&jbuf, "EOU hold p={d:.2} ({d:.0}ms)", .{ dec.probability, dec.elapsed_ms }) catch "EOU hold";
-                        var holding = false;
                         sess.mu.lockUncancelable(sess.io);
                         if (sess.state == .listening and sess.hf_recording) {
                             sess.eou_holding = true;
-                            holding = true;
                         }
                         sess.mu.unlock(sess.io);
-                        if (holding) sess.emitEvent(.{ .jev_status = .{ .text = jmsg, .eou_holding = true } });
                     }
                     tracker.eou_checked_voice = vad.last_voice_sample;
                     if (second_check) tracker.eou_rechecked = true;
@@ -152,7 +141,6 @@ fn handleRecordingEou(
                         sess.mu.lockUncancelable(sess.io);
                         sess.eou_holding = false;
                         sess.mu.unlock(sess.io);
-                        sess.emitEvent(.{ .jev_status = .{ .text = "EOU offline (silence)", .eou_holding = false } });
                     }
                 }
             }
@@ -201,7 +189,7 @@ fn handleSmartBargeIn(
     // Rule 2 (`#81`): speech reaching 1200 ms stops tau unconditionally, keeping the
     // full utterance from its first word (`utt_start_sample` untouched).
     if (vad.speech_ms >= 1200) {
-        commitBargeIn(sess, tracker, "barge-in ✂ >=1.2s");
+        commitBargeIn(sess, tracker);
         return;
     }
 
@@ -240,23 +228,13 @@ fn handleSmartBargeIn(
             .neutral => if (dec_opt) |d| d.probability >= 0.60 else false,
         };
 
-        var jbuf: [64]u8 = undefined;
         if (is_backchannel) {
             sess.resetVadUtterance();
             tracker.barge_utt_start = null;
             tracker.barge_last_sustained_ms = 0;
             tracker.barge_brief_checked_voice = null;
-            const jmsg = if (dec_opt) |d|
-                std.mem.print(&jbuf, "backchannel ✓ p={d:.2} ({d:.0}ms)", .{ d.probability, d.elapsed_ms }) catch "backchannel ✓"
-            else
-                "backchannel ✓";
-            sess.emitEvent(.{ .jev_status = .{ .text = jmsg, .eou_holding = false } });
         } else {
-            const jmsg = if (dec_opt) |d|
-                std.mem.print(&jbuf, "barge-in ✂ p={d:.2} ({d:.0}ms)", .{ d.probability, d.elapsed_ms }) catch "barge-in ✂"
-            else
-                "barge-in ✂";
-            commitBargeIn(sess, tracker, jmsg);
+            commitBargeIn(sess, tracker);
         }
         return;
     }
@@ -279,21 +257,15 @@ fn handleSmartBargeIn(
         }
     }
 
-    var jbuf: [64]u8 = undefined;
     if (dec_opt) |d| {
-        if (d.probability >= 0.60) {
-            const jmsg = std.mem.print(&jbuf, "barge-in wait p={d:.2} ({d:.0}ms)", .{ d.probability, d.elapsed_ms }) catch "barge-in wait";
-            sess.emitEvent(.{ .jev_status = .{ .text = jmsg, .eou_holding = false } });
-            return;
-        }
-        const jmsg = std.mem.print(&jbuf, "barge-in ✂ p={d:.2} ({d:.0}ms)", .{ d.probability, d.elapsed_ms }) catch "barge-in ✂";
-        commitBargeIn(sess, tracker, jmsg);
+        if (d.probability >= 0.60) return;
+        commitBargeIn(sess, tracker);
     } else {
-        commitBargeIn(sess, tracker, "barge-in ✂");
+        commitBargeIn(sess, tracker);
     }
 }
 
-fn commitBargeIn(sess: *VoiceSession, tracker: *HandsFreeTracker, jmsg: []const u8) void {
+fn commitBargeIn(sess: *VoiceSession, tracker: *HandsFreeTracker) void {
     sess.interruptActive();
     var transitioned = false;
     sess.mu.lockUncancelable(sess.io);
@@ -304,7 +276,6 @@ fn commitBargeIn(sess: *VoiceSession, tracker: *HandsFreeTracker, jmsg: []const 
     sess.hf_recording = true;
     sess.eou_holding = false;
     sess.mu.unlock(sess.io);
-    sess.emitEvent(.{ .jev_status = .{ .text = jmsg, .eou_holding = false } });
     if (transitioned) sess.emitEvent(.{ .state = .listening });
     tracker.eou_checked_voice = null;
     tracker.eou_rechecked = false;

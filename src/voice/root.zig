@@ -1,8 +1,8 @@
 //! Shared host-agnostic voice conversation module (`src/voice/`, `#76`, `#77`).
 //!
 //! Contains zero terminal, PipeWire, HTTP client, or daemon-route dependencies.
-//! Used by both `apps/tau-assistant/` (terminal + PipeWire frontend) and
-//! `src/daemon/voice_ws.zig` (`GET /sessions/:id/voice` WebSocket endpoint).
+//! Used by `src/daemon/voice_ws.zig` (`GET /sessions/:id/voice` WebSocket endpoint)
+//! and `src/devices/` / `src/cli/dictation.zig` (shared PCM16 WAV encoding).
 
 /// Pure offline voice DSP & RIFF WAV encoding.
 pub const dsp = @import("dsp.zig");

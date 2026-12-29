@@ -2,7 +2,7 @@ const std = @import("std");
 const zlinter = @import("zlinter");
 
 /// Builds the single static `tau` kernel binary (`daemon` + CLI/TUI `chat`),
-/// standalone suite binaries in `apps/` (`tau-assistant`, `tau-imagine`),
+/// standalone suite binaries in `apps/` (`tau-imagine`, `tau-lang`, `tau-desktop`),
 /// unit tests, cross-compile checks, `fmt`, and `lint` steps.
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{
@@ -152,41 +152,6 @@ pub fn build(b: *std.Build) void {
     b.step("run", "Run tau").dependOn(&run_cmd.step);
 
     // ---- Standalone suite apps (`apps/*`, client-only over `tau daemon`) ------
-    const assistant_mod = b.createModule(.{
-        .root_source_file = b.path("apps/tau-assistant/src/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = strip,
-        .link_libc = if (is_macos) true else null,
-        .imports = &.{
-            .{ .name = "protocol", .module = protocol_mod },
-            .{ .name = "http", .module = http_mod },
-            .{ .name = "tui", .module = tui_mod },
-            .{ .name = "voice", .module = voice_mod },
-            .{ .name = "devices", .module = devices_mod },
-        },
-    });
-    const assistant_lib_mod = b.createModule(.{
-        .root_source_file = b.path("apps/tau-assistant/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "protocol", .module = protocol_mod },
-            .{ .name = "http", .module = http_mod },
-            .{ .name = "tui", .module = tui_mod },
-            .{ .name = "voice", .module = voice_mod },
-            .{ .name = "devices", .module = devices_mod },
-        },
-    });
-    const assistant_exe = b.addExecutable(.{
-        .name = "tau-assistant",
-        .root_module = assistant_mod,
-        .linkage = if (is_macos) .dynamic else .static,
-    });
-    const install_assistant = b.addInstallArtifact(assistant_exe, .{});
-    const assistant_step = b.step("tau-assistant", "Build and install standalone tau-assistant binary");
-    assistant_step.dependOn(&install_assistant.step);
-
     const imagine_mod = b.createModule(.{
         .root_source_file = b.path("apps/tau-imagine/src/main.zig"),
         .target = target,
@@ -250,15 +215,9 @@ pub fn build(b: *std.Build) void {
     desktop_step.dependOn(&install_desktop.step);
 
     const apps_step = b.step("apps", "Build and install all standalone tau-* suite apps");
-    apps_step.dependOn(&install_assistant.step);
     apps_step.dependOn(&install_imagine.step);
     apps_step.dependOn(&install_lang.step);
     apps_step.dependOn(&install_desktop.step);
-
-    const run_assistant = b.addRunArtifact(assistant_exe);
-    run_assistant.step.dependOn(&install_assistant.step);
-    run_assistant.addPassthruArgs();
-    b.step("run-assistant", "Run tau-assistant").dependOn(&run_assistant.step);
 
     const run_imagine = b.addRunArtifact(imagine_exe);
     run_imagine.step.dependOn(&install_imagine.step);
@@ -307,8 +266,6 @@ pub fn build(b: *std.Build) void {
         .{ .name = "http", .mod = http_mod },
         .{ .name = "tui", .mod = tui_mod },
         .{ .name = "cli", .mod = cli_mod },
-        .{ .name = "tau-assistant-lib", .mod = assistant_lib_mod },
-        .{ .name = "tau-assistant-cli", .mod = assistant_mod },
         .{ .name = "tau-imagine", .mod = imagine_mod },
         .{ .name = "tau-lang", .mod = lang_mod },
         .{ .name = "tau-desktop", .mod = desktop_mod },
@@ -415,25 +372,6 @@ pub fn build(b: *std.Build) void {
             .linkage = if (tq.macos) .dynamic else .static,
         });
         check_targets_step.dependOn(&chk_tau.step);
-
-        const chk_assistant = b.addExecutable(.{
-            .name = b.fmt("tau-assistant-{s}", .{tq.suffix}),
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("apps/tau-assistant/src/main.zig"),
-                .target = rt,
-                .optimize = optimize,
-                .link_libc = if (tq.macos) true else null,
-                .imports = &.{
-                    .{ .name = "protocol", .module = p_mod },
-                    .{ .name = "http", .module = h_mod },
-                    .{ .name = "tui", .module = tu_mod },
-                    .{ .name = "voice", .module = v_mod },
-                    .{ .name = "devices", .module = dev_mod },
-                },
-            }),
-            .linkage = if (tq.macos) .dynamic else .static,
-        });
-        check_targets_step.dependOn(&chk_assistant.step);
 
         const chk_imagine = b.addExecutable(.{
             .name = b.fmt("tau-imagine-{s}", .{tq.suffix}),

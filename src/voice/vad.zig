@@ -14,7 +14,6 @@ pub const VadSnapshot = struct {
     total_samples: u64 = 0,
     speech_ms: u64 = 0,
     silence_ms: u64 = 0,
-    vu_milli: u32 = 0,
 };
 
 /// Pure-Zig adaptive RMS VAD + fixed 30 s ring buffer (zero steady-state allocations).
@@ -36,7 +35,6 @@ pub const ContinuousRing = struct {
     utt_start_sample: u64 = 0,
     speech_onset_sample: u64 = 0,
     last_voice_sample: u64 = 0,
-    last_vu_milli: u32 = 0,
 
     /// Allocates the fixed 30 s ring buffer once.
     pub fn init(gpa: Allocator) Allocator.Error!ContinuousRing {
@@ -78,8 +76,6 @@ pub const ContinuousRing = struct {
         }
         const rms: f32 = @floatCast(@sqrt(sum_sq / @as(f64, @floatFromInt(samples.len))));
         const zcr: f32 = @as(f32, @floatFromInt(zero_crossings)) / @as(f32, @floatFromInt(samples.len));
-        const boosted = @min(1.0, @sqrt(@as(f64, rms) * 3.0));
-        self.last_vu_milli = @intFromFloat(@round(boosted * 1000.0));
 
         const enter_thresh: f32 = @max(0.0045, self.noise_floor * 2.6);
         const stay_thresh: f32 = enter_thresh * 0.60;
@@ -125,7 +121,6 @@ pub const ContinuousRing = struct {
             .total_samples = self.total_samples,
             .speech_ms = speech_samps * 1000 / dsp.capture_sample_rate,
             .silence_ms = sil_samps * 1000 / dsp.capture_sample_rate,
-            .vu_milli = self.last_vu_milli,
         };
     }
 
@@ -196,7 +191,6 @@ pub const PttBuffer = struct {
     pub const max_samples: usize = dsp.capture_sample_rate * 120;
 
     samples: std.ArrayList(i16) = .empty,
-    last_vu_milli: u32 = 0,
 
     /// Releases accumulated samples.
     pub fn deinit(self: *PttBuffer, gpa: Allocator) void {
@@ -206,13 +200,11 @@ pub const PttBuffer = struct {
     /// Clears accumulated samples while retaining capacity across turns.
     pub fn reset(self: *PttBuffer) void {
         self.samples.clearRetainingCapacity();
-        self.last_vu_milli = 0;
     }
 
     /// Appends one PCM16 frame while respecting the 120 s memory cap.
     pub fn pushFrame(self: *PttBuffer, gpa: Allocator, frame: []const i16) Allocator.Error!void {
         if (frame.len == 0) return;
-        self.last_vu_milli = dsp.computeVuMilli(frame);
         if (self.samples.items.len + frame.len <= max_samples) {
             try self.samples.appendSlice(gpa, frame);
         }

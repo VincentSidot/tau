@@ -5,13 +5,12 @@
 | Flag | Default | Effect |
 |---|---|---|
 | `-Doptimize=Debug\|ReleaseSafe\|ReleaseFast\|ReleaseSmall` | `Debug` | Optimization / safety mode (`ReleaseSafe` recommended for daily use) |
-| `-Dstrip=true\|false` | `true` for non-Debug | Strips symbols from built binaries (`tau`, `tau-assistant`, `tau-imagine`) |
+| `-Dstrip=true\|false` | `true` for non-Debug | Strips symbols from built binaries (`tau`, `tau-imagine`, `tau-lang`, `tau-desktop`) |
 | `-Dtarget=<triple>` | native (`.abi = .none` on Linux) | Cross-compile target (`x86_64-linux-none`, `aarch64-macos`) |
 
 ```sh
 zig build -Doptimize=ReleaseSafe                            # core single static binary -> zig-out/bin/tau
-zig build apps -Doptimize=ReleaseSafe                       # standalone zig-out/bin/tau-{assistant,imagine}
-zig build tau-assistant -Doptimize=ReleaseSafe              # build tau-assistant only
+zig build apps -Doptimize=ReleaseSafe                       # standalone zig-out/bin/tau-{imagine,lang,desktop}
 zig build tau-imagine -Doptimize=ReleaseSafe                # build tau-imagine only
 zig build -Dtarget=aarch64-macos -Doptimize=ReleaseSafe     # macOS arm64
 zig build check-targets                                     # verify Linux static + macOS builds (tau + apps)

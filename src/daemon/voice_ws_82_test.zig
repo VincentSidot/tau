@@ -203,7 +203,7 @@ test "#82: spoken WS turn attaches spoken note without mutating system prompt or
     const written_pos = std.mem.find(u8, r_written.body, "fais-moi un tableau complet").?;
     try std.testing.expect(std.mem.find(u8, r_written.body[written_pos..], "NOTE FOR MODEL") == null);
 
-    // 3. Session with `mode: "voice"` (like tau-assistant) MUST NOT get the note twice.
+    // 3. Session with `mode: "voice"` MUST NOT get the note twice.
     const sid_voice = try createSession(gpa, io, d_port, "{\"cwd\":\".\",\"mode\":\"voice\"}");
     defer gpa.free(sid_voice);
     const ws_voice_path = try gpa.print("/sessions/{s}/voice", .{sid_voice});

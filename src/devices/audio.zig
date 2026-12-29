@@ -1,5 +1,5 @@
 //! Zero-C-dependency PipeWire (`pw-cat`) / PulseAudio (`parec`/`pacat`) / macOS (`sox`)
-//! audio I/O adapter for `tau chat` and `tau-assistant` (`#76`).
+//! audio I/O adapter for `tau chat` (`#76`).
 //!
 //! All DSP, VAD, ring buffering, and WAV encoding live in `src/voice/`; this file
 //! solely owns OS subprocess audio capture (`MicStream`) and playback (`Player`).
