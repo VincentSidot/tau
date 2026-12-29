@@ -5,6 +5,7 @@ const tui = @import("tui");
 const chat_agents = @import("chat_agents.zig");
 const chat_away = @import("chat_away.zig");
 const chat_imagine = @import("chat_imagine.zig");
+const chat_know = @import("chat_know.zig");
 const chat_sessions = @import("chat_sessions.zig");
 const chat_start = @import("chat_start.zig");
 const chat_stream = @import("chat_stream.zig");
@@ -21,6 +22,7 @@ pub const Space = enum {
     sessions,
     models,
     usage,
+    knowledge,
 
     fn name(self: Space) []const u8 {
         return switch (self) {
@@ -29,6 +31,7 @@ pub const Space = enum {
             .sessions => "SESSIONS",
             .models => "MODELS",
             .usage => "USAGE",
+            .knowledge => "KNOWLEDGE",
         };
     }
 };
@@ -41,13 +44,14 @@ pub fn current(m: *const Model) Space {
     if (m.sessions.open) return .sessions;
     if (m.model_ui.list.open) return .models;
     if (m.usage_modal_open) return .usage;
+    if (m.know.open) return .knowledge;
     return if (chat_away.isPicture(m)) .imagine else .chat;
 }
 
 /// A space is open over the page.
 pub fn isOver(m: *const Model) bool {
     return switch (current(m)) {
-        .sessions, .models, .usage => true,
+        .sessions, .models, .usage, .knowledge => true,
         .chat, .imagine => false,
     };
 }
@@ -57,6 +61,7 @@ pub fn close(m: *Model) void {
     m.sessions.open = false;
     m.model_ui.list.open = false;
     m.usage_modal_open = false;
+    chat_know.close(m);
     m.menu.open = false;
 }
 
@@ -78,6 +83,7 @@ pub fn open(m: *Model, space: Space, ctx: *Ctx) Allocator.Error!void {
         },
         .models => try chat_agents.handleSlashTui(m, .{ .model = null }, ctx),
         .usage => try chat_agents.handleSlashTui(m, .{ .usage = {} }, ctx),
+        .knowledge => chat_know.show(m, ctx),
     }
 }
 
@@ -165,7 +171,7 @@ const Names = struct {
     }
 };
 
-test "F1 to F5 open the names in their order, from a thread, a list and a picked word" {
+test "F1 to F6 open the names in their order, from a thread, a list and a picked word" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const mock = @import("chat_tui_test.zig");
@@ -178,7 +184,7 @@ test "F1 to F5 open the names in their order, from a thread, a list and a picked
     defer harness.deinit();
     harness.start();
     _ = try harness.render();
-    try mock.expectOnPage(gpa, &harness, &.{ "F1 ", "F2 IMAGINE  F3 SESSIONS  F4 MODELS  F5 USAGE", "ctrl+p everything" });
+    try mock.expectOnPage(gpa, &harness, &.{ "F1 ", "F2 IMAGINE  F3 SESSIONS  F4 MODELS  F5 USAGE  F6 KNOWLEDGE", "ctrl+p everything" });
     // As xterm, tmux and Kitty send them.
     const sent = [_][3][]const u8{
         .{ "\x1bOP", "\x1b[11~", "\x1b[P" },
@@ -186,6 +192,7 @@ test "F1 to F5 open the names in their order, from a thread, a list and a picked
         .{ "\x1bOR", "\x1b[13~", "\x1b[57366u" },
         .{ "\x1bOS", "\x1b[14~", "\x1b[S" },
         .{ "\x1b[15~", "\x1b[15;1~", "\x1b[57368u" },
+        .{ "\x1b[17~", "\x1b[17;1~", "\x1b[57369u" },
     };
     // From a picked word, from an open list, from the list of everything, then from a thread.
     for ([_][]const u8{ "\t", "\t\r", "\x10", "" }) |before| {

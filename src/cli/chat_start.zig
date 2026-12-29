@@ -223,6 +223,7 @@ pub fn render(p: *Page) bool {
         .sessions => .sessions,
         .models => .models,
         .usage => .usage,
+        .knowledge => .knowledge,
     });
     y += rows + 1;
     switch (space) {
@@ -242,6 +243,7 @@ pub fn render(p: *Page) bool {
             _ = s.putText(text_x, y, "The card does not say what it holds.", t.muted);
         } else p.card(s.sub(.{ .x = 0, .y = y, .w = p.w, .h = 2 })),
         .usage => _ = s.putText(text_x, y, "What this thread used, and what the card holds.", t.muted),
+        .knowledge => _ = s.putText(text_x, y, "What tau keeps for good. What it proposes waits for your yes.", t.muted),
     }
     if (chat_spaces.isOver(m)) y += 1;
 

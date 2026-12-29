@@ -9,6 +9,7 @@ const chat_agents = @import("chat_agents.zig");
 const chat_dictate = @import("chat_dictate.zig");
 const chat_films = @import("chat_films.zig");
 const chat_folder = @import("chat_folder.zig");
+const chat_know = @import("chat_know.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_look = @import("chat_look.zig");
 const chat_pictures = @import("chat_pictures.zig");
@@ -56,6 +57,10 @@ pub fn handleAsyncEvent(
         },
         .folders => |got| {
             try chat_folder.take(self, got, chat_start.isOpen(self, .folder));
+            ctx.markDirty();
+        },
+        .know => |told| {
+            try chat_know.take(self, told, ctx);
             ctx.markDirty();
         },
         .conversation => {

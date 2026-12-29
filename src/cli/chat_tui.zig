@@ -31,6 +31,7 @@ const sound = @import("sound.zig");
 const chat_look = @import("chat_look.zig");
 const chat_reel = @import("chat_reel.zig");
 const chat_folder = @import("chat_folder.zig");
+const chat_know = @import("chat_know.zig");
 const chat_imagine = @import("chat_imagine.zig");
 const chat_motion = @import("chat_motion.zig");
 
@@ -142,6 +143,7 @@ pub const ChatTuiModel = struct {
     imagine: chat_imagine.ImagineUi = .{},
     toolbox: chat_tools.Toolbox = .{},
     folders: chat_folder.Ui = .{},
+    know: chat_know.Know = .{},
     feed: chat_feed.Feed = .{},
     /// Nobody went from a view to another yet: the first thread says how.
     views_new: bool = true,
@@ -264,6 +266,7 @@ pub const ChatTuiModel = struct {
         self.sessions.deinit();
         self.toolbox.deinit();
         self.folders.deinit();
+        self.know.deinit(self.gpa);
         self.films.deinit(self.gpa);
         self.side.deinit(self.gpa);
         self.look.deinit(self.gpa);
@@ -492,11 +495,12 @@ pub const ChatTuiModel = struct {
                     return;
                 }
                 if (m.kind == .scroll) {
+                    const sheet = if (self.know.isReading()) &self.know.scroll else &self.scroll;
                     if (m.button == .wheel_up) {
-                        self.scroll.scrollUp(3);
+                        sheet.scrollUp(3);
                         ctx.markDirty();
                     } else if (m.button == .wheel_down) {
-                        self.scroll.scrollDown(3);
+                        sheet.scrollDown(3);
                         ctx.markDirty();
                     }
                 } else {
@@ -550,6 +554,7 @@ pub const ChatTuiModel = struct {
         if (chat_start.isShown(self) or self.picked == .choice) chat_folder.refresh(self, ctx, chat_start.isOpen(self, .folder));
         if (chat_start.isShown(self)) chat_imagine.refresh(self, ctx);
         if (self.sessions.open or chat_start.isShown(self)) chat_sessions.refresh(self, ctx);
+        chat_know.refresh(self, ctx);
         // Real time, not a count of ticks: a busy moment must not make the countdown late.
         const was = self.last_tick_ms orelse self.now_ms - tick_ms;
         self.last_tick_ms = self.now_ms;
@@ -728,6 +733,8 @@ test {
     _ = @import("chat_sessions.zig");
     _ = @import("chat_feed.zig");
     _ = @import("chat_folder.zig");
+    _ = @import("chat_know_test.zig");
+    _ = @import("chat_know_view.zig");
     _ = @import("chat_tools.zig");
     _ = @import("chat_spaces.zig");
     _ = @import("chat_start.zig");

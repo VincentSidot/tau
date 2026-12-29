@@ -7,6 +7,7 @@ const chat_stream = @import("chat_stream.zig");
 const chat_agents = @import("chat_agents.zig");
 const chat_dictate = @import("chat_dictate.zig");
 const chat_films = @import("chat_films.zig");
+const chat_know = @import("chat_know.zig");
 const chat_look = @import("chat_look.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_sessions = @import("chat_sessions.zig");
@@ -79,6 +80,7 @@ pub const palette_commands = [_]tui.widgets.command_palette.PaletteItem{
     .{ .id = "open_sessions", .label = "Sessions", .description = "find an old one, open it", .keybind = "F3" },
     .{ .id = "open_models", .label = "Models", .description = "load one, free the card", .keybind = "F4" },
     .{ .id = "open_usage", .label = "Usage", .description = "tokens, card, memory, speed", .keybind = "F5" },
+    .{ .id = "open_knowledge", .label = "Knowledge", .description = "what tau knows, what it proposes", .keybind = "F6" },
     .{ .id = "talk", .label = "Talk", .description = "tau hears you and answers aloud", .keybind = "ctrl+o" },
     .{ .id = "dictate", .label = "Dictate", .description = "hold space, or this key, and speak", .keybind = "ctrl+n" },
     .{ .id = "toggle_thoughts", .label = "Open the steps", .description = "thoughts, commands, results", .keybind = "ctrl+t" },
@@ -119,6 +121,7 @@ pub const leader_keys = [_][2][]const u8{
     .{ "i", "start a picture" },
     .{ "l", "models" },
     .{ "u", "usage" },
+    .{ "w", "what tau knows" },
     .{ "t", "open the steps" },
     .{ "r", "how much it thinks" },
     .{ "g", "who decides" },
@@ -274,6 +277,7 @@ pub fn handleKey(
 
     // 4. The list of the sessions, then the start screen.
     if (try chat_sessions.handleKey(self, k, ctx)) return;
+    if (try chat_know.handleKey(self, k, ctx)) return;
 
     // While the `/usage` modal popup is open, Esc/Enter/q dismisses it and `r` refreshes.
     if (self.usage_modal_open) {
@@ -530,6 +534,7 @@ fn handleLeaderSecondKey(
         'i' => try executePaletteCommand(self, "start_picture", ctx),
         'l' => try executePaletteCommand(self, "open_models", ctx),
         'u' => try executePaletteCommand(self, "open_usage", ctx),
+        'w' => try executePaletteCommand(self, "open_knowledge", ctx),
         't' => try executePaletteCommand(self, "toggle_thoughts", ctx),
         'g' => try executePaletteCommand(self, "cycle_guard", ctx),
         'r' => try self.cycleReasoning(),
@@ -545,6 +550,7 @@ const space_ids: std.StaticStringMap(chat_spaces.Space) = .initComptime(.{
     .{ "open_sessions", .sessions },
     .{ "open_models", .models },
     .{ "open_usage", .usage },
+    .{ "open_knowledge", .knowledge },
 });
 
 /// Executes one Command Palette action ID.

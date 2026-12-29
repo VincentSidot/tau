@@ -10,6 +10,7 @@ const chat_dictate = @import("chat_dictate.zig");
 const chat_films = @import("chat_films.zig");
 const chat_models = @import("chat_models.zig");
 const chat_entry = @import("chat_entry.zig");
+const chat_know_view = @import("chat_know_view.zig");
 const chat_look = @import("chat_look.zig");
 const chat_reel = @import("chat_reel.zig");
 const chat_side = @import("chat_side.zig");
@@ -75,6 +76,11 @@ pub fn renderView(self: *const Model, surf: Surface, theme: Theme) void {
     var p: Page = .init(m, page, theme);
     const talks = m.talking.isOn();
     const stage = !beside and chat_talk_view.isStage(m, w, h);
+    if (m.know.isReading()) {
+        p.header();
+        chat_know_view.render(&p);
+        return p.line();
+    }
     if (!talks and chat_start.isShown(m) and !m.agents.zoomed and chat_start.render(&p)) {
         m.start_row = p.line_row;
         p.line();
@@ -301,6 +307,8 @@ pub const Page = struct {
             .{ m.palette.query(), "Any command" }
         else if (m.sessions.open)
             .{ m.sessions.query.text(), "Any word you remember" }
+        else if (m.know.open)
+            .{ m.know.query.text(), "Any word of it" }
         else
             null;
         if (search) |q| {
@@ -443,6 +451,11 @@ pub const Page = struct {
             var buf: [32]u8 = undefined;
             list.aside = std.mem.print(&buf, "{d} of {d}", .{ list.count, @max(list.count, m.sessions.total()) }) catch "";
             list.render(p.take(@min(free, list.height(if (p.h > 40) 16 else 8))), t, &m.sessions);
+        } else if (m.know.open) {
+            p.keys = "enter reads it   esc goes back";
+            var buf: [64]u8 = undefined;
+            const list = m.know.drawerOf(&buf);
+            list.render(p.take(@min(free, list.height(if (p.h > 40) 16 else 8))), t, &m.know);
         } else if (m.model_ui.list.open) {
             p.keys = "enter loads   u frees the card   f even if busy";
             p.models(free);

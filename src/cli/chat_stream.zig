@@ -16,6 +16,7 @@ const chat_perms = @import("chat_perms.zig");
 const chat_imagine = @import("chat_imagine.zig");
 const chat_pictures = @import("chat_pictures.zig");
 const chat_folder = @import("chat_folder.zig");
+const chat_know = @import("chat_know.zig");
 const chat_sessions = @import("chat_sessions.zig");
 const chat_tools = @import("chat_tools.zig");
 const chat_shell = @import("chat_shell.zig");
@@ -235,6 +236,7 @@ pub const ChatAsyncEvent = union(enum) {
     sessions: chat_sessions.Snapshot,
     toolbox: chat_tools.Snapshot,
     folders: chat_folder.Listing,
+    know: chat_know.Told,
     /// Someone begins to talk with tau, in this window or in another program.
     conversation,
     /// The MCP servers may be others.
@@ -249,7 +251,7 @@ pub const ChatAsyncEvent = union(enum) {
     /// Comes from the turn that is followed, not from the daemon in general.
     pub fn isOfTurn(self: ChatAsyncEvent) bool {
         return switch (self) {
-            .telemetry, .tasks_snapshot, .models_snapshot, .model_action_done, .shell_done, .picture, .full_picture, .painters, .sessions, .toolbox, .folders, .conversation, .servers_changed, .listening, .dictated, .talk => false,
+            .telemetry, .tasks_snapshot, .models_snapshot, .model_action_done, .shell_done, .picture, .full_picture, .painters, .sessions, .toolbox, .folders, .know, .conversation, .servers_changed, .listening, .dictated, .talk => false,
             else => true,
         };
     }
@@ -260,7 +262,7 @@ pub const ChatAsyncEvent = union(enum) {
             inline else => |*v| switch (@TypeOf(v.*)) {
                 []u8 => gpa.free(v.*),
                 chat_entry.ToolCall, ToolEndEvent, chat_perms.ApprovalEvent, chat_perms.ResolvedEvent, chat_shell.ShellResultEvent, chat_pictures.Arrival, chat_pictures.Full, dictation.Heard, talk.Told => v.deinit(gpa),
-                chat_agents.OwnedTasksSnapshot, chat_sessions.Snapshot, chat_tools.Snapshot, chat_folder.Listing => v.deinit(),
+                chat_agents.OwnedTasksSnapshot, chat_sessions.Snapshot, chat_tools.Snapshot, chat_folder.Listing, chat_know.Told => v.deinit(),
                 else => {},
             },
         }
