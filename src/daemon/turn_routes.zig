@@ -289,6 +289,7 @@ fn turnRunWorker(job: *TurnJob) void {
     defer job.deinit();
     const d = job.daemon;
     const run = job.run;
+    d.preemptWarm();
 
     defer d.pending_calls.clearSession(d.gpa, d.io, run.session_id);
     var ct_bridge: RunClientBridge = .{
@@ -393,6 +394,7 @@ pub fn handleTurn(
     sid: []const u8,
     client_fd: std.posix.fd_t,
 ) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    d.preemptWarm();
     const body = (try routes.readBody(d.gpa, req)) orelse {
         try routes.respondError(d.gpa, req, .payload_too_large, "request body too large");
         return;

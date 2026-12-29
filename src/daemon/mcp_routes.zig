@@ -47,6 +47,7 @@ pub fn handleListMcp(
     // Detect `mcp.zon` edits since last inspection for this `cwd` and emit `/events` (`#86`).
     const cfg_hash = computeMcpConfigHash(cfg.mcp_servers);
     if (recordConfigHashChanged(d, cwd, cfg_hash)) {
+        d.warmer.invalidateAll(d);
         d.notify.emitMcpChanged("config_changed", null);
     }
 
@@ -69,6 +70,7 @@ pub fn handleReloadMcp(
     name: []const u8,
 ) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
     const marked = d.engine.mcp_pool.markReload(name);
+    d.warmer.invalidateAll(d);
     if (marked == 0) {
         // Still announce reload intent if not yet started in pool.
         d.notify.emitMcpChanged("reload", name);

@@ -24,6 +24,8 @@ pub const vram_relay_mod = @import("vram_relay.zig");
 pub const image_loras_mod = @import("image_loras.zig");
 /// WebSocket voice conversation endpoint and per-session connection hub (`#77`).
 pub const voice_ws_mod = @import("voice_ws.zig");
+/// Low-priority ahead-of-time mode prefix warmer (`POST /modes/:id/warm`, `#122`).
+pub const mode_warm = @import("mode_warm.zig");
 
 const log = std.log.scoped(.daemon);
 const Allocator = std.mem.Allocator;
@@ -79,6 +81,8 @@ pub const Config = struct {
     image_caps_json_override: ?[]const u8 = null,
     /// Enables stateless auto-title after the first complete turn (`null` = enabled unless `llm_override != null`, `#49`).
     auto_title: ?bool = null,
+    /// Enables low-priority auto-warming after `POST /models/load` (`null` = enabled unless `llm_override != null`, `#122`).
+    auto_warm: ?bool = null,
     /// Maximum incoming WebSocket message size on `GET /sessions/:id/voice` (matches written turns, `#90`).
     voice_max_message_bytes: usize = 32 << 20,
     /// Idle expiration delay (seconds) for RAM-only `--private` sessions (`0` disables, default 12 h, `#91`).
@@ -129,6 +133,7 @@ pub const Daemon = struct {
     runs: runs_mod.RunRegistry,
     notify: notify_mod.NotificationManager,
     voice_hub: voice_ws_mod.VoiceHub = .{},
+    warmer: mode_warm.ModeWarmer = .{},
     mcp_cfg_hashes: std.StringHashMapUnmanaged(u64) = .empty,
     session_event_streams: std.StringHashMapUnmanaged(u32) = .empty,
     last_empty_reap_s: i64 = 0,
@@ -194,6 +199,7 @@ pub const Daemon = struct {
     /// removes the Unix socket file if owned, and frees resources.
     pub fn deinit(self: *Daemon) void {
         self.stop_flag.store(true, .release);
+        self.warmer.deinit(self);
         self.mu.lockUncancelable(self.io);
         self.turn_cond.broadcast(self.io);
         const rth = self.reaper_thread;
@@ -257,6 +263,28 @@ pub const Daemon = struct {
     pub fn isAutoTitleEnabled(self: *const Daemon) bool {
         if (self.config.auto_title) |v| return v;
         return self.config.llm_override == null;
+    }
+
+    /// Returns `true` when automatic post-load mode prefix warming is active (`#122`).
+    pub fn isAutoWarmEnabled(self: *const Daemon) bool {
+        if (self.config.auto_warm) |v| return v;
+        return self.config.llm_override == null;
+    }
+
+    /// Immediately preempts any in-flight low-priority mode prefix warming (`#122`).
+    pub fn preemptWarm(self: *Daemon) void {
+        self.warmer.preempt(self);
+    }
+
+    /// Returns the currently loaded active model slice in `buf`, or `null` when unloaded (`#122`).
+    pub fn currentActiveModel(self: *Daemon, buf: *[128]u8) ?[]const u8 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.active_model_len == 0) return null;
+        const m = self.active_model_buf[0..self.active_model_len];
+        if (std.mem.eql(u8, m, "none")) return null;
+        @memcpy(buf[0..m.len], m);
+        return buf[0..m.len];
     }
 
     /// Returns the active LLM client (mock override if configured, else `http_llm`).
@@ -861,6 +889,7 @@ test {
     _ = notify_mod;
     _ = vram_relay_mod;
     _ = @import("mode_routes.zig");
+    _ = @import("mode_warm_122_test.zig");
     _ = image_loras_mod;
     _ = voice_ws_mod;
     _ = @import("voice_turn_settings.zig");

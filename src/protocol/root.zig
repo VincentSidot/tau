@@ -563,6 +563,8 @@ pub const CompleteRequest = struct {
     top_k: ?u32 = null,
     min_p: ?f32 = null,
     max_tokens: ?u32 = null,
+    /// Optional explicit `<think>` token budget forwarded to Neutrino (`thinking_budget_tokens`, `#123`).
+    thinking_budget_tokens: ?u32 = null,
     /// Optional raw JSON `response_format` (`json_schema` / `json_object`, `#54`).
     response_format_json: ?[]const u8 = null,
 };

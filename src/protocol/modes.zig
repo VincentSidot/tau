@@ -147,3 +147,25 @@ pub const ProfilePutRequest = struct {
     vram_mib: ?u64 = null,
     guard: ?[]const u8 = null,
 };
+
+/// Optional request body for `POST /modes/:id/warm` (`#122`).
+/// Native daemon modes (`chat`, `code`, `forge`, ...) require no body; vertical apps
+/// (`tau-imagine`, `tau-desktop`) can supply their own rules `system` and `client_tools`.
+pub const ModeWarmRequest = struct {
+    cwd: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    system: ?[]const u8 = null,
+    client_tools: []const @import("root.zig").ClientToolDef = &.{},
+    reasoning_effort: ?[]const u8 = null,
+    private: bool = false,
+};
+
+/// Immediate non-blocking response for `POST /modes/:id/warm` (`#122`).
+pub const ModeWarmResponse = struct {
+    ok: bool = true,
+    /// `"queued" | "already_warm" | "skipped_busy" | "skipped_no_model"`
+    status: []const u8,
+    mode: []const u8,
+    model: ?[]const u8 = null,
+    fingerprint: ?[]const u8 = null,
+};

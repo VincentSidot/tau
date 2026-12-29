@@ -1,6 +1,8 @@
 //! The spaces of `tau chat` and the names at the top, where the one on the screen is marked.
 
 const std = @import("std");
+const protocol = @import("protocol");
+const http = @import("http");
 const tui = @import("tui");
 const chat_agents = @import("chat_agents.zig");
 const chat_away = @import("chat_away.zig");
@@ -78,6 +80,12 @@ pub fn open(m: *Model, space: Space, ctx: *Ctx) Allocator.Error!void {
             // Asked for where one is already, it starts another one.
             if (chat_away.isPicture(m) != picture) try chat_away.turnTo(m, picture, ctx.io) else if (!covered) return startNew(m, ctx);
             if (picture) chat_kit.refresh(m, ctx);
+            // `#122`: Ask daemon/studio to warm the space's mode rules ahead of time (non-blocking).
+            const warm_ep = if (picture) m.state.doors.imagine else m.state.endpoint;
+            const warm_path: []const u8 = if (picture) "/modes/imagine/warm" else "/modes/chat/warm";
+            ctx.spawn(warmSpaceWorker, .{ m.gpa, ctx.io, warm_ep, warm_path }) catch |err| {
+                std.log.scoped(.chat).debug("mode warm spawn skipped: {t}", .{err});
+            };
         },
         .sessions => {
             m.sessions.show();
@@ -110,6 +118,11 @@ fn go(m: *Model, space: Space, ctx: *Ctx) Allocator.Error!void {
     const page = space == .chat or space == .imagine;
     if ((!page or m.talking.isOn()) and isAsked(m)) return;
     try open(m, space, ctx);
+}
+
+fn warmSpaceWorker(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, path: []const u8) void {
+    var resp = http.requestJson(gpa, io, endpoint, "POST", path, "{}") catch return;
+    resp.deinit(gpa);
 }
 
 fn isAsked(m: *Model) bool {

@@ -27,6 +27,7 @@ pub fn handleComplete(
     d: *daemon_mod.Daemon,
     req: *std.http.Server.Request,
 ) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!void {
+    d.preemptWarm();
     const body = (try routes.readBody(d.gpa, req)) orelse {
         try routes.respondError(d.gpa, req, .payload_too_large, "complete request body too large");
         return;
@@ -66,6 +67,7 @@ pub fn handleComplete(
         .nodes = nodes_buf[0..node_count],
         .tool_mode = "none",
         .reasoning_effort = cr.reasoning_effort,
+        .thinking_budget_tokens = cr.thinking_budget_tokens,
         .temperature = cr.temperature,
         .top_p = cr.top_p,
         .top_k = cr.top_k,

@@ -34,7 +34,21 @@ pub fn dispatchModes(
     }
 
     if (!std.mem.startsWith(u8, path, "/modes/")) return false;
-    const id = path["/modes/".len..];
+    const rest = path["/modes/".len..];
+    if (std.mem.endsWith(u8, rest, "/warm")) {
+        const warm_id = rest[0 .. rest.len - "/warm".len];
+        if (warm_id.len == 0 or std.mem.findScalar(u8, warm_id, '/') != null) {
+            try routes.respondError(d.gpa, req, .bad_request, "invalid mode id");
+            return true;
+        }
+        if (method != .POST) {
+            try routes.respondError(d.gpa, req, .method_not_allowed, "method not allowed");
+            return true;
+        }
+        try daemon_mod.mode_warm.handleWarmMode(d, req, warm_id);
+        return true;
+    }
+    const id = rest;
     if (id.len == 0 or std.mem.findScalar(u8, id, '/') != null) {
         try routes.respondError(d.gpa, req, .bad_request, "invalid mode id");
         return true;
@@ -65,6 +79,7 @@ pub fn dispatchModes(
             try respondModeErr(d.gpa, req, err);
             return true;
         };
+        d.warmer.invalidateMode(d, id);
         var owned = modes_mod.getMode(d.gpa, d.io, d.config.global_config_dir, id) catch |err| {
             try respondModeErr(d.gpa, req, err);
             return true;
@@ -77,6 +92,7 @@ pub fn dispatchModes(
             try respondModeErr(d.gpa, req, err);
             return true;
         };
+        d.warmer.invalidateMode(d, id);
         try routes.respondJson(d.gpa, req, .ok, protocol.OkResponse{});
         return true;
     } else {
