@@ -222,7 +222,7 @@ pub fn openSession(m: *Model, id: []const u8, io: std.Io) Allocator.Error!void {
 fn fetchWorker(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, query: []u8, queue: *Queue) void {
     defer gpa.free(query);
     var snap: Snapshot = .{ .arena = .init(gpa) };
-    fill(&snap, gpa, io, endpoint, query) catch |err| {
+    fill(&snap, io, endpoint, query) catch |err| {
         log.debug("sessions not read: {t}", .{err});
         snap.deinit();
         return;
@@ -230,29 +230,21 @@ fn fetchWorker(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, query: [
     queue.putOneUncancelable(io, .{ .custom = .{ .sessions = snap } }) catch snap.deinit();
 }
 
-fn fill(snap: *Snapshot, gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, query: []const u8) !void {
+fn fill(snap: *Snapshot, io: std.Io, endpoint: protocol.Endpoint, query: []const u8) !void {
     const a = snap.arena.allocator();
     snap.query = try a.dupe(u8, query);
     if (query.len > 0) {
         const enc = try protocol.urlEncode(a, query);
-        const hits = try get(protocol.timeline.SearchResponse, a, gpa, io, endpoint, try a.print("/search?q={s}", .{enc}));
+        const hits = try http.getLeaky(protocol.timeline.SearchResponse, a, io, endpoint, try a.print("/search?q={s}", .{enc}));
         snap.items = try fromHits(a, hits.hits);
         return;
     }
-    const all = try get(protocol.SessionsListResponse, a, gpa, io, endpoint, "/sessions?archived=false");
+    const all = try http.getLeaky(protocol.SessionsListResponse, a, io, endpoint, "/sessions?archived=false");
     snap.items = try fromSummaries(a, all.sessions);
     const path = std.mem.print(try a.alloc(u8, 64), "/sessions?archived=false&timeline=1&limit={d}", .{with_steps}) catch return;
     // The names are worth showing without their ribbons.
-    const steps = get(protocol.SessionsListResponse, a, gpa, io, endpoint, path) catch return;
+    const steps = http.getLeaky(protocol.SessionsListResponse, a, io, endpoint, path) catch return;
     snap.items = try withRibbons(a, snap.items, steps.sessions);
-}
-
-fn get(T: type, a: Allocator, gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, path: []const u8) !T {
-    var resp = try http.requestJson(gpa, io, endpoint, "GET", path, null);
-    defer resp.deinit(gpa);
-    if (resp.status != 200) return error.Refused;
-    // Everything is copied: the answer leaves with this function.
-    return std.json.parseFromSliceLeaky(T, a, resp.body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
 }
 
 fn fromSummaries(a: Allocator, all: []const protocol.SessionSummary) Allocator.Error![]const Item {

@@ -16,6 +16,7 @@ const chat_perms = @import("chat_perms.zig");
 const chat_imagine = @import("chat_imagine.zig");
 const chat_pictures = @import("chat_pictures.zig");
 const chat_sessions = @import("chat_sessions.zig");
+const chat_tools = @import("chat_tools.zig");
 const chat_shell = @import("chat_shell.zig");
 const dictation = @import("dictation.zig");
 const talk = @import("talk.zig");
@@ -107,6 +108,8 @@ pub const TelemetrySnapshot = struct {
     loop_iter: u32 = 0,
     loop_max: u32 = 0,
     active_crons: u32 = 0,
+    /// Conversations by voice under way, in any window.
+    voices: u32 = 0,
     upstream_ok: bool = false,
 
     /// Returns the loaded model identifier slice (empty when not yet reported).
@@ -229,6 +232,11 @@ pub const ChatAsyncEvent = union(enum) {
     /// All of the picture that is looked at.
     full_picture: chat_pictures.Full,
     sessions: chat_sessions.Snapshot,
+    toolbox: chat_tools.Snapshot,
+    /// Someone begins to talk with tau, in this window or in another program.
+    conversation,
+    /// The MCP servers may be others.
+    servers_changed,
     /// The microphone is open, and gave something.
     listening,
     /// Words that were said, for the line where one writes.
@@ -239,7 +247,7 @@ pub const ChatAsyncEvent = union(enum) {
     /// Comes from the turn that is followed, not from the daemon in general.
     pub fn isOfTurn(self: ChatAsyncEvent) bool {
         return switch (self) {
-            .telemetry, .tasks_snapshot, .models_snapshot, .model_action_done, .shell_done, .picture, .full_picture, .painters, .sessions, .listening, .dictated, .talk => false,
+            .telemetry, .tasks_snapshot, .models_snapshot, .model_action_done, .shell_done, .picture, .full_picture, .painters, .sessions, .toolbox, .conversation, .servers_changed, .listening, .dictated, .talk => false,
             else => true,
         };
     }
@@ -250,7 +258,7 @@ pub const ChatAsyncEvent = union(enum) {
             inline else => |*v| switch (@TypeOf(v.*)) {
                 []u8 => gpa.free(v.*),
                 chat_entry.ToolCall, ToolEndEvent, chat_perms.ApprovalEvent, chat_perms.ResolvedEvent, chat_shell.ShellResultEvent, chat_pictures.Arrival, chat_pictures.Full, dictation.Heard, talk.Told => v.deinit(gpa),
-                chat_agents.OwnedTasksSnapshot, chat_sessions.Snapshot => v.deinit(),
+                chat_agents.OwnedTasksSnapshot, chat_sessions.Snapshot, chat_tools.Snapshot => v.deinit(),
                 else => {},
             },
         }
@@ -814,6 +822,7 @@ const DaemonTelemetryJson = struct {
     aux_pinned_mib: u64 = 0,
     ram_used_mib: u64 = 0,
     ram_total_mib: u64 = 0,
+    voice: []const []const u8 = &.{},
 };
 
 /// Fetches one live telemetry snapshot from `tau daemon` (`GET /llm/telemetry`).
@@ -873,6 +882,7 @@ pub fn fetchTelemetryOnce(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoin
         .aux_pinned_mib = v.aux_pinned_mib,
         .ram_used_mib = v.ram_used_mib,
         .ram_total_mib = v.ram_total_mib,
+        .voices = @intCast(v.voice.len),
         .upstream_ok = v.ok,
     };
     snap.setModel(v.model);

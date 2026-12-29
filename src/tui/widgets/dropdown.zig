@@ -17,8 +17,8 @@ const max_rows = 12;
 const max_name = 40;
 
 /// One value. `on`: it is the one in use; `coming`: it is on its way. `note` is said under the
-/// list while the value is the chosen one.
-pub const Option = struct { name: []const u8, hint: []const u8 = "", note: []const u8 = "", on: bool = false, coming: bool = false };
+/// list while the value is the chosen one. `many`: it goes on and off by itself, and the list stays.
+pub const Option = struct { name: []const u8, hint: []const u8 = "", note: []const u8 = "", on: bool = false, coming: bool = false, many: bool = false };
 
 /// The numbers one may type.
 pub const Number = struct { min: u32, max: u32 };
@@ -69,7 +69,7 @@ pub const Dropdown = struct {
     /// Opens it on the value in use.
     pub fn show(self: *Dropdown, choices: Choices) void {
         self.* = .{ .open = true };
-        for (choices.options, 0..) |o, i| if (o.on) {
+        for (choices.options, 0..) |o, i| if (o.on and !o.many) {
             self.selected = i;
         };
     }
@@ -117,6 +117,9 @@ pub const Dropdown = struct {
                 self.refused = true;
             },
             .char => |c| {
+                if (c == ' ' and self.typed.len == 0 and k.mods.eql(.none)) {
+                    if (self.at(choices, self.selected)) |i| if (choices.options[i].many) return self.takeRow(choices, self.selected);
+                }
                 const digit = c >= '0' and c <= '9';
                 if (k.isCtrlC()) return self.close(.closed);
                 if (choices.letters and !self.finding) {
@@ -139,7 +142,10 @@ pub const Dropdown = struct {
     }
 
     fn takeRow(self: *Dropdown, choices: Choices, row: usize) Outcome {
-        return if (self.at(choices, row)) |i| self.close(.{ .take = i }) else .none;
+        const i = self.at(choices, row) orelse return .none;
+        if (!choices.options[i].many) return self.close(.{ .take = i });
+        self.selected = row;
+        return .{ .take = i };
     }
 
     fn close(self: *Dropdown, out: Outcome) Outcome {
@@ -208,8 +214,8 @@ pub const Dropdown = struct {
             place.render(surf, theme, .{
                 .name = unicode.truncateToWidth(o.name, max_name).slice,
                 .detail = o.hint,
-                .hue = if (o.on or o.coming) .write else null,
-                .hollow = o.coming,
+                .hue = if (o.on or o.coming or o.many) .write else null,
+                .hollow = !o.on and (o.coming or o.many),
             }, on);
         }
         if (self.first > 0) surf.putChar(x + w - 1, y + 1, '▲', theme.muted);

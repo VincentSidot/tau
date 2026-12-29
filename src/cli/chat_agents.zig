@@ -8,6 +8,7 @@ const http = @import("http");
 const tui = @import("tui");
 const slash = @import("slash.zig");
 const chat_stream = @import("chat_stream.zig");
+const chat_tools = @import("chat_tools.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_autonomy = @import("chat_autonomy.zig");
 const chat_tui = @import("chat_tui.zig");
@@ -597,6 +598,10 @@ pub fn handleSlashTui(
                 model.setToast(.info, model.state.allowed_tools_csv orelse model.state.tool_mode orelse "all");
                 return;
             };
+            if (chat_tools.unknownIn(model, a)) |name| {
+                var buf: [120]u8 = undefined;
+                return model.setToast(.err, std.mem.print(&buf, "No server is named {s}", .{protocol.truncateUtf8(name, 80)}) catch "No server by that name");
+            }
             if (std.mem.eql(u8, a, "all")) {
                 try model.state.setOwnedOpt(&model.state.tool_mode, null);
                 try model.state.setOwnedOpt(&model.state.allowed_tools_csv, null);

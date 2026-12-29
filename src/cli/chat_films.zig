@@ -91,7 +91,7 @@ fn sound(m: *Model) void {
     const p = m.films.playing orelse return;
     const s = soundOf(p.name);
     if (p.frame != if (isShort(s)) films.firstCut(p.name) else 0) return;
-    if (m.focus) m.speaker.play(s, if (p.whole) 1 else 0.5);
+    if (m.hears()) m.speaker.play(s, if (p.whole) 1 else 0.5);
 }
 
 fn isShort(s: Sound) bool {

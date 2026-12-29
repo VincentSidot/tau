@@ -12,6 +12,7 @@ const chat_agents = @import("chat_agents.zig");
 const chat_events = @import("chat_events.zig");
 const chat_away = @import("chat_away.zig");
 const chat_dictate = @import("chat_dictate.zig");
+const chat_feed = @import("chat_feed.zig");
 const chat_films = @import("chat_films.zig");
 const chat_models = @import("chat_models.zig");
 const chat_perms = @import("chat_perms.zig");
@@ -19,6 +20,7 @@ const chat_pictures = @import("chat_pictures.zig");
 const chat_send = @import("chat_send.zig");
 const chat_sentence = @import("chat_sentence.zig");
 const chat_talk = @import("chat_talk.zig");
+const chat_tools = @import("chat_tools.zig");
 const chat_sessions = @import("chat_sessions.zig");
 const chat_spaces = @import("chat_spaces.zig");
 const chat_side = @import("chat_side.zig");
@@ -137,6 +139,8 @@ pub const ChatTuiModel = struct {
     names_end: u16 = 0,
     word_places: [chat_sentence.max_parts]tui.buffer.Rect = @splat(.empty),
     imagine: chat_imagine.ImagineUi = .{},
+    toolbox: chat_tools.Toolbox = .{},
+    feed: chat_feed.Feed = .{},
     /// Nobody went from a view to another yet: the first thread says how.
     views_new: bool = true,
     /// The thread left for a picture, or the picture left for a thread.
@@ -235,6 +239,7 @@ pub const ChatTuiModel = struct {
             fut.cancel(io);
             self.telemetry_future = null;
         }
+        self.feed.stop(io);
         if (self.pictures_future) |*fut| fut.cancel(io);
         self.cancelActiveShell(io);
         // A turn that was only watched belongs to who started it.
@@ -255,6 +260,7 @@ pub const ChatTuiModel = struct {
         self.model_ui.deinit();
         self.agents.deinit();
         self.sessions.deinit();
+        self.toolbox.deinit();
         self.films.deinit(self.gpa);
         self.side.deinit(self.gpa);
         self.look.deinit(self.gpa);
@@ -310,10 +316,14 @@ pub const ChatTuiModel = struct {
         self.doc_version +%= 1;
     }
 
-    /// Plays a sound, if someone is there.
+    /// Someone is there, and no microphone would hear a sound: neither here nor in another window.
+    pub fn hears(self: *const ChatTuiModel) bool {
+        return self.focus and !self.dictate.isOn() and !self.talking.isOn() and self.telemetry.voices == 0;
+    }
+
+    /// Plays a sound, if it is a moment for it.
     pub fn hear(self: *ChatTuiModel, what: sound.Sound) void {
-        // The microphone would hear it.
-        if (self.focus and !self.dictate.isOn() and !self.talking.isOn()) self.speaker.play(what, 1);
+        if (self.hears()) self.speaker.play(what, 1);
     }
 
     /// The sound of a list after a key: it moved from `was`, took something, or refused.
@@ -532,6 +542,8 @@ pub const ChatTuiModel = struct {
         }
         if (self.enable_network and self.join_wanted) self.joinTurn(ctx) catch |err| log.warn("the turn under way could not be joined: {t}", .{err});
         if (self.enable_network and self.pictures_wanted) self.fetchPictures(ctx) catch |err| log.warn("the pictures could not be fetched: {t}", .{err});
+        if (self.enable_network) self.feed.start(self.gpa, ctx.io, self.state.endpoint, ctx.queue);
+        if (chat_start.isShown(self) or self.talking.isOn() or self.picked == .choice or self.state.allowed_tools_csv != null) chat_tools.refresh(self, ctx, chat_start.isOpen(self, .tools));
         if (chat_start.isShown(self)) chat_imagine.refresh(self, ctx);
         if (self.sessions.open or chat_start.isShown(self)) chat_sessions.refresh(self, ctx);
         // Real time, not a count of ticks: a busy moment must not make the countdown late.
@@ -710,6 +722,8 @@ test {
     _ = @import("chat_imagine.zig");
     _ = @import("chat_sentence.zig");
     _ = @import("chat_sessions.zig");
+    _ = @import("chat_feed.zig");
+    _ = @import("chat_tools.zig");
     _ = @import("chat_spaces.zig");
     _ = @import("chat_start.zig");
     _ = @import("chat_talk_test.zig");

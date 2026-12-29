@@ -13,6 +13,7 @@ const chat_look = @import("chat_look.zig");
 const chat_pictures = @import("chat_pictures.zig");
 const chat_shell = @import("chat_shell.zig");
 const chat_talk = @import("chat_talk.zig");
+const chat_tools = @import("chat_tools.zig");
 const chat_tui = @import("chat_tui.zig");
 
 const Allocator = std.mem.Allocator;
@@ -47,6 +48,16 @@ pub fn handleAsyncEvent(
             self.sessions.apply(snap);
             ctx.markDirty();
         },
+        .toolbox => |snap| {
+            try chat_tools.take(self, snap);
+            ctx.markDirty();
+        },
+        .conversation => {
+            // When it ends is told by the figures of the daemon.
+            self.telemetry.voices = @max(1, self.telemetry.voices);
+            self.speaker.hush(false);
+        },
+        .servers_changed => self.toolbox.fresh = false,
         .listening => chat_dictate.clock(self, ctx),
         .dictated => |heard| try chat_dictate.take(self, heard, ctx),
         .talk => |told| try chat_talk.take(self, told, ctx),
@@ -139,6 +150,7 @@ pub fn handleAsyncEvent(
         },
         .telemetry => |snap| {
             self.telemetry = snap;
+            if (snap.voices > 0) self.speaker.hush(false);
             ctx.markDirty();
         },
         .tasks_snapshot => |tsnap| {
@@ -155,6 +167,8 @@ pub fn handleAsyncEvent(
             try entry.trouble.print(self.gpa, "It stopped there\n{s}", .{msg});
             self.ended = .{ .at_ms = self.now_ms, .well = false };
             chat_films.play(self, .halt);
+            // A server that is gone may be why.
+            self.toolbox.fresh = false;
             self.doc_version +%= 1;
             ctx.markDirty();
         },

@@ -95,6 +95,22 @@ pub fn requestJsonLimited(
     return requestRaw(gpa, io, endpoint, method, path, "application/json", body_opt, max_resp_bytes);
 }
 
+/// The answer to a `GET`, read as `T` in the arena `a`: nothing of it is freed alone.
+pub fn getLeaky(
+    T: type,
+    a: Allocator,
+    io: std.Io,
+    endpoint: protocol.Endpoint,
+    path: []const u8,
+) (ClientError || error{ Refused, UnexpectedAnswer })!T {
+    const resp = try requestJson(a, io, endpoint, "GET", path, null);
+    if (resp.status != 200) return error.Refused;
+    return std.json.parseFromSliceLeaky(T, a, resp.body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.UnexpectedAnswer,
+    };
+}
+
 /// Executes a non-streaming HTTP/1.1 request with an arbitrary `content_type` and body limit
 /// (used for binary artifact uploads/downloads and large media JSON responses).
 pub fn requestRaw(
@@ -113,21 +129,17 @@ pub fn requestRaw(
     const body = body_opt orelse "";
     var wbuf: [4096]u8 = undefined;
     var sw = stream.writer(io, &wbuf);
-    var hbuf: [512]u8 = undefined;
-    const head = if (body_opt != null)
-        std.mem.print(
-            &hbuf,
+    // Written piece by piece: a path holds a folder, which can be long.
+    (if (body_opt != null)
+        sw.interface.print(
             "{s} {s} HTTP/1.1\r\nHost: localhost\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
             .{ method, path, content_type, body.len },
-        ) catch return error.IoFailed
+        )
     else
-        std.mem.print(
-            &hbuf,
+        sw.interface.print(
             "{s} {s} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
             .{ method, path },
-        ) catch return error.IoFailed;
-
-    sw.interface.writeAll(head) catch return error.IoFailed;
+        )) catch return error.IoFailed;
     if (body.len > 0) sw.interface.writeAll(body) catch return error.IoFailed;
     sw.interface.flush() catch return error.IoFailed;
 

@@ -7,6 +7,7 @@ const chat_agents = @import("chat_agents.zig");
 const chat_imagine = @import("chat_imagine.zig");
 const chat_start = @import("chat_start.zig");
 const chat_stream = @import("chat_stream.zig");
+const chat_tools = @import("chat_tools.zig");
 const chat_tui = @import("chat_tui.zig");
 
 const Allocator = std.mem.Allocator;
@@ -63,7 +64,7 @@ const memories = [_]Way{
 /// Room for the texts of a sentence and of a list.
 pub const Room = struct {
     text: [96]u8 = undefined,
-    options: [chat_imagine.max_painters + 8]Option = undefined,
+    options: [@max(chat_imagine.max_painters + 8, chat_tools.max_servers + tools.len)]Option = undefined,
 };
 
 /// The parts of the sentence as it is now.
@@ -91,6 +92,7 @@ pub fn lead(t: Topic, first: bool) []const u8 {
 /// The words of a part.
 pub fn wordsOf(m: *const Model, t: Topic, room: *Room) []const u8 {
     if (waysOf(t)) |ways| {
+        if (t == .tools) if (chat_tools.words(m, &room.text)) |w| return w;
         const now = current(m, t);
         for (ways) |w| if (std.mem.eql(u8, w.value, now)) return w.words;
         return if (t == .tools) "uses some tools" else now;
@@ -120,7 +122,8 @@ pub fn choices(m: *const Model, t: Topic, room: *Room) dropdown.Choices {
     if (waysOf(t)) |ways| {
         const now = current(m, t);
         for (ways, 0..) |w, i| o[i] = .{ .name = w.words, .hint = w.hint, .on = std.mem.eql(u8, w.value, now) };
-        return .{ .options = o[0..ways.len] };
+        const more = if (t == .tools) chat_tools.options(m, o[ways.len..]) else 0;
+        return .{ .options = o[0 .. ways.len + more] };
     }
     const ui = &m.imagine;
     switch (t) {
@@ -174,7 +177,7 @@ pub fn take(m: *Model, t: Topic, out: dropdown.Outcome, ctx: *Ctx) Allocator.Err
             .pace => m.talking.pace = paces[i].n,
             .hands => m.talking.hands = i == 0,
             .tongue => m.talking.lang = .of(tongues[i].value),
-            .tools => try chat_agents.handleSlashTui(m, .{ .allow = tools[i].value }, ctx),
+            .tools => if (i < tools.len) try chat_agents.handleSlashTui(m, .{ .allow = tools[i].value }, ctx) else try chat_tools.toggle(m, i - tools.len),
             .guard => try chat_agents.handleSlashTui(m, .{ .guard = guards[i].value }, ctx),
             .effort => try chat_agents.handleSlashTui(m, .{ .reasoning = efforts[i].value }, ctx),
             .memory => if ((i == 1) != m.state.private) {
@@ -226,7 +229,7 @@ fn current(m: *const Model, t: Topic) []const u8 {
     return switch (t) {
         .hands => if (m.talking.hands) "free" else "hold",
         .tongue => m.talking.lang.slice(),
-        .tools => m.state.tool_mode orelse m.state.allowed_tools_csv orelse "all",
+        .tools => @tagName(chat_tools.base(m)),
         .guard => m.sandbox_badge.guardSlice(),
         .effort => m.state.reasoning orelse "default",
         .memory => if (m.state.private) "private" else "keep",

@@ -126,6 +126,11 @@ fn topic(m: *const Model) chat_sentence.Topic {
     return all[@min(m.picked.choice, all.len - 1)];
 }
 
+/// The list of `t` is open.
+pub fn isOpen(m: *const Model, t: chat_sentence.Topic) bool {
+    return m.menu.open and m.picked == .choice and topic(m) == t;
+}
+
 fn openMenu(m: *Model) void {
     var room: chat_sentence.Room = .{};
     m.menu.show(chat_sentence.choices(m, topic(m), &room));
