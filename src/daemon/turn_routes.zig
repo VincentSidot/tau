@@ -378,7 +378,7 @@ fn onRunPhase(raw: *anyopaque, session_id: []const u8, run_id: []const u8, phase
 fn onRunApproval(raw: *anyopaque, session_id: []const u8, run_id: []const u8, approval_id_opt: ?[]const u8, cmd_opt: ?[]const u8) void {
     const d: *daemon_mod.Daemon = @ptrCast(@alignCast(raw));
     d.notify.emitApproval("approval_required", session_id, run_id, approval_id_opt, cmd_opt, "pending");
-    d.notify.maybeNotify(.approval_needed, session_id, run_id, cmd_opt, 0, true, d.isVaultLocked());
+    d.notify.maybeNotifyApproval(session_id, run_id, approval_id_opt, cmd_opt, d.isVaultLocked());
 }
 
 fn onRunApprovalResolved(raw: *anyopaque, session_id: []const u8, run_id: []const u8, approval_id_opt: ?[]const u8, status_opt: ?[]const u8) void {

@@ -181,7 +181,7 @@ pub const Daemon = struct {
             .http_llm = llm.HttpClient.init(io, config.neutrino_url),
             .active_cancels = std.StringHashMap(*std.atomic.Value(bool)).init(gpa),
             .runs = runs_mod.RunRegistry.init(gpa, io),
-            .notify = notify_mod.NotificationManager.init(gpa, io),
+            .notify = notify_mod.NotificationManager.initWithConfigDir(gpa, io, config.global_config_dir),
         };
     }
 
@@ -466,6 +466,18 @@ pub const Daemon = struct {
             .ctx = self,
             .onChangedFn = onMcpPoolChanged,
         });
+        self.notify.setApprovalPendingCheck(self, isApprovalPendingCallback);
+    }
+
+    fn isApprovalPendingCallback(raw: *anyopaque, approval_id: []const u8) bool {
+        const self: *Daemon = @ptrCast(@alignCast(raw));
+        return self.engine.approvals.isPending(approval_id);
+    }
+
+    /// Emits any `approval_needed` alerts that were held during quiet hours once quiet hours end (`#102`).
+    pub fn flushHeldApprovals(self: *Daemon) void {
+        const now_s: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(self.io).nanoseconds, std.time.ns_per_s));
+        _ = self.notify.flushHeldApprovalsAt(now_s, self.isVaultLocked());
     }
 
     fn onTaskProgressEvent(raw: *anyopaque, session_id: []const u8, ev: protocol.TurnEvent) void {
@@ -531,7 +543,6 @@ pub const Daemon = struct {
     }
 
     fn startPrivateReaper(self: *Daemon) void {
-        if (self.config.private_idle_ttl_s <= 0) return;
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         if (self.reaper_thread != null) return;
@@ -539,7 +550,8 @@ pub const Daemon = struct {
     }
 
     fn privateReaperWorker(self: *Daemon) void {
-        const step_ms: i64 = @min(@as(i64, 60_000), @max(@as(i64, 500), self.config.private_idle_ttl_s * 1000));
+        const ttl_ms: i64 = if (self.config.private_idle_ttl_s > 0) self.config.private_idle_ttl_s * 1000 else 30_000;
+        const step_ms: i64 = @min(@as(i64, 30_000), @max(@as(i64, 500), ttl_ms));
         while (!self.stop_flag.load(.acquire)) {
             self.mu.lockUncancelable(self.io);
             if (!self.stop_flag.load(.acquire)) {
@@ -551,7 +563,8 @@ pub const Daemon = struct {
             }
             self.mu.unlock(self.io);
             if (self.stop_flag.load(.acquire)) break;
-            _ = self.reapIdlePrivateSessions();
+            self.flushHeldApprovals();
+            if (self.config.private_idle_ttl_s > 0) _ = self.reapIdlePrivateSessions();
         }
     }
 

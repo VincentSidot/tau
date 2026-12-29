@@ -236,6 +236,16 @@ pub const PendingApprovals = struct {
         return false;
     }
 
+    /// Returns `true` if `approval_id` is currently registered and still unresolved (`#102`).
+    pub fn isPending(self: *PendingApprovals, approval_id: []const u8) bool {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.findSlotIdxLocked(approval_id)) |idx| {
+            return !self.slots.items[idx].resolved;
+        }
+        return false;
+    }
+
     /// Snapshots all currently pending (unresolved) approvals belonging to `session_id`.
     pub fn listForSession(self: *PendingApprovals, gpa: Allocator, session_id: []const u8) Allocator.Error![]OwnedPendingApproval {
         self.mu.lockUncancelable(self.io);

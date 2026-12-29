@@ -8,20 +8,19 @@
 
 const std = @import("std");
 const protocol = @import("protocol");
-const daemon_mod = @import("root.zig");
-const routes = @import("routes.zig");
-const grants = @import("grants.zig");
+/// Atomic persistence, partial `PUT`, and pure-Zig TZif local time helpers (`#102`).
+pub const store = @import("notify_store.zig");
+const notify_http = @import("notify_http.zig");
 
 const nw = protocol.notify;
 const Allocator = std.mem.Allocator;
-const log = std.log.scoped(.daemon);
 
 /// Bounded ring capacity for daemon-wide `/events` SSE replay.
 pub const event_ring_cap: usize = 256;
 /// Bounded ring capacity for retained notifications.
 pub const max_notifications: usize = 128;
-/// SSE heartbeat ping cadence on `/events` (15 s).
-const ping_interval_ns: i96 = 15_000 * std.time.ns_per_ms;
+/// Bounded capacity for `approval_needed` alerts held during quiet hours (`#102`).
+pub const max_held_approvals: usize = 64;
 
 const OwnedNotification = struct {
     id: []u8,
@@ -57,6 +56,21 @@ const OwnedNotification = struct {
     }
 };
 
+const HeldApproval = struct {
+    session_id: []u8,
+    run_id: ?[]u8 = null,
+    approval_id: ?[]u8 = null,
+    private_title: ?[]u8 = null,
+    ts_ms: i64,
+
+    fn deinit(self: *HeldApproval, gpa: Allocator) void {
+        gpa.free(self.session_id);
+        if (self.run_id) |r| gpa.free(r);
+        if (self.approval_id) |a| gpa.free(a);
+        if (self.private_title) |pt| gpa.free(pt);
+    }
+};
+
 /// One replayed `/events` SSE frame carrying its own sequence ID (`#64`).
 pub const ReplayFrame = struct {
     seq: u64,
@@ -80,16 +94,19 @@ const RingEvent = struct {
     }
 };
 
-/// Pure trigger decision predicate (`#56`) — injectable `now_unix_sec` for deterministic fake-clock tests.
-pub fn shouldTriggerNotification(
+/// Pure trigger decision predicate (`#56`, `#102`) evaluating quiet hours in local time
+/// (`now_unix_sec + utc_offset_sec`).
+pub fn shouldTriggerNotificationAtOffset(
     settings: nw.NotificationSettings,
     kind: nw.NotifyKind,
     duration_s: u32,
     is_detached_or_cron: bool,
     now_unix_sec: i64,
+    utc_offset_sec: i32,
 ) bool {
     if (!settings.isKindEnabled(kind)) return false;
-    const hour: u8 = @intCast(@mod(@divFloor(now_unix_sec, 3600), 24));
+    const local_sec = now_unix_sec + @as(i64, utc_offset_sec);
+    const hour: u8 = @intCast(@mod(@divFloor(local_sec, 3600), 24));
     if (settings.isQuietHour(hour)) return false;
     return switch (kind) {
         .answer_ready => is_detached_or_cron or duration_s >= settings.min_duration_s,
@@ -97,7 +114,18 @@ pub fn shouldTriggerNotification(
     };
 }
 
-/// Daemon-wide event hub & notification registry (`#56`).
+/// Pure trigger decision predicate at UTC offset 0 (kept for compatibility, `#56`).
+pub fn shouldTriggerNotification(
+    settings: nw.NotificationSettings,
+    kind: nw.NotifyKind,
+    duration_s: u32,
+    is_detached_or_cron: bool,
+    now_unix_sec: i64,
+) bool {
+    return shouldTriggerNotificationAtOffset(settings, kind, duration_s, is_detached_or_cron, now_unix_sec, 0);
+}
+
+/// Daemon-wide event hub & notification registry (`#56`, `#102`).
 pub const NotificationManager = struct {
     gpa: Allocator,
     io: std.Io,
@@ -107,18 +135,49 @@ pub const NotificationManager = struct {
     next_seq: u64 = 1,
     next_notify_num: u64 = 1,
     stopping: bool = false,
+    config_dir: ?[]u8 = null,
+    tz: store.TimezoneSource = .system,
     settings: nw.NotificationSettings = .{},
     ring: [event_ring_cap]RingEvent = @splat(.{}),
     notifications: std.ArrayList(OwnedNotification) = .empty,
+    held_approvals: std.ArrayList(HeldApproval) = .empty,
+    pending_check_ctx: ?*anyopaque = null,
+    isApprovalPendingFn: ?*const fn (ctx: *anyopaque, approval_id: []const u8) bool = null,
 
-    /// Initializes a `NotificationManager` with a boot-unique `epoch`.
+    /// Initializes a `NotificationManager` in memory (no disk persistence).
     pub fn init(gpa: Allocator, io: std.Io) NotificationManager {
-        const now_ns = std.Io.Clock.real.now(io).nanoseconds;
-        const ep: u64 = if (now_ns > 0) @intCast(@divTrunc(now_ns, std.time.ns_per_ms)) else 1;
-        return .{ .gpa = gpa, .io = io, .epoch = ep };
+        return initWithConfigDir(gpa, io, null);
     }
 
-    /// Wakes all SSE listeners and releases all retained events and notifications.
+    /// Initializes a `NotificationManager`, loading persisted settings from
+    /// `<global_config_dir>/notifications.json` when present (`#102`).
+    pub fn initWithConfigDir(gpa: Allocator, io: std.Io, global_config_dir: ?[]const u8) NotificationManager {
+        const now_ns = std.Io.Clock.real.now(io).nanoseconds;
+        const ep: u64 = if (now_ns > 0) @intCast(@divTrunc(now_ns, std.time.ns_per_ms)) else 1;
+        const dir_dup: ?[]u8 = if (global_config_dir) |d| gpa.dupe(u8, d) catch null else null;
+        const loaded = store.loadSettings(io, gpa, dir_dup);
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .epoch = ep,
+            .config_dir = dir_dup,
+            .settings = loaded,
+        };
+    }
+
+    /// Installs an optional predicate checking whether an `approval_id` is still pending (`#102`).
+    pub fn setApprovalPendingCheck(
+        self: *NotificationManager,
+        ctx: *anyopaque,
+        checkFn: *const fn (ctx: *anyopaque, approval_id: []const u8) bool,
+    ) void {
+        self.mu.lockUncancelable(self.io);
+        self.pending_check_ctx = ctx;
+        self.isApprovalPendingFn = checkFn;
+        self.mu.unlock(self.io);
+    }
+
+    /// Wakes all SSE listeners and releases all retained events, notifications, and held approvals.
     pub fn deinit(self: *NotificationManager) void {
         self.mu.lockUncancelable(self.io);
         self.stopping = true;
@@ -126,6 +185,12 @@ pub const NotificationManager = struct {
         for (&self.ring) |*slot| slot.deinit(self.gpa);
         for (self.notifications.items) |*n| n.deinit(self.gpa);
         self.notifications.deinit(self.gpa);
+        for (self.held_approvals.items) |*h| h.deinit(self.gpa);
+        self.held_approvals.deinit(self.gpa);
+        if (self.config_dir) |d| {
+            self.gpa.free(d);
+            self.config_dir = null;
+        }
         self.mu.unlock(self.io);
     }
 
@@ -136,11 +201,31 @@ pub const NotificationManager = struct {
         return self.settings;
     }
 
-    /// Updates notification settings atomically.
+    /// Replaces notification settings atomically in memory and persists to disk when configured (`#102`).
     pub fn updateSettings(self: *NotificationManager, next: nw.NotificationSettings) void {
         self.mu.lockUncancelable(self.io);
         self.settings = next;
+        const dir_opt = if (self.config_dir) |d| self.gpa.dupe(u8, d) catch null else null;
         self.mu.unlock(self.io);
+        defer if (dir_opt) |d| self.gpa.free(d);
+        store.saveSettings(self.io, self.gpa, dir_opt, next);
+    }
+
+    /// Applies a partial JSON settings update onto current settings, persists atomically,
+    /// and returns the merged settings (`#102`).
+    pub fn applyPartialSettingsJson(self: *NotificationManager, json_body: []const u8) store.PatchError!nw.NotificationSettings {
+        self.mu.lockUncancelable(self.io);
+        const cur = self.settings;
+        const dir_opt = if (self.config_dir) |d| self.gpa.dupe(u8, d) catch null else null;
+        self.mu.unlock(self.io);
+        defer if (dir_opt) |d| self.gpa.free(d);
+
+        const next = try store.mergeSettingsPatch(self.gpa, cur, json_body);
+        self.mu.lockUncancelable(self.io);
+        self.settings = next;
+        self.mu.unlock(self.io);
+        store.saveSettings(self.io, self.gpa, dir_opt, next);
+        return next;
     }
 
     /// Publishes a `cron_fired` event on `/events`.
@@ -221,6 +306,9 @@ pub const NotificationManager = struct {
         phase_opt: ?[]const u8,
         status_opt: ?[]const u8,
     ) void {
+        if (std.mem.eql(u8, ev_type, "run_done") or std.mem.eql(u8, ev_type, "run_failed")) {
+            self.clearHeldApprovals(session_id, run_id, null);
+        }
         if (protocol.isPrivateSessionId(session_id)) return;
         const ts_ms = nowUnixMs(self.io);
         self.publishEvent(.{
@@ -243,6 +331,9 @@ pub const NotificationManager = struct {
         cmd_opt: ?[]const u8,
         status_opt: ?[]const u8,
     ) void {
+        if (std.mem.eql(u8, ev_type, "approval_resolved")) {
+            self.clearHeldApprovals(session_id, run_id_opt, approval_id_opt);
+        }
         if (protocol.isPrivateSessionId(session_id)) return;
         const ts_ms = nowUnixMs(self.io);
         const ev_l: nw.DaemonEvent = .{
@@ -323,19 +414,189 @@ pub const NotificationManager = struct {
     ) Allocator.Error!?[]u8 {
         self.mu.lockUncancelable(self.io);
         const cfg = self.settings;
-        if (!shouldTriggerNotification(cfg, kind, duration_s, is_detached_or_cron, now_unix_sec)) {
-            self.mu.unlock(self.io);
+        const tz = self.tz;
+        self.mu.unlock(self.io);
+        const off_sec = store.resolveOffsetSec(self.io, self.gpa, tz, now_unix_sec);
+        if (!shouldTriggerNotificationAtOffset(cfg, kind, duration_s, is_detached_or_cron, now_unix_sec, off_sec)) {
             return null;
         }
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.emitNotificationLocked(gpa, kind, session_id, run_id, private_title_opt, now_unix_sec, vault_locked);
+    }
+
+    /// Evaluates `approval_needed` at `now_unix_sec` (`#102`): emits immediately outside
+    /// quiet hours; during quiet hours stays silent and holds the approval so it is emitted
+    /// once when quiet hours end if still waiting and not seen.
+    pub fn maybeEmitApprovalAt(
+        self: *NotificationManager,
+        gpa: Allocator,
+        session_id: []const u8,
+        run_id: ?[]const u8,
+        approval_id: ?[]const u8,
+        private_title_opt: ?[]const u8,
+        now_unix_sec: i64,
+        vault_locked: bool,
+    ) Allocator.Error!?[]u8 {
+        self.mu.lockUncancelable(self.io);
+        const cfg = self.settings;
+        const tz = self.tz;
+        self.mu.unlock(self.io);
+        if (!cfg.approval_needed) return null;
+
+        const hour = store.localHourForSource(self.io, self.gpa, tz, now_unix_sec);
+        if (!cfg.isQuietHour(hour)) {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            return self.emitNotificationLocked(gpa, .approval_needed, session_id, run_id, private_title_opt, now_unix_sec, vault_locked);
+        }
+
+        // Quiet hours active: stay silent, hold for emission once quiet hours end.
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.stopping) return null;
+        for (self.held_approvals.items) |h| {
+            if (approval_id != null and h.approval_id != null and std.mem.eql(u8, h.approval_id.?, approval_id.?)) return null;
+            if (approval_id == null and run_id != null and h.run_id != null and std.mem.eql(u8, h.run_id.?, run_id.?)) return null;
+        }
+        if (self.held_approvals.items.len >= max_held_approvals) {
+            var old = self.held_approvals.orderedRemove(0);
+            old.deinit(self.gpa);
+        }
+        const sid_dup = try self.gpa.dupe(u8, session_id);
+        errdefer self.gpa.free(sid_dup);
+        const rid_dup: ?[]u8 = if (run_id) |r| try self.gpa.dupe(u8, r) else null;
+        errdefer if (rid_dup) |r| self.gpa.free(r);
+        const aid_dup: ?[]u8 = if (approval_id) |a| try self.gpa.dupe(u8, a) else null;
+        errdefer if (aid_dup) |a| self.gpa.free(a);
+        const priv_dup: ?[]u8 = if (!vault_locked) blk: {
+            if (private_title_opt) |pt| {
+                const tr = std.mem.trim(u8, pt, " \t\r\n");
+                if (tr.len > 0) break :blk try self.gpa.dupe(u8, protocol.truncateUtf8(tr, 160));
+            }
+            break :blk null;
+        } else null;
+        errdefer if (priv_dup) |p| self.gpa.free(p);
+        try self.held_approvals.append(self.gpa, .{
+            .session_id = sid_dup,
+            .run_id = rid_dup,
+            .approval_id = aid_dup,
+            .private_title = priv_dup,
+            .ts_ms = now_unix_sec * 1000,
+        });
+        return null;
+    }
+
+    /// Wall-clock wrapper for `maybeEmitApprovalAt` (`#102`).
+    pub fn maybeNotifyApproval(
+        self: *NotificationManager,
+        session_id: []const u8,
+        run_id: ?[]const u8,
+        approval_id: ?[]const u8,
+        private_title_opt: ?[]const u8,
+        vault_locked: bool,
+    ) void {
+        const now_sec = @divFloor(nowUnixMs(self.io), 1000);
+        if (self.maybeEmitApprovalAt(self.gpa, session_id, run_id, approval_id, private_title_opt, now_sec, vault_locked) catch null) |id| {
+            self.gpa.free(id);
+        }
+    }
+
+    /// Emits any `approval_needed` alerts held during quiet hours once quiet hours are over
+    /// at `now_unix_sec`, skipping any approval already resolved (`#102`). Returns count emitted.
+    pub fn flushHeldApprovalsAt(self: *NotificationManager, now_unix_sec: i64, vault_locked: bool) usize {
+        self.mu.lockUncancelable(self.io);
+        if (self.held_approvals.items.len == 0 or self.stopping) {
+            self.mu.unlock(self.io);
+            return 0;
+        }
+        const cfg = self.settings;
+        const tz = self.tz;
+        const check_ctx = self.pending_check_ctx;
+        const checkFn = self.isApprovalPendingFn;
+        self.mu.unlock(self.io);
+
+        if (!cfg.approval_needed) {
+            self.mu.lockUncancelable(self.io);
+            for (self.held_approvals.items) |*h| h.deinit(self.gpa);
+            self.held_approvals.clearRetainingCapacity();
+            self.mu.unlock(self.io);
+            return 0;
+        }
+        const hour = store.localHourForSource(self.io, self.gpa, tz, now_unix_sec);
+        if (cfg.isQuietHour(hour)) return 0;
+
+        self.mu.lockUncancelable(self.io);
+        const drained = self.held_approvals.toOwnedSlice(self.gpa) catch {
+            self.mu.unlock(self.io);
+            return 0;
+        };
+        self.mu.unlock(self.io);
+        defer {
+            for (drained) |*h| h.deinit(self.gpa);
+            self.gpa.free(drained);
+        }
+
+        var emitted: usize = 0;
+        for (drained) |h| {
+            if (h.approval_id) |aid| {
+                if (checkFn) |f| {
+                    if (check_ctx) |c| {
+                        if (!f(c, aid)) continue;
+                    }
+                }
+            }
+            self.mu.lockUncancelable(self.io);
+            const id_opt = self.emitNotificationLocked(self.gpa, .approval_needed, h.session_id, h.run_id, h.private_title, now_unix_sec, vault_locked) catch null;
+            self.mu.unlock(self.io);
+            if (id_opt) |id| {
+                self.gpa.free(id);
+                emitted += 1;
+            }
+        }
+        return emitted;
+    }
+
+    fn clearHeldApprovals(self: *NotificationManager, session_id: []const u8, run_id_opt: ?[]const u8, approval_id_opt: ?[]const u8) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        var i: usize = 0;
+        while (i < self.held_approvals.items.len) {
+            const h = self.held_approvals.items[i];
+            const match_aid = if (approval_id_opt) |aid|
+                (if (h.approval_id) |ha| std.mem.eql(u8, ha, aid) else false)
+            else
+                false;
+            const match_run = if (run_id_opt) |rid|
+                (if (h.run_id) |hr| std.mem.eql(u8, hr, rid) and std.mem.eql(u8, h.session_id, session_id) else false)
+            else
+                false;
+            if (match_aid or (approval_id_opt == null and match_run)) {
+                var old = self.held_approvals.orderedRemove(i);
+                old.deinit(self.gpa);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn emitNotificationLocked(
+        self: *NotificationManager,
+        gpa: Allocator,
+        kind: nw.NotifyKind,
+        session_id: ?[]const u8,
+        run_id: ?[]const u8,
+        private_title_opt: ?[]const u8,
+        now_unix_sec: i64,
+        vault_locked: bool,
+    ) Allocator.Error!?[]u8 {
+        if (self.stopping) return null;
         // Deduplicate: at most one notification per `(kind, run_id)` (e.g. long run started on phone).
         if (run_id) |rid| {
             for (self.notifications.items) |n| {
                 if (n.kind == kind) {
                     if (n.run_id) |existing_rid| {
-                        if (std.mem.eql(u8, existing_rid, rid)) {
-                            self.mu.unlock(self.io);
-                            return null;
-                        }
+                        if (std.mem.eql(u8, existing_rid, rid)) return null;
                     }
                 }
             }
@@ -382,7 +643,6 @@ pub const NotificationManager = struct {
         const payload_locked = item.toPayload(true);
         const id_ret = try gpa.dupe(u8, item.id);
         self.publishNotifyLocked(payload_unlocked, payload_locked, item.id, ts_ms);
-        self.mu.unlock(self.io);
         return id_ret;
     }
 
@@ -444,6 +704,13 @@ pub const NotificationManager = struct {
                 std.crypto.secureZero(u8, pt);
                 self.gpa.free(pt);
                 n.private_title = null;
+            }
+        }
+        for (self.held_approvals.items) |*h| {
+            if (h.private_title) |pt| {
+                std.crypto.secureZero(u8, pt);
+                self.gpa.free(pt);
+                h.private_title = null;
             }
         }
         for (&self.ring) |*slot| {
@@ -641,233 +908,14 @@ pub const OwnedNotifications = struct {
 };
 
 /// Dispatches `/events`, `/notifications`, `/notifications/settings`, and `/notifications/:id/seen`.
-pub fn dispatch(
-    d: *daemon_mod.Daemon,
-    req: *std.http.Server.Request,
-    method: std.http.Method,
-    path: []const u8,
-    query: []const u8,
-    client_fd: std.posix.fd_t,
-) (Allocator.Error || std.http.Server.Request.ExpectContinueError || std.Io.Reader.LimitedAllocError)!bool {
-    if (std.mem.eql(u8, path, "/events")) {
-        if (method != .GET) {
-            try routes.respondError(d.gpa, req, .method_not_allowed, "method not allowed");
-            return true;
-        }
-        if (grants.isShareGrantRequest(req, query)) {
-            try routes.respondError(d.gpa, req, .forbidden, "share grant not permitted on /events");
-            return true;
-        }
-        try handleEventStream(d, req, query, client_fd);
-        return true;
-    }
-    if (std.mem.eql(u8, path, "/notifications")) {
-        if (method != .GET) {
-            try routes.respondError(d.gpa, req, .method_not_allowed, "method not allowed");
-            return true;
-        }
-        const flags = d.engine.store.vaultFlags();
-        const locked = flags.initialized and !flags.unlocked;
-        var owned = try d.notify.listNotifications(d.gpa, locked);
-        defer owned.deinit();
-        try routes.respondJson(d.gpa, req, .ok, nw.NotificationsListResponse{ .notifications = owned.items });
-        return true;
-    }
-    if (std.mem.eql(u8, path, "/notifications/settings")) {
-        if (method == .GET) {
-            try routes.respondJson(d.gpa, req, .ok, d.notify.getSettings());
-            return true;
-        }
-        if (method == .PUT) {
-            const body = (try routes.readBody(d.gpa, req)) orelse {
-                try routes.respondError(d.gpa, req, .payload_too_large, "request body too large");
-                return true;
-            };
-            defer d.gpa.free(body);
-            const parsed = std.json.parseFromSlice(nw.NotificationSettings, d.gpa, body, .{
-                .ignore_unknown_fields = true,
-            }) catch {
-                try routes.respondError(d.gpa, req, .bad_request, "invalid notification settings JSON");
-                return true;
-            };
-            defer parsed.deinit();
-            d.notify.updateSettings(parsed.value);
-            try routes.respondJson(d.gpa, req, .ok, d.notify.getSettings());
-            return true;
-        }
-        try routes.respondError(d.gpa, req, .method_not_allowed, "method not allowed");
-        return true;
-    }
-    if (std.mem.startsWith(u8, path, "/notifications/") and std.mem.endsWith(u8, path, "/seen")) {
-        if (method != .POST) {
-            try routes.respondError(d.gpa, req, .method_not_allowed, "method not allowed");
-            return true;
-        }
-        const nid = path["/notifications/".len .. path.len - "/seen".len];
-        if (nid.len == 0 or std.mem.findScalar(u8, nid, '/') != null) {
-            try routes.respondError(d.gpa, req, .bad_request, "invalid notification id");
-            return true;
-        }
-        if (!d.notify.markSeen(nid)) {
-            try routes.respondError(d.gpa, req, .not_found, "notification not found");
-            return true;
-        }
-        try routes.respondJson(d.gpa, req, .ok, protocol.OkResponse{});
-        return true;
-    }
-    return false;
-}
+pub const dispatch = notify_http.dispatch;
 
-fn handleEventStream(
-    d: *daemon_mod.Daemon,
-    req: *std.http.Server.Request,
-    query: []const u8,
-    client_fd: std.posix.fd_t,
-) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
-    const query_after = parseQueryU64(query, "after");
-    const header_after = parseLastEventIdHeader(req);
-    const after_seq: u64 = header_after orelse query_after;
-    const req_epoch = parseQueryU64(query, "epoch");
-    const wait_ms = parseQueryU64(query, "wait_ms");
-    const deadline_ns: ?i96 = if (wait_ms > 0)
-        std.Io.Clock.awake.now(d.io).nanoseconds + @as(i96, @intCast(wait_ms)) * std.time.ns_per_ms
-    else
-        null;
-
-    var stream_buf: [4096]u8 = undefined;
-    var bw = try req.respondStreaming(&stream_buf, .{
-        .respond_options = .{
-            .status = .ok,
-            .extra_headers = &routes.sse_headers,
-        },
-    });
-    defer bw.end() catch |err| log.debug("/events SSE end: {t}", .{err});
-
-    var cursor: u64 = after_seq;
-    var last_ping_ns = std.Io.Clock.awake.now(d.io).nanoseconds;
-
-    // If caller supplied a prior `epoch` from before a daemon restart, emit `resync` immediately (`#48`).
-    if (req_epoch > 0 and req_epoch != d.notify.epoch) {
-        d.notify.mu.lockUncancelable(d.io);
-        const latest_now = d.notify.next_seq - 1;
-        d.notify.mu.unlock(d.io);
-        const ev_json = try std.json.Stringify.valueAlloc(d.gpa, nw.DaemonEvent{
-            .seq = latest_now,
-            .epoch = d.notify.epoch,
-            .ts_ms = nowUnixMs(d.io),
-            .type = "resync",
-        }, .{ .emit_null_optional_fields = false });
-        defer d.gpa.free(ev_json);
-        if (!writeSseFrame(&bw, latest_now, ev_json)) return;
-        cursor = latest_now;
-    }
-
-    while (!d.stop_flag.load(.acquire)) {
-        const flags = d.engine.store.vaultFlags();
-        const locked = flags.initialized and !flags.unlocked;
-
-        var resync = false;
-        var latest: u64 = cursor;
-        const frames = try d.notify.collectReplay(d.gpa, cursor, locked, &resync, &latest);
-        defer {
-            for (frames) |f| d.gpa.free(f.json);
-            if (frames.len > 0) d.gpa.free(frames);
-        }
-
-        if (resync) {
-            const ev_json = try std.json.Stringify.valueAlloc(d.gpa, nw.DaemonEvent{
-                .seq = latest,
-                .epoch = d.notify.epoch,
-                .ts_ms = nowUnixMs(d.io),
-                .type = "resync",
-            }, .{ .emit_null_optional_fields = false });
-            defer d.gpa.free(ev_json);
-            if (!writeSseFrame(&bw, latest, ev_json)) return;
-            cursor = latest;
-            continue;
-        }
-
-        if (frames.len > 0) {
-            for (frames) |f| {
-                if (!writeSseFrame(&bw, f.seq, f.json)) return;
-                cursor = f.seq;
-            }
-            if (latest > cursor) cursor = latest;
-            last_ping_ns = std.Io.Clock.awake.now(d.io).nanoseconds;
-            continue;
-        }
-
-        if (deadline_ns) |dl| {
-            if (std.Io.Clock.awake.now(d.io).nanoseconds >= dl) return;
-        }
-        if (clientDisconnected(client_fd)) return;
-
-        d.notify.mu.lockUncancelable(d.io);
-        if (!d.notify.stopping and d.notify.next_seq - 1 <= cursor) {
-            d.notify.cond.waitTimeout(d.io, &d.notify.mu, .{
-                .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake },
-            }) catch |err| switch (err) {
-                error.Timeout, error.Canceled => {},
-            };
-        }
-        const stopped = d.notify.stopping;
-        d.notify.mu.unlock(d.io);
-        if (stopped) return;
-
-        const now_ns = std.Io.Clock.awake.now(d.io).nanoseconds;
-        if (now_ns - last_ping_ns >= ping_interval_ns) {
-            bw.writer.writeAll(": ping\n\n") catch return;
-            bw.writer.flush() catch return;
-            bw.flush() catch return;
-            last_ping_ns = now_ns;
-        }
-    }
-}
-
-fn writeSseFrame(bw: *std.http.BodyWriter, seq: u64, json: []const u8) bool {
-    bw.writer.print("id: {d}\ndata: {s}\n\n", .{ seq, json }) catch return false;
-    bw.writer.flush() catch return false;
-    bw.flush() catch return false;
-    return true;
-}
-
-fn clientDisconnected(fd: std.posix.fd_t) bool {
-    if (fd < 0) return false;
-    var pfd = [_]std.posix.pollfd{.{
-        .fd = fd,
-        .events = std.posix.POLL.HUP | std.posix.POLL.ERR,
-        .revents = 0,
-    }};
-    const rc = std.posix.poll(&pfd, 0) catch return false;
-    return rc > 0 and (pfd[0].revents & (std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0;
-}
-
-fn parseLastEventIdHeader(req: *const std.http.Server.Request) ?u64 {
-    var it = req.iterateHeaders();
-    while (it.next()) |h| {
-        if (std.ascii.eqlIgnoreCase(h.name, "last-event-id")) {
-            const trimmed = std.mem.trim(u8, h.value, " \t");
-            return std.fmt.parseInt(u64, trimmed, 10) catch null;
-        }
-    }
-    return null;
-}
-
-fn parseQueryU64(query: []const u8, key: []const u8) u64 {
-    if (query.len == 0) return 0;
-    var it = std.mem.splitScalar(u8, query, '&');
-    while (it.next()) |kv| {
-        if (std.mem.startsWith(u8, kv, key) and kv.len > key.len and kv[key.len] == '=') {
-            return std.fmt.parseInt(u64, kv[key.len + 1 ..], 10) catch 0;
-        }
-    }
-    return 0;
-}
-
-fn nowUnixMs(io: std.Io) i64 {
+/// Returns current wall-clock Unix timestamp in milliseconds.
+pub fn nowUnixMs(io: std.Io) i64 {
     return @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_ms));
 }
 
 test {
     _ = @import("notify_test.zig");
+    _ = @import("notify_102_test.zig");
 }

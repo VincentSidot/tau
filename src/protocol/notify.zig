@@ -62,9 +62,9 @@ pub const NotificationSettings = struct {
     run_failed: bool = true,
     agent_done: bool = true,
     cron_done: bool = true,
-    /// Optional quiet-hours start hour in UTC (0..23; `null` disables quiet hours).
+    /// Optional quiet-hours start hour in local time (0..23; `null` disables quiet hours, `#102`).
     quiet_start_hour: ?u8 = null,
-    /// Optional quiet-hours end hour in UTC (0..23; supports wrapping midnight e.g. 22..7).
+    /// Optional quiet-hours end hour in local time (0..23; supports wrapping midnight e.g. 22..8, `#102`).
     quiet_end_hour: ?u8 = null,
     /// Minimum run duration in seconds before an attached turn triggers `answer_ready` (default 30 s).
     min_duration_s: u32 = 30,
@@ -80,7 +80,7 @@ pub const NotificationSettings = struct {
         };
     }
 
-    /// Returns `true` if `hour` (0..23 UTC) falls within configured quiet hours.
+    /// Returns `true` if `hour` (0..23 local time) falls within configured quiet hours (`#102`).
     pub fn isQuietHour(self: NotificationSettings, hour: u8) bool {
         const start = self.quiet_start_hour orelse return false;
         const end = self.quiet_end_hour orelse return false;

@@ -20,6 +20,7 @@ test "notify #56: fake-clock thresholds, quiet hours, dedup on reconnect, neutra
 
     var mgr = NotificationManager.init(gpa, io);
     defer mgr.deinit();
+    mgr.tz = .{ .fixed_offset_sec = 0 };
 
     mgr.updateSettings(.{
         .quiet_start_hour = 22,
@@ -96,6 +97,7 @@ test "daemon events #48/#64: per-frame SSE id, Last-Event-ID, after>latest resyn
 
     var mgr = NotificationManager.init(gpa, io);
     defer mgr.deinit();
+    mgr.tz = .{ .fixed_offset_sec = 0 };
 
     // 1. Private sessions (`p-*`) are never announced; locked redacts sensitive fields.
     mgr.emitSession("session_created", "p-secret-1", "Private title");
