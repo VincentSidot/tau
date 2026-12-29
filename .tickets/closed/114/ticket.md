@@ -1,7 +1,7 @@
 ---
 id: 114
 title: tau chat: the Models space shows the card as squares, who uses it, and the models by family, as the studio does
-status: IN_PROGRESS
+status: CLOSED
 priority: medium
 area: cli
 target: 
@@ -58,6 +58,7 @@ Everything is already given by the daemon: `GET /vram/status`, `POST /vram/polic
 - 2026-12-29 created (OPEN)
 - 2026-12-29 OPEN -> IN_PROGRESS
 - 2026-12-29 note: Implemented on branch 114-models-card; seen at 80x24, 90x44 and 170x42 against a fake daemon, and once reading the real card
+- 2026-12-29 IN_PROGRESS -> CLOSED: Merged 114-models-card onto main: Models space VRAM/RAM squares widget, families, modes/presets, and responsive layout
 
 ## Attachments
 - card.py.txt
