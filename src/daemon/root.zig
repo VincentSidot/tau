@@ -6,6 +6,7 @@ const protocol = @import("protocol");
 const store = @import("store");
 const llm = @import("llm");
 const core = @import("core");
+const voice = @import("voice");
 const routes = @import("routes.zig");
 const autonomy_routes = @import("autonomy_routes.zig");
 /// Frontend `client_tools` pending registry and payload parser.
@@ -133,6 +134,7 @@ pub const Daemon = struct {
     runs: runs_mod.RunRegistry,
     notify: notify_mod.NotificationManager,
     voice_hub: voice_ws_mod.VoiceHub = .{},
+    voice_catalog: voice.voices.VoiceCatalog = .{},
     warmer: mode_warm.ModeWarmer = .{},
     mcp_cfg_hashes: std.StringHashMapUnmanaged(u64) = .empty,
     session_event_streams: std.StringHashMapUnmanaged(u32) = .empty,
@@ -219,6 +221,7 @@ pub const Daemon = struct {
             self.io.sleep(.fromMilliseconds(10), .awake) catch break;
         }
         self.voice_hub.deinit(self.gpa);
+        self.voice_catalog.deinit(self.gpa);
         {
             var hit = self.mcp_cfg_hashes.keyIterator();
             while (hit.next()) |k| self.gpa.free(k.*);
@@ -909,6 +912,7 @@ test {
     _ = @import("voice_ws_82_test.zig");
     _ = @import("voice_ws_90_test.zig");
     _ = @import("voice_ws_93_test.zig");
+    _ = @import("voice_ws_126_test.zig");
     _ = @import("mcp_86_test.zig");
     _ = @import("dictated_85_test.zig");
     _ = @import("folders_87_test.zig");

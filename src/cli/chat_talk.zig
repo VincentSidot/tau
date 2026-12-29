@@ -84,8 +84,10 @@ pub const Talking = struct {
     voice: talk.Short = .of(""),
     /// The last one that could be loaded.
     good: talk.Short = .of(""),
-    /// What one speaks, by its code; nothing is the language of the voice.
+    /// What one speaks, by its code; nothing keeps the usual language.
     lang: talk.Short = .of(""),
+    /// Post-TTS audio effect (`none` or `robot`).
+    effect: talk.Short = .of(""),
     /// The thread is in sight instead of the cloud.
     thread: bool = false,
 
@@ -230,6 +232,7 @@ fn recall(m: *Model) void {
     if (m.state.talk) |asked| c = c.with(asked);
     t.voice = c.voice;
     t.lang = c.lang;
+    t.effect = c.effect;
     t.pace = c.pace;
     t.hands = c.hands_free;
 }
@@ -261,12 +264,11 @@ fn voiceSettings(m: *const Model) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(m.gpa);
     try out.print(m.gpa, "\"hands_free\":{},\"approvals\":\"ask\",\"speed\":{d}.{d:0>2}", .{ t.hands, t.pace / 100, t.pace % 100 });
-    var lang = t.lang;
+    const lang = t.lang;
     var voice = t.voice;
     if (t.voices.len > 0) {
         const v = &t.voices.list[t.voices.now];
         voice = v.id;
-        if (lang.len == 0) lang = v.lang;
     }
     if (voice.len > 0) {
         try out.appendSlice(m.gpa, ",\"voice\":");
@@ -275,6 +277,10 @@ fn voiceSettings(m: *const Model) Allocator.Error![]u8 {
     if (lang.len > 0) {
         try out.appendSlice(m.gpa, ",\"lang\":");
         try protocol.appendJsonString(m.gpa, &out, lang.slice());
+    }
+    if (t.effect.len > 0) {
+        try out.appendSlice(m.gpa, ",\"effect\":");
+        try protocol.appendJsonString(m.gpa, &out, t.effect.slice());
     }
     return out.toOwnedSlice(m.gpa);
 }
@@ -322,7 +328,7 @@ fn tellSettings(m: *Model, l: *talk.Talk) Allocator.Error!void {
     defer m.gpa.free(turn);
     const same_voice = std.mem.eql(u8, voice, t.told_voice);
     if (!same_voice) if (m.state.choices) |path| {
-        const c: talk_choices.Choices = .{ .voice = t.voice, .lang = t.lang, .pace = t.pace, .hands_free = t.hands };
+        const c: talk_choices.Choices = .{ .voice = t.voice, .lang = t.lang, .effect = t.effect, .pace = t.pace, .hands_free = t.hands };
         c.write(m.gpa, m.state.io, path);
     };
     if (same_voice and std.mem.eql(u8, turn, t.told_turn)) return;
@@ -425,6 +431,7 @@ pub fn take(m: *Model, told: talk.Told, ctx: *Ctx) Allocator.Error!void {
                 m.setToast(.info, "The voice you had is gone, this is another one");
             }
             t.good = if (t.voice.len > 0 or v.len == 0) t.voice else t.voices.slice()[t.voices.now].id;
+            if (t.effect.len == 0 and v.effect.len > 0) t.effect = v.effect;
             t.on = .live;
             if (!first) return;
             t.ready_ms = m.now_ms;

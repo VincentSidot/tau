@@ -874,7 +874,7 @@ const usage_text =
     \\  tau ls | sessions [--json]
     \\  tau send     -s <id> [-b <branch>] [--image <file>] [--tool-mode <m>] [--allowed-tools <a,b>] [--reasoning <lvl>] [--json] [<msg>]
     \\  tau chat     [-s <id>] [--cwd <dir>] [-b <branch>] [--persona <name>] [--desktop[=live|pip]] [--desktop-socket <p>] [--private|-p] [--plain] [--reasoning <lvl>] [--tool-mode <m>] [--allowed-tools <a,b>] [--thoughts]
-    \\               [--talk] [--voice <id>] [--lang <code>] [--speed <0.5..1.5>] [--hold] [--once]
+    \\               [--talk] [--voice <id>] [--lang <code>] [--effect <none|robot>] [--speed <0.5..1.5>] [--hold] [--once]
     \\  tau watch    [-s <id>] [--interval <ms>] [--socket <path> | --host <host:port>]
     \\  tau vault    status|init|unlock|lock|migrate|add-slot|rm-slot|export-session [--json]
     \\

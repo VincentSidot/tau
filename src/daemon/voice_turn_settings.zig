@@ -170,6 +170,7 @@ pub const ControlMsg = struct {
     type: []const u8 = "",
     lang: ?[]const u8 = null,
     voice: ?[]const u8 = null,
+    effect: ?[]const u8 = null,
     hands_free: ?bool = null,
     approvals: ?[]const u8 = null,
     speed: ?f32 = null,
@@ -190,6 +191,9 @@ pub fn extractControlMsg(obj: std.json.ObjectMap) ControlMsg {
     };
     if (obj.get("voice")) |v| if (v == .string) {
         out.voice = v.string;
+    };
+    if (obj.get("effect")) |v| if (v == .string) {
+        out.effect = v.string;
     };
     if (obj.get("hands_free")) |v| if (v == .bool) {
         out.hands_free = v.bool;
@@ -249,7 +253,7 @@ pub fn sessionHasSpokenPersona(d: *daemon_mod.Daemon, sid: []const u8) bool {
     return false;
 }
 
-/// Appends the complete `{"type":"ready","voices":[...],"voice":"...","turn":{...}}`
+/// Appends the complete `{"type":"ready","voices":[...],"voice":"...","effect":"...","turn":{...}}`
 /// JSON frame reflecting the effective turn settings in force (override > session mode > default).
 pub fn appendReadyFrameJson(
     d: *daemon_mod.Daemon,
@@ -257,6 +261,7 @@ pub fn appendReadyFrameJson(
     out: *std.ArrayList(u8),
     sid: []const u8,
     voice_name: []const u8,
+    effect: voice.robot.VoiceEffect,
     override: *const TurnSettings,
 ) Allocator.Error!void {
     // Resolve effective turn settings identically to `core.Engine.runTurnWithClientBridge`.
@@ -316,12 +321,17 @@ pub fn appendReadyFrameJson(
     }
     const eff_branch: ?[]const u8 = override.branch orelse (if (refs_opt) |r| r.refs.active_branch else null);
 
+    const offered = try d.voice_catalog.snapshotOffered(d.gpa, gpa, d.io, d.config.global_config_dir);
+    defer voice.voices.freeVoiceEntries(gpa, offered);
+
     try out.appendSlice(gpa, "{\"type\":\"ready\",\"voices\":");
-    const voices_json = try std.json.Stringify.valueAlloc(gpa, voice.voices.catalog, .{});
+    const voices_json = try std.json.Stringify.valueAlloc(gpa, offered, .{});
     defer gpa.free(voices_json);
     try out.appendSlice(gpa, voices_json);
     try out.appendSlice(gpa, ",\"voice\":");
     try protocol.appendJsonString(gpa, out, voice_name);
+    try out.appendSlice(gpa, ",\"effect\":");
+    try protocol.appendJsonString(gpa, out, effect.wireName());
 
     try out.appendSlice(gpa, ",\"turn\":{\"tool_mode\":");
     try protocol.appendJsonString(gpa, out, eff_tool_mode);

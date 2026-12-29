@@ -17,6 +17,7 @@ pub const max_pace = 150;
 pub const Asked = struct {
     voice: ?[]const u8 = null,
     lang: ?[]const u8 = null,
+    effect: ?[]const u8 = null,
     pace: ?u8 = null,
     hands_free: ?bool = null,
     /// One question, one answer, and it leaves.
@@ -26,7 +27,7 @@ pub const Asked = struct {
     pub fn parse(asked: *?Asked, rest: []const []const u8, i: *usize) error{ MissingValue, InvalidNumber }!bool {
         const f = rest[i.*];
         var out = asked.* orelse Asked{};
-        const takes = for ([_][]const u8{ "--voice", "--lang", "--speed" }) |name| {
+        const takes = for ([_][]const u8{ "--voice", "--lang", "--effect", "--speed" }) |name| {
             if (std.mem.eql(u8, f, name)) break true;
         } else false;
         if (takes) {
@@ -36,6 +37,7 @@ pub const Asked = struct {
             switch (f[2]) {
                 'v' => out.voice = value,
                 'l' => out.lang = value,
+                'e' => out.effect = value,
                 else => {
                     const n = std.fmt.parseFloat(f32, value) catch return error.InvalidNumber;
                     const percent = @round(n * 100);
@@ -59,10 +61,11 @@ pub const Asked = struct {
 pub const Choices = struct {
     voice: talk.Short = .of(""),
     lang: talk.Short = .of(""),
+    effect: talk.Short = .of(""),
     pace: u8 = 100,
     hands_free: bool = true,
 
-    const File = struct { voice: []const u8 = "", lang: []const u8 = "", pace: u8 = 100, hands_free: bool = true };
+    const File = struct { voice: []const u8 = "", lang: []const u8 = "", effect: []const u8 = "", pace: u8 = 100, hands_free: bool = true };
 
     /// Those of the last time, or the usual ones when there is no such file.
     pub fn read(gpa: Allocator, io: Io, path: []const u8) Choices {
@@ -77,7 +80,7 @@ pub const Choices = struct {
         };
         defer got.deinit();
         const f = got.value;
-        return .{ .voice = .of(f.voice), .lang = .of(f.lang), .pace = std.math.clamp(f.pace, min_pace, max_pace), .hands_free = f.hands_free };
+        return .{ .voice = .of(f.voice), .lang = .of(f.lang), .effect = .of(f.effect), .pace = std.math.clamp(f.pace, min_pace, max_pace), .hands_free = f.hands_free };
     }
 
     /// Changes what was asked for.
@@ -85,6 +88,7 @@ pub const Choices = struct {
         var out = self;
         if (asked.voice) |v| out.voice = .of(v);
         if (asked.lang) |l| out.lang = .of(l);
+        if (asked.effect) |e| out.effect = .of(e);
         if (asked.pace) |p| out.pace = p;
         if (asked.hands_free) |h| out.hands_free = h;
         return out;
@@ -96,7 +100,7 @@ pub const Choices = struct {
     }
 
     fn put(self: *const Choices, gpa: Allocator, io: Io, path: []const u8) !void {
-        const text = try std.json.Stringify.valueAlloc(gpa, File{ .voice = self.voice.slice(), .lang = self.lang.slice(), .pace = self.pace, .hands_free = self.hands_free }, .{});
+        const text = try std.json.Stringify.valueAlloc(gpa, File{ .voice = self.voice.slice(), .lang = self.lang.slice(), .effect = self.effect.slice(), .pace = self.pace, .hands_free = self.hands_free }, .{});
         defer gpa.free(text);
         const dir = Io.Dir.cwd();
         if (std.Io.Dir.path.dirname(path)) |d| try dir.createDirPath(io, d);

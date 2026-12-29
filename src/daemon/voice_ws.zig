@@ -25,12 +25,17 @@ const mcp_routes = @import("mcp_routes.zig");
 const log = std.log.scoped(.voice);
 const Allocator = std.mem.Allocator;
 
-/// Handles `GET /voices`: returns the canonical voice catalog with languages (`#77`).
+/// Handles `GET /voices`: returns the hot-reloaded voice catalog with languages and effects (`#77`, `#126`).
 pub fn handleListVoices(
     d: *daemon_mod.Daemon,
     req: *std.http.Server.Request,
 ) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
-    try routes.respondJson(d.gpa, req, .ok, voice.voices.VoicesResponse{});
+    const offered = try d.voice_catalog.snapshotOffered(d.gpa, d.gpa, d.io, d.config.global_config_dir);
+    defer voice.voices.freeVoiceEntries(d.gpa, offered);
+    try routes.respondJson(d.gpa, req, .ok, voice.voices.VoicesResponse{
+        .voices = offered,
+        .effects = &voice.robot.effects_catalog,
+    });
 }
 
 /// Active voice WebSocket connection tracked by `VoiceHub` (re-exported from `voice_features.zig`).
@@ -257,7 +262,7 @@ pub fn handleVoiceWs(
                     backend_ctx.replaceTurnSettings(ts);
                     if (sess_opt) |s| {
                         s.setThinking("");
-                        sink_ctx.sendReadyFrame(null);
+                        sink_ctx.sendReadyFrame(null, null);
                     }
                 } else if (std.mem.eql(u8, cm.type, "talk")) {
                     if (sess_opt == null) {
@@ -349,6 +354,7 @@ fn startSession(
 
     const lang = if (cm.lang) |l| (if (l.len > 0) l else "fr") else "fr";
     const vname = if (cm.voice) |v| (if (v.len > 0) v else voice.voices.default_voice) else voice.voices.default_voice;
+    const eff: voice.robot.VoiceEffect = if (cm.effect) |ef| voice.robot.VoiceEffect.parse(ef) else .none;
     const hf = cm.hands_free orelse true;
     const approvals = sanitizeApprovals(cm.approvals);
 
@@ -358,6 +364,7 @@ fn startSession(
         .{
             .voice = vname,
             .lang = lang,
+            .effect = eff,
             .speed = cm.speed orelse 1.0,
             .thinking = "",
             .hands_free = hf,
@@ -379,6 +386,7 @@ fn startSession(
 fn applyStartUpdates(sess: *voice.VoiceSession, cm: voice_ts.ControlMsg) void {
     if (cm.lang) |l| if (l.len > 0) sess.setLang(l);
     if (cm.voice) |v| if (v.len > 0) sess.setVoice(v);
+    if (cm.effect) |ef| sess.setEffect(voice.robot.VoiceEffect.parse(ef));
     if (cm.hands_free) |hf| sess.setHandsFree(hf);
     if (cm.approvals) |ap| sess.setApprovals(sanitizeApprovals(ap));
     if (cm.speed) |sp| sess.setSpeed(sp);
@@ -395,6 +403,7 @@ const WsHostSink = struct {
     voice_mu: std.Io.Mutex = .init,
     last_voice_buf: [64]u8 = @splat(0),
     last_voice_len: usize = 0,
+    last_effect: voice.robot.VoiceEffect = .none,
 
     fn asSink(self: *@This()) voice.HostSink {
         return .{
@@ -411,7 +420,7 @@ const WsHostSink = struct {
         self.playback.waitUntilDone();
     }
 
-    fn sendReadyFrame(self: *@This(), voice_override: ?[]const u8) void {
+    fn sendReadyFrame(self: *@This(), voice_override: ?[]const u8, effect_override: ?voice.robot.VoiceEffect) void {
         var vbuf: [64]u8 = undefined;
         self.voice_mu.lockUncancelable(self.conn.io);
         if (voice_override) |v| {
@@ -419,8 +428,12 @@ const WsHostSink = struct {
             @memcpy(self.last_voice_buf[0..n], v[0..n]);
             self.last_voice_len = n;
         }
+        if (effect_override) |ef| {
+            self.last_effect = ef;
+        }
         const vlen = self.last_voice_len;
         if (vlen > 0) @memcpy(vbuf[0..vlen], self.last_voice_buf[0..vlen]);
+        const eff_effect = self.last_effect;
         self.voice_mu.unlock(self.conn.io);
         const eff_voice: []const u8 = if (vlen > 0) vbuf[0..vlen] else voice.voices.default_voice;
 
@@ -431,7 +444,7 @@ const WsHostSink = struct {
         defer snap.deinit(a);
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(a);
-        voice_ts.appendReadyFrameJson(self.backend.daemon, a, &out, self.backend.sid, eff_voice, &snap) catch return;
+        voice_ts.appendReadyFrameJson(self.backend.daemon, a, &out, self.backend.sid, eff_voice, eff_effect, &snap) catch return;
         _ = self.conn.sendText(out.items);
     }
 
@@ -458,7 +471,7 @@ const WsHostSink = struct {
                 _ = self.conn.sendText("{\"type\":\"warming\"}");
             },
             .ready => |r| {
-                self.sendReadyFrame(r.voice);
+                self.sendReadyFrame(r.voice, r.effect);
             },
             .state => |st| {
                 if (st == .transcribing or st == .thinking) self.playback.beginTurn();

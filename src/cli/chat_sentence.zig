@@ -21,10 +21,10 @@ const dropdown = tui.widgets.dropdown;
 const Option = dropdown.Option;
 
 /// What one part of a sentence is about.
-pub const Topic = enum { voice, tongue, pace, hands, sight, tools, guard, effort, folder, memory, drafts, shape, size, painter, steps, check, rounds, keeps };
+pub const Topic = enum { voice, tongue, pace, hands, sight, tools, guard, effort, effect, folder, memory, drafts, shape, size, painter, steps, check, rounds, keeps };
 
 /// Most parts a sentence has.
-pub const max_parts = 8;
+pub const max_parts = 9;
 
 /// A value of a setting: what the command takes, the words of the sentence, and the list.
 const Way = struct { value: []const u8, words: []const u8, hint: []const u8 = "" };
@@ -56,13 +56,17 @@ const sights = [_]Way{
     .{ .value = "sees", .words = "sees your screen", .hint = "each time you speak, until the end of this conversation" },
 };
 const tongues = [_]Way{
-    .{ .value = "", .words = "in its own language", .hint = "the one of the voice" },
+    .{ .value = "", .words = "in the usual language", .hint = "does not follow the voice" },
     .{ .value = "en", .words = "in English" },
     .{ .value = "fr", .words = "in French" },
     .{ .value = "de", .words = "in German" },
     .{ .value = "es", .words = "in Spanish" },
     .{ .value = "it", .words = "in Italian" },
     .{ .value = "pt", .words = "in Portuguese" },
+};
+const effects = [_]Way{
+    .{ .value = "none", .words = "naturally", .hint = "no effect" },
+    .{ .value = "robot", .words = "like a robot", .hint = "metallic voice" },
 };
 const memories = [_]Way{
     .{ .value = "keep", .words = "keeps this thread" },
@@ -82,7 +86,7 @@ pub const Room = struct {
 
 /// The parts of the sentence as it is now.
 pub fn topics(m: *const Model) []const Topic {
-    if (m.talking.isOn()) return &.{ .voice, .tongue, .pace, .hands, .sight, .tools, .guard, .effort };
+    if (m.talking.isOn()) return &.{ .voice, .tongue, .pace, .hands, .sight, .tools, .guard, .effort, .effect };
     if (!m.imagine.on) {
         const files = chat_tools.reachesFiles(m);
         // A thread that began keeps its kind.
@@ -108,7 +112,7 @@ pub fn lead(t: Topic, first: bool) []const u8 {
     return switch (t) {
         .tools => if (first) "tau " else ", ",
         .voice => "tau speaks as ",
-        .pace, .hands, .sight => ", ",
+        .pace, .hands, .sight, .effect => ", ",
         .drafts => "tau draws ",
         .guard, .check, .steps => ", ",
         .keeps => ", then ",
@@ -146,7 +150,7 @@ pub fn wordsOf(m: *const Model, t: Topic, room: *Room) []const u8 {
             else => std.mem.print(&room.text, "retouches up to {d} times", .{n}) catch "retouches",
         } else "retouches as many times as it wants",
         .folder => chat_folder.word(m, &room.text),
-        .tongue, .hands, .sight, .tools, .guard, .effort, .memory, .keeps => "",
+        .tongue, .hands, .sight, .tools, .guard, .effort, .effect, .memory, .keeps => "",
     };
 }
 
@@ -192,7 +196,7 @@ pub fn choices(m: *const Model, t: Topic, room: *Room) dropdown.Choices {
             return .{ .options = o[0..2] };
         },
         .folder => return chat_folder.choices(m, o),
-        .tongue, .hands, .sight, .tools, .guard, .effort, .memory, .keeps => return .{ .options = &.{} },
+        .tongue, .hands, .sight, .tools, .guard, .effort, .effect, .memory, .keeps => return .{ .options = &.{} },
     }
 }
 
@@ -209,7 +213,7 @@ pub fn take(m: *Model, t: Topic, out: dropdown.Outcome, ctx: *Ctx) Allocator.Err
             .pace => m.talking.pace = @intCast(n),
             .drafts => ui.drafts = @intCast(n),
             .rounds => ui.rounds = @intCast(n),
-            .voice, .tongue, .hands, .sight, .tools, .guard, .effort, .folder, .memory, .shape, .size, .painter, .steps, .check, .keeps => {},
+            .voice, .tongue, .hands, .sight, .tools, .guard, .effort, .effect, .folder, .memory, .shape, .size, .painter, .steps, .check, .keeps => {},
         },
         .take => |i| switch (t) {
             .voice => {
@@ -223,6 +227,7 @@ pub fn take(m: *Model, t: Topic, out: dropdown.Outcome, ctx: *Ctx) Allocator.Err
             .tools => if (i < tools.len) try chat_agents.handleSlashTui(m, .{ .allow = tools[i].value }, ctx) else try chat_tools.toggle(m, i - tools.len),
             .guard => try chat_agents.handleSlashTui(m, .{ .guard = guards[i].value }, ctx),
             .effort => try chat_agents.handleSlashTui(m, .{ .reasoning = efforts[i].value }, ctx),
+            .effect => m.talking.effect = .of(effects[i].value),
             .folder => try chat_folder.choose(m, i, ctx.io),
             .memory => if ((i == 1) != m.state.private) {
                 _ = try chat_start.renew(m, i == 1, ctx.io);
@@ -267,6 +272,7 @@ fn waysOf(t: Topic) ?[]const Way {
         .tools => &tools,
         .guard => &guards,
         .effort => &efforts,
+        .effect => &effects,
         .memory => &memories,
         .keeps => &pictures,
         .voice, .pace, .folder, .drafts, .shape, .size, .painter, .steps, .check, .rounds => null,
@@ -281,6 +287,7 @@ fn current(m: *const Model, t: Topic) []const u8 {
         .tools => @tagName(chat_tools.base(m)),
         .guard => m.sandbox_badge.guardSlice(),
         .effort => m.state.reasoning orelse "default",
+        .effect => if (std.ascii.eqlIgnoreCase(m.talking.effect.slice(), "robot")) "robot" else "none",
         .memory => if (m.state.private) "private" else "keep",
         .keeps => if (m.imagine.forgets) "private" else "keep",
         .voice, .pace, .folder, .drafts, .shape, .size, .painter, .steps, .check, .rounds => "",

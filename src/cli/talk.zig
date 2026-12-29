@@ -47,14 +47,16 @@ pub const Voices = struct {
     len: usize = 0,
     /// The one that speaks.
     now: usize = 0,
+    /// Active post-TTS effect echoed by the daemon (`none` or `robot`).
+    effect: Short = .of("none"),
 
     /// All of them.
     pub fn slice(self: *const Voices) []const Voice {
         return self.list[0..self.len];
     }
 
-    fn of(entries: []const Message.Entry, now: []const u8) Voices {
-        var out: Voices = .{};
+    fn of(entries: []const Message.Entry, now: []const u8, effect: []const u8) Voices {
+        var out: Voices = .{ .effect = .of(if (effect.len > 0) effect else "none") };
         for (entries) |e| {
             if (out.len == most) break;
             out.list[out.len] = .{ .id = .of(e.id), .lang = .of(e.lang), .label = .of(if (e.label.len > 0) e.label else e.id) };
@@ -448,7 +450,7 @@ pub const Talk = struct {
                     self.mic = devices.audio.MicStream.start(self.gpa, self.io, .{ .ctx = self, .onSamplesFn = onSamples, .onEndFn = onDeaf }) catch return .no_microphone;
                     self.live.store(true, .release);
                 }
-                self.tell(.{ .ready = .of(m.voices, m.voice) });
+                self.tell(.{ .ready = .of(m.voices, m.voice, m.effect) });
             },
             .heard => self.tell(.{ .heard = .{ .text = try self.gpa.dupe(u8, m.text), .agent = std.mem.eql(u8, m.source, "task") } }),
             .say => self.tell(.{ .say = .{ .from = m.from, .to = m.to, .at_ms = m.at_ms } }),
@@ -565,6 +567,7 @@ const Message = struct {
     type: []const u8 = "",
     state: []const u8 = "",
     voice: []const u8 = "",
+    effect: []const u8 = "",
     text: []const u8 = "",
     code: []const u8 = "",
     component: []const u8 = "",

@@ -5,6 +5,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const protocol = @import("protocol");
+const voice = @import("voice");
 const daemon_mod = @import("root.zig");
 const routes = @import("routes.zig");
 
@@ -75,7 +76,8 @@ pub fn handleAudioDecide(
     try req.respond(raw_json, .{ .status = .ok, .extra_headers = &json_headers });
 }
 
-/// Proxies streaming chunked TTS `POST /v1/audio/speech` to `neutrino-serve`.
+/// Proxies streaming chunked TTS `POST /v1/audio/speech` to `neutrino-serve`,
+/// optionally applying the shared post-TTS audio effect (`#126`).
 pub fn handleAudioSpeech(
     d: *daemon_mod.Daemon,
     req: *std.http.Server.Request,
@@ -86,8 +88,18 @@ pub fn handleAudioSpeech(
     };
     defer d.gpa.free(body);
 
-    const is_wav = std.mem.find(u8, body, "\"wav\"") != null and std.mem.find(u8, body, "\"pcm\"") == null;
+    const parsed_req = try parseSpeechEffectAndStrip(d.gpa, body);
+    defer if (parsed_req.owned_upstream) |buf| d.gpa.free(buf);
+    const upstream_body = parsed_req.owned_upstream orelse body;
+    const effect = parsed_req.effect;
+
+    const is_wav = std.mem.find(u8, upstream_body, "\"wav\"") != null and std.mem.find(u8, upstream_body, "\"pcm\"") == null;
     const hdrs: []const std.http.Header = if (is_wav) &wav_headers else &pcm_headers;
+
+    if (effect == .robot and is_wav) {
+        try handleAudioSpeechRobotWav(d, req, upstream_body);
+        return;
+    }
 
     var stream_buf: [8192]u8 = undefined;
     var bw = try req.respondStreaming(&stream_buf, .{
@@ -99,12 +111,13 @@ pub fn handleAudioSpeech(
 
     const StreamRelay = struct {
         bw: *std.http.BodyWriter,
+        effect: voice.robot.VoiceEffect,
+        robot_fx: voice.robot.RobotFilter = .{},
+        emitted: bool = false,
         failed: bool = false,
 
-        fn onChunk(ctx: *anyopaque, bytes: []const u8) bool {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            if (self.failed) return false;
-            self.bw.writer.writeAll(bytes) catch {
+        fn writeChunk(self: *@This(), data: []const u8) bool {
+            self.bw.writer.writeAll(data) catch {
                 self.failed = true;
                 return false;
             };
@@ -118,9 +131,28 @@ pub fn handleAudioSpeech(
             };
             return true;
         }
+
+        fn onChunk(ctx: *anyopaque, bytes: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.failed or bytes.len == 0) return !self.failed;
+            if (self.effect == .none) return self.writeChunk(bytes);
+
+            var out_buf: [4096]u8 = undefined;
+            var pos: usize = 0;
+            while (pos < bytes.len) {
+                const n_in = @min(bytes.len - pos, out_buf.len - 2);
+                const n_out = self.robot_fx.processPcm16LeBytes(bytes[pos .. pos + n_in], &out_buf);
+                pos += n_in;
+                if (n_out > 0) {
+                    self.emitted = true;
+                    if (!self.writeChunk(out_buf[0..n_out])) return false;
+                }
+            }
+            return true;
+        }
     };
-    var relay: StreamRelay = .{ .bw = &bw };
-    d.http_llm.proxyAudioSpeechStream(body, .{ .ctx = &relay, .onChunkFn = StreamRelay.onChunk }) catch |err| switch (err) {
+    var relay: StreamRelay = .{ .bw = &bw, .effect = effect };
+    d.http_llm.proxyAudioSpeechStream(upstream_body, .{ .ctx = &relay, .onChunkFn = StreamRelay.onChunk }) catch |err| switch (err) {
         error.Cancelled => {
             req.head.keep_alive = false;
             return;
@@ -130,11 +162,86 @@ pub fn handleAudioSpeech(
             return;
         },
     };
+    if (!relay.failed and effect == .robot and relay.emitted) {
+        var tail_buf: [voice.robot.tail_bytes]u8 = undefined;
+        const tn = relay.robot_fx.flushTailPcm16LeBytes(&tail_buf);
+        _ = relay.writeChunk(tail_buf[0..tn]);
+    }
     if (!relay.failed) {
         bw.end() catch |err| {
             log.warn("failed ending audio speech relay: {t}", .{err});
         };
     }
+}
+
+const ParsedSpeechEffect = struct {
+    effect: voice.robot.VoiceEffect = .none,
+    owned_upstream: ?[]u8 = null,
+};
+
+fn parseSpeechEffectAndStrip(gpa: Allocator, body: []const u8) Allocator.Error!ParsedSpeechEffect {
+    if (std.mem.find(u8, body, "\"effect\"") == null) return .{};
+    var parsed = std.json.parseFromSlice(std.json.Value, gpa, body, .{}) catch return .{};
+    defer parsed.deinit();
+    if (parsed.value != .object) return .{};
+    const obj = &parsed.value.object;
+    const eff: voice.robot.VoiceEffect = if (obj.get("effect")) |ev|
+        (if (ev == .string) voice.robot.VoiceEffect.parse(ev.string) else .none)
+    else
+        return .{};
+    _ = obj.swapRemove("effect");
+    const stripped = try std.json.Stringify.valueAlloc(gpa, parsed.value, .{});
+    return .{ .effect = eff, .owned_upstream = stripped };
+}
+
+fn handleAudioSpeechRobotWav(
+    d: *daemon_mod.Daemon,
+    req: *std.http.Server.Request,
+    upstream_body: []const u8,
+) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    const Collect = struct {
+        gpa: Allocator,
+        buf: std.ArrayList(u8) = .empty,
+        oom: bool = false,
+
+        fn onChunk(ctx: *anyopaque, bytes: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.buf.items.len + bytes.len > (64 << 20)) return false;
+            self.buf.appendSlice(self.gpa, bytes) catch {
+                self.oom = true;
+                return false;
+            };
+            return true;
+        }
+    };
+    var col: Collect = .{ .gpa = d.gpa };
+    defer col.buf.deinit(d.gpa);
+    d.http_llm.proxyAudioSpeechStream(upstream_body, .{ .ctx = &col, .onChunkFn = Collect.onChunk }) catch |err| {
+        if (col.oom) return error.OutOfMemory;
+        try respondAudioError(d.gpa, req, err);
+        return;
+    };
+    if (col.oom) return error.OutOfMemory;
+
+    const raw = col.buf.items;
+    if (raw.len >= 44 and std.mem.eql(u8, raw[0..4], "RIFF") and std.mem.eql(u8, raw[8..12], "WAVE")) {
+        const pcm_in = raw[44..];
+        const out_pcm_len = (pcm_in.len / 2) * 2 + (if (pcm_in.len >= 2) voice.robot.tail_bytes else 0);
+        const wav_out = try d.gpa.alloc(u8, 44 + out_pcm_len);
+        defer d.gpa.free(wav_out);
+        @memcpy(wav_out[0..44], raw[0..44]);
+        std.mem.writeInt(u32, wav_out[4..8], @intCast(36 + out_pcm_len), .little);
+        std.mem.writeInt(u32, wav_out[40..44], @intCast(out_pcm_len), .little);
+
+        var fx: voice.robot.RobotFilter = .{};
+        const n_body = fx.processPcm16LeBytes(pcm_in, wav_out[44..]);
+        if (pcm_in.len >= 2) {
+            _ = fx.flushTailPcm16LeBytes(wav_out[44 + n_body ..]);
+        }
+        try req.respond(wav_out, .{ .status = .ok, .extra_headers = &wav_headers });
+        return;
+    }
+    try req.respond(raw, .{ .status = .ok, .extra_headers = &wav_headers });
 }
 
 /// Proxies `POST /v1/audio/warm` to pre-load VoXtream3 voice caches.
