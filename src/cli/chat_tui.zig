@@ -312,6 +312,7 @@ pub const ChatTuiModel = struct {
         self.pending_immediate = null;
         self.imagine.on = false;
         self.imagine.given = "auto";
+        self.imagine.given_size = false;
         for (self.queued_messages.items) |*q| q.deinit(self.gpa);
         self.queued_messages.clearRetainingCapacity();
         for (self.entries.items) |*e| e.deinit(self.gpa);
@@ -755,6 +756,7 @@ test {
     _ = @import("chat_kit.zig");
     _ = @import("chat_doing.zig");
     _ = @import("chat_sentence.zig");
+    _ = @import("chat_size.zig");
     _ = @import("chat_sessions.zig");
     _ = @import("chat_shelf.zig");
     _ = @import("chat_feed.zig");

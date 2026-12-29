@@ -7,6 +7,7 @@ const http = @import("http");
 const chat = @import("chat.zig");
 const chat_entry = @import("chat_entry.zig");
 const chat_kit = @import("chat_kit.zig");
+const chat_size = @import("chat_size.zig");
 const chat_stream = @import("chat_stream.zig");
 const chat_tui = @import("chat_tui.zig");
 
@@ -19,16 +20,16 @@ pub const max_drafts = 8;
 /// Same, for the times it retouches.
 pub const max_rounds = 50;
 
-/// Formats of a picture: the first one leaves it to tau.
-pub const shapes = [_]struct { name: []const u8, hint: []const u8 = "" }{
+/// Formats of a picture, with their sides at one megapixel. The first one leaves it to tau.
+pub const shapes = [_]struct { name: []const u8, hint: []const u8 = "", w: f64 = 1024, h: f64 = 1024 }{
     .{ .name = "the format that fits", .hint = "tau chooses" },
     .{ .name = "1:1", .hint = "square" },
-    .{ .name = "4:3", .hint = "old screen" },
-    .{ .name = "3:2", .hint = "photograph" },
-    .{ .name = "16:9", .hint = "wide" },
-    .{ .name = "3:4", .hint = "upright" },
-    .{ .name = "2:3", .hint = "poster" },
-    .{ .name = "9:16", .hint = "phone" },
+    .{ .name = "4:3", .hint = "old screen", .w = 1200, .h = 896 },
+    .{ .name = "3:2", .hint = "photograph", .w = 1264, .h = 848 },
+    .{ .name = "16:9", .hint = "wide", .w = 1376, .h = 768 },
+    .{ .name = "3:4", .hint = "upright", .w = 896, .h = 1200 },
+    .{ .name = "2:3", .hint = "poster", .w = 848, .h = 1264 },
+    .{ .name = "9:16", .hint = "phone", .w = 768, .h = 1376 },
 };
 
 /// The start screen of a picture, and what one chose on it.
@@ -38,6 +39,8 @@ pub const ImagineUi = struct {
     drafts: u8 = 4,
     /// In `shapes`.
     shape: u8 = 0,
+    /// Megapixels. 0 is the usual size.
+    size: u8 = 0,
     kit: chat_kit.Kit = .{},
     check: bool = true,
     /// `null`: as many as it wants.
@@ -46,6 +49,8 @@ pub const ImagineUi = struct {
     forgets: bool = false,
     /// The format the thread on the page was started with.
     given: []const u8 = "auto",
+    /// A size was chosen for it.
+    given_size: bool = false,
 
     /// The format, as tau-imagine calls it.
     pub fn aspect(self: *const ImagineUi) []const u8 {
@@ -61,11 +66,14 @@ pub const ImagineUi = struct {
         };
     }
 
-    /// The orders of a first turn, to go after the last field of its body.
-    fn orders(self: *const ImagineUi, gpa: Allocator, out: *std.ArrayList(u8)) Allocator.Error!void {
+    /// The orders of a first turn, to go after the last field of its body. `from`: it starts from a
+    /// picture of the person, whose size it keeps.
+    pub fn orders(self: *const ImagineUi, gpa: Allocator, out: *std.ArrayList(u8), from: bool) Allocator.Error!void {
         const rounds: ?u8 = if (self.check) self.rounds else 0;
         try out.print(gpa, ",\"limits\":{{\"drafts\":{d},\"check\":{},\"rounds\":{?d}}},\"image\":{{\"aspect\":\"{s}\"", .{ self.drafts, self.check, rounds, self.aspect() });
-        try self.kit.orders(gpa, out);
+        const size = chat_size.chosen(self) orelse if (from) null else @as(u8, 1);
+        try out.print(gpa, ",\"megapixels\":{?d}", .{size});
+        try self.kit.orders(gpa, out, self.shape, size orelse 1);
         try out.append(gpa, '}');
     }
 };
@@ -162,8 +170,12 @@ pub fn turnBody(m: *Model, io: std.Io, content: []const u8, pngs: []const chat_s
     try out.appendSlice(gpa, plain[0 .. plain.len - 1]);
     // It keeps the orders with the picture: they are said once.
     if (first) {
-        try m.imagine.orders(gpa, &out);
+        try m.imagine.orders(gpa, &out, pngs.len > 0);
         m.imagine.given = m.imagine.aspect();
+        m.imagine.given_size = chat_size.chosen(&m.imagine) != null;
+    } else if (pngs.len > 0 and !m.imagine.given_size) {
+        // What is made from a picture sent later on keeps its size too.
+        try out.appendSlice(gpa, ",\"image\":{\"megapixels\":null}");
     }
     try out.append(gpa, '}');
     return out.toOwnedSlice(gpa);

@@ -5,6 +5,7 @@ const std = @import("std");
 const protocol = @import("protocol");
 const http = @import("http");
 const tui = @import("tui");
+const chat_size = @import("chat_size.zig");
 const chat_stream = @import("chat_stream.zig");
 const chat_tui = @import("chat_tui.zig");
 
@@ -69,7 +70,7 @@ fn writeAsks(w: *std.Io.Writer, steps: ?Span, guidance: ?Span) std.Io.Writer.Err
 /// A model that draws, as tau-imagine tells it.
 pub const Painter = struct {
     id: []const u8,
-    sizes: struct { max_pixels_now: u64 = 0 } = .{},
+    sizes: struct { max_pixels_now: u64 = 0, max_side: u32 = 2048 } = .{},
     default_steps: ?f64 = null,
     steps: ?Limit = null,
     guidance: ?Limit = null,
@@ -228,7 +229,8 @@ pub const Kit = struct {
         if (got.state == .ready and self.model.len > 0 and self.painterAt(self.model.slice()) == null) self.model = .{};
     }
 
-    fn painters(self: *const Kit) []const Painter {
+    /// The models that draw.
+    pub fn painters(self: *const Kit) []const Painter {
         return if (self.shelf.models) |p| p.value else &.{};
     }
 
@@ -286,7 +288,7 @@ pub const Kit = struct {
     }
 
     /// It can draw with all that was taken.
-    fn isAble(self: *const Kit, p: Painter) bool {
+    pub fn isAble(self: *const Kit, p: Painter) bool {
         if (self.model.len > 0 and !std.mem.eql(u8, p.id, self.model.slice())) return false;
         for (self.loras()) |*l| if (self.strengthOf(l) != null and !l.isFor(p.id)) return false;
         return true;
@@ -594,13 +596,13 @@ pub const Kit = struct {
         try tell(m, l, .{ .offered = true }, ctx);
     }
 
-    /// What is told of it to tau-imagine, after the format.
-    pub fn orders(self: *const Kit, gpa: Allocator, out: *std.ArrayList(u8)) Allocator.Error!void {
+    /// What is told of it to tau-imagine, after the format `shape` and the size, `mp` megapixels.
+    pub fn orders(self: *const Kit, gpa: Allocator, out: *std.ArrayList(u8), shape: u8, mp: u8) Allocator.Error!void {
         // Any model will do, unless only some of them can: then it is the first of these.
         var able: ?[]const u8 = null;
         var n: usize = 0;
         for (self.painters()) |p| {
-            const can = self.isAble(p) and for ([_]Kind{ .steps, .guidance }) |k| {
+            const can = self.isAble(p) and (mp == 1 or chat_size.can(p, shape, mp)) and for ([_]Kind{ .steps, .guidance }) |k| {
                 if (self.own(k)) |v| if (!p.span(k).has(v)) break false;
             } else true;
             if (!can) continue;
@@ -749,11 +751,11 @@ test "a model and its LoRAs are chosen in one list, and tell what does not go to
     _ = try harness.feedBytes("\x18i");
     _ = try harness.send(.{ .custom = .{ .painters = .read(gpa, test_capabilities, test_loras) } });
     try mock.expectOnPage(gpa, &harness, &.{ "the model that fits", "in the usual steps", "keeps the picture" });
-    try kit.orders(gpa, &out);
+    try kit.orders(gpa, &out, 0, 1);
     try std.testing.expectEqualStrings(",\"model\":\"auto\",\"loras\":[],\"steps\":null,\"guidance\":null", out.items);
 
     // The list stays while one takes LoRAs; what does not go with them says why, and is not taken.
-    _ = try harness.feedBytes("\t\t\t\r");
+    _ = try harness.feedBytes("\t\t\t\t\r");
     try mock.expectOnPage(gpa, &harness, &.{ "fast-one", "8 steps, up to 4 MP", "LoRAs", "none taken", "needs 4 to 8 steps, guidance 1", "1 more fit" });
     try mock.expectNotOnPage(gpa, &harness, "Gone");
     _ = try harness.feedBytes("\x1b[B\x1b[B\x1b[B\r");
@@ -766,7 +768,7 @@ test "a model and its LoRAs are chosen in one list, and tell what does not go to
     // Only one model can: it is named, the choice stays open.
     kit.steps = 6;
     out.clearRetainingCapacity();
-    try kit.orders(gpa, &out);
+    try kit.orders(gpa, &out, 0, 1);
     try std.testing.expectEqualStrings(",\"model\":\"fast-one\",\"loras\":[{\"id\":\"a/turbo\",\"strength\":0.9}],\"steps\":6,\"guidance\":null", out.items);
     try mock.expectOnPage(gpa, &harness, &.{"the model that fits"});
 
