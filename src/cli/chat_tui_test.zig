@@ -675,11 +675,11 @@ test "while tau works a strip tells what it reads, does and writes" {
 
     var work: chat_doing.Work = .{ .stage = .prefill, .done = 12288, .total = 40960, .tps = 1000 };
     _ = try harness.send(.{ .custom = .{ .progress = work } });
-    try expectOnPage(gpa, &harness, &.{ "Rereading the thread", "30 %, 29 s left" });
+    try expectOnPage(gpa, &harness, &.{ "Reading what you said", "30 %, 29 s left" });
 
     // The end of the reading and the first word both clear it.
     _ = try harness.send(.{ .custom = .{ .progress = null } });
-    try expectNotOnPage(gpa, &harness, "Rereading");
+    try expectNotOnPage(gpa, &harness, "s left");
     _ = try harness.send(.{ .custom = .{ .tool_start = try .init(gpa, "c1", "bash", "{\"cmd\":\"make check\"}", .run) } });
     try expectOnPage(gpa, &harness, &.{"Running make check"});
     _ = try harness.send(.{ .custom = .{ .tool_end = .{ .call_id = try gpa.dupe(u8, "c1"), .output = try gpa.dupe(u8, "ok"), .exit_code = 0 } } });

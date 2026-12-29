@@ -125,6 +125,8 @@ pub const Around = struct {
     lost: bool = false,
     /// Pictures sent with the words.
     pics: usize = 0,
+    /// Something was said before: the thread is read again.
+    again: bool = true,
     /// The drawing under way, in words.
     drawn: []const u8 = "",
     /// When the wait began.
@@ -189,7 +191,7 @@ pub fn tell(a: Around, out: *Doing) void {
             .context => "Getting ready",
             .save => "Putting the thread away",
             .vision => picture(@max(a.pics, std.math.lossyCast(usize, w.total))),
-            .prefill => if (!begun and w.total > 4000) "Rereading the thread" else words,
+            .prefill => if (!begun and a.again and w.total > 4000) "Rereading the thread" else words,
             .tools => if (w.detail_len > 0) std.mem.print(&out.text_buf, "Starting {s}", .{w.detail_buf[0..w.detail_len]}) catch "Starting the tools" else "Starting the tools",
             .decode, .other => words,
         };
@@ -208,6 +210,13 @@ pub fn tell(a: Around, out: *Doing) void {
         out.kind = .of(s.kind);
         out.since_ms = a.step_ms;
         if (a.drawn.len > 0) out.far("{s}", .{a.drawn}) else if (s.kind == .think and tps > 0) out.far("{d:.0} tokens/s", .{tps});
+        return;
+    };
+    if (a.work) |w| if (!begun and w.stage == .decode) {
+        // It has read all of it, and its first word is on its way.
+        out.text = "Thinking";
+        out.kind = .think;
+        out.since_ms = w.at_ms;
         return;
     };
     out.text = if (!begun and a.pics > 0) picture(a.pics) else words;
@@ -230,6 +239,9 @@ pub fn now(m: *const Model, out: *Doing) void {
         .drawn = if (m.drawing) |d| d.words(&buf) else "",
     };
     const all = m.entries.items;
+    a.again = for (all[0..all.len -| 2]) |*e| {
+        if (e.role == .user) break true;
+    } else false;
     if (all.len >= 2 and all[all.len - 2].role == .user) a.pics = all[all.len - 2].images.items.len;
     const turn = &m.reel.turn;
     if (all.len > 0 and all[all.len - 1].role == .assistant) {
@@ -313,6 +325,10 @@ test "each stage tau names has its words, and a number only when there is one" {
     const writes = told(gpa, "{\"stage\":\"decode\",\"tps\":118.4,\"stage_ms\":900}").?;
     try expectTold(.{ .work = writes, .answer_ms = 5 }, "Writing", "118 tokens/s", .write);
     try expectTold(.{ .work = writes, .step = .{ .kind = .think, .from = 0, .to = 1, .live = true }, .title = "Thinking" }, "Thinking", "118 tokens/s", .think);
+
+    // Read, and no word yet. The first message of a thread is not read again.
+    try expectTold(.{ .work = writes, .pics = 1 }, "Thinking", "", .think);
+    try expectTold(.{ .work = told(gpa, "{\"stage\":\"prefill\",\"total\":9629}").?, .again = false }, "Reading what you said", "", .read);
 
     // The clock is the one of the stage, not of each event.
     var next = told(gpa, "{\"stage\":\"load\"}").?;
