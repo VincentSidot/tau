@@ -14,6 +14,7 @@ const chat_know = @import("chat_know.zig");
 const chat_lend = @import("chat_lend.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_look = @import("chat_look.zig");
+const chat_models_space = @import("chat_models_space.zig");
 const chat_pictures = @import("chat_pictures.zig");
 const chat_notice = @import("chat_notice.zig");
 const chat_sessions = @import("chat_sessions.zig");
@@ -329,7 +330,11 @@ pub fn handleAsyncEvent(
             chat_look.arrived(self, &own, ctx);
         },
         .models_snapshot => |snap| {
-            self.model_ui.applySnapshot(snap);
+            chat_models_space.listed(self, snap);
+            ctx.markDirty();
+        },
+        .card => |told| {
+            chat_models_space.told(self, told);
             ctx.markDirty();
         },
         .model_action_done => |mev| {

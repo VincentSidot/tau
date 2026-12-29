@@ -39,7 +39,7 @@ pub const Space = enum {
 /// The space that is on the screen.
 pub fn current(m: *const Model) Space {
     if (m.sessions.open) return .sessions;
-    if (m.model_ui.list.open) return .models;
+    if (m.models.open) return .models;
     if (m.usage_modal_open) return .usage;
     if (m.know.open) return .knowledge;
     return if (chat_away.isPicture(m)) .imagine else .chat;
@@ -53,10 +53,15 @@ pub fn isOver(m: *const Model) bool {
     };
 }
 
+/// It has the whole window, without the thread or the line where one writes.
+pub fn isWhole(m: *const Model) bool {
+    return m.know.isReading() or (current(m) == .models and !m.approval_modal.open);
+}
+
 /// Goes back to the page.
 pub fn close(m: *Model) void {
     m.sessions.open = false;
-    m.model_ui.list.open = false;
+    m.models.open = false;
     m.usage_modal_open = false;
     chat_know.close(m);
     m.menu.open = false;
@@ -305,7 +310,7 @@ test "the marked name and the key of a new thread are there at every width, and 
         switch (here) {
             .chat, .imagine => {},
             .sessions => model.sessions.open = true,
-            .models => model.model_ui.list.open = true,
+            .models => model.models.open = true,
             .usage => model.usage_modal_open = true,
             .knowledge => model.know.open = true,
         }

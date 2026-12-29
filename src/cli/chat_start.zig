@@ -211,16 +211,16 @@ pub fn render(p: *Page) bool {
     const rows: u16 = if (big) 3 else 2;
     const space = chat_spaces.current(m);
     headline.title(&m.horizon.pictures, m.gpa, s, t, text_x, y, rows, if (m.dictate.isOn()) Page.dictating(m) else switch (space) {
-        .chat => .thread,
+        // The models have a page of their own.
+        .chat, .models => .thread,
         .imagine => .picture,
         .sessions => .sessions,
-        .models => .models,
         .usage => .usage,
         .knowledge => .knowledge,
     });
     y += rows + 1;
     switch (space) {
-        .chat, .imagine => {
+        .chat, .imagine, .models => {
             const first = y;
             y = sentence(p, y);
             if (m.dictate.isOn()) {
@@ -232,9 +232,6 @@ pub fn render(p: *Page) bool {
             }
         },
         .sessions => _ = s.putText(text_x, y, "All that was said, to read again or to go on with.", t.muted),
-        .models => if (m.telemetry.vram_total_mib == 0) {
-            _ = s.putText(text_x, y, "The card does not say what it holds.", t.muted);
-        } else p.card(s.sub(.{ .x = 0, .y = y, .w = p.w, .h = 2 })),
         .usage => _ = s.putText(text_x, y, "What this thread used, and what the card holds.", t.muted),
         .knowledge => _ = s.putText(text_x, y, "What tau keeps for good. What it proposes waits for your yes.", t.muted),
     }

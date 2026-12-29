@@ -10,7 +10,7 @@ const chat_tui_keys = @import("chat_tui_keys.zig");
 const chat_dictate = @import("chat_dictate.zig");
 const chat_doing = @import("chat_doing.zig");
 const chat_films = @import("chat_films.zig");
-const chat_models = @import("chat_models.zig");
+const chat_models_view = @import("chat_models_view.zig");
 const chat_entry = @import("chat_entry.zig");
 const chat_know_view = @import("chat_know_view.zig");
 const chat_look = @import("chat_look.zig");
@@ -21,7 +21,8 @@ const chat_talk_view = @import("chat_talk_view.zig");
 const dictation = @import("dictation.zig");
 
 const log = std.log.scoped(.chat);
-const Model = chat_tui.ChatTuiModel;
+/// What is drawn.
+pub const Model = chat_tui.ChatTuiModel;
 const Surface = tui.buffer.Surface;
 const Theme = tui.style.Theme;
 const Style = tui.style.Style;
@@ -78,9 +79,9 @@ pub fn renderView(self: *const Model, surf: Surface, theme: Theme) void {
     // The microphone stays open while one looks at a view over the conversation.
     const talks = m.talking.isOn() and !chat_spaces.isOver(m);
     const stage = !beside and chat_talk_view.isStage(m, w, h);
-    if (m.know.isReading()) {
+    if (chat_spaces.isWhole(m)) {
         p.header();
-        chat_know_view.render(&p);
+        if (m.know.isReading()) chat_know_view.render(&p) else chat_models_view.render(&p);
         return p.line();
     }
     if (!m.talking.isOn() and chat_start.isShown(m) and !m.agents.zoomed and chat_start.render(&p)) {
@@ -190,7 +191,7 @@ pub const Page = struct {
     /// Rows of the header: under the bar, the name of the thread has a row of its own, except in a
     /// window so wide that it stands in the bar, or so low that it is left out.
     fn headRows(m: *const Model, w: u16, h: u16) u16 {
-        const named = !m.know.isReading() and (m.talking.isOn() or !chat_start.isShown(m));
+        const named = !chat_spaces.isWhole(m) and (m.talking.isOn() or !chat_start.isShown(m));
         return if (named and w < tui.layout.side_from and h >= 12) 2 else 1;
     }
 
@@ -199,7 +200,7 @@ pub const Page = struct {
         const m = p.m;
         const t = p.theme;
         const edge = p.bar.width() -| 2;
-        const named = p.starting or m.know.isReading();
+        const named = p.starting or chat_spaces.isWhole(m);
         var bufs: [4][64]u8 = undefined;
         const now = p.states(&bufs);
         // Without a row of its own, the first of the states still has a place.
@@ -287,7 +288,7 @@ pub const Page = struct {
     // -- bottom
 
     /// Where one writes, under what the microphone does.
-    fn writing(p: *Page) void {
+    pub fn writing(p: *Page) void {
         const m = p.m;
         const rows = p.writingRows();
         p.top = p.h - 2 - rows;
@@ -349,13 +350,6 @@ pub const Page = struct {
             const x = at.putText(0, 0, q[0], t.text);
             if (x == 0) _ = at.putText(0, 0, q[1], t.muted);
             at.setCursor(x, 0, !m.sessions.open or m.palette.open or m.sessions.hand.on == .nothing);
-            return;
-        }
-        if (m.model_ui.list.open) {
-            _ = p.surf.putText(margin_x, y, "τ", t.muted);
-            var x = at.putText(0, 0, answers, t.muted);
-            x += at.putText(x, 0, p.modelName() orelse "nothing yet", t.fill(.write));
-            if (m.model_ui.force) _ = at.putText(x + 2, 0, "even if something runs", t.ink(.run));
             return;
         }
         const words = std.mem.trimStart(u8, m.editor.slice(), " \t");
@@ -437,7 +431,7 @@ pub const Page = struct {
     }
 
     /// The list that is open, if there is one.
-    fn drawers(p: *Page) void {
+    pub fn drawers(p: *Page) void {
         const m = p.m;
         const t = p.theme;
         m.usage_modal_rect = .empty;
@@ -461,9 +455,6 @@ pub const Page = struct {
             var buf: [64]u8 = undefined;
             const list = m.know.drawerOf(&buf);
             list.render(p.take(@min(free, list.height(if (p.h > 40) 16 else 8))), t, &m.know);
-        } else if (m.model_ui.list.open) {
-            p.keys = "enter loads   u frees the card   f even if busy";
-            p.models(free);
         } else if (m.usage_modal_open) {
             p.keys = "r asks again   esc closes";
             const modal: tui.widgets.UsageModal = .{
@@ -485,28 +476,6 @@ pub const Page = struct {
             if (size.h == 0) return;
             pop.render(p.take(size.h).sub(.{ .x = text_x, .y = 0, .w = size.w, .h = size.h }), t);
         }
-    }
-
-    /// The models tau can answer with, under the name of the one it has. Over a thread they open
-    /// above it, with the memory of the card.
-    fn models(p: *Page, free: u16) void {
-        const ui = &p.m.model_ui;
-        var room: chat_models.Room = .{};
-        const all = ui.choices(&room);
-        const want = ui.list.height(all);
-        const start = p.under;
-        const with_card = start == null and free >= want + 3;
-        const at = p.take(@min(free, want + if (with_card) @as(u16, 3) else 0));
-        if (with_card) p.card(at);
-        const surf = if (start) |y| p.surf.sub(.{ .x = 0, .y = y - 1, .w = p.w, .h = p.h - y + 1 }) else at;
-        ui.list.render(surf, p.theme, .{ .x = text_x + answers.len, .y = if (start == null) surf.height() else 0, .w = 1, .h = 1 }, all);
-    }
-
-    /// What fills the memory of the card, on the first two rows of `at`.
-    pub fn card(p: *Page, at: Surface) void {
-        const m = p.m;
-        const tel = m.telemetry.toModalData(m.state.model, m.state.session_id, m.state.branch, m.streaming);
-        tui.widgets.usage_modal.renderCard(at.sub(.{ .x = 0, .y = 0, .w = p.edge, .h = 2 }), p.theme, tel);
     }
 
     /// Gives the `rows` above what is already there, and an empty one in between.
@@ -725,8 +694,6 @@ pub fn drawPicture(p: *Page, surf: Surface, at: tui.buffer.Rect, img: *const cha
         surf.drawMosaic(at, small, at.w, at.h, 0);
     } else surf.fill(at, ' ', p.theme.code_block);
 }
-
-const answers = "answers with ";
 
 const Leader = struct {
     keys: []const [2][]const u8 = &chat_tui_keys.leader_keys,

@@ -16,6 +16,7 @@ const chat_doing = @import("chat_doing.zig");
 const chat_feed = @import("chat_feed.zig");
 const chat_films = @import("chat_films.zig");
 const chat_models = @import("chat_models.zig");
+const chat_models_space = @import("chat_models_space.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_pictures = @import("chat_pictures.zig");
 const chat_send = @import("chat_send.zig");
@@ -83,6 +84,8 @@ pub const ChatTuiModel = struct {
     usage_modal_open: bool = false,
     usage_modal_rect: tui.buffer.Rect = .empty,
     model_ui: chat_models.ModelUiState = .{},
+    /// The space of the models and of who sits on the card.
+    models: chat_models_space.Space = .{},
     approval_modal: tui.widgets.ApprovalModal = .{},
     sandbox_badge: chat_perms.SandboxBadgeState = .{},
     palette: tui.widgets.CommandPalette = .{},
@@ -491,7 +494,7 @@ pub const ChatTuiModel = struct {
                     if (m.kind == .press and m.button == .left) try chat_talk.press(self, m.col, m.row, ctx);
                     return;
                 }
-                if (self.model_ui.list.open) return self.model_ui.handleMouse(self, m, ctx);
+                if (self.models.open) return chat_models_space.handleMouse(self, m, ctx);
                 if (self.usage_modal_open) {
                     if (m.kind == .press and m.button == .left) {
                         const r = self.usage_modal_rect;
@@ -572,6 +575,7 @@ pub const ChatTuiModel = struct {
         if (chat_start.isShown(self)) chat_kit.refresh(self, ctx);
         if (self.sessions.open or chat_start.isShown(self)) chat_sessions.refresh(self, ctx);
         chat_know.refresh(self, ctx);
+        chat_models_space.clock(self, ctx);
         // Real time, not a count of ticks: a busy moment must not make the countdown late.
         const was = self.last_tick_ms orelse self.now_ms - tick_ms;
         self.last_tick_ms = self.now_ms;
@@ -773,6 +777,9 @@ test {
     _ = @import("chat_lend.zig");
     _ = @import("chat_sheet.zig");
     _ = @import("chat_know_view.zig");
+    _ = @import("chat_family.zig");
+    _ = @import("chat_card.zig");
+    _ = @import("chat_models_test.zig");
     _ = @import("chat_tools.zig");
     _ = @import("chat_spaces.zig");
     _ = @import("chat_start.zig");

@@ -14,7 +14,6 @@ pub const Title = enum {
     thread,
     picture,
     sessions,
-    models,
     usage,
     knowledge,
     listening,
@@ -25,7 +24,6 @@ pub const Title = enum {
             .thread => "Start a thread",
             .picture => "Start a picture",
             .sessions => "Sessions",
-            .models => "Models",
             .usage => "Usage",
             .knowledge => "Knowledge",
             .listening => "Listening",
@@ -38,7 +36,6 @@ pub const Title = enum {
             .thread => &thread_letters,
             .picture => &picture_letters,
             .sessions => &sessions_letters,
-            .models => &models_letters,
             .usage => &usage_letters,
             .knowledge => &knowledge_letters,
             .listening => &listening_letters,
@@ -78,16 +75,6 @@ const sessions_letters = [_][]const u8{
     "....#.#.........#.....#...#...#...#.#...#.....#",
     "#...#.#...#.#...#.#...#...#...#...#.#...#.#...#",
     ".###...###...###...###..#####..###..#...#..###.",
-};
-const models_letters = [_][]const u8{
-    "#...#...........#.......###........",
-    "#...#...........#.........#........",
-    "##.##..###...##.#..###....#....###.",
-    "#.#.#.#...#.#..##.#...#...#...#...#",
-    "#.#.#.#...#.#...#.#####...#....###.",
-    "#...#.#...#.#...#.#.......#.......#",
-    "#...#.#...#.#..##.#...#...#...#...#",
-    "#...#..###...##.#..###..#####..###.",
 };
 const usage_letters = [_][]const u8{
     "#...#........................",

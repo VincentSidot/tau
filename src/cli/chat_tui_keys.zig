@@ -10,6 +10,7 @@ const chat_films = @import("chat_films.zig");
 const chat_know = @import("chat_know.zig");
 const chat_lend = @import("chat_lend.zig");
 const chat_look = @import("chat_look.zig");
+const chat_models_space = @import("chat_models_space.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_sessions = @import("chat_sessions.zig");
 const chat_shelf = @import("chat_shelf.zig");
@@ -85,7 +86,7 @@ pub const palette_commands = [_]tui.widgets.command_palette.PaletteItem{
     .{ .id = "session_away", .label = "Archive a session", .description = "ctrl+z brings it back", .keybind = "F3 ctrl+a" },
     .{ .id = "sessions_old", .label = "Archived sessions", .description = "see them, take one out", .keybind = "F3 tab" },
     .{ .id = "session_delete", .label = "Delete a session", .description = "for good, asks first", .keybind = "F3 ctrl+d" },
-    .{ .id = "open_models", .label = "Models", .description = "load one, free the card", .keybind = "F4" },
+    .{ .id = "open_models", .label = "Models", .description = "load one, see who is on the card", .keybind = "F4" },
     .{ .id = "open_usage", .label = "Usage", .description = "tokens, card, memory, speed", .keybind = "F5" },
     .{ .id = "open_knowledge", .label = "Knowledge", .description = "what tau knows, what it proposes", .keybind = "F6" },
     .{ .id = "start_new", .label = "New", .description = "an empty thread, or picture in Imagine", .keybind = "F7" },
@@ -283,8 +284,8 @@ pub fn handleKey(
         return;
     }
 
-    // 3. Interactive `/model` picker modal takes priority when open.
-    if (self.model_ui.handleKey(self, k, ctx)) return;
+    // 3. The models take every key while they are open.
+    if (chat_models_space.handleKey(self, k, ctx)) return;
 
     // 4. The list of the sessions, then the start screen.
     if (try chat_sessions.handleKey(self, k, ctx)) return;

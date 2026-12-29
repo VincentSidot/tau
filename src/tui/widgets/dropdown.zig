@@ -16,14 +16,13 @@ const long = 8;
 const max_rows = 12;
 const max_name = 40;
 
-/// One value. `on`: it is the one in use; `coming`: it is on its way. `note` is said under the
-/// list while the value is the chosen one.
+/// One value. `on`: it is the one in use. `note` is said under the list while the value is the
+/// chosen one.
 pub const Option = struct {
     name: []const u8,
     hint: []const u8 = "",
     note: []const u8 = "",
     on: bool = false,
-    coming: bool = false,
     /// It goes on and off by itself, and the list stays.
     many: bool = false,
     /// The list stays, for what comes under it.
@@ -45,8 +44,6 @@ pub const Choices = struct {
     number: ?Number = null,
     /// What one may type, when who opened the list looks for it: the options are then the answer.
     free: []const u8 = "",
-    /// Letters are keys of who opened it: `/` comes before what is searched.
-    letters: bool = false,
     /// Said when there is no option at all.
     empty: []const u8 = "",
 
@@ -83,8 +80,6 @@ pub const Dropdown = struct {
     typed: drawer.Query = .{},
     /// The number was out of its limits.
     refused: bool = false,
-    /// `/` was pressed: letters search.
-    finding: bool = false,
     /// First option on the screen, and where the options are drawn.
     first: usize = 0,
     rows: Rect = .empty,
@@ -120,11 +115,7 @@ pub const Dropdown = struct {
     pub fn handleKey(self: *Dropdown, choices: Choices, k: input.KeyEvent) Outcome {
         const n = self.count(choices);
         switch (k.code) {
-            .escape => {
-                if (!self.finding) return self.close(.closed);
-                self.finding = false;
-                self.typed.len = 0;
-            },
+            .escape => return self.close(.closed),
             .up, .down => {
                 // What is searched stays while one walks in what was found.
                 if (choices.number != null) self.typed.len = 0;
@@ -149,10 +140,6 @@ pub const Dropdown = struct {
                 }
                 const digit = c >= '0' and c <= '9';
                 if (k.isCtrlC()) return self.close(.closed);
-                if (choices.letters and !self.finding) {
-                    self.finding = c == '/' and choices.searched();
-                    return .none;
-                }
                 const wanted = if (choices.number != null) digit and self.typed.len < 9 else choices.free.len > 0 or choices.searched();
                 if (wanted or k.mods.ctrl) return self.write(choices, k);
             },
@@ -258,8 +245,8 @@ pub const Dropdown = struct {
                 .off = o.no,
                 .name = unicode.truncateToWidth(o.name, max_name).slice,
                 .detail = o.hint,
-                .hue = if (o.on or o.coming or (o.many and !o.no)) .write else null,
-                .hollow = !o.on and (o.coming or o.many),
+                .hue = if (o.on or (o.many and !o.no)) .write else null,
+                .hollow = !o.on and o.many,
             }, on);
         }
         if (self.first > 0) surf.putChar(x + w - 1, y + 1, '▲', theme.muted);
@@ -272,7 +259,7 @@ pub const Dropdown = struct {
         var buf: [64]u8 = undefined;
         const at_x = x + 4;
         const chosen = if (self.at(choices, self.selected)) |i| choices.options[i].note else "";
-        if (chosen.len > 0 and self.typed.len == 0 and !self.finding) {
+        if (chosen.len > 0 and self.typed.len == 0) {
             _ = surf.putText(at_x, y, unicode.truncateToWidth(chosen, w -| 6).slice, theme.muted);
             return;
         }
@@ -281,10 +268,10 @@ pub const Dropdown = struct {
         var typed = self.typed.text();
         while (unicode.displayWidth(typed) > room) typed = typed[std.unicode.utf8ByteSequenceLength(typed[0]) catch 1 ..];
         const n = surf.putText(at_x, y, typed, theme.accent);
-        if (self.typed.len > 0 or self.finding) surf.setCursor(at_x + n, y, true);
+        if (self.typed.len > 0) surf.setCursor(at_x + n, y, true);
         const words = if (choices.number) |f|
             std.mem.print(&buf, "{s} {d} to {d}", .{ if (self.refused) "only" else if (n == 0) "or type a number," else "from", f.min, f.max }) catch ""
-        else if (choices.free.len > 0) (if (n == 0) choices.free else if (at_x + n + 20 <= x + w) "tab goes into it" else "") else if (n > 0 or !choices.searched()) "" else if (choices.letters and !self.finding) "/ finds one" else "type to find one";
+        else if (choices.free.len > 0) (if (n == 0) choices.free else if (at_x + n + 20 <= x + w) "tab goes into it" else "") else if (n > 0 or !choices.searched()) "" else "type to find one";
         const wx = at_x + if (n == 0) 0 else n + 2;
         _ = surf.putText(wx, y, unicode.truncateToWidth(words, x + w -| (wx + 1)).slice, if (self.refused) theme.ink(.bad) else theme.muted);
     }

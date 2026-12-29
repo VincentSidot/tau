@@ -195,12 +195,6 @@ fn gib(mib: u64) f64 {
     return @as(f64, @floatFromInt(mib)) / 1024.0;
 }
 
-/// The memory of the card alone, on two rows.
-pub fn renderCard(surf: buffer.Surface, theme: style.Theme, telemetry: TelemetryData) void {
-    var p: Page = .{ .surf = surf, .theme = theme, .edge = surf.width() };
-    p.card(telemetry);
-}
-
 /// Writes one figure after the other, down to the end of the surface.
 const Page = struct {
     /// `null` only counts the rows.
