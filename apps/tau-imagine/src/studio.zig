@@ -42,6 +42,8 @@ pub const StudioConfig = struct {
     daemon_endpoint: protocol.Endpoint,
     taste_dir: []const u8,
     guides_dir: ?[]const u8 = null,
+    /// Optional explicit audit model configured on purpose (`TAU_IMAGINE_AUDIT_MODEL`, `#111`).
+    audit_model: ?[]const u8 = null,
 };
 
 /// Starts the blocking HTTP/1.1 + SSE Studio server on `cfg.listen`.
@@ -326,6 +328,7 @@ fn handleTurnProxy(
         .session_id = sid,
         .taste_dir = cfg.taste_dir,
         .guides_dir = cfg.guides_dir,
+        .audit_model = cfg.audit_model,
         .caps = &caps,
         .backend = http_be.backend(),
     };

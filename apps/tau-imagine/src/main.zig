@@ -352,11 +352,13 @@ pub fn main(init: std.process.Init) u8 {
             defer init.gpa.free(taste_dir);
             const guides_dir = guides.defaultGuidesDir(init.gpa, init.environ_map) catch return 1;
             defer init.gpa.free(guides_dir);
+            const audit_model = init.environ_map.get("TAU_IMAGINE_AUDIT_MODEL");
             return studio.serve(init.gpa, init.io, .{
                 .listen = listen_hp,
                 .daemon_endpoint = ep.endpoint,
                 .taste_dir = taste_dir,
                 .guides_dir = guides_dir,
+                .audit_model = if (audit_model) |am| (if (am.len > 0) am else null) else null,
             });
         },
         .run => |opt| {
@@ -370,7 +372,8 @@ pub fn main(init: std.process.Init) u8 {
             defer init.gpa.free(taste_dir);
             const guides_dir = guides.defaultGuidesDir(init.gpa, init.environ_map) catch return 1;
             defer init.gpa.free(guides_dir);
-            return runCliTurn(init.gpa, init.io, ep.endpoint, taste_dir, guides_dir, opt);
+            const audit_model = init.environ_map.get("TAU_IMAGINE_AUDIT_MODEL");
+            return runCliTurn(init.gpa, init.io, ep.endpoint, taste_dir, guides_dir, if (audit_model) |am| (if (am.len > 0) am else null) else null, opt);
         },
     }
 }
@@ -523,6 +526,7 @@ fn runCliTurn(
     endpoint: protocol.Endpoint,
     taste_dir: []const u8,
     guides_dir: []const u8,
+    audit_model: ?[]const u8,
     opt: anytype,
 ) u8 {
     var http_be: dc.HttpBackend = .{ .io = io, .endpoint = endpoint };
@@ -609,6 +613,7 @@ fn runCliTurn(
         .session_id = sid,
         .taste_dir = taste_dir,
         .guides_dir = guides_dir,
+        .audit_model = audit_model,
         .caps = &caps,
         .backend = http_be.backend(),
     };
@@ -901,4 +906,5 @@ test {
     _ = @import("imagine_92_test.zig");
     _ = @import("imagine_97_test.zig");
     _ = @import("imagine_101_test.zig");
+    _ = @import("imagine_111_test.zig");
 }

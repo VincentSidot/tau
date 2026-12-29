@@ -500,7 +500,7 @@ pub fn dispatch(
             }
         } else if (rest.len > 0) {
             if (method == .GET) {
-                try session_routes.handleGetSession(d, req, rest);
+                try session_routes.handleGetSession(d, req, rest, query);
                 return;
             }
             if (method == .PATCH) {

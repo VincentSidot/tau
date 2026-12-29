@@ -302,6 +302,8 @@ pub const ToolContext = struct {
     call_id: ?[]const u8 = null,
     taste_dir: []const u8,
     guides_dir: ?[]const u8 = null,
+    /// Optional explicit audit model configured on purpose (`TAU_IMAGINE_AUDIT_MODEL`, `#111`).
+    audit_model: ?[]const u8 = null,
     caps: *const dc.CapabilitiesInfo,
     backend: dc.Backend,
     inspected: std.ArrayList(InspectRecord) = .empty,
@@ -314,6 +316,26 @@ pub const ToolContext = struct {
         self.inspected.deinit(gpa);
         self.tracker.deinit(gpa);
         self.prompt_cache.deinit(gpa);
+    }
+
+    /// Resolves the live model bound to `self.session_id` via `self.backend.resolveSessionModel` (`#111`).
+    pub fn resolveThreadModel(self: *const ToolContext, gpa: Allocator) Allocator.Error!?[]u8 {
+        return self.backend.resolveSessionModel(gpa, self.session_id);
+    }
+
+    /// Returns whether `model_id` supports vision (`GET /models`, falling back to `caps.vision`
+    /// when `caps.llm_vision_known` is set), or `null` when unknown (`#111`).
+    pub fn modelSupportsVision(self: *const ToolContext, gpa: Allocator, model_id: ?[]const u8) Allocator.Error!?bool {
+        if (model_id) |m| {
+            if (try self.backend.getModelVision(gpa, m)) |v| return v;
+        }
+        if (self.caps.llm_vision_known) return self.caps.vision;
+        return null;
+    }
+
+    /// Executes a stateless `POST /complete` call scoped to this thread's live model (`#111`).
+    pub fn completeForThread(self: *const ToolContext, gpa: Allocator, req: protocol.CompleteRequest) dc.BackendError![]u8 {
+        return self.backend.completeForSession(gpa, self.session_id, req);
     }
 };
 
@@ -656,6 +678,7 @@ fn execGenerateOrEdit(
         defer if (plan_opt) |*p| p.deinit();
         const edit_imgs_const: []const []const u8 = @ptrCast(ref_uris.items);
         written_opt = try pwriter.writePrompt(gpa, ctx.io, ctx.backend, ctx.caps, ctx.guides_dir, &ctx.prompt_cache, .{
+            .session_id = ctx.session_id,
             .brief = base_prompt,
             .model_id = eff_model,
             .aspect_hint = eff_aspect,

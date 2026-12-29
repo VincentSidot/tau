@@ -74,6 +74,8 @@ pub const WrittenPrompt = struct {
 
 /// Input bundle passed to `writePrompt`.
 pub const WriteRequest = struct {
+    /// Thread session ID used to resolve the live thread LLM model (`#111`).
+    session_id: []const u8 = "",
     brief: []const u8,
     model_id: ?[]const u8 = null,
     aspect_hint: ?[]const u8 = null,
@@ -130,7 +132,7 @@ pub fn writePrompt(
 
     while (attempt < 2) : (attempt += 1) {
         const user_msg = retry_msg orelse base_user_msg;
-        const reply = backend.complete(gpa, .{
+        const reply = backend.completeForSession(gpa, req.session_id, .{
             .system = guide.doc.body,
             .prompt = user_msg,
             .images = req.edit_images,

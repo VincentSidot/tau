@@ -25,6 +25,23 @@ pub const MockBackend = struct {
     require_edit_h: ?u32 = null,
     /// When `true`, `postImage` omits `"model"` from its JSON response (simulating streamed Neutrino without model, `#72.3`).
     omit_model_in_resp: bool = false,
+    /// Optional scripted per-call replies for `complete` (falls back to `complete_reply` when exhausted).
+    complete_queue: []const []const u8 = &.{},
+    complete_queue_pos: usize = 0,
+    /// Optional live model currently bound to the thread (`GET /sessions/:id?summary=1`, `#111`).
+    session_model: ?[]const u8 = null,
+    /// Optional per-model vision override (`GET /models`, `#111`).
+    model_vision: ?bool = null,
+    /// Last `.model` received by `complete()` (`#111`).
+    last_complete_model: ?[]u8 = null,
+    /// Last `.system` received by `complete()`.
+    last_complete_system: ?[]u8 = null,
+    /// Last `.prompt` received by `complete()`.
+    last_complete_prompt: ?[]u8 = null,
+    /// Last `.response_format_json` received by `complete()`.
+    last_complete_response_format: ?[]u8 = null,
+    /// Last `.max_tokens` received by `complete()`.
+    last_complete_max_tokens: ?u32 = null,
     complete_calls: u32 = 0,
     image_calls: u32 = 0,
     last_image_body: ?[]u8 = null,
@@ -33,6 +50,10 @@ pub const MockBackend = struct {
     /// Releases all stored in-memory artifacts.
     pub fn deinit(self: *MockBackend) void {
         if (self.last_image_body) |b| self.gpa.free(b);
+        if (self.last_complete_model) |m| self.gpa.free(m);
+        if (self.last_complete_system) |s| self.gpa.free(s);
+        if (self.last_complete_prompt) |p| self.gpa.free(p);
+        if (self.last_complete_response_format) |rf| self.gpa.free(rf);
         var it = self.files.iterator();
         while (it.next()) |e| {
             self.gpa.free(e.key_ptr.*);
@@ -51,6 +72,8 @@ pub const MockBackend = struct {
             .putArtifactFn = putArtifactImpl,
             .getArtifactFn = getArtifactImpl,
             .listArtifactsFn = listArtifactsImpl,
+            .getSessionModelFn = getSessionModelImpl,
+            .getModelVisionFn = getModelVisionImpl,
         };
     }
 
@@ -112,10 +135,37 @@ pub const MockBackend = struct {
         return try gpa.dupe(u8, "{\"scores\":[0.98]}");
     }
 
-    fn completeImpl(ctx: *anyopaque, gpa: Allocator, _: protocol.CompleteRequest) dc.BackendError![]u8 {
+    fn completeImpl(ctx: *anyopaque, gpa: Allocator, req: protocol.CompleteRequest) dc.BackendError![]u8 {
         const self: *MockBackend = @ptrCast(@alignCast(ctx));
         self.complete_calls += 1;
+        if (self.last_complete_model) |old| self.gpa.free(old);
+        self.last_complete_model = if (req.model) |m| try self.gpa.dupe(u8, m) else null;
+        if (self.last_complete_system) |old| self.gpa.free(old);
+        self.last_complete_system = if (req.system) |s| try self.gpa.dupe(u8, s) else null;
+        if (self.last_complete_prompt) |old| self.gpa.free(old);
+        self.last_complete_prompt = try self.gpa.dupe(u8, req.prompt);
+        if (self.last_complete_response_format) |old| self.gpa.free(old);
+        self.last_complete_response_format = if (req.response_format_json) |rf| try self.gpa.dupe(u8, rf) else null;
+        self.last_complete_max_tokens = req.max_tokens;
+        if (self.complete_queue_pos < self.complete_queue.len) {
+            const reply = self.complete_queue[self.complete_queue_pos];
+            self.complete_queue_pos += 1;
+            return try gpa.dupe(u8, reply);
+        }
         return try gpa.dupe(u8, self.complete_reply);
+    }
+
+    fn getSessionModelImpl(ctx: *anyopaque, gpa: Allocator, _: []const u8) dc.BackendError!?[]u8 {
+        const self: *MockBackend = @ptrCast(@alignCast(ctx));
+        if (self.session_model) |m| {
+            if (m.len > 0) return try gpa.dupe(u8, m);
+        }
+        return null;
+    }
+
+    fn getModelVisionImpl(ctx: *anyopaque, _: Allocator, _: []const u8) dc.BackendError!?bool {
+        const self: *MockBackend = @ptrCast(@alignCast(ctx));
+        return self.model_vision;
     }
 
     fn putArtifactImpl(ctx: *anyopaque, _: Allocator, _: []const u8, rel: []const u8, bytes: []const u8) dc.BackendError!void {

@@ -207,7 +207,7 @@ fn execExtractLayoutJson(
     defer gpa.free(usr);
 
     const imgs = [_][]const u8{uri};
-    const content = ctx.backend.complete(gpa, .{
+    const content = ctx.completeForThread(gpa, .{
         .system = sys,
         .prompt = usr,
         .images = &imgs,

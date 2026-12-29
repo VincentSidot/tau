@@ -356,3 +356,117 @@ test "daemon #68: GET /sessions/:id/plan returns rounds null and image_kept carr
     try std.testing.expect(std.mem.find(u8, sse, "\"type\":\"image_kept\"") != null);
     try std.testing.expect(std.mem.find(u8, sse, "\"reason\":\"no_progress\"") != null);
 }
+
+test "daemon #111: POST /complete without model uses active loaded model, then default_model, and GET /sessions/:id?summary=1 returns live model" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const llm = @import("llm");
+
+    const ModelCaptureLlm = struct {
+        gpa: std.mem.Allocator,
+        models: std.ArrayList([]u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            for (self.models.items) |m| self.gpa.free(m);
+            self.models.deinit(self.gpa);
+        }
+
+        fn completeStream(
+            raw: *anyopaque,
+            a: std.mem.Allocator,
+            req: llm.ChatRequest,
+            _: ?llm.DeltaSink,
+            _: *const std.atomic.Value(bool),
+        ) llm.Error!llm.CompletionResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.models.append(self.gpa, try self.gpa.dupe(u8, req.model));
+            return .{
+                .content = try a.dupe(u8, "ok"),
+                .reasoning = try a.dupe(u8, ""),
+                .tool_calls = &.{},
+                .stop_reason = .eos,
+            };
+        }
+
+        fn client(self: *@This()) llm.Client {
+            return .{ .ctx = self, .completeStreamFn = completeStream };
+        }
+    };
+
+    var cap: ModelCaptureLlm = .{ .gpa = gpa };
+    defer cap.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_abs);
+    const sock_path = try gpa.print("{s}/tau.sock", .{tmp_abs});
+    defer gpa.free(sock_path);
+    const sess_dir = try gpa.print("{s}/sessions", .{tmp_abs});
+    defer gpa.free(sess_dir);
+
+    var d = try daemon_mod.Daemon.bind(gpa, io, .{
+        .endpoint = .{ .unix = sock_path },
+        .sessions_dir = sess_dir,
+        .default_model = "model-default-a",
+        .llm_override = cap.client(),
+    });
+    defer d.deinit();
+
+    const sid = try d.engine.store.createSession(".", "model-active-b", "sys");
+    defer gpa.free(sid);
+
+    const ua = try std.Io.net.UnixAddress.init(sock_path);
+    const DCtx = struct {
+        d: *daemon_mod.Daemon,
+        fn serve(self: @This()) void {
+            for (0..6) |_| _ = self.d.serveOne();
+        }
+    };
+    const d_th = try std.Thread.spawn(.{}, DCtx.serve, .{DCtx{ .d = &d }});
+    var d_joined = false;
+    defer if (!d_joined) d_th.join();
+
+    // 1. No active model loaded -> falls back to default_model ("model-default-a").
+    const r1 = try test_http.postJson(gpa, io, ua, "/complete", "{\"prompt\":\"hi\"}");
+    defer gpa.free(r1);
+    try std.testing.expect(std.mem.find(u8, r1, "200 OK") != null);
+
+    // 2. Active model set to "model-active-b" -> /complete without model uses "model-active-b".
+    d.setActiveModel("model-active-b");
+    const r2 = try test_http.postJson(gpa, io, ua, "/complete", "{\"prompt\":\"hi\"}");
+    defer gpa.free(r2);
+    try std.testing.expect(std.mem.find(u8, r2, "200 OK") != null);
+
+    // 3. Explicit model in request always wins over active model.
+    const r3 = try test_http.postJson(gpa, io, ua, "/complete", "{\"model\":\"model-explicit-c\",\"prompt\":\"hi\"}");
+    defer gpa.free(r3);
+    try std.testing.expect(std.mem.find(u8, r3, "200 OK") != null);
+
+    // 4. Active model unloaded ("none") -> falls back to default_model ("model-default-a").
+    d.setActiveModel("none");
+    const r4 = try test_http.postJson(gpa, io, ua, "/complete", "{\"prompt\":\"hi\"}");
+    defer gpa.free(r4);
+    try std.testing.expect(std.mem.find(u8, r4, "200 OK") != null);
+
+    // 5. GET /sessions/:id?summary=1 reflects live model before and after setSessionModel.
+    const sum_path = try gpa.print("/sessions/{s}?summary=1", .{sid});
+    defer gpa.free(sum_path);
+    const r5 = try test_http.get(gpa, io, ua, sum_path);
+    defer gpa.free(r5);
+    try std.testing.expect(std.mem.find(u8, r5, "\"model\":\"model-active-b\"") != null);
+
+    try d.engine.store.setSessionModel(sid, "model-new-c");
+    const r6 = try test_http.get(gpa, io, ua, sum_path);
+    defer gpa.free(r6);
+    try std.testing.expect(std.mem.find(u8, r6, "\"model\":\"model-new-c\"") != null);
+
+    d_th.join();
+    d_joined = true;
+
+    try std.testing.expectEqual(@as(usize, 4), cap.models.items.len);
+    try std.testing.expectEqualStrings("model-default-a", cap.models.items[0]);
+    try std.testing.expectEqualStrings("model-active-b", cap.models.items[1]);
+    try std.testing.expectEqualStrings("model-explicit-c", cap.models.items[2]);
+    try std.testing.expectEqualStrings("model-default-a", cap.models.items[3]);
+}

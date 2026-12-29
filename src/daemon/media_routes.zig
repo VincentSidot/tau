@@ -58,9 +58,11 @@ pub fn handleComplete(
     };
     node_count += 1;
 
+    var model_buf: [128]u8 = undefined;
+    const eff_model = d.resolveModelSlice(cr.model, &model_buf);
     var cancel = std.atomic.Value(bool).init(false);
     var comp = d.activeLlmClient().completeStream(d.gpa, .{
-        .model = cr.model orelse d.config.default_model,
+        .model = eff_model,
         .nodes = nodes_buf[0..node_count],
         .tool_mode = "none",
         .reasoning_effort = cr.reasoning_effort,

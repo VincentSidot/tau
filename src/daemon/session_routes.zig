@@ -116,15 +116,13 @@ pub fn handleCreateSession(
         return;
     }
 
-    var cached_model_buf: [128]u8 = undefined;
-    const cached_model = d.activeModelSlice(&cached_model_buf);
+    var model_buf: [128]u8 = undefined;
     const mode_model: ?[]const u8 = if (owned_mode) |om| om.mode.model else null;
-    const model = parsed.model orelse mode_model orelse blk: {
-        if (cached_model) |cm| {
-            if (cm.len > 0 and !std.mem.eql(u8, cm, "none")) break :blk cm;
-        }
-        break :blk d.config.default_model;
-    };
+    const explicit_model: ?[]const u8 = if (parsed.model) |pm|
+        (if (pm.len > 0) pm else mode_model)
+    else
+        mode_model;
+    const model = d.resolveModelSlice(explicit_model, &model_buf);
     const resolved_persona: ?[]const u8 = if (parsed.persona) |p|
         protocol.prompts.get(p) orelse p
     else
@@ -306,27 +304,35 @@ pub fn handleInjectSessionSkill(
     });
 }
 
-/// Handles `GET /sessions/:id`.
+/// Handles `GET /sessions/:id` (pass `?summary=1` to omit conversation nodes).
 pub fn handleGetSession(
     d: *daemon_mod.Daemon,
     req: *std.http.Server.Request,
     sid: []const u8,
+    query: []const u8,
 ) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    const summary_only = if (routes.queryParam(query, "summary")) |v|
+        std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true")
+    else
+        false;
     d.mu.lockUncancelable(d.io);
     var refs = d.engine.store.loadRefs(sid) catch |err| {
         d.mu.unlock(d.io);
         try routes.respondStoreError(d.gpa, req, err);
         return;
     };
-    var nodes = d.engine.store.loadAllNodes(sid) catch |err| {
-        d.mu.unlock(d.io);
-        refs.deinit();
-        try routes.respondStoreError(d.gpa, req, err);
-        return;
-    };
+    var nodes_opt: ?store_mod.OwnedNodes = null;
+    if (!summary_only) {
+        nodes_opt = d.engine.store.loadAllNodes(sid) catch |err| {
+            d.mu.unlock(d.io);
+            refs.deinit();
+            try routes.respondStoreError(d.gpa, req, err);
+            return;
+        };
+    }
     d.mu.unlock(d.io);
     defer refs.deinit();
-    defer nodes.deinit();
+    defer if (nodes_opt) |*n| n.deinit();
 
     var sum_arena = std.heap.ArenaAllocator.init(d.gpa);
     defer sum_arena.deinit();
@@ -338,7 +344,7 @@ pub fn handleGetSession(
             d.engine.store.isSessionEncrypted(sid),
         ),
         .branches = refs.refs.branches,
-        .nodes = nodes.nodes,
+        .nodes = if (nodes_opt) |n| n.nodes else &.{},
     };
     try routes.respondJson(d.gpa, req, .ok, payload);
 }

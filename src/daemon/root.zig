@@ -317,6 +317,18 @@ pub const Daemon = struct {
         return out[0..self.active_model_len];
     }
 
+    /// Resolves the target LLM model using the shared daemon precedence (`#111`):
+    /// `explicit` (when non-empty) -> cached active model (when non-empty and not `"none"`) -> `config.default_model`.
+    pub fn resolveModelSlice(self: *Daemon, explicit: ?[]const u8, out: *[128]u8) []const u8 {
+        if (explicit) |m| {
+            if (m.len > 0) return m;
+        }
+        if (self.activeModelSlice(out)) |cm| {
+            if (cm.len > 0 and !std.mem.eql(u8, cm, "none")) return cm;
+        }
+        return self.config.default_model;
+    }
+
     /// Cancels every active turn and every running background sub-agent (used on forced model swap/unload).
     pub fn cancelAllWork(self: *Daemon) void {
         self.cancelAllSessions();

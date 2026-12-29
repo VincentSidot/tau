@@ -195,8 +195,29 @@ fn execAuditImage(
         \\- `recommended_op`: one of "accept" | "regenerate" | "edit" | "region" | "fork_ancestor".
     ;
 
+    // `#111`: Resolve the thread's live model (or explicit `audit_model` if configured on purpose)
+    // and check vision capability before calling `/complete` — never silently swap to `default_model`.
+    const explicit_audit: ?[]const u8 = if (ctx.audit_model) |am| (if (am.len > 0) am else null) else null;
+    var resolved_thread_model: ?[]u8 = null;
+    defer if (resolved_thread_model) |m| gpa.free(m);
+    const audit_model: ?[]const u8 = if (explicit_audit) |am| am else blk: {
+        resolved_thread_model = try ctx.resolveThreadModel(gpa);
+        break :blk resolved_thread_model;
+    };
+    if ((try ctx.modelSupportsVision(gpa, audit_model)) == false) {
+        const label = audit_model orelse "current thread model";
+        return .{
+            .output = try gpa.print(
+                "skipped: cannot audit image because model '{s}' does not support vision (no silent model swap). Proceed without visual audit or set TAU_IMAGINE_AUDIT_MODEL.",
+                .{label},
+            ),
+            .exit_code = 0,
+        };
+    }
+
     const imgs_const: []const []const u8 = @ptrCast(imgs.items);
-    const content = ctx.backend.complete(gpa, .{
+    const content = ctx.completeForThread(gpa, .{
+        .model = audit_model,
         .system = auditor_sys,
         .prompt = brief.items,
         .images = imgs_const,
@@ -350,7 +371,7 @@ fn execRefineImage(
         \\Quote any readable text verbatim in double quotes. Do NOT request changes or invent new elements.
     ;
     const ref_imgs = [_][]const u8{src_uri};
-    const raw_desc = ctx.backend.complete(gpa, .{
+    const raw_desc = ctx.completeForThread(gpa, .{
         .system = refiner_sys,
         .prompt = "Describe this image factually for a low-denoise refinement pass.",
         .images = &ref_imgs,
