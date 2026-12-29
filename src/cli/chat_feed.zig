@@ -82,3 +82,23 @@ test "only what changes something here is kept of what the daemon tells" {
     try std.testing.expect(read(gpa, "{\"seq\":6,\"type\":\"voice_ended\",\"session_id\":\"s-1\"}") == null);
     try std.testing.expect(read(gpa, "{") == null);
 }
+
+test "no sound while someone talks with tau in another window" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const chat_tui = @import("chat_tui.zig");
+    var state = try @import("chat_tui_test.zig").makeMockState(gpa, io, "s-mock-feed");
+    defer state.deinit();
+    var model = chat_tui.ChatTuiModel.init(gpa, &state);
+    defer model.deinit(io);
+    model.enable_network = false;
+    var harness = try tui.app.TestHarness(chat_tui.ChatTuiModel).init(gpa, io, &model, 80, 24, false);
+    defer harness.deinit();
+    try std.testing.expect(model.hears());
+    _ = try harness.send(.{ .custom = .conversation });
+    try std.testing.expect(!model.hears());
+    _ = try harness.send(.{ .custom = .{ .telemetry = .{ .voices = 1 } } });
+    try std.testing.expect(!model.hears());
+    _ = try harness.send(.{ .custom = .{ .telemetry = .{} } });
+    try std.testing.expect(model.hears());
+}

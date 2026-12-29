@@ -357,7 +357,7 @@ pub fn addSent(self: *ChatTuiModel, entry: *ChatEntry, id: u32, label: []const u
     try entry.images.append(self.gpa, .{ .image_id = id, .px_w = info.width, .px_h = info.height, .label = own_label, .png_bytes = own_png, .mosaic = mosaic });
 }
 
-/// Executes an inline `!cmd` local shell command in `self.state.cwd` without calling the LLM (`#38`).
+/// Executes an inline `!cmd` local shell command in `self.state.folder()` without calling the LLM (`#38`).
 pub fn launchLocalShell(
     self: *ChatTuiModel,
     cmd: []const u8,
@@ -372,7 +372,7 @@ pub fn launchLocalShell(
         return;
     }
     if (!self.enable_network) {
-        var res = try chat_shell.runLocalShellSync(self.gpa, ctx.io, self.state.cwd, cmd);
+        var res = try chat_shell.runLocalShellSync(self.gpa, ctx.io, self.state.folder(), cmd);
         defer res.deinit(self.gpa);
         const entry = try chat_shell.buildShellEntry(self.gpa, res.cmd, res.output, res.exit_code, res.cancelled);
         try self.entries.append(self.gpa, entry);
@@ -380,7 +380,7 @@ pub fn launchLocalShell(
         self.doc_version +%= 1;
         return;
     }
-    const cwd_dup = try self.gpa.dupe(u8, self.state.cwd);
+    const cwd_dup = try self.gpa.dupe(u8, self.state.folder());
     errdefer self.gpa.free(cwd_dup);
     const cmd_dup = try self.gpa.dupe(u8, cmd);
     errdefer self.gpa.free(cmd_dup);

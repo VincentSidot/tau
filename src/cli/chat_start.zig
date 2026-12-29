@@ -5,6 +5,7 @@ const std = @import("std");
 const tui = @import("tui");
 const chat = @import("chat.zig");
 const chat_away = @import("chat_away.zig");
+const chat_folder = @import("chat_folder.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_sentence = @import("chat_sentence.zig");
 const chat_sessions = @import("chat_sessions.zig");
@@ -50,7 +51,9 @@ fn walk(m: *Model, back: bool) void {
 
 /// Keys that go through a sentence and change it. Returns `false` for all the others.
 pub fn sentenceKey(m: *Model, k: tui.input.KeyEvent, ctx: *Ctx) Allocator.Error!bool {
-    if (k.code == .tab and !k.mods.ctrl and !k.mods.alt) {
+    // In the list of the folders it goes into one.
+    const goes_in = isOpen(m, .folder) and !k.mods.shift;
+    if (k.code == .tab and !k.mods.ctrl and !k.mods.alt and !goes_in) {
         walk(m, k.mods.shift);
         ctx.markDirty();
         return true;
@@ -72,11 +75,11 @@ pub fn sentenceKey(m: *Model, k: tui.input.KeyEvent, ctx: *Ctx) Allocator.Error!
             if (m.editor.slice().len > 0) return false;
             m.picked = .{ .choice = (m.picked.choice + if (k.code == .right) @as(u8, 1) else n - 1) % n };
         },
-        .down, .enter => openMenu(m),
+        .down, .enter => try openMenu(m),
         .escape => m.picked = .nothing,
         .char => |c| {
             if (c != ' ') return false;
-            openMenu(m);
+            try openMenu(m);
         },
         else => return false,
     }
@@ -86,7 +89,16 @@ pub fn sentenceKey(m: *Model, k: tui.input.KeyEvent, ctx: *Ctx) Allocator.Error!
 
 /// Keys of the start screen. Returns `false` for all those that belong to the page.
 pub fn handleKey(m: *Model, k: tui.input.KeyEvent, ctx: *Ctx) Allocator.Error!bool {
-    if (!isShown(m) or (m.autocomplete_open and m.autocomplete.matchCount() > 0)) return false;
+    if (m.approval_modal.open or (m.autocomplete_open and m.autocomplete.matchCount() > 0)) return false;
+    if (!isShown(m)) {
+        // In a thread the sentence comes with tab, and goes with the first word.
+        const comes = k.code == .tab and k.mods.eql(.none) and !m.agents.open and !m.state.draws;
+        if (m.picked != .choice and !comes) return false;
+        if (try sentenceKey(m, k, ctx)) return true;
+        m.picked = .nothing;
+        ctx.markDirty();
+        return false;
+    }
     if (try sentenceKey(m, k, ctx)) return true;
     if (k.mods.ctrl or k.mods.alt) return false;
     const empty = m.editor.slice().len == 0;
@@ -131,14 +143,16 @@ pub fn isOpen(m: *const Model, t: chat_sentence.Topic) bool {
     return m.menu.open and m.picked == .choice and topic(m) == t;
 }
 
-fn openMenu(m: *Model) void {
+fn openMenu(m: *Model) Allocator.Error!void {
+    m.menu.typed.len = 0;
+    if (topic(m) == .folder) try chat_folder.typedIn(m);
     var room: chat_sentence.Room = .{};
     m.menu.show(chat_sentence.choices(m, topic(m), &room));
 }
 
 /// A press on the page: on a word it opens its list, on a value it takes it.
 pub fn press(m: *Model, col: u16, row: u16, ctx: *Ctx) Allocator.Error!bool {
-    if (!isShown(m) and !m.talking.isOn()) return false;
+    if (!isShown(m) and !m.talking.isOn() and m.picked != .choice) return false;
     if (m.menu.open) {
         const t = topic(m);
         var room: chat_sentence.Room = .{};
@@ -152,7 +166,7 @@ pub fn press(m: *Model, col: u16, row: u16, ctx: *Ctx) Allocator.Error!bool {
     for (m.word_places[0..chat_sentence.topics(m).len], 0..) |r, i| {
         if (row != r.y or col < r.x or col >= r.x + r.w) continue;
         m.picked = .{ .choice = @intCast(i) };
-        openMenu(m);
+        try openMenu(m);
         return true;
     }
     return false;
@@ -170,16 +184,16 @@ fn pastCount(m: *const Model) u8 {
 pub fn renew(m: *Model, private: bool, io: std.Io) Allocator.Error!bool {
     const st = m.state;
     if (m.enable_network) {
-        const made = chat.createSession(m.gpa, io, st.endpoint, st.cwd, st.system, st.persona, st.model, private, st.plain, st.desktop_mode != null) orelse {
+        const made = chat.createSession(m.gpa, io, st.endpoint, st.newFolder(), st.system, st.persona, st.model, private, st.plain, st.desktop_mode != null) orelse {
             m.setToast(.err, "The daemon refused it");
             return false;
         };
-        defer m.gpa.free(made.id);
-        defer m.gpa.free(made.branch);
+        defer made.deinit(m.gpa);
         const guard = try m.gpa.dupe(u8, m.sandbox_badge.guardSlice());
         defer m.gpa.free(guard);
         m.leaveSession(io);
-        try st.setSession(made.id, made.branch);
+        try st.setSession(made.id, made.branch, made.cwd);
+        m.toolbox.moved();
         st.fresh = true;
         const out = try chat_perms.execPermissionsSlash(m.gpa, io, st, &m.sandbox_badge, .guard, guard);
         if (out.system_body) |b| m.gpa.free(b);
@@ -300,7 +314,7 @@ pub fn menu(p: *Page) void {
     m.menu.render(p.surf, p.theme, m.word_places[m.picked.choice], chat_sentence.choices(m, topic(m), &room));
 }
 
-/// The model that will answer, and the folder it works in.
+/// The model that will answer, and a key.
 fn about(p: *Page, y: u16) void {
     const m = p.m;
     const t = p.theme;
@@ -317,12 +331,10 @@ fn about(p: *Page, y: u16) void {
     const hint: []const u8 = switch (m.picked) {
         .choice => "enter shows all it can be",
         .past => "enter opens it",
-        .nothing => if (model == null) "ctrl+x l loads one" else std.Io.Dir.path.basename(m.state.cwd),
+        .nothing => if (model == null) "ctrl+x l loads one" else "ctrl+o talks",
     };
     x += 3;
-    if (x + 8 < p.edge) x += p.surf.putText(x, y, tui.unicode.truncateToWidth(hint, p.edge - x).slice, t.muted) + 3;
-    const talks = "ctrl+o talks";
-    if (m.picked == .nothing and model != null and x + talks.len < p.edge) _ = p.surf.putText(x, y, talks, t.muted);
+    if (x + 8 < p.edge) _ = p.surf.putText(x, y, tui.unicode.truncateToWidth(hint, p.edge - x).slice, t.muted);
 }
 
 /// The last threads, with the strip of their steps.

@@ -301,7 +301,7 @@ fn handleReasoning(st: *ChatState, arg_opt: ?[]const u8) void {
 }
 
 fn handleTools(st: *ChatState) void {
-    const enc = protocol.urlEncode(st.gpa, st.cwd) catch return;
+    const enc = protocol.urlEncode(st.gpa, st.folder()) catch return;
     defer st.gpa.free(enc);
     const path = st.gpa.print("/tools?cwd={s}", .{enc}) catch return;
     defer st.gpa.free(path);
@@ -533,12 +533,9 @@ fn handleTasks(st: *ChatState) void {
 }
 
 fn handleNewSession(st: *ChatState) void {
-    const created = chat.createSession(st.gpa, st.io, st.endpoint, st.cwd, st.system, st.persona, st.model, st.private, st.plain, st.desktop_mode != null) orelse return;
-    defer {
-        st.gpa.free(created.id);
-        st.gpa.free(created.branch);
-    }
-    st.setSession(created.id, created.branch) catch return;
+    const created = chat.createSession(st.gpa, st.io, st.endpoint, st.newFolder(), st.system, st.persona, st.model, st.private, st.plain, st.desktop_mode != null) orelse return;
+    defer created.deinit(st.gpa);
+    st.setSession(created.id, created.branch, created.cwd) catch return;
     st.setOwnedOpt(&st.staged_image, null) catch return;
     var buf: [160]u8 = undefined;
     const msg = std.mem.print(&buf, "{s}started fresh session {s}{s}\n", .{

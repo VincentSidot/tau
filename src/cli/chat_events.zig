@@ -8,10 +8,12 @@ const chat_stream = @import("chat_stream.zig");
 const chat_agents = @import("chat_agents.zig");
 const chat_dictate = @import("chat_dictate.zig");
 const chat_films = @import("chat_films.zig");
+const chat_folder = @import("chat_folder.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_look = @import("chat_look.zig");
 const chat_pictures = @import("chat_pictures.zig");
 const chat_shell = @import("chat_shell.zig");
+const chat_start = @import("chat_start.zig");
 const chat_talk = @import("chat_talk.zig");
 const chat_tools = @import("chat_tools.zig");
 const chat_tui = @import("chat_tui.zig");
@@ -50,6 +52,10 @@ pub fn handleAsyncEvent(
         },
         .toolbox => |snap| {
             try chat_tools.take(self, snap);
+            ctx.markDirty();
+        },
+        .folders => |got| {
+            try chat_folder.take(self, got, chat_start.isOpen(self, .folder));
             ctx.markDirty();
         },
         .conversation => {

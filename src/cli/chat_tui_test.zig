@@ -935,7 +935,7 @@ test "daemon-backed slash commands /tasks, /tree, /modes and non-2xx errors agai
     try std.testing.expect(modes_out.toast_level != .err);
 
     // 4. Non-2xx response (missing session on /tree) is surfaced as an error, not a valid tree.
-    try st.setSession("s-nonexistent", "main");
+    try st.setSession("s-nonexistent", "main", null);
     const err_out = try chat_stream.execDaemonSlash(gpa, io, &st, .tree);
     defer if (err_out.system_body) |b| gpa.free(b);
     try std.testing.expectEqual(tui.widgets.Toast.Level.err, err_out.toast_level);

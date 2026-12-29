@@ -96,6 +96,7 @@ pub fn renderView(self: *const Model, surf: Surface, theme: Theme) void {
         p.top = h - 3;
     } else {
         p.writing();
+        p.settings();
         p.strip();
         p.pending();
         p.floor = p.top;
@@ -105,7 +106,7 @@ pub fn renderView(self: *const Model, surf: Surface, theme: Theme) void {
     chat_look.mark(m, surf, theme);
     uploadImages(m, surf.screen);
     p.line();
-    if (talks) chat_start.menu(&p);
+    chat_start.menu(&p);
 }
 
 /// The agents, on the whole of `surf`. With `side`, a line stands on their left.
@@ -257,6 +258,16 @@ pub const Page = struct {
         p.top -|= if (large) 5 else 2;
         if (large) tui.widgets.headline.title(&m.horizon.pictures, m.gpa, p.surf, p.theme, text_x, p.top, 2, dictating(m));
         p.hearing(p.top + if (large) @as(u16, 3) else 0);
+    }
+
+    /// The sentence that says how tau behaves, above the line, once it was asked for.
+    fn settings(p: *Page) void {
+        if (p.m.picked != .choice) return;
+        const rows = chat_start.sentenceRows(p);
+        if (p.top < rows + 4) return;
+        p.top -= rows + 1;
+        _ = chat_start.sentence(p, p.top);
+        p.keys = if (p.m.menu.open) "enter takes it   esc closes" else "enter shows all it can be   tab the next   esc";
     }
 
     /// The word for what the microphone does.

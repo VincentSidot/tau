@@ -207,7 +207,8 @@ pub fn openSession(m: *Model, id: []const u8, io: std.Io) Allocator.Error!void {
     const own = try m.gpa.dupe(u8, id);
     defer m.gpa.free(own);
     m.leaveSession(io);
-    try m.state.setSession(own, "main");
+    try m.state.setSession(own, "main", about.cwd());
+    m.toolbox.moved();
     m.state.private = protocol.isPrivateSessionId(own);
     m.entries.deinit(m.gpa);
     m.entries = entries;

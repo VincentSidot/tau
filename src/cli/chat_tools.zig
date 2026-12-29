@@ -62,6 +62,12 @@ pub const Toolbox = struct {
         if (self.known) |*k| k.deinit();
     }
 
+    /// The thread works in another folder, which has other servers.
+    pub fn moved(self: *Toolbox) void {
+        self.fresh = false;
+        self.started = false;
+    }
+
     /// The servers one can choose.
     pub fn servers(self: *const Toolbox) []const Server {
         return if (self.known) |k| k.servers[0..@min(k.servers.len, max_servers)] else &.{};
@@ -79,7 +85,7 @@ pub fn refresh(m: *Model, ctx: *Ctx, open: bool) void {
     if ((box.fresh and !start) or !m.enable_network) return;
     box.fresh = true;
     if (start) box.started = true;
-    const cwd = m.gpa.dupe(u8, m.state.cwd) catch return;
+    const cwd = m.gpa.dupe(u8, m.state.folder()) catch return;
     ctx.spawn(fetchWorker, .{ m.gpa, ctx.io, m.state.endpoint, cwd, start, ctx.queue }) catch |err| {
         m.gpa.free(cwd);
         log.debug("tools not asked for: {t}", .{err});
@@ -185,6 +191,11 @@ pub fn words(m: *const Model, buf: []u8) ?[]const u8 {
     };
     if (n == 0) return null;
     return (if (n == 1) std.mem.print(buf, "{s} {s}", .{ lead, one }) else std.mem.print(buf, "{s} {d} servers", .{ lead, n })) catch lead;
+}
+
+/// tau has tools of its own, for the files of a folder.
+pub fn reachesFiles(m: *const Model) bool {
+    return base(m) != .none and hasOwn(m);
 }
 
 fn hasOwn(m: *const Model) bool {

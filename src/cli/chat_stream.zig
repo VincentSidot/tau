@@ -15,6 +15,7 @@ const chat_autonomy = @import("chat_autonomy.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_imagine = @import("chat_imagine.zig");
 const chat_pictures = @import("chat_pictures.zig");
+const chat_folder = @import("chat_folder.zig");
 const chat_sessions = @import("chat_sessions.zig");
 const chat_tools = @import("chat_tools.zig");
 const chat_shell = @import("chat_shell.zig");
@@ -233,6 +234,7 @@ pub const ChatAsyncEvent = union(enum) {
     full_picture: chat_pictures.Full,
     sessions: chat_sessions.Snapshot,
     toolbox: chat_tools.Snapshot,
+    folders: chat_folder.Listing,
     /// Someone begins to talk with tau, in this window or in another program.
     conversation,
     /// The MCP servers may be others.
@@ -247,7 +249,7 @@ pub const ChatAsyncEvent = union(enum) {
     /// Comes from the turn that is followed, not from the daemon in general.
     pub fn isOfTurn(self: ChatAsyncEvent) bool {
         return switch (self) {
-            .telemetry, .tasks_snapshot, .models_snapshot, .model_action_done, .shell_done, .picture, .full_picture, .painters, .sessions, .toolbox, .conversation, .servers_changed, .listening, .dictated, .talk => false,
+            .telemetry, .tasks_snapshot, .models_snapshot, .model_action_done, .shell_done, .picture, .full_picture, .painters, .sessions, .toolbox, .folders, .conversation, .servers_changed, .listening, .dictated, .talk => false,
             else => true,
         };
     }
@@ -258,7 +260,7 @@ pub const ChatAsyncEvent = union(enum) {
             inline else => |*v| switch (@TypeOf(v.*)) {
                 []u8 => gpa.free(v.*),
                 chat_entry.ToolCall, ToolEndEvent, chat_perms.ApprovalEvent, chat_perms.ResolvedEvent, chat_shell.ShellResultEvent, chat_pictures.Arrival, chat_pictures.Full, dictation.Heard, talk.Told => v.deinit(gpa),
-                chat_agents.OwnedTasksSnapshot, chat_sessions.Snapshot, chat_tools.Snapshot => v.deinit(),
+                chat_agents.OwnedTasksSnapshot, chat_sessions.Snapshot, chat_tools.Snapshot, chat_folder.Listing => v.deinit(),
                 else => {},
             },
         }
@@ -680,10 +682,9 @@ pub fn execDaemonSlash(
 ) Allocator.Error!DaemonSlashOutcome {
     switch (cmd) {
         .new_session => {
-            if (chat.createSession(gpa, io, st.endpoint, st.cwd, st.system, st.persona, st.model, st.private, st.plain, st.desktop_mode != null)) |created| {
-                defer gpa.free(created.id);
-                defer gpa.free(created.branch);
-                try st.setSession(created.id, created.branch);
+            if (chat.createSession(gpa, io, st.endpoint, st.newFolder(), st.system, st.persona, st.model, st.private, st.plain, st.desktop_mode != null)) |created| {
+                defer created.deinit(gpa);
+                try st.setSession(created.id, created.branch, created.cwd);
                 st.fresh = true;
                 return .{ .toast = "A new thread", .toast_level = .success, .reset_entries = true };
             }

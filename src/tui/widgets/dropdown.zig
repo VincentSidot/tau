@@ -27,19 +27,21 @@ pub const Number = struct { min: u32, max: u32 };
 pub const Choices = struct {
     options: []const Option,
     number: ?Number = null,
+    /// What one may type, when who opened the list looks for it: the options are then the answer.
+    free: []const u8 = "",
     /// Letters are keys of who opened it: `/` comes before what is searched.
     letters: bool = false,
     /// Said when there is no option at all.
     empty: []const u8 = "",
 
     fn searched(self: Choices) bool {
-        return self.number == null and self.options.len > long;
+        return self.free.len == 0 and self.number == null and self.options.len > long;
     }
 
     /// The row where one types, or where the note is.
     fn foot(self: Choices) u16 {
         for (self.options) |o| if (o.note.len > 0) return 1;
-        return @intFromBool(self.number != null or self.searched());
+        return @intFromBool(self.free.len > 0 or self.number != null or self.searched());
     }
 };
 
@@ -50,6 +52,9 @@ pub const Outcome = union(enum) {
     /// The option with this place in `Choices.options`.
     take: usize,
     number: u32,
+    /// Not this option, but what is in it.
+    into: usize,
+    typed,
 };
 
 /// The list and what is written in it.
@@ -126,19 +131,20 @@ pub const Dropdown = struct {
                     self.finding = c == '/' and choices.searched();
                     return .none;
                 }
-                const wanted = if (choices.number != null) digit and self.typed.len < 9 else choices.searched();
-                if (wanted or k.mods.ctrl) _ = self.write(choices, k);
+                const wanted = if (choices.number != null) digit and self.typed.len < 9 else choices.free.len > 0 or choices.searched();
+                if (wanted or k.mods.ctrl) return self.write(choices, k);
             },
-            .backspace => _ = self.write(choices, k),
+            .backspace => return self.write(choices, k),
+            .tab, .right => if (choices.free.len > 0) if (self.at(choices, self.selected)) |i| return .{ .into = i },
             else => {},
         }
         return .none;
     }
 
-    fn write(self: *Dropdown, choices: Choices, k: input.KeyEvent) bool {
+    fn write(self: *Dropdown, choices: Choices, k: input.KeyEvent) Outcome {
         self.refused = false;
-        if (choices.searched()) self.selected = 0;
-        return self.typed.handleKey(k);
+        if (choices.number == null) self.selected = 0;
+        return if (self.typed.handleKey(k) and choices.free.len > 0) .typed else .none;
     }
 
     fn takeRow(self: *Dropdown, choices: Choices, row: usize) Outcome {
@@ -232,11 +238,15 @@ pub const Dropdown = struct {
             _ = surf.putText(at_x, y, unicode.truncateToWidth(chosen, w -| 6).slice, theme.muted);
             return;
         }
-        const n = surf.putText(at_x, y, self.typed.text(), theme.accent);
+        // A long path shows its end.
+        const room = w -| 7;
+        var typed = self.typed.text();
+        while (unicode.displayWidth(typed) > room) typed = typed[std.unicode.utf8ByteSequenceLength(typed[0]) catch 1 ..];
+        const n = surf.putText(at_x, y, typed, theme.accent);
         if (self.typed.len > 0 or self.finding) surf.setCursor(at_x + n, y, true);
         const words = if (choices.number) |f|
             std.mem.print(&buf, "{s} {d} to {d}", .{ if (self.refused) "only" else if (n == 0) "or type a number," else "from", f.min, f.max }) catch ""
-        else if (n > 0 or !choices.searched()) "" else if (choices.letters and !self.finding) "/ finds one" else "type to find one";
+        else if (choices.free.len > 0) (if (n == 0) choices.free else if (at_x + n + 20 <= x + w) "tab goes into it" else "") else if (n > 0 or !choices.searched()) "" else if (choices.letters and !self.finding) "/ finds one" else "type to find one";
         const wx = at_x + if (n == 0) 0 else n + 2;
         _ = surf.putText(wx, y, unicode.truncateToWidth(words, x + w -| (wx + 1)).slice, if (self.refused) theme.ink(.bad) else theme.muted);
     }

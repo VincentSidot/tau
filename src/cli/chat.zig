@@ -29,6 +29,8 @@ pub const ChatOptions = struct {
     endpoint: protocol.Endpoint,
     session_id: ?[]const u8 = null,
     cwd: []const u8 = ".",
+    /// The folder was asked for: without it nothing is started somewhere else.
+    cwd_chosen: bool = false,
     branch: ?[]const u8 = null,
     system: ?[]const u8 = null,
     persona: ?[]const u8 = null,
@@ -76,7 +78,11 @@ pub const ChatState = struct {
     gpa: Allocator,
     io: std.Io,
     endpoint: protocol.Endpoint,
+    /// Where the command was started, or the folder it was given.
     cwd: []const u8,
+    /// The folder of this session as the daemon has it, and the one chosen for the next threads.
+    session_cwd: ?[]u8 = null,
+    chosen_cwd: ?[]u8 = null,
     system: ?[]const u8,
     persona: ?[]const u8,
     model: ?[]const u8,
@@ -108,7 +114,19 @@ pub const ChatState = struct {
         if (self.tool_mode) |m| self.gpa.free(m);
         if (self.allowed_tools_csv) |a| self.gpa.free(a);
         if (self.staged_image) |img| self.gpa.free(img);
+        if (self.session_cwd) |c| self.gpa.free(c);
+        if (self.chosen_cwd) |c| self.gpa.free(c);
         if (self.desktop_socket) |ds| self.gpa.free(ds);
+    }
+
+    /// Where tau works in this session.
+    pub fn folder(self: *const ChatState) []const u8 {
+        return self.session_cwd orelse self.newFolder();
+    }
+
+    /// Where the next thread will work.
+    pub fn newFolder(self: *const ChatState) []const u8 {
+        return self.chosen_cwd orelse self.cwd;
     }
 
     /// Replaces an optional owned string field with a duplicate of `val`.
@@ -129,11 +147,13 @@ pub const ChatState = struct {
         self.branch = dup;
     }
 
-    /// Switches to a new session ID and branch, resetting the async event cursor.
-    pub fn setSession(self: *ChatState, sid: []const u8, branch_name: []const u8) Allocator.Error!void {
+    /// Switches to a new session ID, branch and folder, resetting the async event cursor.
+    pub fn setSession(self: *ChatState, sid: []const u8, branch_name: []const u8, cwd: ?[]const u8) Allocator.Error!void {
         const sid_dup = try self.gpa.dupe(u8, sid);
         errdefer self.gpa.free(sid_dup);
         const br_dup = try self.gpa.dupe(u8, branch_name);
+        errdefer self.gpa.free(br_dup);
+        try self.setOwnedOpt(&self.session_cwd, cwd);
         self.gpa.free(self.session_id);
         self.gpa.free(self.branch);
         self.session_id = sid_dup;
@@ -214,6 +234,7 @@ fn finishSession(st: *const ChatState) void {
 fn initState(gpa: Allocator, io: std.Io, opts: ChatOptions) ?ChatState {
     var sid: []u8 = undefined;
     var branch: []u8 = undefined;
+    var cwd: []u8 = undefined;
     var resumed_nodes: u32 = 0;
     var resumed = false;
 
@@ -252,15 +273,22 @@ fn initState(gpa: Allocator, io: std.Io, opts: ChatOptions) ?ChatState {
             gpa.free(sid);
             return null;
         };
+        cwd = gpa.dupe(u8, parsed.value.summary.cwd) catch {
+            gpa.free(sid);
+            gpa.free(branch);
+            return null;
+        };
         resumed_nodes = parsed.value.summary.node_count;
         resumed = true;
     } else {
-        const created = createSession(gpa, io, opts.endpoint, opts.cwd, opts.system, effective_persona, opts.model, opts.private, opts.plain, opts.desktop_mode != null) orelse return null;
+        const created = createSession(gpa, io, opts.endpoint, if (opts.cwd_chosen or isThere(gpa, io, opts.endpoint, opts.cwd)) opts.cwd else null, opts.system, effective_persona, opts.model, opts.private, opts.plain, opts.desktop_mode != null) orelse return null;
         sid = created.id;
+        cwd = created.cwd;
         branch = if (opts.branch) |b| blk: {
             gpa.free(created.branch);
             break :blk gpa.dupe(u8, b) catch {
                 gpa.free(sid);
+                gpa.free(cwd);
                 return null;
             };
         } else created.branch;
@@ -271,6 +299,7 @@ fn initState(gpa: Allocator, io: std.Io, opts: ChatOptions) ?ChatState {
         .io = io,
         .endpoint = opts.endpoint,
         .cwd = opts.cwd,
+        .session_cwd = cwd,
         .system = opts.system,
         .persona = effective_persona,
         .model = opts.model,
@@ -314,14 +343,34 @@ fn initState(gpa: Allocator, io: std.Io, opts: ChatOptions) ?ChatState {
 pub const CreatedSession = struct {
     id: []u8,
     branch: []u8,
+    /// Its folder, a full path.
+    cwd: []u8,
+
+    /// Releases the texts.
+    pub fn deinit(self: CreatedSession, gpa: Allocator) void {
+        gpa.free(self.id);
+        gpa.free(self.branch);
+        gpa.free(self.cwd);
+    }
 };
+
+/// The folder is one the daemon can work in. It may run on another computer than this one.
+fn isThere(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, cwd: []const u8) bool {
+    const enc = protocol.urlEncode(gpa, cwd) catch return true;
+    defer gpa.free(enc);
+    const path = gpa.print("/folders?path={s}", .{enc}) catch return true;
+    defer gpa.free(path);
+    var resp = http.requestJson(gpa, io, endpoint, "GET", path, null) catch return true;
+    defer resp.deinit(gpa);
+    return resp.status != 400;
+}
 
 /// Creates a new session on `tau daemon` for `tau chat`.
 pub fn createSession(
     gpa: Allocator,
     io: std.Io,
     endpoint: protocol.Endpoint,
-    cwd: []const u8,
+    cwd: ?[]const u8,
     system: ?[]const u8,
     persona: ?[]const u8,
     model: ?[]const u8,
@@ -362,7 +411,12 @@ pub fn createSession(
         gpa.free(id);
         return null;
     };
-    return .{ .id = id, .branch = br };
+    const where = gpa.dupe(u8, parsed.value.cwd) catch {
+        gpa.free(id);
+        gpa.free(br);
+        return null;
+    };
+    return .{ .id = id, .branch = br, .cwd = where };
 }
 
 fn printBanner(st: *const ChatState) void {
@@ -371,7 +425,7 @@ fn printBanner(st: *const ChatState) void {
     const t_lbl = if (st.tool_mode) |m| m else if (st.allowed_tools_csv) |a| a else "all";
     const priv = if (st.private) " · PRIVATE" else "";
     const line = std.mem.print(&buf, "{s}{s}tau chat{s} · session={s}{s} · branch={s} · cwd={s}\n{s}reasoning={s} · tools={s} · thoughts={s} · /help · Ctrl+C cancel · Ctrl+D quit{s}\n\n", .{
-        ansi.bold, ansi.cyan, ansi.reset, st.session_id, priv, st.branch, st.cwd, ansi.dim, r_lbl, t_lbl, if (st.show_thoughts) "on" else "off", ansi.reset,
+        ansi.bold, ansi.cyan, ansi.reset, st.session_id, priv, st.branch, st.folder(), ansi.dim, r_lbl, t_lbl, if (st.show_thoughts) "on" else "off", ansi.reset,
     }) catch "tau chat\n\n";
     render.writeStdout(st.io, line);
 }

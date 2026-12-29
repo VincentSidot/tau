@@ -78,6 +78,9 @@ In `tau chat`:
 | `Ctrl+P` | Everything tau chat can do, by name |
 | `F1` … `F5` | Chat, Imagine, sessions, models, usage, from anywhere; the page that is left waits as it was |
 | `Tab` / `Shift+Tab`, then `Enter`, `Space` or `↓` | On the start screens: goes round the line and the parts of the sentence, one way or the other; opens the list of what a part can be. In the list: `↑` `↓`, `Enter`, `Esc`; type to search a long one, or a number where there is one |
+| `Tab` in a thread | The same sentence for this thread: its tools, who decides, how much it thinks, its folder. `Esc` puts it back |
+| In the list of the tools: `Enter` or `Space` on a server | Turns that MCP server on or off; the list stays open |
+| In the list of the folders: a name, or a path like `~/` | Finds a folder; `Tab` goes into it, `Enter` works there. Nothing moves while a turn runs |
 | `Ctrl+X` then `i` / `o` / `l` / `u` | Imagine / sessions / models / usage; the other letters show under the line |
 | Hold `Space` / `Ctrl+N` | Dictates at the cursor until the key is let go / until any key. `Esc` drops it. Nothing is sent before `Enter` |
 | `Ctrl+O` | Starts and ends a spoken conversation in this thread. Meanwhile `Esc` quiets tau, then ends it; `M` mutes the microphone, `T` shows the thread (a wide window shows both), `Tab` changes the voice, the pace, the tools |
@@ -89,7 +92,8 @@ In `tau chat`:
 - Closing the window or losing the SSH link lets the turn finish on the daemon; `Ctrl+C` or `Esc` stops it.
 - Pictures (`F2`, `/imagine`) are drawn by `tau-imagine studio`, found at `TAU_IMAGINE_URL` (default `http://127.0.0.1:7430`). Without it the start screen says so.
 - `TAU_MOTION=off|small|all` (default `all`): `small` keeps the line alive without the films, `off` moves nothing. Over SSH, with `NO_COLOR` or without the focus, films never play.
-- `TAU_SOUND=off` keeps it silent. Sounds are baked in the binary (`tools/bake_sounds.mjs`) and played by `pw-cat`, `pacat` or `play`; without them, over SSH or without the focus there is no sound.
+- `TAU_SOUND=off` keeps it silent. Sounds are baked in the binary (`tools/bake_sounds.mjs`) and played by `pw-cat`, `pacat` or `play`; without them, over SSH, without the focus, or while someone talks with tau in any window, there is no sound.
+- A thread works in the folder `tau chat` was started from, or in `--cwd`. When the daemon runs on a computer that does not have it, it is the daemon's own default folder.
 - Dictation is written down by the daemon (`POST /v1/audio/transcriptions`) from what `pw-cat`, `parec` or `sox` records; no sound is kept. Dictated words are underlined with dots, and typed again once corrected; a message says which ones it has (`dictated`). Over SSH there is none: the microphone is on the other side.
 - A conversation goes through `GET /sessions/:id/voice` of the daemon, which hears, decides and speaks; `tau chat` only records and plays. It needs a voice engine behind the daemon (`tau` says so when there is none).
 - From 150 columns a second panel stands on the right: the film or the cloud, else the agents, the pictures, the step under way with its command and what came out, or tau at rest.

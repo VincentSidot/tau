@@ -874,10 +874,9 @@ fn runChat(
 
     var owned_cwd: ?[:0]u8 = null;
     defer if (owned_cwd) |c| gpa.free(c);
-    const cwd = opt.cwd orelse blk: {
-        owned_cwd = std.process.currentPathAlloc(io, gpa) catch break :blk ".";
-        break :blk owned_cwd.?;
-    };
+    // The daemon does not know from where a short path starts; one it does not have here may be there.
+    owned_cwd = if (opt.cwd) |c| (if (std.mem.startsWith(u8, c, "/") or std.mem.startsWith(u8, c, "~")) null else std.Io.Dir.cwd().realPathFileAlloc(io, c, gpa) catch null) else std.process.currentPathAlloc(io, gpa) catch null;
+    const cwd = owned_cwd orelse opt.cwd orelse ".";
 
     var owned_desktop_sock: ?[]u8 = null;
     defer if (owned_desktop_sock) |ds| gpa.free(ds);
@@ -893,6 +892,7 @@ fn runChat(
         .doors = .fromMap(environ_map, &room),
         .session_id = opt.session_id,
         .cwd = cwd,
+        .cwd_chosen = opt.cwd != null,
         .branch = opt.branch,
         .system = opt.system,
         .persona = opt.persona,

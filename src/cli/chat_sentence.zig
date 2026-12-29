@@ -4,6 +4,7 @@
 const std = @import("std");
 const tui = @import("tui");
 const chat_agents = @import("chat_agents.zig");
+const chat_folder = @import("chat_folder.zig");
 const chat_imagine = @import("chat_imagine.zig");
 const chat_start = @import("chat_start.zig");
 const chat_stream = @import("chat_stream.zig");
@@ -17,7 +18,7 @@ const dropdown = tui.widgets.dropdown;
 const Option = dropdown.Option;
 
 /// What one part of a sentence is about.
-pub const Topic = enum { voice, tongue, pace, hands, tools, guard, effort, memory, drafts, shape, painter, check, rounds };
+pub const Topic = enum { voice, tongue, pace, hands, tools, guard, effort, folder, memory, drafts, shape, painter, check, rounds };
 
 /// Most parts a sentence has.
 pub const max_parts = 7;
@@ -63,14 +64,19 @@ const memories = [_]Way{
 
 /// Room for the texts of a sentence and of a list.
 pub const Room = struct {
-    text: [96]u8 = undefined,
-    options: [@max(chat_imagine.max_painters + 8, chat_tools.max_servers + tools.len)]Option = undefined,
+    text: [512]u8 = undefined,
+    options: [@max(chat_imagine.max_painters + 8, chat_tools.max_servers + tools.len, chat_folder.max_rows)]Option = undefined,
 };
 
 /// The parts of the sentence as it is now.
 pub fn topics(m: *const Model) []const Topic {
     if (m.talking.isOn()) return &.{ .voice, .tongue, .pace, .hands, .tools, .guard, .effort };
-    if (!m.imagine.on) return &.{ .tools, .guard, .effort, .memory };
+    if (!m.imagine.on) {
+        const files = chat_tools.reachesFiles(m);
+        // A thread that began keeps its kind.
+        if (!chat_start.isShown(m)) return if (files) &.{ .tools, .guard, .effort, .folder } else &.{ .tools, .guard, .effort };
+        return if (files) &.{ .tools, .guard, .effort, .folder, .memory } else &.{ .tools, .guard, .effort, .memory };
+    }
     return if (m.imagine.check) &.{ .drafts, .shape, .painter, .check, .rounds } else &.{ .drafts, .shape, .painter, .check };
 }
 
@@ -83,6 +89,7 @@ pub fn lead(t: Topic, first: bool) []const u8 {
         .drafts => "tau draws ",
         .guard, .check => ", ",
         .effort => ", thinks ",
+        .folder => ", works in ",
         .shape, .tongue => " ",
         .painter => " with ",
         .memory, .rounds => " and ",
@@ -112,6 +119,7 @@ pub fn wordsOf(m: *const Model, t: Topic, room: *Room) []const u8 {
             1 => "retouches once",
             else => std.mem.print(&room.text, "retouches up to {d} times", .{n}) catch "retouches",
         } else "retouches as many times as it wants",
+        .folder => chat_folder.word(m, &room.text),
         .tongue, .hands, .tools, .guard, .effort, .memory => "",
     };
 }
@@ -157,6 +165,7 @@ pub fn choices(m: *const Model, t: Topic, room: *Room) dropdown.Choices {
             o[1] = .{ .name = "you choose", .hint = "it shows the drafts and stops there", .on = !ui.check };
             return .{ .options = o[0..2] };
         },
+        .folder => return chat_folder.choices(m, o),
         .tongue, .hands, .tools, .guard, .effort, .memory => return .{ .options = &.{} },
     }
 }
@@ -166,11 +175,13 @@ pub fn take(m: *Model, t: Topic, out: dropdown.Outcome, ctx: *Ctx) Allocator.Err
     const ui = &m.imagine;
     switch (out) {
         .none, .closed => {},
+        .typed => if (t == .folder) return chat_folder.typedIn(m),
+        .into => |i| return chat_folder.into(m, i),
         .number => |n| switch (t) {
             .pace => m.talking.pace = @intCast(n),
             .drafts => ui.drafts = @intCast(n),
             .rounds => ui.rounds = @intCast(n),
-            .voice, .tongue, .hands, .tools, .guard, .effort, .memory, .shape, .painter, .check => {},
+            .voice, .tongue, .hands, .tools, .guard, .effort, .folder, .memory, .shape, .painter, .check => {},
         },
         .take => |i| switch (t) {
             .voice => m.talking.voices.now = i,
@@ -180,6 +191,7 @@ pub fn take(m: *Model, t: Topic, out: dropdown.Outcome, ctx: *Ctx) Allocator.Err
             .tools => if (i < tools.len) try chat_agents.handleSlashTui(m, .{ .allow = tools[i].value }, ctx) else try chat_tools.toggle(m, i - tools.len),
             .guard => try chat_agents.handleSlashTui(m, .{ .guard = guards[i].value }, ctx),
             .effort => try chat_agents.handleSlashTui(m, .{ .reasoning = efforts[i].value }, ctx),
+            .folder => try chat_folder.choose(m, i, ctx.io),
             .memory => if ((i == 1) != m.state.private) {
                 _ = try chat_start.renew(m, i == 1, ctx.io);
             },
@@ -221,7 +233,7 @@ fn waysOf(t: Topic) ?[]const Way {
         .guard => &guards,
         .effort => &efforts,
         .memory => &memories,
-        .voice, .pace, .drafts, .shape, .painter, .check, .rounds => null,
+        .voice, .pace, .folder, .drafts, .shape, .painter, .check, .rounds => null,
     };
 }
 
@@ -233,7 +245,7 @@ fn current(m: *const Model, t: Topic) []const u8 {
         .guard => m.sandbox_badge.guardSlice(),
         .effort => m.state.reasoning orelse "default",
         .memory => if (m.state.private) "private" else "keep",
-        .voice, .pace, .drafts, .shape, .painter, .check, .rounds => "",
+        .voice, .pace, .folder, .drafts, .shape, .painter, .check, .rounds => "",
     };
 }
 
@@ -262,7 +274,7 @@ test "a thread starts with a sentence that is changed in place" {
     _ = try harness.feedBytes("\x1b[B\x1b[B\r");
     try mock.expectOnPage(gpa, &harness, &.{"[only reads files]"});
     try std.testing.expectEqualStrings("read", state.allowed_tools_csv.?);
-    _ = try harness.feedBytes("\t \x1b[A\r\x1b[C\r\x1b[B\r\t\x1b[B\x1b[B\r");
+    _ = try harness.feedBytes("\t \x1b[A\r\x1b[C\r\x1b[B\r\t\t\x1b[B\x1b[B\r");
     try std.testing.expectEqualStrings("disabled", model.sandbox_badge.guardSlice());
     try std.testing.expectEqualStrings("off", state.reasoning.?);
     try std.testing.expect(state.private);

@@ -84,6 +84,7 @@ pub const palette_commands = [_]tui.widgets.command_palette.PaletteItem{
     .{ .id = "toggle_thoughts", .label = "Open the steps", .description = "thoughts, commands, results", .keybind = "ctrl+t" },
     .{ .id = "toggle_agents", .label = "Agents", .description = "watch them, talk to them", .keybind = "alt+a" },
     .{ .id = "pick_picture", .label = "Pictures", .description = "go to them, see one large", .keybind = "alt+i" },
+    .{ .id = "behaviour", .label = "How tau behaves", .description = "tools, servers, folder, for this thread", .keybind = "tab" },
     .{ .id = "cycle_reasoning", .label = "How much it thinks", .description = "low, medium, high, off", .keybind = "alt+r" },
     .{ .id = "cycle_guard", .label = "Who decides", .description = "ask, a judge, strict, nobody", .keybind = "ctrl+x g" },
     .{ .id = "toggle_afk", .label = "I am away", .description = "refuses instead of asking", .keybind = "/afk" },
@@ -564,6 +565,8 @@ pub fn executePaletteCommand(
         if (self.streaming) {
             self.cancelActiveTurn(ctx.io, true);
         }
+    } else if (std.mem.eql(u8, cmd_id, "behaviour")) {
+        if (!self.state.draws or chat_start.isShown(self)) self.picked = .{ .choice = 0 };
     } else if (std.mem.eql(u8, cmd_id, "pick_picture")) {
         chat_look.pick(self);
     } else if (std.mem.eql(u8, cmd_id, "toggle_agents")) {

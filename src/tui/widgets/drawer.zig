@@ -14,7 +14,8 @@ pub const Ribbon = struct { hue: style.Hue, cells: u16 };
 
 /// What is written to search a list. It has its own room: no allocation while one types.
 pub const Query = struct {
-    buf: [96]u8 = undefined,
+    /// A path fits in it.
+    buf: [512]u8 = undefined,
     len: usize = 0,
 
     /// The words so far.

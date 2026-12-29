@@ -24,6 +24,7 @@ pub const Away = struct {
     picture: bool,
     session_id: []u8,
     branch: []u8,
+    cwd: ?[]u8,
     private: bool,
     fresh: bool,
     draws: bool,
@@ -49,6 +50,7 @@ pub const Away = struct {
         if (m.enable_network and (unused or self.private)) dropSession(m, io, self.session_id);
         gpa.free(self.session_id);
         gpa.free(self.branch);
+        if (self.cwd) |c| gpa.free(c);
         for (self.entries.items) |*e| e.deinit(gpa);
         self.entries.deinit(gpa);
         self.editor.deinit(gpa);
@@ -108,6 +110,7 @@ fn leave(m: *Model) Allocator.Error!Away {
         .picture = isPicture(m),
         .session_id = id,
         .branch = branch,
+        .cwd = st.session_cwd,
         .private = st.private,
         .fresh = st.fresh,
         .draws = st.draws,
@@ -125,6 +128,7 @@ fn leave(m: *Model) Allocator.Error!Away {
         .from_bottom = m.scroll.scroll_from_bottom,
         .lines = m.scroll.lineCount(),
     };
+    st.session_cwd = null;
     m.entries = .empty;
     m.editor = .{ .clipboard_provider = m.editor.clipboard_provider };
     m.queued_messages = .empty;
@@ -144,6 +148,8 @@ fn putBack(m: *Model, a: *Away) void {
     const st = m.state;
     m.gpa.free(a.session_id);
     m.gpa.free(a.branch);
+    if (st.session_cwd) |c| m.gpa.free(c);
+    st.session_cwd = a.cwd;
     st.private = a.private;
     st.fresh = a.fresh;
     st.draws = a.draws;
@@ -166,7 +172,8 @@ fn putBack(m: *Model, a: *Away) void {
 }
 
 fn restore(m: *Model, a: *Away, io: std.Io) Allocator.Error!void {
-    try m.state.setSession(a.session_id, a.branch);
+    try m.state.setSession(a.session_id, a.branch, null);
+    m.toolbox.moved();
     const working = a.working;
     const from_bottom = a.from_bottom;
     const lines = a.lines;

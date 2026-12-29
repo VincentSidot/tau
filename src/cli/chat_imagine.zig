@@ -144,7 +144,7 @@ fn paintersWorker(gpa: Allocator, io: std.Io, door: protocol.Endpoint, queue: *Q
 pub fn begin(m: *Model, io: std.Io) Allocator.Error!bool {
     const st = m.state;
     if (m.enable_network) {
-        const body = try std.json.Stringify.valueAlloc(m.gpa, .{ .cwd = st.cwd }, .{});
+        const body = try std.json.Stringify.valueAlloc(m.gpa, .{ .cwd = st.newFolder() }, .{});
         defer m.gpa.free(body);
         var resp = http.requestJson(m.gpa, io, st.doors.imagine, "POST", "/sessions", body) catch {
             m.setToast(.err, "tau-imagine is not running");
@@ -158,7 +158,7 @@ pub fn begin(m: *Model, io: std.Io) Allocator.Error!bool {
         };
         defer parsed.deinit();
         m.leaveSession(io);
-        try st.setSession(parsed.value.id, parsed.value.branch);
+        try st.setSession(parsed.value.id, parsed.value.branch, st.newFolder());
         st.private = false;
         // So that it is known for what it is when it is opened again.
         const path = try m.gpa.print("/sessions/{s}", .{st.session_id});

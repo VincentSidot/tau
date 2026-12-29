@@ -14,12 +14,19 @@ const Allocator = std.mem.Allocator;
 pub const About = struct {
     title_buf: [160]u8 = undefined,
     title_len: usize = 0,
+    cwd_buf: [std.Io.Dir.max_path_bytes]u8 = undefined,
+    cwd_len: usize = 0,
     /// tau-imagine works in it.
     draws: bool = false,
 
     /// Its name.
     pub fn title(self: *const About) []const u8 {
         return self.title_buf[0..self.title_len];
+    }
+
+    /// The folder tau works in there, when the daemon says it.
+    pub fn cwd(self: *const About) ?[]const u8 {
+        return if (self.cwd_len > 0) self.cwd_buf[0..self.cwd_len] else null;
     }
 
     fn setTitle(self: *About, text: []const u8) void {
@@ -49,6 +56,9 @@ pub fn loadSessionHistory(
     defer parsed.deinit();
     try populateHistoryFromDetail(gpa, parsed.value, branch, entries);
     about.setTitle(parsed.value.summary.title orelse "");
+    const cwd = parsed.value.summary.cwd;
+    about.cwd_len = if (cwd.len <= about.cwd_buf.len) cwd.len else 0;
+    @memcpy(about.cwd_buf[0..about.cwd_len], cwd[0..about.cwd_len]);
     about.draws = std.mem.eql(u8, parsed.value.summary.kind orelse "", "imagine") or chat_imagine.isIn(entries.items);
     return true;
 }
