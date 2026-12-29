@@ -6,6 +6,8 @@
 
 /// Pure offline voice DSP & RIFF WAV encoding.
 pub const dsp = @import("dsp.zig");
+/// Post-TTS robotic audio effect processor (`#126`).
+pub const robot = @import("robot.zig");
 /// Adaptive RMS VAD, 30 s continuous ring buffer, and push-to-talk PCM accumulator.
 pub const vad = @import("vad.zig");
 /// Streaming word/clause splitter, speech sanitizer, style tag filter, and `HeardMapper`.
@@ -40,6 +42,7 @@ pub const Config = backend.Config;
 
 test {
     _ = dsp;
+    _ = robot;
     _ = vad;
     _ = splitter;
     _ = voices;

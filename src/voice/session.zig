@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const dsp = @import("dsp.zig");
+const robot = @import("robot.zig");
 const vad_mod = @import("vad.zig");
 const splitter = @import("splitter.zig");
 const tts_queue = @import("tts_queue.zig");
@@ -40,6 +41,7 @@ pub const VoiceSession = struct {
     thinking_len: usize = 0,
     approvals_buf: [16]u8 = @splat(0),
     approvals_len: usize = 0,
+    effect: robot.VoiceEffect = .none,
     speed: f32 = 1.0,
     hf_recording: bool = false,
     eou_holding: bool = false,
@@ -75,6 +77,7 @@ pub const VoiceSession = struct {
     tts_q: tts_queue.TtsQueue = .{},
     tts_stream_mu: std.Io.Mutex = .init,
     active_tts_stream: ?backend_mod.TtsStream = null,
+    audio_fx: robot.AudioEffectPipeline = .{},
 
     turn_spawn_mu: std.Io.Mutex = .init,
     turn_thread: ?std.Thread = null,
@@ -100,9 +103,11 @@ pub const VoiceSession = struct {
             .sink = sink,
             .detach_on_disconnect = cfg.detach_on_disconnect,
             .manual_tick = cfg.manual_tick,
+            .effect = cfg.effect,
             .speed = std.math.clamp(cfg.speed, 0.5, 1.5),
             .ring = ring,
             .hands_free = .init(cfg.hands_free),
+            .audio_fx = .{ .active = cfg.effect },
         };
         sess.copyFieldLocked(&sess.voice_buf, &sess.voice_len, cfg.voice);
         sess.copyFieldLocked(&sess.lang_buf, &sess.lang_len, cfg.lang);
@@ -156,6 +161,7 @@ pub const VoiceSession = struct {
         self.hands_free.store(false, .release);
         self.abortActiveTtsStream();
         self.clearTtsQueue();
+        self.audio_fx.reset(self.io, self.currentEffect());
         self.tts_mu.lockUncancelable(self.io);
         self.tts_cond.broadcast(self.io);
         self.tts_mu.unlock(self.io);
@@ -166,6 +172,20 @@ pub const VoiceSession = struct {
         self.mu.lockUncancelable(self.io);
         self.copyFieldLocked(&self.voice_buf, &self.voice_len, voice_name);
         self.mu.unlock(self.io);
+    }
+
+    /// Updates post-TTS voice audio effect dynamically (applied from the next sentence on, `#126`).
+    pub fn setEffect(self: *VoiceSession, eff: robot.VoiceEffect) void {
+        self.mu.lockUncancelable(self.io);
+        self.effect = eff;
+        self.mu.unlock(self.io);
+    }
+
+    /// Returns the currently configured post-TTS voice effect.
+    pub fn currentEffect(self: *VoiceSession) robot.VoiceEffect {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.effect;
     }
 
     /// Updates STT/TTS language code dynamically.
@@ -377,6 +397,7 @@ pub const VoiceSession = struct {
         self.speech_cancel.store(true, .release);
         self.abortActiveTtsStream();
         self.clearTtsQueue();
+        self.audio_fx.reset(self.io, self.currentEffect());
 
         const played_ms = self.currentPlayedMs();
         var heard_opt: ?usize = null;
@@ -451,7 +472,7 @@ pub const VoiceSession = struct {
         defer outcome.deinit(self.gpa);
 
         switch (outcome) {
-            .ready => self.emitEvent(.{ .ready = .{ .voice = vl.voice } }),
+            .ready => self.emitEvent(.{ .ready = .{ .voice = vl.voice, .effect = self.currentEffect() } }),
             .insufficient_memory => self.emitEvent(.{ .@"error" = .{
                 .code = "insufficient_memory",
                 .message = "not enough memory to load voice models",
@@ -505,6 +526,7 @@ pub const VoiceSession = struct {
         self.speech_cancel.store(false, .release);
         self.speech_written_bytes.store(0, .release);
         self.client_played_ms.store(0, .release);
+        self.audio_fx.reset(self.io, self.currentEffect());
 
         const cleaned = splitter.cleanForSpeech(self.gpa, raw_text) catch return;
         if (cleaned.len == 0) {
@@ -620,6 +642,7 @@ pub const VoiceSession = struct {
         self.speech_cancel.store(false, .release);
         self.speech_written_bytes.store(0, .release);
         self.client_played_ms.store(0, .release);
+        self.audio_fx.reset(self.io, self.currentEffect());
 
         const next_state: backend_mod.State = if (preset_text != null) .thinking else .transcribing;
         self.mu.lockUncancelable(self.io);
@@ -791,6 +814,9 @@ pub const VoiceSession = struct {
         self.mu.unlock(self.io);
 
         if (done_streaming and (cur_state == .speaking or cur_state == .thinking)) {
+            if (!self.transport_detached.load(.acquire) and !self.speech_cancel.load(.acquire) and self.epoch.load(.acquire) == wait_epoch) {
+                self.audio_fx.flushTail(self.io, &self.speech_written_bytes, self.sink.ctx, self.sink.onPcmFn);
+            }
             if (self.sink.onSpeechDoneFn) |done_fn| {
                 if (!self.transport_detached.load(.acquire) and !self.speech_cancel.load(.acquire)) {
                     done_fn(self.sink.ctx);
@@ -827,6 +853,7 @@ pub const VoiceSession = struct {
     fn processTtsJob(self: *VoiceSession, job: *const tts_queue.TtsJob) void {
         const chunk_start_ms = self.writtenSpeechMs();
         self.setStateIfEpoch(job.epoch, .speaking);
+        self.audio_fx.syncForSentence(self.io, self.currentEffect());
 
         const ChunkSink = struct {
             sess: *VoiceSession,
@@ -854,7 +881,13 @@ pub const VoiceSession = struct {
                         .at_ms = st.chunk_start_ms,
                     } });
                 }
-                _ = st.sess.speech_written_bytes.fetchAdd(@intCast(bytes.len), .acq_rel);
+                const ok = st.sess.audio_fx.emitPcm(
+                    st.sess.io,
+                    bytes,
+                    &st.sess.speech_written_bytes,
+                    st.sess.sink.ctx,
+                    st.sess.sink.onPcmFn,
+                );
                 const end_ms = @max(st.sess.writtenSpeechMs(), st.chunk_start_ms + 80);
                 st.sess.mu.lockUncancelable(st.sess.io);
                 if (!st.got_first_audio) {
@@ -883,7 +916,7 @@ pub const VoiceSession = struct {
                     }
                 }
                 st.sess.mu.unlock(st.sess.io);
-                return st.sess.sink.onPcmFn(st.sess.sink.ctx, bytes);
+                return ok;
             }
         };
 

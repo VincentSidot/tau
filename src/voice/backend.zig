@@ -8,6 +8,7 @@
 const std = @import("std");
 const protocol = @import("protocol");
 const splitter = @import("splitter.zig");
+const robot = @import("robot.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -388,9 +389,10 @@ pub const TurnMetrics = struct {
 pub const VoiceEvent = union(enum) {
     /// Models are being loaded into VRAM (`#77`).
     warming: void,
-    /// Session is warmed and ready to accept voice (`#77`).
+    /// Session is warmed and ready to accept voice (`#77`, `#126`).
     ready: struct {
         voice: []const u8,
+        effect: robot.VoiceEffect = .none,
     },
     /// Lifecycle state transition (`idle`, `listening`, `transcribing`, `thinking`, `speaking`).
     state: State,
@@ -441,6 +443,7 @@ pub const HostSink = struct {
 pub const Config = struct {
     voice: []const u8 = "amy",
     lang: []const u8 = "fr",
+    effect: robot.VoiceEffect = .none,
     speed: f32 = 1.0,
     thinking: []const u8 = "off",
     hands_free: bool = false,

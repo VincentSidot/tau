@@ -77,6 +77,7 @@ const LiveTtsSession = struct {
     fn readerMain(self: *@This()) void {
         const sess = self.sess;
         sess.setStateIfEpoch(self.epoch, .speaking);
+        sess.audio_fx.syncForSentence(sess.io, sess.currentEffect());
 
         var scratch: std.ArrayList(u8) = .empty;
         defer scratch.deinit(sess.gpa);
@@ -98,7 +99,13 @@ const LiveTtsSession = struct {
                 } });
             }
 
-            _ = sess.speech_written_bytes.fetchAdd(@intCast(frame.payload.len), .acq_rel);
+            const ok = sess.audio_fx.emitPcm(
+                sess.io,
+                frame.payload,
+                &sess.speech_written_bytes,
+                sess.sink.ctx,
+                sess.sink.onPcmFn,
+            );
             const end_ms = sess.writtenSpeechMs();
 
             sess.mu.lockUncancelable(sess.io);
@@ -121,7 +128,7 @@ const LiveTtsSession = struct {
             }
             sess.mu.unlock(sess.io);
 
-            if (!sess.sink.onPcmFn(sess.sink.ctx, frame.payload)) break;
+            if (!ok) break;
         }
     }
 
