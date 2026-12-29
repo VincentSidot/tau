@@ -4,6 +4,7 @@
 const std = @import("std");
 const protocol = @import("protocol");
 const tui = @import("tui");
+const chat_talk = @import("chat_talk.zig");
 const chat_tui = @import("chat_tui.zig");
 const chat_tui_keys = @import("chat_tui_keys.zig");
 const chat_dictate = @import("chat_dictate.zig");
@@ -373,6 +374,11 @@ pub const Page = struct {
     fn strip(p: *Page) void {
         const m = p.m;
         if (!m.isBusy() or p.h < 10) return;
+        // In a conversation the block at the bottom says it, unless tau listens or is muted meanwhile.
+        if (m.talking.isOn() and m.streaming) switch (chat_talk.sceneOf(m)) {
+            .think, .speak, .ask => return,
+            .wake, .rest, .hear, .mute => {},
+        };
         const gap: u16 = if (p.airy) 2 else 1;
         p.top -|= gap;
         p.stripAt(p.top, margin_x);

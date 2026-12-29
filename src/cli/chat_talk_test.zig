@@ -52,7 +52,13 @@ test "a conversation goes in the thread, and its keys never reach the line" {
         try line.tells(.{ .phase = .transcribing });
         try line.tells(.{ .heard = .{ .text = try gpa.dupe(u8, " open the counter file ") } });
         try line.tells(.turn);
-        try chat_test.expectOnPage(gpa, &harness, &.{ " Reading what you said ", "open the counter file" });
+        try chat_test.expectOnPage(gpa, &harness, &.{ " Reading what you said", "open the counter file" });
+        {
+            const seen = try chat_test.page(gpa, &harness);
+            defer gpa.free(seen);
+            // Once: the line over the field is not there too.
+            try std.testing.expectEqual(1, std.mem.count(u8, seen, "Reading what you said"));
+        }
         try std.testing.expectEqual(2, model.entries.items.len);
         try std.testing.expectEqualStrings("open the counter file", model.entries.items[0].text.items);
         try line.says("It **resets** at each start.");
