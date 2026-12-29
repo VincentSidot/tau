@@ -333,11 +333,7 @@ pub const Engine = struct {
         var owned_wakeup_content: ?[]u8 = null;
         defer if (owned_wakeup_content) |wc| gpa.free(wc);
         const turn_content: []const u8 = if (is_task_wakeup and !std.mem.startsWith(u8, req.content, "[async task ")) blk: {
-            const tid = req.task_id orelse "task";
-            const formatted = try gpa.print(
-                "[async task {s} completed — terminal result; respond directly to the user in your own voice without re-delegating this task]\n{s}",
-                .{ tid, req.content },
-            );
+            const formatted = try protocol.formatAsyncTaskReport(gpa, req.task_id orelse "task", null, req.content);
             owned_wakeup_content = formatted;
             break :blk formatted;
         } else req.content;
@@ -351,6 +347,8 @@ pub const Engine = struct {
             .content = turn_content,
             .note = turn_meta.note,
             .dictated = turn_meta.dictated,
+            .source = if (is_task_wakeup) "task" else null,
+            .task_id = if (is_task_wakeup) req.task_id else null,
             .images = req.images,
         });
         errdefer gpa.free(last_head);

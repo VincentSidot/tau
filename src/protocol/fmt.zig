@@ -88,6 +88,28 @@ pub fn truncateUtf8(s: []const u8, max_bytes: usize) []const u8 {
     return s[0..end];
 }
 
+/// Formats the model-facing user message for a completed async task report (`#93`).
+/// Single source of truth shared across `core`, `daemon/voice_features`, and `cli/chat`.
+pub fn formatAsyncTaskReport(
+    gpa: std.mem.Allocator,
+    task_id: []const u8,
+    status_opt: ?[]const u8,
+    summary: []const u8,
+) std.mem.Allocator.Error![]u8 {
+    if (status_opt) |st| {
+        if (st.len > 0) {
+            return gpa.print(
+                "[async task {s} ({s}) completed — terminal result; respond directly to the user without re-delegating]\n{s}",
+                .{ task_id, st, summary },
+            );
+        }
+    }
+    return gpa.print(
+        "[async task {s} completed — terminal result; respond directly to the user without re-delegating]\n{s}",
+        .{ task_id, summary },
+    );
+}
+
 // ---- Unit tests ------------------------------------------------------------
 
 test "formatTokens and formatTokensCompact format SI suffixes accurately" {

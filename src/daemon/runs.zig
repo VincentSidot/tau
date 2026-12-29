@@ -66,6 +66,8 @@ pub const SessionRun = struct {
     session_id: []u8,
     kind: protocol.RunKind,
     prompt: []u8,
+    source: ?[]u8 = null,
+    task_id: ?[]u8 = null,
     detach: bool,
     encrypted_or_private: bool,
     started_ts: i64,
@@ -158,6 +160,8 @@ pub const SessionRun = struct {
             self.gpa.free(self.run_id);
             self.gpa.free(self.session_id);
             self.gpa.free(self.prompt);
+            if (self.source) |s| self.gpa.free(s);
+            if (self.task_id) |t| self.gpa.free(t);
             self.gpa.destroy(self);
         }
     }
@@ -460,6 +464,19 @@ pub const SessionRun = struct {
         self.mu.unlock(self.io);
     }
 
+    /// Attaches synthetic task-report provenance (`source: "task"` + `task_id`) to this run (`#93`).
+    pub fn setSource(self: *SessionRun, source_opt: ?[]const u8, task_id_opt: ?[]const u8) Allocator.Error!void {
+        const src_dup: ?[]u8 = if (source_opt) |s| (if (s.len > 0) try self.gpa.dupe(u8, s) else null) else null;
+        errdefer if (src_dup) |s| self.gpa.free(s);
+        const tid_dup: ?[]u8 = if (task_id_opt) |t| (if (t.len > 0) try self.gpa.dupe(u8, t) else null) else null;
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.source) |old| self.gpa.free(old);
+        if (self.task_id) |old| self.gpa.free(old);
+        self.source = src_dup;
+        self.task_id = tid_dup;
+    }
+
     /// Snapshots `RunInfo` into `arena` (for `GET /sessions/:id/run`).
     pub fn snapshotInfo(self: *SessionRun, arena: Allocator) Allocator.Error!protocol.RunInfo {
         self.mu.lockUncancelable(self.io);
@@ -475,6 +492,8 @@ pub const SessionRun = struct {
             .finished_ts = self.finished_ts,
             .detach = self.detach,
             .subscribers = self.subscribers.load(.acquire),
+            .source = if (self.source) |s| try arena.dupe(u8, s) else null,
+            .task_id = if (self.task_id) |t| try arena.dupe(u8, t) else null,
         };
     }
 

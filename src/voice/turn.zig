@@ -432,6 +432,8 @@ pub fn turnWorkerMain(ctx: *TurnJobCtx) void {
         .mood_confidence = if (mood_opt) |m| m.confidence else 0.0,
         .mood_active = mood_active,
         .is_wakeup = is_wakeup,
+        .source = ctx.source,
+        .task_id = ctx.task_id,
     } });
     if (state_changed) sess.emitEvent(.{ .state = .thinking });
 

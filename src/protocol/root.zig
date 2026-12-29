@@ -11,6 +11,8 @@ pub const wire = @import("wire.zig");
 pub const fmt = @import("fmt.zig");
 /// UTF-8 character-safe byte-cap truncation helper (`#64`).
 pub const truncateUtf8 = fmt.truncateUtf8;
+/// Single canonical formatter for async task completion reports sent to the model (`#93`).
+pub const formatAsyncTaskReport = fmt.formatAsyncTaskReport;
 /// Minimal zero-allocation PNG signature and `IHDR` dimension parser.
 pub const png_meta = @import("png_meta.zig");
 /// Generation stop diagnostics (`StopReason`, `LoopMetrics`, `#30`).
@@ -119,6 +121,10 @@ pub const SessionNode = struct {
     note: ?[]const u8 = null,
     /// Optional UTF-8 byte ranges inside `content` produced by speech recognition (`#85`).
     dictated: ?[]const DictatedSpan = null,
+    /// Optional origin of a synthetic user message (`"task"` for async task reports; omitted for human messages, `#93`).
+    source: ?[]const u8 = null,
+    /// Optional async task ID when `source == "task"` (`#93`).
+    task_id: ?[]const u8 = null,
     reasoning: ?[]const u8 = null,
     images: []const []const u8 = &.{},
     tool_calls: []const ToolCall = &.{},
@@ -692,6 +698,10 @@ pub const RunInfo = struct {
     finished_ts: ?i64 = null,
     detach: bool = false,
     subscribers: u32 = 0,
+    /// Optional origin when triggered by a completed async task (`"task"`, omitted for human turns, `#93`).
+    source: ?[]const u8 = null,
+    /// Optional async task ID when `source == "task"` (`#93`).
+    task_id: ?[]const u8 = null,
 };
 
 /// Request body for `POST /sessions/:id/approve` (`#26`, `#44`).

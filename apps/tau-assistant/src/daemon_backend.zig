@@ -133,17 +133,19 @@ fn warm(raw: *anyopaque, gpa: Allocator, voice_name: []const u8, lang: []const u
     const body = std.json.Stringify.valueAlloc(gpa, WarmPayload{
         .voice = voice_name,
         .language = lang,
-    }, .{}) catch return .failed;
+    }, .{}) catch return .{ .failed = .{ .component = .voice } };
     defer gpa.free(body);
 
     if (http.requestJson(gpa, app.io, app.endpoint, "POST", "/v1/audio/warm", body)) |*r_const| {
         var r = r_const.*;
         defer r.deinit(gpa);
-        if (r.status == 507) return .insufficient_memory;
-        return if (r.status >= 200 and r.status < 300) .ready else .failed;
+        return voice_mod.backend.classifyWarmResponse(gpa, r.status, r.body);
     } else |err| {
         log.warn("voice tts warm failed: {t}", .{err});
-        return .failed;
+        return .{ .failed = .{
+            .component = .voice,
+            .message = gpa.dupe(u8, "voice backend unreachable") catch null,
+        } };
     }
 }
 

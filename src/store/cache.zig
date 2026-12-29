@@ -132,6 +132,8 @@ pub fn cloneOwnedNodes(gpa: Allocator, src: []const protocol.SessionNode) Alloca
             .ts = n.ts,
             .kind = n.kind,
             .content = if (n.content) |c| try a.dupe(u8, c) else null,
+            .source = if (n.source) |s| try a.dupe(u8, s) else null,
+            .task_id = if (n.task_id) |t| try a.dupe(u8, t) else null,
             .reasoning = if (n.reasoning) |r| try a.dupe(u8, r) else null,
             .images = imgs,
             .tool_calls = calls,

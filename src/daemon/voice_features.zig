@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const protocol = @import("protocol");
 const store = @import("store");
 const voice = @import("voice");
 const daemon_mod = @import("root.zig");
@@ -373,10 +374,7 @@ pub const TaskAnnouncer = struct {
             self.mu.unlock(self.io);
             defer item.deinit(self.gpa);
 
-            const prompt = self.gpa.print(
-                "[async task {s} ({s}) completed — terminal result; announce naturally in your own voice without re-delegating]\n{s}",
-                .{ item.task_id, item.status, item.summary },
-            ) catch continue;
+            const prompt = protocol.formatAsyncTaskReport(self.gpa, item.task_id, item.status, item.summary) catch continue;
             defer self.gpa.free(prompt);
 
             // Re-check right before firing so a user who just started speaking goes first (`#90`).

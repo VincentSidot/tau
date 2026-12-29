@@ -58,12 +58,194 @@ pub const DecideResult = struct {
     elapsed_ms: f64 = 0.0,
 };
 
-/// Outcome of warming STT/TTS models on the backend (`#77`).
-pub const WarmOutcome = enum {
+/// Failed voice subsystem component reported on `voice_failed` (`#93`).
+pub const WarmComponent = enum {
+    voice,
+    tts,
+    stt,
+
+    /// Wire string emitted on WebSocket `error` frames.
+    pub fn wireName(self: WarmComponent) []const u8 {
+        return @tagName(self);
+    }
+
+    /// Default human-readable diagnostic when the backend supplies no message.
+    pub fn defaultMessage(self: WarmComponent) []const u8 {
+        return switch (self) {
+            .tts => "failed to load speech voice (recognition is still available)",
+            .stt => "failed to load speech recognition model",
+            .voice => "failed to load voice models",
+        };
+    }
+};
+
+/// Tag-only summary returned by `VoiceSession.warmSync()` after emitting events (`#93`).
+pub const WarmStatus = enum {
     ready,
     insufficient_memory,
     failed,
 };
+
+/// Outcome of warming STT/TTS models on the backend (`#77`, `#93`).
+pub const WarmOutcome = union(WarmStatus) {
+    ready: void,
+    insufficient_memory: void,
+    failed: struct {
+        /// Which part failed: `.tts` (speech only — STT works, client can go on in writing),
+        /// `.stt` (recognition failed), or `.voice` (both / general failure).
+        component: WarmComponent = .voice,
+        /// Optional owned diagnostic message (released by `deinit(gpa)`).
+        message: ?[]u8 = null,
+    },
+
+    /// Releases any owned diagnostic message.
+    pub fn deinit(self: *WarmOutcome, gpa: Allocator) void {
+        switch (self.*) {
+            .failed => |*f| {
+                if (f.message) |m| {
+                    gpa.free(m);
+                    f.message = null;
+                }
+            },
+            else => {},
+        }
+    }
+};
+
+fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn inferWarmComponentFromText(msg: []const u8) WarmComponent {
+    const has_tts = containsAsciiIgnoreCase(msg, "tts") or
+        containsAsciiIgnoreCase(msg, "voice") or
+        containsAsciiIgnoreCase(msg, "voxtream") or
+        containsAsciiIgnoreCase(msg, "speaker") or
+        containsAsciiIgnoreCase(msg, "speech") or
+        containsAsciiIgnoreCase(msg, ".wav") or
+        containsAsciiIgnoreCase(msg, ".pt");
+    const has_stt = containsAsciiIgnoreCase(msg, "stt") or
+        containsAsciiIgnoreCase(msg, "asr") or
+        containsAsciiIgnoreCase(msg, "whisper") or
+        containsAsciiIgnoreCase(msg, "transcrib") or
+        containsAsciiIgnoreCase(msg, "recognition");
+    if (has_tts and !has_stt) return .tts;
+    if (has_stt and !has_tts) return .stt;
+    return .voice;
+}
+
+fn dupClippedDiag(gpa: Allocator, raw: []const u8) ?[]u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    const clipped = protocol.truncateUtf8(trimmed, 240);
+    return gpa.dupe(u8, clipped) catch null;
+}
+
+/// Classifies an upstream `POST /v1/audio/warm` HTTP status + body into a `WarmOutcome`
+/// with failed component (`tts` vs `stt` vs `voice`) and diagnostic message (`#93`).
+pub fn classifyWarmResponse(gpa: Allocator, status: u16, body: []const u8) WarmOutcome {
+    if (status == 507 or ((status == 503 or status == 500) and
+        (containsAsciiIgnoreCase(body, "memory") or containsAsciiIgnoreCase(body, "vram") or containsAsciiIgnoreCase(body, "oom"))))
+    {
+        return .insufficient_memory;
+    }
+
+    var comp_opt: ?WarmComponent = null;
+    var msg_opt: ?[]u8 = null;
+    var tts_failed = false;
+    var stt_failed = false;
+    var tts_ok = false;
+    var stt_ok = false;
+
+    if (std.json.parseFromSlice(std.json.Value, gpa, body, .{})) |*p_const| {
+        var parsed = p_const.*;
+        defer parsed.deinit();
+        if (parsed.value == .object) {
+            const o = parsed.value.object;
+            if (o.get("component")) |cv| if (cv == .string) {
+                if (std.ascii.eqlIgnoreCase(cv.string, "tts")) comp_opt = .tts else if (std.ascii.eqlIgnoreCase(cv.string, "stt")) comp_opt = .stt;
+            };
+            if (o.get("tts_ok")) |v| if (v == .bool) {
+                if (v.bool) tts_ok = true else tts_failed = true;
+            };
+            if (o.get("stt_ok")) |v| if (v == .bool) {
+                if (v.bool) stt_ok = true else stt_failed = true;
+            };
+            if (o.get("tts")) |tv| if (tv == .object) {
+                if (tv.object.get("ok")) |v| if (v == .bool) {
+                    if (v.bool) tts_ok = true else tts_failed = true;
+                };
+                if (tv.object.get("error")) |ev| if (ev == .string and ev.string.len > 0) {
+                    tts_failed = true;
+                    if (msg_opt == null) msg_opt = dupClippedDiag(gpa, ev.string);
+                };
+            };
+            if (o.get("stt")) |sv| if (sv == .object) {
+                if (sv.object.get("ok")) |v| if (v == .bool) {
+                    if (v.bool) stt_ok = true else stt_failed = true;
+                };
+                if (sv.object.get("error")) |ev| if (ev == .string and ev.string.len > 0) {
+                    stt_failed = true;
+                    if (msg_opt == null) msg_opt = dupClippedDiag(gpa, ev.string);
+                };
+            };
+            if (o.get("tts_error")) |ev| if (ev == .string and ev.string.len > 0) {
+                tts_failed = true;
+                if (msg_opt == null) msg_opt = dupClippedDiag(gpa, ev.string);
+            };
+            if (o.get("stt_error")) |ev| if (ev == .string and ev.string.len > 0) {
+                stt_failed = true;
+                if (msg_opt == null) msg_opt = dupClippedDiag(gpa, ev.string);
+            };
+            if (msg_opt == null) {
+                if (o.get("error")) |ev| switch (ev) {
+                    .string => |s| msg_opt = dupClippedDiag(gpa, s),
+                    .object => |eo| if (eo.get("message")) |mv| if (mv == .string) {
+                        msg_opt = dupClippedDiag(gpa, mv.string);
+                    },
+                    else => {},
+                };
+            }
+            if (msg_opt == null) {
+                if (o.get("message") orelse o.get("detail")) |mv| if (mv == .string) {
+                    msg_opt = dupClippedDiag(gpa, mv.string);
+                };
+            }
+        }
+    } else |_| {
+        if (status < 200 or status >= 300) {
+            msg_opt = dupClippedDiag(gpa, body);
+        }
+    }
+
+    if (tts_failed or stt_failed) {
+        const comp: WarmComponent = comp_opt orelse if (tts_failed and !stt_failed)
+            .tts
+        else if (stt_failed and !tts_failed)
+            .stt
+        else
+            .voice;
+        return .{ .failed = .{ .component = comp, .message = msg_opt } };
+    }
+    if (status >= 200 and status < 300) {
+        if (msg_opt) |m| gpa.free(m);
+        return .ready;
+    }
+    const comp: WarmComponent = comp_opt orelse if (stt_ok and !tts_ok)
+        .tts
+    else if (tts_ok and !stt_ok)
+        .stt
+    else if (msg_opt) |m|
+        inferWarmComponentFromText(m)
+    else
+        .voice;
+    return .{ .failed = .{ .component = comp, .message = msg_opt } };
+}
 
 /// One frame read from a streaming word-in / PCM-out TTS session (`#80`).
 pub const TtsFrame = struct {
@@ -233,6 +415,10 @@ pub const VoiceEvent = union(enum) {
         mood_confidence: f32 = 0.0,
         mood_active: bool = false,
         is_wakeup: bool = false,
+        /// Optional origin of a synthetic voice message (`"task"` for async task reports, `#93`).
+        source: ?[]const u8 = null,
+        /// Optional async task ID when `source == "task"` (`#93`).
+        task_id: ?[]const u8 = null,
     },
     /// A daemon `SessionRun` has started for this voice turn (`#77`).
     turn_started: struct {
@@ -273,10 +459,11 @@ pub const VoiceEvent = union(enum) {
     },
     /// Per-turn latency snapshot emitted on milestones and at turn completion.
     metrics: TurnMetrics,
-    /// Structured error event (`code` + human-readable `message`).
+    /// Structured error event (`code`, human-readable `message`, and optional failed `component`).
     @"error": struct {
         code: []const u8,
         message: []const u8,
+        component: ?[]const u8 = null,
     },
 };
 

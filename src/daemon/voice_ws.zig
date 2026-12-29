@@ -103,6 +103,7 @@ pub fn handleVoiceWs(
         .announcer = &announcer,
     };
     var sess_opt: ?*voice.VoiceSession = null;
+    var warmed_once = false;
     var start_rejected = false;
     defer {
         active_conn.closed.store(true, .release);
@@ -142,10 +143,12 @@ pub fn handleVoiceWs(
             .binary => {
                 if (sess_opt == null) {
                     if (start_rejected) continue;
-                    sess_opt = startSession(d, &backend_ctx, &sink_ctx, .{}) catch {
+                    const started = startSession(d, &backend_ctx, &sink_ctx, .{}) catch {
                         _ = active_conn.sendText("{\"type\":\"error\",\"code\":\"init_failed\",\"message\":\"failed to start voice session\"}");
                         break;
                     };
+                    sess_opt = started.sess;
+                    warmed_once = started.ready;
                     announcer.setSession(sess_opt);
                 }
                 if (sess_opt) |s| {
@@ -223,14 +226,19 @@ pub fn handleVoiceWs(
                     start_rejected = false;
                     if (cm.announce) |ann_on| announcer.setEnabled(ann_on);
                     if (sess_opt == null) {
-                        sess_opt = startSession(d, &backend_ctx, &sink_ctx, cm) catch {
+                        const started = startSession(d, &backend_ctx, &sink_ctx, cm) catch {
                             _ = active_conn.sendText("{\"type\":\"error\",\"code\":\"init_failed\",\"message\":\"failed to start voice session\"}");
                             break;
                         };
+                        sess_opt = started.sess;
+                        warmed_once = started.ready;
                         announcer.setSession(sess_opt);
                     } else if (sess_opt) |s| {
                         applyStartUpdates(s, cm);
-                        _ = s.warmSync();
+                        if (s.warmSync() == .ready and !warmed_once) {
+                            warmed_once = true;
+                            s.emitEvent(.{ .state = .idle });
+                        }
                     }
                 } else if (std.mem.eql(u8, cm.type, "turn_settings")) {
                     var ts = voice_ts.parseFromControlObject(d.gpa, obj, true) catch |err| switch (err) {
@@ -254,7 +262,9 @@ pub fn handleVoiceWs(
                 } else if (std.mem.eql(u8, cm.type, "talk")) {
                     if (sess_opt == null) {
                         if (start_rejected) continue;
-                        sess_opt = startSession(d, &backend_ctx, &sink_ctx, .{ .hands_free = false }) catch break;
+                        const started = startSession(d, &backend_ctx, &sink_ctx, .{ .hands_free = false }) catch break;
+                        sess_opt = started.sess;
+                        warmed_once = started.ready;
                         announcer.setSession(sess_opt);
                     }
                     if (sess_opt) |s| s.setPtt(cm.on orelse false);
@@ -272,7 +282,9 @@ pub fn handleVoiceWs(
                 } else if (std.mem.eql(u8, cm.type, "replay")) {
                     if (sess_opt == null) {
                         if (start_rejected) continue;
-                        sess_opt = startSession(d, &backend_ctx, &sink_ctx, .{}) catch break;
+                        const started = startSession(d, &backend_ctx, &sink_ctx, .{}) catch break;
+                        sess_opt = started.sess;
+                        warmed_once = started.ready;
                         announcer.setSession(sess_opt);
                     }
                     if (sess_opt) |s| {
@@ -321,12 +333,17 @@ fn sanitizeApprovals(raw_opt: ?[]const u8) []const u8 {
     return "ask";
 }
 
+const StartedVoice = struct {
+    sess: *voice.VoiceSession,
+    ready: bool,
+};
+
 fn startSession(
     d: *daemon_mod.Daemon,
     backend_ctx: *DaemonVoiceBackend,
     sink_ctx: *WsHostSink,
     cm: voice_ts.ControlMsg,
-) (Allocator.Error || error{ThreadSpawnFailed})!*voice.VoiceSession {
+) (Allocator.Error || error{ThreadSpawnFailed})!StartedVoice {
     const sess = try d.gpa.create(voice.VoiceSession);
     errdefer d.gpa.destroy(sess);
 
@@ -353,10 +370,10 @@ fn startSession(
     errdefer sess.deinit();
     try sess.start();
     const outcome = sess.warmSync();
-    if (outcome != .insufficient_memory) {
+    if (outcome == .ready) {
         sess.emitEvent(.{ .state = .idle });
     }
-    return sess;
+    return .{ .sess = sess, .ready = outcome == .ready };
 }
 
 fn applyStartUpdates(sess: *voice.VoiceSession, cm: voice_ts.ControlMsg) void {
@@ -454,7 +471,16 @@ const WsHostSink = struct {
             .heard => |h| {
                 out.appendSlice(a, "{\"type\":\"heard\",\"text\":") catch return;
                 protocol.appendJsonString(a, &out, h.text) catch return;
-                out.print(a, ",\"final\":{}}}", .{h.final}) catch return;
+                out.print(a, ",\"final\":{}", .{h.final}) catch return;
+                if (h.source) |src| {
+                    out.appendSlice(a, ",\"source\":") catch return;
+                    protocol.appendJsonString(a, &out, src) catch return;
+                }
+                if (h.task_id) |tid| {
+                    out.appendSlice(a, ",\"task_id\":") catch return;
+                    protocol.appendJsonString(a, &out, tid) catch return;
+                }
+                out.append(a, '}') catch return;
                 _ = self.conn.sendText(out.items);
             },
             .say => |s| {
@@ -477,6 +503,10 @@ const WsHostSink = struct {
                 protocol.appendJsonString(a, &out, e.code) catch return;
                 out.appendSlice(a, ",\"message\":") catch return;
                 protocol.appendJsonString(a, &out, e.message) catch return;
+                if (e.component) |comp| {
+                    out.appendSlice(a, ",\"component\":") catch return;
+                    protocol.appendJsonString(a, &out, comp) catch return;
+                }
                 out.append(a, '}') catch return;
                 _ = self.conn.sendText(out.items);
             },
@@ -671,7 +701,7 @@ const DaemonVoiceBackend = struct {
         const body = std.json.Stringify.valueAlloc(gpa, WarmPayload{
             .voice = voice_name,
             .language = lang,
-        }, .{}) catch return .failed;
+        }, .{}) catch return .{ .failed = .{ .component = .voice } };
         defer gpa.free(body);
 
         var resp = llm.proxy.proxyJsonEndpoint(
@@ -682,15 +712,13 @@ const DaemonVoiceBackend = struct {
             "/v1/audio/warm",
             body,
             64 * 1024,
-        ) catch return .failed;
+        ) catch return .{ .failed = .{
+            .component = .voice,
+            .message = gpa.dupe(u8, "voice backend unreachable") catch null,
+        } };
         defer resp.deinit(gpa);
 
-        if (resp.status == 507 or ((resp.status == 503 or resp.status == 500) and
-            (std.mem.find(u8, resp.body, "memory") != null or std.mem.find(u8, resp.body, "vram") != null or std.mem.find(u8, resp.body, "OOM") != null)))
-        {
-            return .insufficient_memory;
-        }
-        return if (resp.status >= 200 and resp.status < 300) .ready else .failed;
+        return voice.backend.classifyWarmResponse(gpa, resp.status, resp.body);
     }
 
     fn openTtsStream(

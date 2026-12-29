@@ -440,6 +440,11 @@ pub fn handleTurn(
         error.OutOfMemory => return error.OutOfMemory,
     };
     defer run.release();
+    if (parsed.value.source) |src| {
+        if (std.mem.eql(u8, src, "task")) {
+            try run.setSource("task", parsed.value.task_id);
+        }
+    }
 
     const job = try d.gpa.create(TurnJob);
     run.retain(); // worker thread ref
@@ -479,6 +484,11 @@ pub fn startDetachedVoiceTurnRun(
     const is_enc_or_priv = protocol.isPrivateSessionId(sid) or d.engine.store.vaultFlags().initialized;
     const run = try d.runs.beginRun(sid, .turn, req_in.content, true, is_enc_or_priv);
     errdefer run.release();
+    if (req_in.source) |src| {
+        if (std.mem.eql(u8, src, "task")) {
+            try run.setSource("task", req_in.task_id);
+        }
+    }
 
     var arena = std.heap.ArenaAllocator.init(d.gpa);
     errdefer arena.deinit();

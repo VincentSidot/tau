@@ -759,6 +759,7 @@ test {
     _ = @import("voice_ws_80_test.zig");
     _ = @import("voice_ws_82_test.zig");
     _ = @import("voice_ws_90_test.zig");
+    _ = @import("voice_ws_93_test.zig");
     _ = @import("mcp_86_test.zig");
     _ = @import("dictated_85_test.zig");
     _ = @import("folders_87_test.zig");

@@ -791,10 +791,7 @@ fn pollPendingEvents(st: *ChatState) void {
                 render.writeStdout(self.st.io, msg);
 
                 const tid_dup = self.st.gpa.dupe(u8, tid) catch return;
-                const body = self.st.gpa.print(
-                    "[async task {s} ({s}) completed — terminal result; summarize for the user without re-delegating]\n{s}",
-                    .{ tid, status, summary },
-                ) catch {
+                const body = protocol.formatAsyncTaskReport(self.st.gpa, tid, status, summary) catch {
                     self.st.gpa.free(tid_dup);
                     return;
                 };

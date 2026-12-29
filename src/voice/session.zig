@@ -470,8 +470,8 @@ pub const VoiceSession = struct {
         self.warm_thread = std.Thread.spawn(.{}, warmWorkerMain, .{self}) catch null;
     }
 
-    /// Runs model warmup synchronously on the caller's thread (used by WebSocket `start` handshake, `#77`).
-    pub fn warmSync(self: *VoiceSession) backend_mod.WarmOutcome {
+    /// Runs model warmup synchronously on the caller's thread (used by WebSocket `start` handshake, `#77`, `#93`).
+    pub fn warmSync(self: *VoiceSession) backend_mod.WarmStatus {
         const needs_warm = if (self.backend.needsWarmFn) |f| f(self.backend.ctx) else false;
         if (needs_warm) {
             self.emitEvent(.warming);
@@ -479,10 +479,11 @@ pub const VoiceSession = struct {
         var vbuf: [32]u8 = undefined;
         var lbuf: [16]u8 = undefined;
         const vl = self.copyVoiceLang(&vbuf, &lbuf);
-        const outcome: backend_mod.WarmOutcome = if (self.backend.warmFn) |wf|
+        var outcome: backend_mod.WarmOutcome = if (self.backend.warmFn) |wf|
             wf(self.backend.ctx, self.gpa, vl.voice, vl.lang)
         else
             .ready;
+        defer outcome.deinit(self.gpa);
 
         switch (outcome) {
             .ready => self.emitEvent(.{ .ready = .{ .voice = vl.voice } }),
@@ -490,9 +491,13 @@ pub const VoiceSession = struct {
                 .code = "insufficient_memory",
                 .message = "not enough memory to load voice models",
             } }),
-            .failed => self.emitEvent(.{ .ready = .{ .voice = vl.voice } }),
+            .failed => |f| self.emitEvent(.{ .@"error" = .{
+                .code = "voice_failed",
+                .message = f.message orelse f.component.defaultMessage(),
+                .component = f.component.wireName(),
+            } }),
         }
-        return outcome;
+        return std.meta.activeTag(outcome);
     }
 
     /// Submits a pre-known text prompt directly (used by `--bench-text` and async task wakeups).
