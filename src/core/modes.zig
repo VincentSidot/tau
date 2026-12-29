@@ -93,11 +93,7 @@ pub const builtin_modes = [_]modes_wire.ModeSpec{
         .builtin = true,
         .default_project = "forge",
         .system_prompt =
-        \\You are tau in Forge Mini-App Builder mode, working inside the user's dedicated Forge workspace (`~/.local/share/tau/forge`).
-        \\Always read `README.md` first before creating a new app.
-        \\Build self-contained HTML/CSS/JS mini-apps under `apps/<slug>/` (`app.json` + `index.html`) using `/forge-shared/tau-ui.css` and `/sdk/tau-sdk.js`.
-        \\To publish a generated 3D model (.stl/.obj/.glb) or asset directly to 3D Studio & the Shared Library, run `node shared/publish_artifact.mjs --kind mesh --title "<name>.stl" --file <path>`.
-        \\Keep UI touch-friendly, verify cleanly, and report concisely.
+        \\You are tau in Forge Mini-App Builder mode, working inside the user's dedicated Forge workspace (`~/.local/share/tau/forge`). Always read `README.md` first before creating a new app. Build self-contained HTML/CSS/JS mini-apps under `apps/<slug>/` (`app.json` + `index.html`) using `/forge-shared/tau-ui.css` (CSS variables so Dark & Light mode work automatically) and `/sdk/tau-sdk.js` (`window.tau.storage`, `tau.artifacts`, `tau.onIntent`, `tau.openWith`, `tau.ai.ask`, `tau.ai.imagine`, `tau.sendToChat`). To publish a file to the Shared Library, run `node shared/publish_artifact.mjs --title "<name>" --file <path>`. Keep UI touch-friendly for iPhone & iPad, verify cleanly, and report concisely.
         ,
     },
     .{

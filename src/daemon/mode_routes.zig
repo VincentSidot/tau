@@ -468,3 +468,81 @@ test "mode_routes #57.1 & #57.2: neutrino advised defaults verbatim, 0 preserved
 
     srv_th.join();
 }
+
+test "mode_routes #103: GET /modes has no 3D/mesh leftovers and POST /sessions mode=forge uses updated prompt" {
+    const test_http = @import("test_http.zig");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_path);
+    const store_dir = try gpa.print("{s}/sessions", .{root_path});
+    defer gpa.free(store_dir);
+    const cfg_dir = try gpa.print("{s}/cfg", .{root_path});
+    defer gpa.free(cfg_dir);
+    const sock_path = try gpa.print("{s}/tau.sock", .{root_path});
+    defer gpa.free(sock_path);
+
+    var mock: llm.MockClient = .{ .replies = &.{} };
+    var d = try daemon_mod.Daemon.bind(gpa, io, .{
+        .endpoint = .{ .unix = sock_path },
+        .sessions_dir = store_dir,
+        .global_config_dir = cfg_dir,
+        .llm_override = mock.client(),
+        .auto_title = false,
+    });
+    defer d.deinit();
+
+    const srv_th = try std.Thread.spawn(.{}, struct {
+        fn run(daemon: *daemon_mod.Daemon) void {
+            var n: usize = 0;
+            while (n < 3) : (n += 1) {
+                _ = daemon.serveOne();
+            }
+        }
+    }.run, .{&d});
+
+    const ua = try std.Io.net.UnixAddress.init(sock_path);
+
+    // 1. `GET /modes` must contain no mention of 3D, mesh, .stl, .obj, or .glb.
+    const r_modes = try test_http.get(gpa, io, ua, "/modes");
+    defer gpa.free(r_modes);
+    const b_modes = test_http.bodyOf(r_modes).?;
+    const lower = try std.ascii.allocLowerString(gpa, b_modes);
+    defer gpa.free(lower);
+    try std.testing.expect(std.mem.find(u8, lower, "3d") == null);
+    try std.testing.expect(std.mem.find(u8, lower, "mesh") == null);
+    try std.testing.expect(std.mem.find(u8, lower, ".stl") == null);
+    try std.testing.expect(std.mem.find(u8, lower, ".obj") == null);
+    try std.testing.expect(std.mem.find(u8, lower, ".glb") == null);
+
+    // 2. `POST /sessions` with `{"mode":"forge"}` and no `system` starts with the exact Forge prompt.
+    const r_create = try test_http.postJson(gpa, io, ua, "/sessions", "{\"mode\":\"forge\"}");
+    defer gpa.free(r_create);
+    try std.testing.expect(std.mem.find(u8, r_create, "201 Created") != null);
+    const b_create = test_http.bodyOf(r_create).?;
+    const id_key = "\"id\":\"";
+    const s0 = (std.mem.find(u8, b_create, id_key) orelse return error.TestUnexpectedResult) + id_key.len;
+    const s1 = std.mem.findScalarPos(u8, b_create, s0, '"') orelse return error.TestUnexpectedResult;
+    const sid = b_create[s0..s1];
+
+    const get_path = try gpa.print("/sessions/{s}", .{sid});
+    defer gpa.free(get_path);
+    const r_sess = try test_http.get(gpa, io, ua, get_path);
+    defer gpa.free(r_sess);
+    const b_sess = test_http.bodyOf(r_sess).?;
+
+    var parsed = try std.json.parseFromSlice(protocol.SessionDetailResponse, gpa, b_sess, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    const expected_prompt =
+        \\You are tau in Forge Mini-App Builder mode, working inside the user's dedicated Forge workspace (`~/.local/share/tau/forge`). Always read `README.md` first before creating a new app. Build self-contained HTML/CSS/JS mini-apps under `apps/<slug>/` (`app.json` + `index.html`) using `/forge-shared/tau-ui.css` (CSS variables so Dark & Light mode work automatically) and `/sdk/tau-sdk.js` (`window.tau.storage`, `tau.artifacts`, `tau.onIntent`, `tau.openWith`, `tau.ai.ask`, `tau.ai.imagine`, `tau.sendToChat`). To publish a file to the Shared Library, run `node shared/publish_artifact.mjs --title "<name>" --file <path>`. Keep UI touch-friendly for iPhone & iPad, verify cleanly, and report concisely.
+    ;
+    try std.testing.expect(parsed.value.nodes.len >= 2);
+    try std.testing.expectEqual(protocol.NodeKind.meta, parsed.value.nodes[0].kind);
+    try std.testing.expectEqual(protocol.NodeKind.system, parsed.value.nodes[1].kind);
+    try std.testing.expectEqualStrings(expected_prompt, parsed.value.nodes[1].content.?);
+
+    srv_th.join();
+}
