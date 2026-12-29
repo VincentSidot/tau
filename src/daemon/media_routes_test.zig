@@ -470,3 +470,66 @@ test "daemon #111: POST /complete without model uses active loaded model, then d
     try std.testing.expectEqualStrings("model-explicit-c", cap.models.items[2]);
     try std.testing.expectEqualStrings("model-default-a", cap.models.items[3]);
 }
+
+test "daemon #116: POST /complete exposes finish_reason length on max_tokens and stop on eos" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const llm = @import("llm");
+
+    const replies = [_]llm.MockReply{
+        .{
+            .content = "truncated half-sentence",
+            .completion_tokens = 4096,
+            .stop_reason = .max_tokens,
+        },
+        .{
+            .content = "complete prompt.",
+            .completion_tokens = 42,
+            .stop_reason = .eos,
+        },
+    };
+    var mock = llm.MockClient{ .replies = &replies };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_abs);
+    const sock_path = try gpa.print("{s}/tau.sock", .{tmp_abs});
+    defer gpa.free(sock_path);
+    const sess_dir = try gpa.print("{s}/sessions", .{tmp_abs});
+    defer gpa.free(sess_dir);
+
+    var d = try daemon_mod.Daemon.bind(gpa, io, .{
+        .endpoint = .{ .unix = sock_path },
+        .sessions_dir = sess_dir,
+        .default_model = "mock-model",
+        .llm_override = mock.client(),
+    });
+    defer d.deinit();
+
+    const ua = try std.Io.net.UnixAddress.init(sock_path);
+    const DCtx = struct {
+        d: *daemon_mod.Daemon,
+        fn serve(self: @This()) void {
+            for (0..2) |_| _ = self.d.serveOne();
+        }
+    };
+    const d_th = try std.Thread.spawn(.{}, DCtx.serve, .{DCtx{ .d = &d }});
+    var d_joined = false;
+    defer if (!d_joined) d_th.join();
+
+    const r1 = try test_http.postJson(gpa, io, ua, "/complete", "{\"prompt\":\"write long\",\"max_tokens\":4096}");
+    defer gpa.free(r1);
+    try std.testing.expect(std.mem.find(u8, r1, "200 OK") != null);
+    try std.testing.expect(std.mem.find(u8, r1, "\"finish_reason\":\"length\"") != null);
+    try std.testing.expect(std.mem.find(u8, r1, "\"completion_tokens\":4096") != null);
+
+    const r2 = try test_http.postJson(gpa, io, ua, "/complete", "{\"prompt\":\"write short\",\"max_tokens\":4096}");
+    defer gpa.free(r2);
+    try std.testing.expect(std.mem.find(u8, r2, "200 OK") != null);
+    try std.testing.expect(std.mem.find(u8, r2, "\"finish_reason\":\"stop\"") != null);
+    try std.testing.expect(std.mem.find(u8, r2, "\"completion_tokens\":42") != null);
+
+    d_th.join();
+    d_joined = true;
+}

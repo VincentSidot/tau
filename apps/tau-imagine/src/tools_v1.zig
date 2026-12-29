@@ -416,6 +416,7 @@ fn execGenerateOrEdit(
     defer if (written_opt) |*w| w.deinit(gpa);
     var used_brief: ?[]const u8 = null;
     var used_guide: ?dstore.GuideRef = null;
+    var used_brief_fallback = false;
     var active_text: []const u8 = base_prompt;
 
     if (args.prompt == null and args.brief != null) {
@@ -439,6 +440,10 @@ fn execGenerateOrEdit(
             return .{ .output = try gpa.print("error: prompt writer could not produce a valid {s} prompt (0 ms GPU spent): {s}", .{ eff_model orelse "image", reason }), .exit_code = 2 };
         }
         active_text = written_opt.?.prompt;
+        if (written_opt.?.used_fallback) {
+            used_brief_fallback = true;
+            try user_notes.appendSlice(gpa, " (prompt writer fell back to brief as-is)");
+        }
         const is_generic_fb = std.mem.startsWith(u8, written_opt.?.guide_id, "generic");
         used_guide = .{
             .id = if (is_generic_fb) "generic" else written_opt.?.guide_id,
@@ -705,6 +710,7 @@ fn execGenerateOrEdit(
             .brief = used_brief,
             .prompt = prompt,
             .guide = used_guide,
+            .used_fallback = if (used_brief_fallback) true else null,
             .model = model_used,
             .aspect = eff_aspect,
             .aspect_from = if (aspect_from_source) "source" else null,

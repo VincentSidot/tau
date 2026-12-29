@@ -645,6 +645,31 @@ pub const BackendError = error{
     NotFound,
 };
 
+/// Structured completion outcome returned by `POST /complete` (`#116`).
+pub const CompleteReply = struct {
+    content: []u8,
+    completion_tokens: u32 = 0,
+    finish_reason: ?[]u8 = null,
+
+    /// Releases owned content and finish reason strings.
+    pub fn deinit(self: *CompleteReply, gpa: Allocator) void {
+        gpa.free(self.content);
+        if (self.finish_reason) |fr| gpa.free(fr);
+    }
+
+    /// Returns `true` when the reply was cut at the token limit (`finish_reason == "length"` / `"max_tokens"`,
+    /// or `completion_tokens >= requested_max_tokens` when no finish reason was provided, `#116`).
+    pub fn wasTruncated(self: *const CompleteReply, requested_max_tokens: ?u32) bool {
+        if (self.finish_reason) |fr| {
+            return std.mem.eql(u8, fr, "length") or std.mem.eql(u8, fr, "max_tokens");
+        }
+        if (requested_max_tokens) |mt| {
+            if (mt > 0 and self.completion_tokens >= mt) return true;
+        }
+        return false;
+    }
+};
+
 /// Vtable interface for `tau daemon` media & artifact calls (implemented by
 /// `HttpBackend` in production and mock backends in unit tests).
 pub const Backend = struct {
@@ -652,6 +677,8 @@ pub const Backend = struct {
     postImageFn: *const fn (ctx: *anyopaque, gpa: Allocator, is_edit: bool, json_body: []const u8) BackendError![]u8,
     postVisionScoreFn: *const fn (ctx: *anyopaque, gpa: Allocator, json_body: []const u8) BackendError![]u8,
     completeFn: *const fn (ctx: *anyopaque, gpa: Allocator, req: protocol.CompleteRequest) BackendError![]u8,
+    /// Optional detailed `/complete` returning `completion_tokens` and `finish_reason` (`#116`).
+    completeDetailedFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, req: protocol.CompleteRequest) BackendError!CompleteReply = null,
     putArtifactFn: *const fn (ctx: *anyopaque, gpa: Allocator, sid: []const u8, rel: []const u8, bytes: []const u8) BackendError!void,
     getArtifactFn: *const fn (ctx: *anyopaque, gpa: Allocator, sid: []const u8, rel: []const u8) BackendError![]u8,
     listArtifactsFn: *const fn (ctx: *anyopaque, gpa: Allocator, sid: []const u8) BackendError![]u8,
@@ -704,6 +731,18 @@ pub const Backend = struct {
         sid: []const u8,
         req: protocol.CompleteRequest,
     ) BackendError![]u8 {
+        const rep = try self.completeDetailedForSession(gpa, sid, req);
+        if (rep.finish_reason) |fr| gpa.free(fr);
+        return rep.content;
+    }
+
+    /// Calls stateless `POST /complete` scoped to `sid`'s live model and returns content + truncation metadata (`#111`, `#116`).
+    pub fn completeDetailedForSession(
+        self: Backend,
+        gpa: Allocator,
+        sid: []const u8,
+        req: protocol.CompleteRequest,
+    ) BackendError!CompleteReply {
         var owned_model: ?[]u8 = null;
         defer if (owned_model) |m| gpa.free(m);
         var scoped = req;
@@ -711,7 +750,10 @@ pub const Backend = struct {
             owned_model = try self.resolveSessionModel(gpa, sid);
             if (owned_model) |m| scoped.model = m;
         }
-        return self.complete(gpa, scoped);
+        if (self.completeDetailedFn) |f| {
+            return f(self.ctx, gpa, scoped);
+        }
+        return .{ .content = try self.complete(gpa, scoped) };
     }
 
     /// Uploads a binary/JSON artifact via `PUT /sessions/:id/artifacts/<rel>`.

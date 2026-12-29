@@ -141,6 +141,7 @@ pub const HttpBackend = struct {
             .postImageFn = postImageImpl,
             .postVisionScoreFn = postVisionScoreImpl,
             .completeFn = completeImpl,
+            .completeDetailedFn = completeDetailedImpl,
             .putArtifactFn = putArtifactImpl,
             .getArtifactFn = getArtifactImpl,
             .listArtifactsFn = listArtifactsImpl,
@@ -222,6 +223,12 @@ pub const HttpBackend = struct {
     }
 
     fn completeImpl(ctx: *anyopaque, gpa: Allocator, req: protocol.CompleteRequest) dc.BackendError![]u8 {
+        const rep = try completeDetailedImpl(ctx, gpa, req);
+        if (rep.finish_reason) |fr| gpa.free(fr);
+        return rep.content;
+    }
+
+    fn completeDetailedImpl(ctx: *anyopaque, gpa: Allocator, req: protocol.CompleteRequest) dc.BackendError!dc.CompleteReply {
         const self: *HttpBackend = @ptrCast(@alignCast(ctx));
         const body = try std.json.Stringify.valueAlloc(gpa, req, .{ .emit_null_optional_fields = false });
         defer gpa.free(body);
@@ -234,7 +241,17 @@ pub const HttpBackend = struct {
             .ignore_unknown_fields = true,
         }) catch return error.DaemonError;
         defer parsed.deinit();
-        return gpa.dupe(u8, parsed.value.content);
+        const content = try gpa.dupe(u8, parsed.value.content);
+        errdefer gpa.free(content);
+        const fr = if (parsed.value.finish_reason) |r|
+            (if (r.len > 0) try gpa.dupe(u8, r) else null)
+        else
+            null;
+        return .{
+            .content = content,
+            .completion_tokens = parsed.value.completion_tokens,
+            .finish_reason = fr,
+        };
     }
 
     fn putArtifactImpl(ctx: *anyopaque, gpa: Allocator, sid: []const u8, rel: []const u8, bytes: []const u8) dc.BackendError!void {

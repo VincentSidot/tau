@@ -79,11 +79,20 @@ pub fn handleComplete(
     };
     defer comp.deinit(d.gpa);
 
+    const finish_reason: ?[]const u8 = if (comp.stop_reason) |sr| switch (sr) {
+        .max_tokens => "length",
+        .eos, .stop_sequence => "stop",
+        .tool_calls => "tool_calls",
+        .repetition_loop => "repetition_loop",
+        .cancelled => "cancelled",
+    } else null;
+
     try routes.respondJson(d.gpa, req, .ok, protocol.CompleteResponse{
         .content = comp.content,
         .reasoning = if (comp.reasoning.len > 0) comp.reasoning else null,
         .prompt_tokens = comp.prompt_tokens,
         .completion_tokens = comp.completion_tokens,
+        .finish_reason = finish_reason,
     });
 }
 

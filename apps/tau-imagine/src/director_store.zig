@@ -249,6 +249,8 @@ pub const VersionRecord = struct {
     prompt: []const u8 = "",
     /// Optional guide used by the prompt writer (`#61`).
     guide: ?GuideRef = null,
+    /// True when the prompt writer failed/was cut and the brief was drawn as-is (`#116`).
+    used_fallback: ?bool = null,
     model: []const u8 = "unknown",
     aspect: ?[]const u8 = null,
     /// Set to `"source"` when this edit kept the source picture's proportions (`#97`).
@@ -890,6 +892,7 @@ fn parseVersionFlexible(a: Allocator, fallback_n: u32, raw_json: []const u8) ?Ve
         brief: ?[]const u8 = null,
         prompt: []const u8 = "",
         guide: ?GuideRef = null,
+        used_fallback: ?bool = null,
         model: []const u8 = "unknown",
         aspect: ?[]const u8 = null,
         aspect_from: ?[]const u8 = null,
@@ -928,6 +931,7 @@ fn parseVersionFlexible(a: Allocator, fallback_n: u32, raw_json: []const u8) ?Ve
         .brief = f.brief,
         .prompt = f.prompt,
         .guide = f.guide,
+        .used_fallback = f.used_fallback,
         .model = f.model,
         .aspect = f.aspect,
         .aspect_from = f.aspect_from,

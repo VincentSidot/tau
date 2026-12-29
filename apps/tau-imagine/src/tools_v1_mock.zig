@@ -7,6 +7,13 @@ const dc = @import("daemon_client.zig");
 
 const Allocator = std.mem.Allocator;
 
+/// Scripted `/complete` reply with optional token count and `finish_reason` (`#116`).
+pub const MockCompleteReply = struct {
+    content: []const u8,
+    completion_tokens: u32 = 0,
+    finish_reason: ?[]const u8 = "stop",
+};
+
 /// In-memory mock `Backend` shared by unit tests across `tau-imagine`.
 pub const MockBackend = struct {
     gpa: Allocator,
@@ -28,6 +35,9 @@ pub const MockBackend = struct {
     /// Optional scripted per-call replies for `complete` (falls back to `complete_reply` when exhausted).
     complete_queue: []const []const u8 = &.{},
     complete_queue_pos: usize = 0,
+    /// Optional scripted per-call detailed replies with `completion_tokens` & `finish_reason` (`#116`).
+    complete_meta_queue: []const MockCompleteReply = &.{},
+    complete_meta_pos: usize = 0,
     /// Optional live model currently bound to the thread (`GET /sessions/:id?summary=1`, `#111`).
     session_model: ?[]const u8 = null,
     /// Optional per-model vision override (`GET /models`, `#111`).
@@ -42,6 +52,8 @@ pub const MockBackend = struct {
     last_complete_response_format: ?[]u8 = null,
     /// Last `.max_tokens` received by `complete()`.
     last_complete_max_tokens: ?u32 = null,
+    /// Last `.images` URIs received by `complete()` (`#115`).
+    last_complete_images: [][]u8 = &.{},
     complete_calls: u32 = 0,
     image_calls: u32 = 0,
     last_image_body: ?[]u8 = null,
@@ -54,6 +66,8 @@ pub const MockBackend = struct {
         if (self.last_complete_system) |s| self.gpa.free(s);
         if (self.last_complete_prompt) |p| self.gpa.free(p);
         if (self.last_complete_response_format) |rf| self.gpa.free(rf);
+        for (self.last_complete_images) |im| self.gpa.free(im);
+        if (self.last_complete_images.len > 0) self.gpa.free(self.last_complete_images);
         var it = self.files.iterator();
         while (it.next()) |e| {
             self.gpa.free(e.key_ptr.*);
@@ -69,6 +83,7 @@ pub const MockBackend = struct {
             .postImageFn = postImageImpl,
             .postVisionScoreFn = postVisionScoreImpl,
             .completeFn = completeImpl,
+            .completeDetailedFn = completeDetailedImpl,
             .putArtifactFn = putArtifactImpl,
             .getArtifactFn = getArtifactImpl,
             .listArtifactsFn = listArtifactsImpl,
@@ -136,6 +151,12 @@ pub const MockBackend = struct {
     }
 
     fn completeImpl(ctx: *anyopaque, gpa: Allocator, req: protocol.CompleteRequest) dc.BackendError![]u8 {
+        const rep = try completeDetailedImpl(ctx, gpa, req);
+        if (rep.finish_reason) |fr| gpa.free(fr);
+        return rep.content;
+    }
+
+    fn completeDetailedImpl(ctx: *anyopaque, gpa: Allocator, req: protocol.CompleteRequest) dc.BackendError!dc.CompleteReply {
         const self: *MockBackend = @ptrCast(@alignCast(ctx));
         self.complete_calls += 1;
         if (self.last_complete_model) |old| self.gpa.free(old);
@@ -147,12 +168,29 @@ pub const MockBackend = struct {
         if (self.last_complete_response_format) |old| self.gpa.free(old);
         self.last_complete_response_format = if (req.response_format_json) |rf| try self.gpa.dupe(u8, rf) else null;
         self.last_complete_max_tokens = req.max_tokens;
+        for (self.last_complete_images) |im| self.gpa.free(im);
+        if (self.last_complete_images.len > 0) self.gpa.free(self.last_complete_images);
+        if (req.images.len > 0) {
+            const imgs = try self.gpa.alloc([]u8, req.images.len);
+            for (req.images, 0..) |u, i| imgs[i] = try self.gpa.dupe(u8, u);
+            self.last_complete_images = imgs;
+        } else {
+            self.last_complete_images = &.{};
+        }
+        if (self.complete_meta_pos < self.complete_meta_queue.len) {
+            const item = self.complete_meta_queue[self.complete_meta_pos];
+            self.complete_meta_pos += 1;
+            const content = try gpa.dupe(u8, item.content);
+            errdefer gpa.free(content);
+            const fr = if (item.finish_reason) |r| try gpa.dupe(u8, r) else null;
+            return .{ .content = content, .completion_tokens = item.completion_tokens, .finish_reason = fr };
+        }
         if (self.complete_queue_pos < self.complete_queue.len) {
             const reply = self.complete_queue[self.complete_queue_pos];
             self.complete_queue_pos += 1;
-            return try gpa.dupe(u8, reply);
+            return .{ .content = try gpa.dupe(u8, reply) };
         }
-        return try gpa.dupe(u8, self.complete_reply);
+        return .{ .content = try gpa.dupe(u8, self.complete_reply) };
     }
 
     fn getSessionModelImpl(ctx: *anyopaque, gpa: Allocator, _: []const u8) dc.BackendError!?[]u8 {

@@ -573,6 +573,8 @@ pub const CompleteResponse = struct {
     reasoning: ?[]const u8 = null,
     prompt_tokens: u32 = 0,
     completion_tokens: u32 = 0,
+    /// Canonical stop reason (`"stop"`, `"length"`, `"tool_calls"`, `"repetition_loop"`, `"cancelled"`, `#116`).
+    finish_reason: ?[]const u8 = null,
 };
 
 /// Upstream live inference phase kept for backward compatibility with existing UIs (`#100`).

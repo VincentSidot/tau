@@ -61,6 +61,7 @@ pub const WrittenPrompt = struct {
     guide_id: []u8,
     guide_version: []u8,
     used_cache: bool = false,
+    /// True when the prompt writer failed/was cut and fell back to using the raw brief verbatim (`#116`).
     used_fallback: bool = false,
     /// Non-null when a strict `json_bbox` prompt could not be written validly after retry (`#112`).
     failure_reason: ?[]u8 = null,
@@ -149,7 +150,7 @@ pub fn writePrompt(
             .guide_id = try gpa.dupe(u8, hit.guide_id),
             .guide_version = try gpa.dupe(u8, hit.guide_version),
             .used_cache = true,
-            .used_fallback = guide.doc.fallback,
+            .used_fallback = false,
         };
     }
 
@@ -169,14 +170,15 @@ pub fn writePrompt(
     var last_failure: ?[]u8 = null;
     errdefer if (last_failure) |lf| gpa.free(lf);
 
+    const writer_max_tokens: u32 = 4096;
     while (attempt < 2) : (attempt += 1) {
         const user_msg = retry_msg orelse base_user_msg;
-        const reply = backend.completeForSession(gpa, req.session_id, .{
+        var comp_reply = backend.completeDetailedForSession(gpa, req.session_id, .{
             .system = guide.doc.body,
             .prompt = user_msg,
             .images = req.edit_images,
             .reasoning_effort = "low",
-            .max_tokens = if (is_json_bbox) 4096 else 1536,
+            .max_tokens = writer_max_tokens,
             .response_format_json = if (is_json_bbox) ideo_lint.writer_response_format_json else null,
         }) catch |err| {
             if (is_json_bbox) {
@@ -185,7 +187,8 @@ pub fn writePrompt(
             }
             break;
         };
-        defer gpa.free(reply);
+        defer comp_reply.deinit(gpa);
+        const reply = comp_reply.content;
 
         var attempt_faults: std.ArrayList([]u8) = .empty;
         defer {
@@ -193,54 +196,63 @@ pub fn writePrompt(
             attempt_faults.deinit(gpa);
         }
 
-        var parsed_res = try parseWriterReply(gpa, reply, is_json_bbox);
         var final_prompt: ?[]u8 = null;
         defer if (final_prompt) |fp| gpa.free(fp);
         var out_aspect: ?[]u8 = null;
         defer if (out_aspect) |a| gpa.free(a);
 
-        switch (parsed_res) {
-            .ok => |*pw| {
-                defer pw.deinit(gpa);
-                var cand = try gpa.dupe(u8, pw.prompt);
-                errdefer gpa.free(cand);
+        // `#116`: A reply cut at `max_tokens` (`finish_reason == "length"` or `completion_tokens >= max_tokens`)
+        // is never accepted as a prompt and never cached.
+        if (comp_reply.wasTruncated(writer_max_tokens)) {
+            try attempt_faults.append(gpa, try gpa.print(
+                "reply was cut at {d} tokens; keep reasoning short and return one complete, concise prompt",
+                .{writer_max_tokens},
+            ));
+        } else {
+            var parsed_res = try parseWriterReply(gpa, reply, is_json_bbox);
+            switch (parsed_res) {
+                .ok => |*pw| {
+                    defer pw.deinit(gpa);
+                    var cand = try gpa.dupe(u8, pw.prompt);
+                    errdefer gpa.free(cand);
 
-                if (is_json_bbox) {
-                    var lint = try ideo_lint.lintAndNormalizeStrict(gpa, cand);
-                    defer lint.deinit(gpa);
-                    if (!lint.valid) {
-                        try attempt_faults.append(gpa, try gpa.dupe(u8, lint.message));
-                    } else if (lint.normalized_json) |nj| {
-                        gpa.free(cand);
-                        cand = try gpa.dupe(u8, nj);
-                    }
-                } else if (cand.len > 0 and cand[0] == '{') {
-                    var lint = try ideo_lint.lintAndNormalize(gpa, cand);
-                    defer lint.deinit(gpa);
-                    if (lint.valid) {
-                        if (lint.normalized_json) |nj| {
+                    if (is_json_bbox) {
+                        var lint = try ideo_lint.lintAndNormalizeStrict(gpa, cand);
+                        defer lint.deinit(gpa);
+                        if (!lint.valid) {
+                            try attempt_faults.append(gpa, try gpa.dupe(u8, lint.message));
+                        } else if (lint.normalized_json) |nj| {
                             gpa.free(cand);
                             cand = try gpa.dupe(u8, nj);
                         }
+                    } else if (cand.len > 0 and cand[0] == '{') {
+                        var lint = try ideo_lint.lintAndNormalize(gpa, cand);
+                        defer lint.deinit(gpa);
+                        if (lint.valid) {
+                            if (lint.normalized_json) |nj| {
+                                gpa.free(cand);
+                                cand = try gpa.dupe(u8, nj);
+                            }
+                        }
                     }
-                }
 
-                for (required_quotes.items) |qt| {
-                    if (std.mem.find(u8, cand, qt) == null) {
-                        try attempt_faults.append(gpa, try gpa.print("missing exact quoted string \"{s}\" (must appear verbatim)", .{qt}));
+                    for (required_quotes.items) |qt| {
+                        if (std.mem.find(u8, cand, qt) == null) {
+                            try attempt_faults.append(gpa, try gpa.print("missing exact quoted string \"{s}\" (must appear verbatim)", .{qt}));
+                        }
                     }
-                }
 
-                if (attempt_faults.items.len == 0) {
-                    final_prompt = cand;
-                    out_aspect = if (pw.aspect) |a| try gpa.dupe(u8, a) else null;
-                } else {
-                    gpa.free(cand);
-                }
-            },
-            .err => |parse_err| {
-                try attempt_faults.append(gpa, parse_err);
-            },
+                    if (attempt_faults.items.len == 0) {
+                        final_prompt = cand;
+                        out_aspect = if (pw.aspect) |a| try gpa.dupe(u8, a) else null;
+                    } else {
+                        gpa.free(cand);
+                    }
+                },
+                .err => |parse_err| {
+                    try attempt_faults.append(gpa, parse_err);
+                },
+            }
         }
 
         if (attempt_faults.items.len == 0 and final_prompt != null) {
@@ -264,7 +276,7 @@ pub fn writePrompt(
                 .guide_id = try gpa.dupe(u8, guide.doc.id),
                 .guide_version = try gpa.dupe(u8, guide.doc.version),
                 .used_cache = false,
-                .used_fallback = guide.doc.fallback,
+                .used_fallback = false,
             };
         }
 
