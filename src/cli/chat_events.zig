@@ -9,6 +9,7 @@ const chat_agents = @import("chat_agents.zig");
 const chat_dictate = @import("chat_dictate.zig");
 const chat_films = @import("chat_films.zig");
 const chat_folder = @import("chat_folder.zig");
+const chat_imagine = @import("chat_imagine.zig");
 const chat_know = @import("chat_know.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_look = @import("chat_look.zig");
@@ -87,7 +88,13 @@ pub fn handleAsyncEvent(
         .dictated => |heard| try chat_dictate.take(self, heard, ctx),
         .talk => |told| try chat_talk.take(self, told, ctx),
         .painters => |got| {
-            self.imagine.apply(got);
+            self.imagine.kit.apply(got);
+            ctx.markDirty();
+        },
+        .kit_refused => |why| {
+            defer self.gpa.free(why);
+            self.setToast(.err, why);
+            self.imagine.kit.asked_ms = null;
             ctx.markDirty();
         },
         .reasoning_delta => |txt| {
@@ -183,6 +190,11 @@ pub fn handleAsyncEvent(
             if (self.streaming and out > 0 and self.agents.running() == 0) chat_films.agentsOut(self, out);
             if (self.streaming and out < self.agents.running()) self.hear(.land);
             self.agents.setTasks(tsnap);
+            ctx.markDirty();
+        },
+        .refused => |why| {
+            defer self.gpa.free(why);
+            try chat_imagine.refused(self, why);
             ctx.markDirty();
         },
         .turn_error => |msg| {

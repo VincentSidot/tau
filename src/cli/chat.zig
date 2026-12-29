@@ -185,12 +185,13 @@ pub fn run(gpa: Allocator, io: std.Io, opts: ChatOptions) u8 {
     var state = initState(gpa, io, opts) orelse return 1;
     defer state.deinit();
 
+    // One who presses ctrl+c twice to leave would stop it before a private session is forgotten.
+    sigint_guard.install();
     if (is_tty) {
         const rc = chat_tui.runInteractive(&state);
         finishSession(&state);
         return rc;
     }
-    sigint_guard.install();
     printBanner(&state);
     var line_buf: std.ArrayList(u8) = .empty;
     defer line_buf.deinit(gpa);

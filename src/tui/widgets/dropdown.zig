@@ -17,8 +17,24 @@ const max_rows = 12;
 const max_name = 40;
 
 /// One value. `on`: it is the one in use; `coming`: it is on its way. `note` is said under the
-/// list while the value is the chosen one. `many`: it goes on and off by itself, and the list stays.
-pub const Option = struct { name: []const u8, hint: []const u8 = "", note: []const u8 = "", on: bool = false, coming: bool = false, many: bool = false };
+/// list while the value is the chosen one.
+pub const Option = struct {
+    name: []const u8,
+    hint: []const u8 = "",
+    note: []const u8 = "",
+    on: bool = false,
+    coming: bool = false,
+    /// It goes on and off by itself, and the list stays.
+    many: bool = false,
+    /// The list stays, for what comes under it.
+    stays: bool = false,
+    /// It cannot be taken now: its hint says why.
+    no: bool = false,
+    /// The name of those that follow. One cannot stop on it.
+    title: bool = false,
+    /// Left and right change how much of it there is.
+    turns: bool = false,
+};
 
 /// The numbers one may type.
 pub const Number = struct { min: u32, max: u32 };
@@ -55,6 +71,8 @@ pub const Outcome = union(enum) {
     /// Not this option, but what is in it.
     into: usize,
     typed,
+    /// More of this option, or less.
+    turn: struct { i: usize, more: bool },
 };
 
 /// The list and what is written in it.
@@ -84,6 +102,7 @@ pub const Dropdown = struct {
         const q = if (choices.searched()) self.typed.text() else "";
         var left = n;
         for (choices.options, 0..) |o, i| {
+            if (q.len > 0 and o.title) continue;
             if (q.len > 0 and std.ascii.findIgnoreCase(o.name, q) == null and std.ascii.findIgnoreCase(o.hint, q) == null) continue;
             if (left == 0) return i;
             left -= 1;
@@ -110,7 +129,10 @@ pub const Dropdown = struct {
                 // What is searched stays while one walks in what was found.
                 if (choices.number != null) self.typed.len = 0;
                 self.refused = false;
-                if (n > 0) self.selected = (self.selected + if (k.code == .down) @as(usize, 1) else n - 1) % n;
+                for (0..n) |_| {
+                    self.selected = (self.selected + if (k.code == .down) @as(usize, 1) else n - 1) % n;
+                    if (!choices.options[self.at(choices, self.selected).?].title) break;
+                }
             },
             .home => self.selected = 0,
             .end => self.selected = n -| 1,
@@ -135,7 +157,12 @@ pub const Dropdown = struct {
                 if (wanted or k.mods.ctrl) return self.write(choices, k);
             },
             .backspace => return self.write(choices, k),
-            .tab, .right => if (choices.free.len > 0) if (self.at(choices, self.selected)) |i| return .{ .into = i },
+            .left, .right => if (choices.free.len > 0) {
+                if (k.code == .right) if (self.at(choices, self.selected)) |i| return .{ .into = i };
+            } else if (self.at(choices, self.selected)) |i| {
+                if (choices.options[i].turns) return .{ .turn = .{ .i = i, .more = k.code == .right } };
+            },
+            .tab => if (choices.free.len > 0) if (self.at(choices, self.selected)) |i| return .{ .into = i },
             else => {},
         }
         return .none;
@@ -149,7 +176,9 @@ pub const Dropdown = struct {
 
     fn takeRow(self: *Dropdown, choices: Choices, row: usize) Outcome {
         const i = self.at(choices, row) orelse return .none;
-        if (!choices.options[i].many) return self.close(.{ .take = i });
+        const o = choices.options[i];
+        if (o.title or o.no) return .none;
+        if (!o.many and !o.stays) return self.close(.{ .take = i });
         self.selected = row;
         return .{ .take = i };
     }
@@ -168,7 +197,10 @@ pub const Dropdown = struct {
 
     /// Goes `n` options up or down without turning around.
     pub fn scroll(self: *Dropdown, choices: Choices, down: bool) void {
-        self.selected = if (down) @min(self.selected + 1, self.count(choices) -| 1) else self.selected -| 1;
+        const was = self.selected;
+        self.selected = if (down) @min(was + 1, self.count(choices) -| 1) else was -| 1;
+        const i = self.at(choices, self.selected) orelse return;
+        if (choices.options[i].title) self.selected = if (down) self.selected + 1 else self.selected -| 1;
     }
 
     /// Rows of the list when it has all the room it wants.
@@ -217,10 +249,16 @@ pub const Dropdown = struct {
             // A number that is being written is what enter takes, not a row.
             const on = self.first + r == self.selected and (choices.number == null or self.typed.len == 0);
             const place: drawer.Place = .{ .y = ry, .bar = x + 1, .edge = x + w - 1, .square = x + 2, .name = x + 4, .name_cols = name_w + 2 };
+            if (o.title) {
+                const n = surf.putText(x + 2, ry, o.name, theme.text) + 2;
+                _ = surf.putText(x + 2 + n, ry, unicode.truncateToWidth(o.hint, w -| (n + 4)).slice, theme.muted);
+                continue;
+            }
             place.render(surf, theme, .{
+                .off = o.no,
                 .name = unicode.truncateToWidth(o.name, max_name).slice,
                 .detail = o.hint,
-                .hue = if (o.on or o.coming or o.many) .write else null,
+                .hue = if (o.on or o.coming or (o.many and !o.no)) .write else null,
                 .hollow = !o.on and (o.coming or o.many),
             }, on);
         }

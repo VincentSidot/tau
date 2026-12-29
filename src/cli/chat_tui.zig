@@ -34,6 +34,7 @@ const chat_reel = @import("chat_reel.zig");
 const chat_folder = @import("chat_folder.zig");
 const chat_know = @import("chat_know.zig");
 const chat_imagine = @import("chat_imagine.zig");
+const chat_kit = @import("chat_kit.zig");
 const chat_motion = @import("chat_motion.zig");
 
 /// Re-exported async event type produced by `chat_stream.sseTurnWorker`.
@@ -270,6 +271,7 @@ pub const ChatTuiModel = struct {
         self.films.deinit(self.gpa);
         self.side.deinit(self.gpa);
         self.look.deinit(self.gpa);
+        self.imagine.kit.deinit();
         self.speaker.deinit();
         chat_dictate.close(self);
         if (self.away) |*a| a.deinit(self, io);
@@ -337,6 +339,7 @@ pub const ChatTuiModel = struct {
     pub fn hearList(self: *ChatTuiModel, list: *const tui.widgets.dropdown.Dropdown, was: usize, out: tui.widgets.dropdown.Outcome) void {
         switch (out) {
             .take, .number => self.hear(.press),
+            .turn => self.hear(.tick),
             .none => if (list.refused) self.hear(.refuse) else if (list.selected != was) self.hear(.tick),
             .closed, .typed, .into => {},
         }
@@ -552,7 +555,7 @@ pub const ChatTuiModel = struct {
         if (self.enable_network) self.feed.start(self.gpa, ctx.io, self.state.endpoint, ctx.queue);
         if (chat_start.isShown(self) or self.talking.isOn() or self.picked == .choice or self.state.allowed_tools_csv != null) chat_tools.refresh(self, ctx, chat_start.isOpen(self, .tools));
         if (chat_start.isShown(self) or self.picked == .choice) chat_folder.refresh(self, ctx, chat_start.isOpen(self, .folder));
-        if (chat_start.isShown(self)) chat_imagine.refresh(self, ctx);
+        if (chat_start.isShown(self)) chat_kit.refresh(self, ctx);
         if (self.sessions.open or chat_start.isShown(self)) chat_sessions.refresh(self, ctx);
         chat_know.refresh(self, ctx);
         // Real time, not a count of ticks: a busy moment must not make the countdown late.
@@ -742,6 +745,7 @@ test {
     _ = @import("sound.zig");
     _ = @import("sound_codec.zig");
     _ = @import("chat_imagine.zig");
+    _ = @import("chat_kit.zig");
     _ = @import("chat_sentence.zig");
     _ = @import("chat_sessions.zig");
     _ = @import("chat_feed.zig");

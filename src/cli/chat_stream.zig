@@ -14,6 +14,7 @@ const chat_models = @import("chat_models.zig");
 const chat_autonomy = @import("chat_autonomy.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_imagine = @import("chat_imagine.zig");
+const chat_kit = @import("chat_kit.zig");
 const chat_pictures = @import("chat_pictures.zig");
 const chat_feed = @import("chat_feed.zig");
 const chat_folder = @import("chat_folder.zig");
@@ -218,6 +219,8 @@ pub const ChatAsyncEvent = union(enum) {
     telemetry: TelemetrySnapshot,
     tasks_snapshot: chat_agents.OwnedTasksSnapshot,
     turn_error: []u8,
+    /// tau-imagine did not take the turn, and says why.
+    refused: []u8,
     turn_finished: bool,
     system_note: []u8,
     approval_required: chat_perms.ApprovalEvent,
@@ -230,7 +233,10 @@ pub const ChatAsyncEvent = union(enum) {
     /// Something was missed: the session has to be read again once the turn is over.
     stale,
     drawing: chat_pictures.Progress,
-    painters: chat_imagine.Painters,
+    /// What pictures can be drawn with.
+    painters: chat_kit.Shelf,
+    /// tau would not keep something about a LoRA.
+    kit_refused: []u8,
     picture: chat_pictures.Arrival,
     /// All of the picture that is looked at.
     full_picture: chat_pictures.Full,
@@ -256,7 +262,9 @@ pub const ChatAsyncEvent = union(enum) {
     /// Comes from the turn that is followed, not from the daemon in general.
     pub fn isOfTurn(self: ChatAsyncEvent) bool {
         return switch (self) {
-            .telemetry, .tasks_snapshot, .models_snapshot, .model_action_done, .shell_done, .picture, .full_picture, .painters, .sessions, .toolbox, .folders, .know, .conversation, .servers_changed, .told_again, .renamed, .listening, .dictated, .talk => false,
+            .telemetry, .tasks_snapshot, .models_snapshot, .model_action_done, .shell_done, .full_picture, .painters, .kit_refused, .sessions, .toolbox, .folders, .know, .conversation, .servers_changed, .told_again, .renamed, .listening, .dictated, .talk => false,
+            // Else it is one of a session that was opened.
+            .picture => |p| p.call_id.len > 0,
             else => true,
         };
     }
@@ -267,7 +275,7 @@ pub const ChatAsyncEvent = union(enum) {
             inline else => |*v| switch (@TypeOf(v.*)) {
                 []u8 => gpa.free(v.*),
                 chat_entry.ToolCall, ToolEndEvent, chat_perms.ApprovalEvent, chat_perms.ResolvedEvent, chat_shell.ShellResultEvent, chat_pictures.Arrival, chat_pictures.Full, dictation.Heard, talk.Told, chat_feed.Renamed => v.deinit(gpa),
-                chat_agents.OwnedTasksSnapshot, chat_sessions.Snapshot, chat_tools.Snapshot, chat_folder.Listing, chat_know.Told => v.deinit(),
+                chat_agents.OwnedTasksSnapshot, chat_sessions.Snapshot, chat_tools.Snapshot, chat_folder.Listing, chat_know.Told, chat_kit.Shelf => v.deinit(),
                 else => {},
             },
         }
@@ -334,10 +342,21 @@ pub fn sseTurnWorker(
         joins: Joins,
         heard: bool = false,
         over: bool = false,
+        /// Why it was refused, as it is told.
+        reason: ?[]u8 = null,
 
         fn forget(self: *@This()) void {
             for (self.sent.items) |s| self.gpa.free(s);
             self.sent.clearAndFree(self.gpa);
+            if (self.reason) |r| self.gpa.free(r);
+            self.reason = null;
+        }
+
+        fn onRefused(raw_ctx: *anyopaque, status: u16, said: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+            if (status != 400 or self.reason != null) return;
+            const why = chat_kit.refusal(self.gpa, said, "");
+            if (why.len > 0) self.reason = self.gpa.dupe(u8, why) catch null;
         }
 
         fn onSeq(raw_ctx: *anyopaque, seq: u64) void {
@@ -559,7 +578,7 @@ pub fn sseTurnWorker(
     };
     defer bridge.forget();
 
-    const cb: http.LineCallback = .{ .ctx = &bridge, .onJsonLineFn = Bridge.onLine, .onSeqFn = Bridge.onSeq };
+    const cb: http.LineCallback = .{ .ctx = &bridge, .onJsonLineFn = Bridge.onLine, .onSeqFn = Bridge.onSeq, .onRefusedFn = Bridge.onRefused };
     var trouble: ?http.ClientError = null;
     if (body) |b| http.postSseCancelable(gpa, io, door orelse endpoint, path, b, cancel_flag, cb) catch |err| {
         trouble = err;
@@ -570,7 +589,11 @@ pub fn sseTurnWorker(
     // Without a number one cannot tell what was missed.
     if (body != null and bridge.heard and !bridge.over and bridge.seq == 0) queue.putOneUncancelable(io, .{ .custom = .stale }) catch return;
     if (!bridge.over and !refused and !never_sent and !cancel_flag.load(.acquire)) bridge.follow(cancel_flag, cb);
-    if (!bridge.over and !cancel_flag.load(.acquire)) {
+    if (door != null and refused and bridge.reason != null) {
+        const why = bridge.reason.?;
+        bridge.reason = null;
+        queue.putOneUncancelable(io, .{ .custom = .{ .refused = why } }) catch gpa.free(why);
+    } else if (!bridge.over and !cancel_flag.load(.acquire)) {
         const why: []const u8 = if (door != null and refused)
             "tau-imagine refused it. It may still be drawing for this session."
         else if (door != null and never_sent)

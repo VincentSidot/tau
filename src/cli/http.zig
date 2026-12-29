@@ -168,6 +168,8 @@ pub const LineCallback = struct {
     onJsonLineFn: *const fn (ctx: *anyopaque, json_payload: []const u8) void,
     /// Number of the event that follows (`id:`), to ask for the rest after a lost link.
     onSeqFn: ?*const fn (ctx: *anyopaque, seq: u64) void = null,
+    /// What a refusal says, before `error.HttpError`.
+    onRefusedFn: ?*const fn (ctx: *anyopaque, status: u16, body: []const u8) void = null,
 };
 
 /// Executes a streaming SSE `POST` request and delivers each `data:` payload live.
@@ -266,6 +268,7 @@ fn streamSse(
     const status = wire.parseHttpStatus(status_line) orelse return error.MalformedResponse;
 
     var is_chunked = false;
+    var length: usize = 0;
     while (true) {
         const hline = wire.readLineAlloc(gpa, &sr.interface) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -274,8 +277,14 @@ fn streamSse(
         defer gpa.free(hline);
         if (hline.len == 0) break;
         if (wire.isChunkedHeaderLine(hline)) is_chunked = true;
+        if (std.ascii.startsWithIgnoreCase(hline, "content-length:")) length = std.fmt.parseInt(usize, std.mem.trim(u8, hline["content-length:".len..], " \t\r"), 10) catch 0;
     }
-    if (status < 200 or status >= 300) return error.HttpError;
+    if (status < 200 or status >= 300) {
+        var said: [4096]u8 = undefined;
+        const n = sr.interface.readSliceShort(said[0..@min(length, said.len)]) catch 0;
+        if (cb.onRefusedFn) |f| f(cb.ctx, @intCast(status), said[0..n]);
+        return error.HttpError;
+    }
 
     if (is_chunked) {
         try readChunkedLines(gpa, &sr.interface, cancel_flag, cb);

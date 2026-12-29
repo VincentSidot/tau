@@ -91,7 +91,7 @@ In `tau chat`:
 | `Enter` / `Esc` while tau works | Tells it something / stops it |
 
 - Closing the window or losing the SSH link lets the turn finish on the daemon; `Ctrl+C` or `Esc` stops it.
-- Pictures (`F2`, `/imagine`) are drawn by `tau-imagine studio`, found at `TAU_IMAGINE_URL` (default `http://127.0.0.1:7430`). Without it the start screen says so.
+- Pictures (`F2`, `/imagine`) are drawn by `tau-imagine studio`, found at `TAU_IMAGINE_URL` (default `http://127.0.0.1:7430`). Without it the start screen says so. The model and its LoRAs are chosen in one list that stays open (`Enter` or space takes one, left and right set its strength); each model keeps its own. A LoRA that does not go with those taken is greyed with the reason; what its file suggests is only used when you take it, and tau keeps it then. Steps and guidance stay within what the model and the LoRAs allow. "Forgets the picture" writes nothing on the disk: the session goes when it is left, or with the window.
 - Knowledge (`F6`) is what kerr keeps, asked on `KERR_UNIX_SOCKET` or its usual address: from three letters the search reads the texts too. What agents propose comes first; `y` accepts exactly the text that was read, `n` refuses it with a reason. A conflict is settled in tau studio.
 - `TAU_MOTION=off|small|all` (default `all`): `small` keeps the line alive without the films, `off` moves nothing. Over SSH, with `NO_COLOR` or without the focus, films never play.
 - `TAU_SOUND=off` keeps it silent. Sounds are baked in the binary (`tools/bake_sounds.mjs`) and played by `pw-cat`, `pacat` or `play`; without them, over SSH, without the focus, or while someone talks with tau in any window, there is no sound.

@@ -766,6 +766,28 @@ test "the place of a drawing is kept in its format before anything of it is seen
     }
 }
 
+test "a drawing that arrives after one left its thread is not put in the next one" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const chat_pictures = @import("chat_pictures.zig");
+    var state = try makeMockState(gpa, io, "s-mock-late");
+    defer state.deinit();
+    var model = chat_tui.ChatTuiModel.init(gpa, &state);
+    defer model.deinit(io);
+    model.enable_network = false;
+    var harness = try tui.app.TestHarness(chat_tui.ChatTuiModel).init(gpa, io, &model, 80, 30, true);
+    defer harness.deinit();
+    harness.start();
+    model.left_turns = 1;
+    var px: [16 * 8 * 3]u8 = @splat(120);
+    const file = try @import("protocol").png.encodeRgb(gpa, .{ .width = 16, .height = 8, .pixels = &px });
+    defer gpa.free(file);
+    _ = try harness.send(.{ .custom = .{ .picture = .{ .call_id = try gpa.dupe(u8, "c1"), .src = try gpa.dupe(u8, ""), .picture = try chat_pictures.Picture.fromFile(gpa, file) } } });
+    try std.testing.expectEqual(0, model.entries.items.len);
+    _ = try harness.send(.{ .custom = .{ .turn_finished = true } });
+    try std.testing.expectEqual(0, model.left_turns);
+}
+
 test "a permission is asked over the whole width, and the answer stays in the turn" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

@@ -5,6 +5,7 @@ const std = @import("std");
 const tui = @import("tui");
 const chat_agents = @import("chat_agents.zig");
 const chat_folder = @import("chat_folder.zig");
+const chat_kit = @import("chat_kit.zig");
 const chat_imagine = @import("chat_imagine.zig");
 const chat_start = @import("chat_start.zig");
 const chat_stream = @import("chat_stream.zig");
@@ -19,7 +20,7 @@ const dropdown = tui.widgets.dropdown;
 const Option = dropdown.Option;
 
 /// What one part of a sentence is about.
-pub const Topic = enum { voice, tongue, pace, hands, sight, tools, guard, effort, folder, memory, drafts, shape, painter, check, rounds };
+pub const Topic = enum { voice, tongue, pace, hands, sight, tools, guard, effort, folder, memory, drafts, shape, painter, steps, check, rounds, keeps };
 
 /// Most parts a sentence has.
 pub const max_parts = 8;
@@ -67,10 +68,15 @@ const memories = [_]Way{
     .{ .value = "private", .words = "keeps nothing", .hint = "gone when you leave it" },
 };
 
+const pictures = [_]Way{
+    .{ .value = "keep", .words = "keeps the picture" },
+    .{ .value = "private", .words = "forgets the picture", .hint = "written nowhere, gone when you leave it" },
+};
+
 /// Room for the texts of a sentence and of a list.
 pub const Room = struct {
-    text: [512]u8 = undefined,
-    options: [@max(chat_imagine.max_painters + 8, chat_tools.max_servers + tools.len, chat_folder.max_rows)]Option = undefined,
+    text: [8192]u8 = undefined,
+    options: [@max(chat_kit.max_rows, chat_tools.max_servers + tools.len, chat_folder.max_rows)]Option = undefined,
 };
 
 /// The parts of the sentence as it is now.
@@ -82,7 +88,8 @@ pub fn topics(m: *const Model) []const Topic {
         if (!chat_start.isShown(m)) return if (files) &.{ .tools, .guard, .effort, .folder } else &.{ .tools, .guard, .effort };
         return if (files) &.{ .tools, .guard, .effort, .folder, .memory } else &.{ .tools, .guard, .effort, .memory };
     }
-    return if (m.imagine.check) &.{ .drafts, .shape, .painter, .check, .rounds } else &.{ .drafts, .shape, .painter, .check };
+    if (m.imagine.kit.reach(.steps) == null) return if (m.imagine.check) &.{ .drafts, .shape, .painter, .check, .rounds, .keeps } else &.{ .drafts, .shape, .painter, .check, .keeps };
+    return if (m.imagine.check) &.{ .drafts, .shape, .painter, .steps, .check, .rounds, .keeps } else &.{ .drafts, .shape, .painter, .steps, .check, .keeps };
 }
 
 /// What is written before a part, `first` of its sentence or not.
@@ -92,7 +99,8 @@ pub fn lead(t: Topic, first: bool) []const u8 {
         .voice => "tau speaks as ",
         .pace, .hands, .sight => ", ",
         .drafts => "tau draws ",
-        .guard, .check => ", ",
+        .guard, .check, .steps => ", ",
+        .keeps => ", then ",
         .effort => ", thinks ",
         .folder => ", works in ",
         .shape, .tongue => " ",
@@ -117,7 +125,8 @@ pub fn wordsOf(m: *const Model, t: Topic, room: *Room) []const u8 {
         } else std.mem.print(&room.text, "at {d} % of its pace", .{m.talking.pace}) catch "at a pace",
         .drafts => if (ui.drafts == 1) "one picture" else std.mem.print(&room.text, "{d} drafts", .{ui.drafts}) catch "drafts",
         .shape => if (ui.shape == 0) "in the format that fits" else std.mem.print(&room.text, "in {s}", .{ui.aspect()}) catch "in a format",
-        .painter => ui.painterName() orelse "the model that fits",
+        .painter => ui.kit.words(&room.text),
+        .steps => ui.kit.pace(&room.text),
         .check => if (ui.check) "checks them itself" else "lets you choose",
         .rounds => if (ui.rounds) |n| switch (n) {
             0 => "never retouches",
@@ -125,7 +134,7 @@ pub fn wordsOf(m: *const Model, t: Topic, room: *Room) []const u8 {
             else => std.mem.print(&room.text, "retouches up to {d} times", .{n}) catch "retouches",
         } else "retouches as many times as it wants",
         .folder => chat_folder.word(m, &room.text),
-        .tongue, .hands, .sight, .tools, .guard, .effort, .memory => "",
+        .tongue, .hands, .sight, .tools, .guard, .effort, .memory, .keeps => "",
     };
 }
 
@@ -161,32 +170,33 @@ pub fn choices(m: *const Model, t: Topic, room: *Room) dropdown.Choices {
             return .{ .options = o[0..chat_imagine.shapes.len] };
         },
         .painter => {
-            o[0] = .{ .name = "the model that fits", .hint = "tau chooses for each picture", .on = ui.painter == 0 };
-            for (0..ui.painters.count) |i| o[i + 1] = .{ .name = ui.painters.name(i), .on = ui.painter == i + 1 };
-            return .{ .options = o[0 .. @as(usize, ui.painters.count) + 1] };
+            return ui.kit.choices(m.menu.typed.len > 0, &room.text, o);
         },
+        .steps => return ui.kit.paceChoices(&room.text, o),
         .check => {
             o[0] = .{ .name = "tau checks", .hint = "it looks at each one and says what is wrong", .on = ui.check };
             o[1] = .{ .name = "you choose", .hint = "it shows the drafts and stops there", .on = !ui.check };
             return .{ .options = o[0..2] };
         },
         .folder => return chat_folder.choices(m, o),
-        .tongue, .hands, .sight, .tools, .guard, .effort, .memory => return .{ .options = &.{} },
+        .tongue, .hands, .sight, .tools, .guard, .effort, .memory, .keeps => return .{ .options = &.{} },
     }
 }
 
 /// Does what was chosen in the list of `t`.
 pub fn take(m: *Model, t: Topic, out: dropdown.Outcome, ctx: *Ctx) Allocator.Error!void {
     const ui = &m.imagine;
+    if (t == .painter) return ui.kit.take(m, out, ctx);
+    if (t == .steps) return ui.kit.takePace(out);
     switch (out) {
-        .none, .closed => {},
+        .none, .closed, .turn => {},
         .typed => if (t == .folder) return chat_folder.typedIn(m),
         .into => |i| return chat_folder.into(m, i),
         .number => |n| switch (t) {
             .pace => m.talking.pace = @intCast(n),
             .drafts => ui.drafts = @intCast(n),
             .rounds => ui.rounds = @intCast(n),
-            .voice, .tongue, .hands, .sight, .tools, .guard, .effort, .folder, .memory, .shape, .painter, .check => {},
+            .voice, .tongue, .hands, .sight, .tools, .guard, .effort, .folder, .memory, .shape, .painter, .steps, .check, .keeps => {},
         },
         .take => |i| switch (t) {
             .voice => {
@@ -207,7 +217,8 @@ pub fn take(m: *Model, t: Topic, out: dropdown.Outcome, ctx: *Ctx) Allocator.Err
             .drafts => ui.drafts = draft_ways[i].n,
             .rounds => ui.rounds = round_ways[i].n,
             .shape => ui.shape = @intCast(i),
-            .painter => ui.painter = @intCast(i),
+            .painter, .steps => {},
+            .keeps => ui.forgets = i == 1,
             .check => ui.check = i == 0,
         },
     }
@@ -243,7 +254,8 @@ fn waysOf(t: Topic) ?[]const Way {
         .guard => &guards,
         .effort => &efforts,
         .memory => &memories,
-        .voice, .pace, .folder, .drafts, .shape, .painter, .check, .rounds => null,
+        .keeps => &pictures,
+        .voice, .pace, .folder, .drafts, .shape, .painter, .steps, .check, .rounds => null,
     };
 }
 
@@ -256,7 +268,8 @@ fn current(m: *const Model, t: Topic) []const u8 {
         .guard => m.sandbox_badge.guardSlice(),
         .effort => m.state.reasoning orelse "default",
         .memory => if (m.state.private) "private" else "keep",
-        .voice, .pace, .folder, .drafts, .shape, .painter, .check, .rounds => "",
+        .keeps => if (m.imagine.forgets) "private" else "keep",
+        .voice, .pace, .folder, .drafts, .shape, .painter, .steps, .check, .rounds => "",
     };
 }
 

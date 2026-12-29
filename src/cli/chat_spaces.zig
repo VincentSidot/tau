@@ -4,7 +4,7 @@ const std = @import("std");
 const tui = @import("tui");
 const chat_agents = @import("chat_agents.zig");
 const chat_away = @import("chat_away.zig");
-const chat_imagine = @import("chat_imagine.zig");
+const chat_kit = @import("chat_kit.zig");
 const chat_know = @import("chat_know.zig");
 const chat_sessions = @import("chat_sessions.zig");
 const chat_start = @import("chat_start.zig");
@@ -72,7 +72,7 @@ pub fn open(m: *Model, space: Space, ctx: *Ctx) Allocator.Error!void {
             const picture = space == .imagine;
             // Asked for where one is already, it starts another one.
             if (chat_away.isPicture(m) != picture) try chat_away.turnTo(m, picture, ctx.io) else if (!covered) return startNew(m, ctx);
-            if (picture) chat_imagine.refresh(m, ctx);
+            if (picture) chat_kit.refresh(m, ctx);
         },
         .sessions => {
             m.sessions.show();
@@ -155,7 +155,7 @@ pub fn startNew(m: *Model, ctx: *Ctx) Allocator.Error!void {
     };
     if (!try chat_start.renew(m, m.state.private and !picture, ctx.io)) return;
     m.imagine.on = picture;
-    if (picture) chat_imagine.refresh(m, ctx);
+    if (picture) chat_kit.refresh(m, ctx);
     if (left) |words| m.setToast(.info, words);
 }
 
