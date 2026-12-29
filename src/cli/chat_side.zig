@@ -63,8 +63,12 @@ fn shown(m: *const Model) Shown {
     return .tau;
 }
 
+fn isSeen(img: *const chat_entry.EntryImage) bool {
+    return (img.state == .ready or img.state == .waited) and img.px_w > 0 and img.px_h > 0;
+}
+
 fn hasPicture(e: *const chat_entry.ChatEntry) bool {
-    for (e.images.items) |img| if (img.state == .ready and img.px_w > 0) return true;
+    for (e.images.items) |img| if (isSeen(&img)) return true;
     return false;
 }
 
@@ -100,7 +104,7 @@ fn pictures(p: *Page, surf: Surface, e: *const chat_entry.ChatEntry) void {
     var lead: usize = 0;
     const from = e.images.items.len -| gallery.max;
     for (e.images.items[from..]) |*img| {
-        if (img.state != .ready or img.px_w == 0 or img.px_h == 0) continue;
+        if (!isSeen(img)) continue;
         imgs[n] = img;
         sizes[n] = .{ .w = img.px_w, .h = img.px_h };
         lead = n;

@@ -137,6 +137,15 @@ pub fn computeAspectCells(
     const max_px_h: f64 = @as(f64, @floatFromInt(max_rows)) * ch;
 
     var scale = @min(max_px_w / iw, max_px_h / ih);
+    if (fit == .contain) {
+        // Cells are taller than wide: with whole rows first, the columns follow closely. Rounding
+        // both up stretched a small picture by an eighth.
+        var rows: u16 = std.math.clamp(@as(u16, @intFromFloat(@round(ih * scale / ch))), 1, max_rows);
+        while (true) : (rows -= 1) {
+            const cols = @round(@as(f64, @floatFromInt(rows)) * ch * iw / ih / cw);
+            if (cols <= @as(f64, @floatFromInt(max_cols)) or rows == 1) return .{ .cols = @intFromFloat(std.math.clamp(cols, 1, @as(f64, @floatFromInt(max_cols)))), .rows = rows };
+        }
+    }
     if (fit == .scale_down and scale > 1.0) scale = 1.0;
 
     const out_cols_f = @ceil((iw * scale) / cw);

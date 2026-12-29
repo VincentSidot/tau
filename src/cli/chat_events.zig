@@ -30,7 +30,10 @@ const ChatEntry = chat_stream.ChatEntry;
 pub fn settleTurn(self: *ChatTuiModel) void {
     self.streaming = false;
     self.drawing = null;
-    for (self.entries.items) |*e| e.settle(self.now_ms);
+    for (self.entries.items) |*e| {
+        e.settle(self.now_ms);
+        e.dropPlaces(self.gpa);
+    }
     self.doc_version +%= 1;
     self.agents.finishMainTurn();
 }
@@ -201,6 +204,10 @@ pub fn handleAsyncEvent(
         .stale => self.stale = true,
         .drawing => |how| {
             self.drawing = how;
+            const e = try self.ensureActiveAssistant();
+            const had = e.images.items.len;
+            try e.keepPlaces(self.gpa, how.images, .parse(self.imagine.given));
+            if (e.images.items.len != had) self.doc_version +%= 1;
             ctx.markDirty();
         },
         .picture => |arrival| {

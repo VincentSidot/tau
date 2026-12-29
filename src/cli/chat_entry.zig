@@ -27,7 +27,8 @@ pub const EntryImage = struct {
     needs_reupload: bool = false,
 
     /// Whether it can be shown.
-    pub const State = enum { ready, coming, lost };
+    /// `waited`: its place is kept, in its format, until something of it can be seen.
+    pub const State = enum { ready, coming, lost, waited };
 
     /// It is the result, chosen among all those that were drawn.
     pub fn isKept(self: EntryImage) bool {
@@ -107,6 +108,21 @@ pub const ToolCall = struct {
     step: protocol.StepKind,
     act: Act,
     exit_code: ?i32 = null,
+    /// The format it asks for, when it draws.
+    aspect: Aspect = .{},
+
+    /// Proportions of a picture. `keeps`: it starts from another one, which has its own.
+    pub const Aspect = struct {
+        w: u16 = 0,
+        h: u16 = 0,
+        keeps: bool = false,
+
+        /// Reads `16:9`; anything else is not known.
+        pub fn parse(text: []const u8) Aspect {
+            const w, const h = std.mem.cutScalar(u8, text, ':') orelse return .{};
+            return .{ .w = std.fmt.parseInt(u16, w, 10) catch return .{}, .h = std.fmt.parseInt(u16, h, 10) catch return .{} };
+        }
+    };
 
     /// How to color `code`.
     pub const Lang = enum { none, sh, lisp, json, diff };
@@ -134,6 +150,9 @@ pub const ToolCall = struct {
             query: ?[]const u8 = null,
             old_text: ?[]const u8 = null,
             new_text: ?[]const u8 = null,
+            aspect: ?std.json.Value = null,
+            source: ?std.json.Value = null,
+            sources: ?std.json.Value = null,
         };
         const parsed: ?std.json.Parsed(Args) = std.json.parseFromSlice(Args, gpa, args_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -164,7 +183,10 @@ pub const ToolCall = struct {
         const own_target = try gpa.dupe(u8, firstLine(if (cmd != null) withoutCd(target) else target));
         errdefer gpa.free(own_target);
         const act = classify(name, step, args_json);
+        var aspect: Aspect = if (a.aspect) |v| (if (v == .string) .parse(v.string) else .{}) else .{};
+        aspect.keeps = a.source != null or a.sources != null;
         return .{
+            .aspect = aspect,
             .call_id = own_id,
             .name = own_name,
             .target = own_target,
@@ -434,6 +456,33 @@ pub const ChatEntry = struct {
         errdefer gpa.free(own);
         try self.images.append(gpa, .{ .call_id = own, .block = block, .index = index });
         return &self.images.items[self.images.items.len - 1];
+    }
+
+    /// Keeps the places of the `n` pictures that the action under way draws, when their format is
+    /// known: the one it asks for, or `chosen` for the whole thread. An edit follows its source.
+    pub fn keepPlaces(self: *ChatEntry, gpa: Allocator, n: u32, chosen: ToolCall.Aspect) Allocator.Error!void {
+        const call = (self.findCall("") orelse return).call orelse return;
+        const own = call.aspect;
+        const f = if (own.keeps) own else if (chosen.w > 0) chosen else own;
+        if (f.w == 0 or f.h == 0 or call.call_id.len == 0) return;
+        for (0..@min(n, 8)) |i| {
+            const img = try self.drawingPlace(gpa, call.call_id, @intCast(i));
+            if (img.px_w > 0) continue;
+            img.px_w = @as(u32, f.w) * 64;
+            img.px_h = @as(u32, f.h) * 64;
+            img.state = .waited;
+        }
+    }
+
+    /// Nothing comes any more for the places that were kept.
+    pub fn dropPlaces(self: *ChatEntry, gpa: Allocator) void {
+        var i = self.images.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.images.items[i].state != .waited) continue;
+            var img = self.images.orderedRemove(i);
+            img.deinit(gpa);
+        }
     }
 
     /// The drawing `call_id` failed: its last preview is not a picture. Those that were finished stay.

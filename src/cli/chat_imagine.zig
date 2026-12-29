@@ -84,6 +84,8 @@ pub const ImagineUi = struct {
     rounds: ?u8 = 3,
     painters: Painters = .{},
     asked_ms: ?i64 = null,
+    /// The format the thread on the page was started with.
+    given: []const u8 = "auto",
 
     /// Keeps what tau-imagine said. A painter that left is not kept.
     pub fn apply(self: *ImagineUi, got: Painters) void {
@@ -207,7 +209,10 @@ pub fn turnBody(m: *Model, io: std.Io, content: []const u8, pngs: []const chat_s
     errdefer out.deinit(gpa);
     try out.appendSlice(gpa, plain[0 .. plain.len - 1]);
     // It keeps the orders with the picture: they are said once.
-    if (first) try m.imagine.orders(gpa, &out);
+    if (first) {
+        try m.imagine.orders(gpa, &out);
+        m.imagine.given = m.imagine.aspect();
+    }
     try out.append(gpa, '}');
     return out.toOwnedSlice(gpa);
 }

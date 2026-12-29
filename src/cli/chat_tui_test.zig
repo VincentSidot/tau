@@ -734,6 +734,38 @@ test "a drawing takes the place of its preview, and a lost picture says so" {
     try expectOnPage(gpa, &harness, &.{"A picture that cannot be shown here"});
 }
 
+test "the place of a drawing is kept in its format before anything of it is seen" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var state = try makeMockState(gpa, io, "s-mock-place");
+    defer state.deinit();
+    var model = chat_tui.ChatTuiModel.init(gpa, &state);
+    defer model.deinit(io);
+    model.enable_network = false;
+    var harness = try tui.app.TestHarness(chat_tui.ChatTuiModel).init(gpa, io, &model, 80, 30, true);
+    defer harness.deinit();
+    harness.start();
+    _ = try harness.feedBytes("Draw it\r");
+    model.streaming = true;
+    const Case = struct { []const u8, []const u8, ?[2]u32 };
+    for ([_]Case{
+        .{ "{\"aspect\":\"16:9\",\"n\":2}", "auto", .{ 1024, 576 } },
+        .{ "{\"aspect\":\"16:9\"}", "3:4", .{ 192, 256 } },
+        .{ "{\"sources\":[\"0\"]}", "3:4", null },
+        .{ "{\"brief\":\"a cat\",\"aspect\":4}", "auto", null },
+    }) |c| {
+        model.imagine.given = c[1];
+        _ = try harness.send(.{ .custom = .{ .tool_start = try .init(gpa, "c1", "generate_image", c[0], .image) } });
+        _ = try harness.send(.{ .custom = .{ .drawing = .{ .stage = .queued, .images = 2 } } });
+        const kept = model.entries.items[1].images.items;
+        try std.testing.expectEqual(if (c[2] == null) @as(usize, 0) else 2, kept.len);
+        if (c[2]) |px| for (kept) |img| try std.testing.expectEqual(px, [2]u32{ img.px_w, img.px_h });
+        // It failed: nothing comes there.
+        _ = try harness.send(.{ .custom = .{ .tool_end = .{ .call_id = try gpa.dupe(u8, "c1"), .output = try gpa.dupe(u8, "no room"), .exit_code = 1 } } });
+        try std.testing.expectEqual(0, model.entries.items[1].images.items.len);
+    }
+}
+
 test "a permission is asked over the whole width, and the answer stays in the turn" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

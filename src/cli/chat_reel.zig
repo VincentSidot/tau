@@ -391,7 +391,7 @@ const Painter = struct {
         var lead: ?usize = null;
         var coming: u16 = 0;
         for (all) |*img| switch (img.state) {
-            .ready => {
+            .ready, .waited => {
                 if (img.px_w == 0 or img.px_h == 0 or n == shown.len) continue;
                 shown[n] = img;
                 sizes[n] = .{ .w = img.px_w, .h = img.px_h };
@@ -430,7 +430,7 @@ const Painter = struct {
                 .px_w = img.px_w,
                 .px_h = img.px_h,
                 .label = img.label,
-                .kitty_graphics = p.look.kitty,
+                .kitty_graphics = p.look.kitty and img.state == .ready,
                 .mosaic = img.mosaic,
                 .picture = true,
             });

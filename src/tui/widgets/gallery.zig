@@ -144,6 +144,22 @@ test "pictures keep their proportions, and the one that leads is the largest" {
     try std.testing.expectEqual(led(items[0..1], 0, 40, 40, cells, &out), out[0].rows);
 }
 
+test "even a small picture is not stretched" {
+    const cells: graphics.CellMetrics = .{ .cell_px_w = 9, .cell_px_h = 20 };
+    for ([_]Item{ .{ .w = 1024, .h = 576 }, .{ .w = 576, .h = 1024 }, .{ .w = 1120, .h = 480 }, .{ .w = 768, .h = 768 }, .{ .w = 640, .h = 960 } }) |it| {
+        for (12..60) |room| for (4..24) |tall| {
+            var out: [1]Box = undefined;
+            _ = even(&.{it}, @intCast(room), 1, @intCast(tall), cells, &out);
+            const b = out[0];
+            try std.testing.expect(b.cols <= room and b.rows <= tall and b.cols > 0);
+            const is = @as(f64, @floatFromInt(@as(u32, b.cols) * 9)) / @as(f64, @floatFromInt(@as(u32, b.rows) * 20));
+            const wants = @as(f64, @floatFromInt(it.w)) / @as(f64, @floatFromInt(it.h));
+            // Half a column at most.
+            try std.testing.expect(@abs(is / wants - 1) <= 0.5 / (@as(f64, @floatFromInt(b.cols)) - 0.5) + 1e-9);
+        };
+    }
+}
+
 test "corners never cover a word, and a click finds the picture" {
     const gpa = std.testing.allocator;
     var screen = buffer.Screen.init(gpa);

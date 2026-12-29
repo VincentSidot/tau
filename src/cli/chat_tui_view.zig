@@ -747,7 +747,7 @@ fn uploadImages(m: *Model, screen: *tui.buffer.Screen) void {
 /// Draws a picture in the cells `at` of `surf`, where a click finds it.
 pub fn drawPicture(p: *Page, surf: Surface, at: tui.buffer.Rect, img: *const chat_entry.EntryImage, placement: u32) void {
     p.m.places.add(surf, at, img.image_id);
-    if (surf.screen.kitty_graphics) {
+    if (surf.screen.kitty_graphics and img.state == .ready) {
         surf.drawImage(at, img.image_id, placement, .{}, 0);
     } else if (img.mosaic) |small| {
         surf.drawMosaic(at, small, at.w, at.h, 0);

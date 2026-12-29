@@ -304,6 +304,7 @@ pub const ChatTuiModel = struct {
         if (self.pending_immediate) |*p| p.deinit(self.gpa);
         self.pending_immediate = null;
         self.imagine.on = false;
+        self.imagine.given = "auto";
         for (self.queued_messages.items) |*q| q.deinit(self.gpa);
         self.queued_messages.clearRetainingCapacity();
         for (self.entries.items) |*e| e.deinit(self.gpa);
