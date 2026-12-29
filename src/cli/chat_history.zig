@@ -4,6 +4,7 @@ const std = @import("std");
 const protocol = @import("protocol");
 const http = @import("http");
 const chat_imagine = @import("chat_imagine.zig");
+const chat_entry = @import("chat_entry.zig");
 const chat_stream = @import("chat_stream.zig");
 const chat_render = @import("chat_render.zig");
 const chat_tui = @import("chat_tui.zig");
@@ -118,7 +119,7 @@ pub fn populateHistoryFromDetail(
             },
             .user => {
                 prev_was_asst_turn = false;
-                var e: chat_stream.ChatEntry = try .fromSaid(gpa, node.content orelse "");
+                var e: chat_stream.ChatEntry = try .fromSaid(gpa, node.content orelse "", if (node.source) |s| std.mem.eql(u8, s, "task") else chat_entry.agentReport(node.content orelse "") != null);
                 errdefer e.deinit(gpa);
                 for (node.images) |src| try e.awaitImage(gpa, src);
                 if (e.text.items.len + e.images.items.len > 0) {

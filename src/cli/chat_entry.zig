@@ -303,8 +303,8 @@ pub const EntryBlock = struct {
     }
 };
 
-/// What an agent brings back, when `text` is how the daemon tells it to tau; `null` for the words of
-/// somebody.
+/// What an agent brings back, without the line that tells tau what to do with it. `null` when there
+/// is no such line. Threads from before the daemon named the source of a message have only this.
 pub fn agentReport(text: []const u8) ?[]const u8 {
     if (!std.mem.startsWith(u8, text, "[async task ")) return null;
     const head = std.mem.findScalar(u8, text, '\n') orelse return "";
@@ -406,13 +406,12 @@ pub const ChatEntry = struct {
         return null;
     }
 
-    /// What was said to tau: words of the user, or what the daemon wrote when an agent came back.
-    pub fn fromSaid(gpa: Allocator, text: []const u8) Allocator.Error!ChatEntry {
-        const report = agentReport(text);
-        var e: ChatEntry = .{ .role = if (report == null) .user else .system };
+    /// What was said to tau: words of the user, or what came back with an agent.
+    pub fn fromSaid(gpa: Allocator, text: []const u8, agent: bool) Allocator.Error!ChatEntry {
+        var e: ChatEntry = .{ .role = if (agent) .system else .user };
         errdefer e.deinit(gpa);
-        if (report) |r| {
-            const line = std.mem.trim(u8, r, " \t\r\n");
+        if (agent) {
+            const line = std.mem.trim(u8, agentReport(text) orelse text, " \t\r\n");
             try e.text.print(gpa, "An agent came back\n{s}", .{line[0 .. std.mem.findScalar(u8, line, '\n') orelse line.len]});
         } else try e.text.appendSlice(gpa, text);
         return e;

@@ -4,7 +4,6 @@
 const std = @import("std");
 const protocol = @import("protocol");
 const tui = @import("tui");
-const chat_entry = @import("chat_entry.zig");
 const chat_spaces = @import("chat_spaces.zig");
 const chat_start = @import("chat_start.zig");
 const chat_stream = @import("chat_stream.zig");
@@ -83,6 +82,8 @@ pub const Talking = struct {
     voices: talk.Voices = .{},
     /// The one that was chosen, by its name; nothing is the one of the daemon.
     voice: talk.Short = .of(""),
+    /// The last one that could be loaded.
+    good: talk.Short = .of(""),
     /// What one speaks, by its code; nothing is the language of the voice.
     lang: talk.Short = .of(""),
     /// The thread is in sight instead of the cloud.
@@ -90,6 +91,8 @@ pub const Talking = struct {
 
     /// What was heard last, and what tau answers.
     heard: std.ArrayList(u8) = .empty,
+    /// It is not somebody who said it: an agent came back.
+    agent: bool = false,
     answer: std.ArrayList(u8) = .empty,
     says: std.ArrayList(talk.Say) = .empty,
     /// Where the voice is in the answer.
@@ -186,6 +189,8 @@ pub fn toggle(m: *Model, ctx: *Ctx) Allocator.Error!void {
     t.key_ms = m.now_ms;
     t.moved_ms = m.now_ms;
     t.heard.clearRetainingCapacity();
+    t.agent = false;
+    t.good = .of("");
     t.silent.clearRetainingCapacity();
     forget(t);
     if (m.motion == .all and t.face == null) t.face = try .create(m.gpa);
@@ -306,7 +311,11 @@ fn keep(m: *Model, voice: []const u8, turn: []const u8) Allocator.Error!void {
 pub fn settle(m: *Model) Allocator.Error!void {
     const t = &m.talking;
     const l = t.live orelse return;
-    if (t.on != .live) return;
+    if (t.on == .live) try tellSettings(m, l);
+}
+
+fn tellSettings(m: *Model, l: *talk.Talk) Allocator.Error!void {
+    const t = &m.talking;
     const voice = try voiceSettings(m);
     defer m.gpa.free(voice);
     const turn = try turnSettings(m);
@@ -325,6 +334,30 @@ pub fn settle(m: *Model) Allocator.Error!void {
     defer m.gpa.free(message);
     try l.settle(message, turn, t.hands);
     try keep(m, voice, turn);
+}
+
+/// A part of the conversation could not be loaded. Another voice speaks when there is one to try;
+/// else it is over, and that is said: nobody talks to something that will not answer.
+fn failed(m: *Model, part: talk.Part) Allocator.Error!void {
+    const t = &m.talking;
+    if (part == .stt or std.mem.eql(u8, t.voice.slice(), t.good.slice())) {
+        end(m);
+        return m.setToast(.err, switch (part) {
+            .stt => "What understands your voice could not be loaded",
+            .tts => "No voice could be loaded, tau still answers in writing",
+            .voice => "Neither hearing nor voice could be loaded",
+        });
+    }
+    var buf: [120]u8 = undefined;
+    const name = for (t.voices.slice()) |*v| {
+        if (std.mem.eql(u8, v.id.slice(), t.voice.slice())) break v.label.slice();
+    } else t.voice.slice();
+    m.setToast(.err, std.mem.print(&buf, "The voice {s} could not be loaded, {s}", .{ name, if (t.good.len > 0) "the one before goes on" else "this is another one" }) catch "This voice could not be loaded");
+    t.voice = t.good;
+    for (t.voices.slice(), 0..) |*v, i| if (std.mem.eql(u8, v.id.slice(), t.voice.slice())) {
+        t.voices.now = i;
+    };
+    if (t.live) |l| try tellSettings(m, l);
 }
 
 /// tau sees the screen when one speaks, from now on, or not any more.
@@ -391,6 +424,7 @@ pub fn take(m: *Model, told: talk.Told, ctx: *Ctx) Allocator.Error!void {
                 t.voice = .of("");
                 m.setToast(.info, "The voice you had is gone, this is another one");
             }
+            t.good = if (t.voice.len > 0 or v.len == 0) t.voice else t.voices.slice()[t.voices.now].id;
             t.on = .live;
             if (!first) return;
             t.ready_ms = m.now_ms;
@@ -409,11 +443,12 @@ pub fn take(m: *Model, told: talk.Told, ctx: *Ctx) Allocator.Error!void {
             t.sees = false;
             m.setToast(.err, "Your screen cannot be seen from here");
         },
-        .heard => |text| {
+        .heard => |h| {
             t.heard.clearRetainingCapacity();
-            try t.heard.appendSlice(m.gpa, std.mem.trim(u8, text, " \t\r\n"));
+            try t.heard.appendSlice(m.gpa, std.mem.trim(u8, h.text, " \t\r\n"));
+            t.agent = h.agent;
             forget(t);
-            if (t.face) |f| if (chat_entry.agentReport(t.heard.items) == null) f.say(lastWord(t.heard.items));
+            if (t.face) |f| if (!t.agent) f.say(lastWord(t.heard.items));
         },
         .say => |s| try t.says.append(m.gpa, s),
         .cut => {
@@ -426,6 +461,7 @@ pub fn take(m: *Model, told: talk.Told, ctx: *Ctx) Allocator.Error!void {
             forget(t);
             try follow(m, ctx);
         },
+        .failed => |part| try failed(m, part),
         .trouble => |text| m.setToast(.err, text),
         .silent => |name| {
             t.silent.clearRetainingCapacity();
@@ -459,7 +495,7 @@ fn follow(m: *Model, ctx: *Ctx) Allocator.Error!void {
         m.cancelActiveTurn(ctx.io, false);
     }
     try m.entries.ensureUnusedCapacity(m.gpa, 2);
-    var said: chat_stream.ChatEntry = try .fromSaid(m.gpa, m.talking.heard.items);
+    var said: chat_stream.ChatEntry = try .fromSaid(m.gpa, m.talking.heard.items, m.talking.agent);
     errdefer said.deinit(m.gpa);
     if (m.talking.saw) try said.meta.appendSlice(m.gpa, "with your screen");
     m.talking.saw = false;

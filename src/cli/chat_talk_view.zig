@@ -2,7 +2,6 @@
 //! it the words that are said. With the thread in sight, only the words.
 
 const tui = @import("tui");
-const chat_entry = @import("chat_entry.zig");
 const chat_spaces = @import("chat_spaces.zig");
 const chat_start = @import("chat_start.zig");
 const chat_talk = @import("chat_talk.zig");
@@ -56,7 +55,7 @@ pub fn words(p: *Page) void {
         const s = lyrics.sung(copy, t.at) orelse return;
         return say(p, copy[s.from..s.to], if (s.word) |w| w - s.from else null, scene == .speak);
     }
-    if (chat_entry.agentReport(t.heard.items)) |_| {
+    if (t.agent) {
         _ = p.surf.putText(text_x, p.top, "An agent came back", p.theme.muted);
         return;
     }

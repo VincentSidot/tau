@@ -87,6 +87,12 @@ pub const Short = struct {
     }
 };
 
+/// What was understood, or what an agent brings back.
+pub const Heard = struct { text: []u8, agent: bool = false };
+
+/// What tau speaks with, what it understands with, or both.
+pub const Part = enum { tts, stt, voice };
+
 /// Something that happened, for the page.
 pub const Told = struct {
     /// Which conversation it belongs to.
@@ -98,11 +104,13 @@ pub const Told = struct {
         /// tau listens, and has these voices.
         ready: Voices,
         phase: Phase,
-        heard: []u8,
+        heard: Heard,
         say: Say,
         cut,
         turn,
         trouble: []u8,
+        /// This could not be loaded: there is no conversation with it.
+        failed: Part,
         over: Why,
         /// The microphone with this name gives nothing.
         silent: []u8,
@@ -117,8 +125,9 @@ pub const Told = struct {
     /// Releases the words.
     pub fn deinit(self: *Told, gpa: Allocator) void {
         switch (self.what) {
-            .heard, .trouble, .silent => |t| gpa.free(t),
-            .ready, .phase, .say, .cut, .turn, .over, .sound, .saw, .blind => {},
+            .heard => |h| gpa.free(h.text),
+            .trouble, .silent => |t| gpa.free(t),
+            .failed, .ready, .phase, .say, .cut, .turn, .over, .sound, .saw, .blind => {},
         }
     }
 };
@@ -441,7 +450,7 @@ pub const Talk = struct {
                 }
                 self.tell(.{ .ready = .of(m.voices, m.voice) });
             },
-            .heard => self.tell(.{ .heard = try self.gpa.dupe(u8, m.text) }),
+            .heard => self.tell(.{ .heard = .{ .text = try self.gpa.dupe(u8, m.text), .agent = std.mem.eql(u8, m.source, "task") } }),
             .say => self.tell(.{ .say = .{ .from = m.from, .to = m.to, .at_ms = m.at_ms } }),
             .cut => {
                 self.cut();
@@ -464,6 +473,11 @@ pub const Talk = struct {
                     .{ "bad_turn_settings", .bad_settings },
                 });
                 if (ends.get(m.code)) |why| return why;
+                if (std.mem.eql(u8, m.code, "voice_failed")) {
+                    log.info("not loaded, {s}: {s}", .{ m.component, m.message });
+                    self.tell(.{ .failed = std.meta.stringToEnum(Part, m.component) orelse .voice });
+                    return null;
+                }
                 const plain: std.StaticStringMap([]const u8) = .initComptime(.{
                     .{ "nothing_to_replay", "tau said nothing yet" },
                     .{ "image_too_large", "The picture of your screen is too large for tau" },
@@ -553,6 +567,8 @@ const Message = struct {
     voice: []const u8 = "",
     text: []const u8 = "",
     code: []const u8 = "",
+    component: []const u8 = "",
+    source: []const u8 = "",
     message: []const u8 = "",
     from: usize = 0,
     to: usize = 0,

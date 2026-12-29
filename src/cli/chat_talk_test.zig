@@ -50,7 +50,7 @@ test "a conversation goes in the thread, and its keys never reach the line" {
         try chat_test.expectOnPage(gpa, &harness, &.{ " LISTEN ", "Speak, tau listens" });
 
         try line.tells(.{ .phase = .transcribing });
-        try line.tells(.{ .heard = try gpa.dupe(u8, " open the counter file ") });
+        try line.tells(.{ .heard = .{ .text = try gpa.dupe(u8, " open the counter file ") } });
         try line.tells(.turn);
         try chat_test.expectOnPage(gpa, &harness, &.{ " THINK ", "open the counter file" });
         try std.testing.expectEqual(2, model.entries.items.len);
@@ -117,7 +117,7 @@ test "a line that ends says why, and what comes late is dropped" {
     try line.tells(.{ .over = .no_memory });
     try std.testing.expect(!model.talking.isOn());
     try chat_test.expectOnPage(gpa, &harness, &.{"Not enough room on the card"});
-    try line.tells(.{ .heard = try gpa.dupe(u8, "late") });
+    try line.tells(.{ .heard = .{ .text = try gpa.dupe(u8, "late") } });
     try std.testing.expectEqual(0, model.talking.heard.items.len);
 }
 
@@ -142,7 +142,7 @@ test "asked for on the command line, it starts by itself, and leaves after one a
     voices.list[1] = .{ .id = .of("two"), .lang = .of("fr"), .label = .of("Two") };
     try line.tells(.{ .ready = voices });
     try std.testing.expectEqual(1, model.talking.voices.now);
-    try line.tells(.{ .heard = try gpa.dupe(u8, "why") });
+    try line.tells(.{ .heard = .{ .text = try gpa.dupe(u8, "why") } });
     try line.tells(.turn);
     try line.says("Because.");
     try line.tells(.{ .phase = .speaking });
@@ -181,11 +181,11 @@ test "the screen is only seen when asked, and an agent that comes back is not yo
     try std.testing.expect(!model.talking.sees);
     _ = try harness.feedBytes("\t\t\t\t\t\r\x1b[B\r\x1b[27u");
     try chat_test.expectOnPage(gpa, &harness, &.{" SEES YOUR SCREEN "});
-    try line.tells(.{ .heard = try gpa.dupe(u8, "what is this") });
+    try line.tells(.{ .heard = .{ .text = try gpa.dupe(u8, "what is this") } });
     try line.tells(.saw);
     try line.tells(.turn);
     try line.says("A garden.");
-    try line.tells(.{ .heard = try gpa.dupe(u8, "[async task t-1 (done) completed — tell it]\nSow in March.\nMore.") });
+    try line.tells(.{ .heard = .{ .text = try gpa.dupe(u8, "[async task t-1 (done) completed — tell it]\nSow in March.\nMore."), .agent = true } });
     try chat_test.expectOnPage(gpa, &harness, &.{"An agent came back"});
     try line.tells(.turn);
     try std.testing.expectEqual(.system, model.entries.items[2].role);
@@ -202,4 +202,33 @@ test "the screen is only seen when asked, and an agent that comes back is not yo
     model.talking.key_ms = -5000;
     _ = try harness.feedBytes("\x1b[111;5u\x1b[111;5:3u\x1b[111;5u\x1b[111;5:3u");
     try std.testing.expect(model.talking.isOn() and !model.talking.sees);
+}
+
+test "what could not be loaded is said, and another voice speaks when there is one" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var state = try chat_test.makeMockState(gpa, io, "s-talk-failed");
+    defer state.deinit();
+    var model = Model.init(gpa, &state);
+    defer model.deinit(io);
+    model.enable_network = false;
+    var harness = try tui.app.TestHarness(Model).init(gpa, io, &model, 100, 30, false);
+    defer harness.deinit();
+    harness.start();
+    const line: Line = .{ .model = &model, .harness = &harness };
+    _ = try harness.feedBytes("\x1b[111;5u\x1b[111;5:3u");
+    try line.tells(.{ .failed = .tts });
+    try chat_test.expectOnPage(gpa, &harness, &.{"No voice could be loaded"});
+    try std.testing.expect(!model.talking.isOn());
+    _ = try harness.feedBytes("\x1b[111;5u\x1b[111;5:3u");
+    // The one that was chosen is damaged, that of the daemon is not.
+    model.talking.voice = .of("amy");
+    try line.tells(.{ .failed = .tts });
+    try chat_test.expectOnPage(gpa, &harness, &.{ " WAKE ", "The voice amy could not be loaded, this is another one" });
+    try line.tells(.{ .ready = .{} });
+    try chat_test.expectOnPage(gpa, &harness, &.{" LISTEN "});
+    try std.testing.expectEqualStrings("", model.talking.voice.slice());
+    try line.tells(.{ .failed = .stt });
+    try chat_test.expectOnPage(gpa, &harness, &.{"What understands your voice could not be loaded"});
+    try std.testing.expect(!model.talking.isOn());
 }
