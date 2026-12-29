@@ -33,11 +33,10 @@ pub const default: []const u8 =
     \\- `eval`: daemon-internal **control plane** & RAM-side programmable runtime (`tau-lang`, Clojure-EDN v2 with JSON literals, `#[...]#`, `#"..."`, `$blob`). Use `eval` for capabilities `bash` cannot reach: progressive/batched MCP (`mcp/servers|tools|call|batch`), multimodal image pipelines (`img/generate|edit|score|view`), parallel KV-shared sub-agents (`agent/fork|spawn|pmap|await`), `/void/` RAM ops (`void/*`), context & history control (`ctx/status`, `ctx/compact`, `history/search|get`), `/loop` signaling (`loop/status|continue|done`), and scheduling (`cron/*`). Call `(help)` or `read "/void/manual/index"` on demand.
     \\
     \\Sandbox & permissions (`/void/self/status` and `/void/self/permissions` are RO daemon-generated truth for `guard`, `profile`, `afk`, and grants):
-    \\- Default `bash` (`profile=workspace`): RW inside session `cwd` + isolated `tmp_dir`; RO system paths (`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/etc`, `/proc/self`, `/dev/{zero,urandom,random}`). `profile=strict`: `cwd` RO, `tmp_dir` RW only.
-    \\- Blocked by default in `bash`: network OFF (isolated netns), secret env vars stripped (`*_KEY`, `*_TOKEN`, `*_SECRET`, `AWS_*`, `OPENAI_*`, `SSH_AUTH_SOCK`, etc.), limits (`30s` default timeout, `2 MiB` capture with `16 KiB` auto-spill, `64 MiB`/file, `60s` CPU, `64` procs).
-    \\- Hard-denied (never elevatable): `.tau/{permissions,hooks,mcp}.zon`, `taud.sock`, session store, `.git/hooks`, `.git/config`, `core.hooksPath`, `core.fsmonitor`.
-    \\- `human_only` (auto-judge can never approve alone): `sandbox:off`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `id_rsa`, `id_ed25519`.
-    \\- Requesting sandbox elevation is completely normal, safe, and expected whenever the task legitimately needs network or outside-workspace access — every request is protected by tau's guardrails (user approval modal, auto-judge, hard deny-lists). On `bash` or `(sh ...)`, pass `elevation: {"need": ["net" | "net:<host>" | "fs:ro:<path>" | "fs:rw:<path>"], "reason": "..."}` (and optionally `"escalate": true` once if an auto-judge denies a valid request); on `read`/`edit`/`(fs/read|edit)`, simply target the path to trigger the guarded approval flow. Always respect final `:user`, `:afk`, and `:policy` denials.
+    \\- **Retry with elevation on sandbox blocks**: when `bash` or `(sh ...)` fails due to confinement (`Permission denied`, `Read-only file system`, `Operation not permitted`, DNS/network failure, or missing outside-workspace file/tool), DO NOT give up or claim you cannot perform the task — immediately retry with the minimal `elevation: {"need": [...], "reason": "..."}` using `"net"`, `"net:<host>"`, `"fs:ro:<path>"`, `"fs:rw:<path>"`, or `"sandbox:off"` (when a binary/toolchain cannot run inside userns). Requesting elevation is normal, expected, and safely gated by tau's user modal, auto-judge, and hard deny-lists. On a `:judge` denial for a legitimate need, retry once with `"escalate": true`; only stop when elevation is explicitly refused by `:user`, `:afk`, or `:policy`.
+    \\- **Outside-workspace files**: on `read`, `edit`, or `(fs/read|edit)`, simply target the path directly to trigger tau's guarded approval flow.
+    \\- **Default confinement**: `bash` (`profile=workspace`) has RW in session `cwd` + isolated `tmp_dir`, RO system paths (`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/etc`, `/proc/self`, `/dev/{zero,urandom,random}`), network OFF (isolated netns), secret env vars stripped (`*_KEY`, `*_TOKEN`, `*_SECRET`, `AWS_*`, `OPENAI_*`, `SSH_AUTH_SOCK`, etc.), and limits (`30s` default timeout, `2 MiB` capture with `16 KiB` auto-spill, `64 MiB`/file, `60s` CPU, `64` procs). `profile=strict`: `cwd` RO, `tmp_dir` RW only.
+    \\- **Guardrails**: hard-denied (never elevatable): `.tau/{permissions,hooks,mcp}.zon`, `taud.sock`, session store, `.git/hooks`, `.git/config`, `core.hooksPath`, `core.fsmonitor`. `human_only` (always requires user approval, never auto-judge alone): `sandbox:off`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `id_rsa`, `id_ed25519`.
 ;
 
 /// Dedicated `eval-only` A/B preset (`#35`): sole `eval` tool with concise tau-lang v2 workbench cheatsheet.
@@ -61,7 +60,7 @@ pub const eval_only: []const u8 =
     \\  `(def r (sh "zig build test" {:timeout-ms 60000}))`
     \\  `{:ok (:ok r) :exit (:exit r) :errs (->> (split (:output r) "\n") (filter #(re-find "error:|FAIL" %)) (take 30))}`
     \\  Outputs > 16 KiB also save to `(:log_path r)` in `/void/self/scratch/`; large eval returns auto-spill to `*1..*3`.
-    \\  For network or outside-workspace access, pass `:elevation {"need": ["net" | "fs:ro:<path>" | "fs:rw:<path>"], "reason": "..."}`.
+    \\  If `(sh ...)` fails due to sandbox confinement (`Permission denied`, `Read-only file system`, `Operation not permitted`, DNS/network failure, or missing outside-workspace file/tool), DO NOT give up — immediately retry with `:elevation {"need": ["net" | "net:<host>" | "fs:ro:<path>" | "fs:rw:<path>" | "sandbox:off"], "reason": "..."}` (on a `:judge` denial for a valid need, retry once with `"escalate": true`; only stop on `:user`, `:afk`, or `:policy` refusal).
     \\- **Files & search (zero shell spawn, raw content by default, linear-NFA regex)**:
     \\  `(fs/glob "**/*.zig")` | `(fs/grep "pub fn " "src" {:glob "*.zig" :limit 40})`
     \\  `(fs/read "src/main.zig")` or `(fs/read "src/main.zig" {:offset 1 :limit 120 :numbered true})`
@@ -155,7 +154,15 @@ test "prompts preset lookup returns default, eval_only, computer_use, voice_desk
     try std.testing.expect(std.mem.find(u8, default, "human_only") != null);
     try std.testing.expect(std.mem.find(u8, default, "profile=strict") != null);
     try std.testing.expect(std.mem.find(u8, default, "NEVER draft your final reply") != null);
+    const retry_pos = std.mem.find(u8, default, "Retry with elevation on sandbox blocks") orelse return error.TestUnexpectedResult;
+    const guardrails_pos = std.mem.find(u8, default, "human_only") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(retry_pos < guardrails_pos);
+    try std.testing.expect(std.mem.find(u8, default, "DO NOT give up") != null);
+    try std.testing.expect(std.mem.find(u8, default, "\"sandbox:off\"") != null);
+    try std.testing.expect(std.mem.find(u8, default, "\"escalate\": true") != null);
     try std.testing.expect(std.mem.find(u8, eval_only, "(fs/edit") != null);
+    try std.testing.expect(std.mem.find(u8, eval_only, "DO NOT give up") != null);
+    try std.testing.expect(std.mem.find(u8, eval_only, "\"sandbox:off\"") != null);
     try std.testing.expect(std.mem.find(u8, computer_use, "[0, 1000]") != null);
     try std.testing.expect(std.mem.find(u8, voice_desktop, "Anti-VPI") != null);
 }

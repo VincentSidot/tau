@@ -122,9 +122,9 @@ pub const builtin_defs = [_]ToolDef{
     },
     .{
         .name = "bash",
-        .description = "Execute a sandboxed shell command in the session working directory (confined to workspace, no network by default). Captures up to 2 MiB without killing verbose commands; outputs >16 KiB automatically spill to /void/self/scratch/bash_<n>.log while returning head + tail (so errors at the bottom are never lost). When a legitimate task needs network or outside-workspace access, pass `elevation: {\"need\": [\"net\" | \"net:<host>\" | \"fs:ro:<path>\" | \"fs:rw:<path>\"], \"reason\": \"...\"}`. Requesting elevation is safe and encouraged whenever needed: every request is gated by tau's guardrails (user approval modal, auto-judge, and hard deny-lists). If an auto-judge denies a valid request, you may retry once with `\"escalate\": true` to ask the user directly.",
+        .description = "Execute a sandboxed shell command in the session working directory (confined to workspace, no network by default). Captures up to 2 MiB without killing verbose commands; outputs >16 KiB automatically spill to /void/self/scratch/bash_<n>.log while returning head + tail (so errors at the bottom are never lost). If a sandboxed command fails due to confinement, network, or filesystem limits (e.g. Permission denied, Read-only file system, Operation not permitted, DNS failure, or missing outside-workspace file/tool), do NOT give up — immediately retry with `elevation: {\"need\": [\"net\" | \"net:<host>\" | \"fs:ro:<abs_path>\" | \"fs:rw:<abs_path>\" | \"sandbox:off\"], \"reason\": \"...\"}` (use `\"sandbox:off\"`, which requires human approval, when a binary/toolchain cannot run inside userns). Requesting elevation is normal, safe, and expected: every request is gated by tau's guardrails (user approval modal, auto-judge, and hard deny-lists). On a `:judge` denial for a valid request, retry once with `\"escalate\": true` to ask the user directly; only stop on `:user`, `:afk`, or `:policy` refusal.",
         .parameters_json =
-        \\{"type":"object","properties":{"cmd":{"type":"string","description":"Shell command passed to /bin/sh -c"},"cwd":{"type":"string","description":"Optional working directory override"},"timeout_ms":{"type":"integer","description":"Timeout in milliseconds (default 30000)"},"elevation":{"type":"object","properties":{"need":{"type":"array","items":{"type":"string"},"description":"Minimal capabilities needed: \"net\", \"net:<host>\", \"fs:ro:<abs_path>\", \"fs:rw:<abs_path>\""},"reason":{"type":"string","description":"Clear, concise justification shown to the user/judge"},"escalate":{"type":"boolean","description":"Set true at most once to escalate an auto-judge denial to the user"}}}},"required":["cmd"]}
+        \\{"type":"object","properties":{"cmd":{"type":"string","description":"Shell command passed to /bin/sh -c"},"cwd":{"type":"string","description":"Optional working directory override"},"timeout_ms":{"type":"integer","description":"Timeout in milliseconds (default 30000)"},"elevation":{"type":"object","properties":{"need":{"type":"array","items":{"type":"string"},"description":"Minimal capabilities needed: \"net\", \"net:<host>\", \"fs:ro:<abs_path>\", \"fs:rw:<abs_path>\", or \"sandbox:off\" (requires human approval; use when a binary/toolchain cannot run inside userns)"},"reason":{"type":"string","description":"Clear, concise justification shown to the user/judge"},"escalate":{"type":"boolean","description":"Set true at most once to escalate an auto-judge denial to the user"}}}},"required":["cmd"]}
         ,
     },
     .{
@@ -608,6 +608,27 @@ test "Registry executes edit, read, and bash deterministically" {
     defer r5.deinit(gpa);
     try std.testing.expectEqual(@as(i32, 1), r5.exit_code);
     try std.testing.expect(std.mem.find(u8, r5.output, "working directory does not exist") != null);
+}
+
+test "bash builtin schema documents sandbox retry and sandbox:off elevation" {
+    const gpa = std.testing.allocator;
+    const bash_def = for (builtin_defs) |def| {
+        if (std.mem.eql(u8, def.name, "bash")) break def;
+    } else return error.TestUnexpectedResult;
+
+    try std.testing.expect(std.mem.find(u8, bash_def.description, "immediately retry with `elevation:") != null);
+    try std.testing.expect(std.mem.find(u8, bash_def.description, "sandbox:off") != null);
+    try std.testing.expect(std.mem.find(u8, bash_def.description, "requires human approval") != null);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, bash_def.parameters_json, .{});
+    defer parsed.deinit();
+    const props = parsed.value.object.get("properties").?.object;
+    const elev_props = props.get("elevation").?.object.get("properties").?.object;
+    const need_desc = elev_props.get("need").?.object.get("description").?.string;
+    try std.testing.expect(std.mem.find(u8, need_desc, "\"sandbox:off\"") != null);
+    try std.testing.expect(std.mem.find(u8, need_desc, "requires human approval") != null);
+    try std.testing.expect(std.mem.find(u8, need_desc, "\"net:<host>\"") != null);
+    try std.testing.expect(std.mem.find(u8, need_desc, "\"fs:rw:<abs_path>\"") != null);
 }
 
 test {
