@@ -128,9 +128,23 @@ const SseTimings = struct {
     cached_tokens: ?i64 = null,
 };
 
+/// Per-request progress payload streamed inside SSE chunks by `neutrino#188`.
+const SseProgress = struct {
+    stage: ?[]const u8 = null,
+    done: ?u64 = null,
+    total: ?u64 = null,
+    unit: ?[]const u8 = null,
+    cached: ?u64 = null,
+    elapsed_ms: ?u64 = null,
+    stage_ms: ?u64 = null,
+    tps: ?f64 = null,
+    detail: ?[]const u8 = null,
+};
+
 const SseDeltaFrame = struct {
     usage: ?SseUsage = null,
     timings: ?SseTimings = null,
+    progress: ?SseProgress = null,
     choices: ?[]const SseChoice = null,
 };
 
@@ -231,6 +245,38 @@ pub const StreamAccumulator = struct {
         if (frame.timings) |t| {
             if (t.cached_tokens) |v| {
                 if (v >= 0) self.cached_tokens = @intCast(v);
+            }
+        }
+        if (frame.progress) |pr| {
+            if (pr.stage) |stg| {
+                if (stg.len > 0) {
+                    if (sink) |s| {
+                        const raw_tps = pr.tps orelse 0.0;
+                        const tps = if (std.math.isFinite(raw_tps) and raw_tps >= 0.0) raw_tps else 0.0;
+                        const done = pr.done orelse 0;
+                        const total = pr.total orelse 0;
+                        const cached = pr.cached orelse 0;
+                        const is_prefill = std.mem.eql(u8, stg, "prefill");
+                        const is_decode = std.mem.eql(u8, stg, "decode");
+                        s.onProgress(.{
+                            .stage = stg,
+                            .done = done,
+                            .total = total,
+                            .unit = pr.unit orelse "",
+                            .cached = cached,
+                            .tps = tps,
+                            .stage_ms = pr.stage_ms orelse 0,
+                            .elapsed_ms = pr.elapsed_ms orelse 0,
+                            .detail = pr.detail,
+                            .phase = protocol.LivePhase.fromStage(stg),
+                            .prefill_done = if (is_prefill) done else 0,
+                            .prefill_total = if (is_prefill) total else 0,
+                            .cached_tokens = cached,
+                            .decode_tokens = if (is_decode) done else 0,
+                            .live_tps = tps,
+                        });
+                    }
+                }
             }
         }
 

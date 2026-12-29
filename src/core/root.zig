@@ -31,6 +31,8 @@ pub const eval_bridge_mod = @import("eval_bridge.zig");
 pub const judge_mod = @import("judge.zig");
 /// Unified `PermissionSet` confinement & elevation gate for host `read`/`edit` tools (`#26`).
 pub const file_guard_mod = @import("file_guard.zig");
+/// Per-turn progress throttling and `SinkBridge` (`#100`).
+pub const progress_mod = @import("progress.zig");
 /// Named modes and per-model execution profiles (`#52`).
 pub const modes_mod = @import("modes.zig");
 /// Autonomous user-triggered `/loop` runner (`#28`).
@@ -273,21 +275,34 @@ pub const Engine = struct {
         var cfg = try self.tools_reg.loadConfig(gpa, owned_refs.refs.cwd);
         defer cfg.deinit();
 
+        var bridge = progress_mod.SinkBridge.init(sink, self.store.io, null);
         var mcp_bridge = try McpBridge.fromPoolWithContext(gpa, &self.mcp_pool, cfg.mcp_servers, owned_refs.refs.cwd, .{
             .session_id = session_id,
             .model = owned_refs.refs.model,
             .allow_reload = owned_refs.refs.next_seq == 2,
+            .on_server_start = if (sink != null) .{
+                .ctx = &bridge,
+                .onStartingFn = progress_mod.SinkBridge.onMcpServerStarting,
+            } else null,
         });
         defer mcp_bridge.deinit(gpa);
         const vfs_init = try self.workspaces.getOrCreate(session_id);
         try vfs_init.setScriptDirs(owned_refs.refs.cwd, self.tools_reg.global_config_dir);
 
         // Resolve session's active mode & per-model profile BEFORE syncing permissions (`#52`, `#57.2`).
-        var owned_mode: ?modes_mod.OwnedMode = if (owned_refs.refs.mode) |mid|
-            modes_mod.getMode(gpa, self.store.io, self.tools_reg.global_config_dir, mid) catch null
-        else
-            null;
+        // If a saved mode no longer exists (e.g. removed `sculpt`, `#99`), degrade safely to `chat`
+        // (`tool_mode = "none"`, zero tools — never granting more tools than `chat`).
+        var owned_mode: ?modes_mod.OwnedMode = null;
         defer if (owned_mode) |*om| om.deinit();
+        var effective_mode_spec: ?protocol.modes.ModeSpec = null;
+        if (owned_refs.refs.mode) |mid| {
+            if (modes_mod.getMode(gpa, self.store.io, self.tools_reg.global_config_dir, mid)) |om| {
+                owned_mode = om;
+                effective_mode_spec = owned_mode.?.mode;
+            } else |_| {
+                effective_mode_spec = modes_mod.findBuiltinMode("chat");
+            }
+        }
         var owned_profile: ?modes_mod.OwnedProfile = if (owned_refs.refs.profile) |pid|
             modes_mod.getProfile(gpa, self.store.io, self.tools_reg.global_config_dir, owned_refs.refs.model, pid) catch null
         else
@@ -296,7 +311,7 @@ pub const Engine = struct {
         const eff = modes_mod.resolveTurnParams(
             req,
             if (owned_profile) |op| op.profile else null,
-            if (owned_mode) |om| om.mode else null,
+            effective_mode_spec,
         );
         try self.perms.setProfileGuard(session_id, owned_refs.refs.cwd, eff.guard);
         try judge_mod.syncVoidPermissions(self, gpa, session_id, owned_refs.refs.cwd);
@@ -383,12 +398,11 @@ pub const Engine = struct {
             }
         }
 
-        var bridge: SinkBridge = .{ .sink = sink, .io = self.store.io };
         const delta_sink: ?llm.DeltaSink = .{
             .ctx = &bridge,
-            .onReasoningFn = SinkBridge.onReasoning,
-            .onContentFn = SinkBridge.onContent,
-            .onProgressFn = SinkBridge.onProgress,
+            .onReasoningFn = progress_mod.SinkBridge.onReasoning,
+            .onContentFn = progress_mod.SinkBridge.onContent,
+            .onProgressFn = progress_mod.SinkBridge.onProgress,
         };
 
         var auto_thinking = thinking_mod.resolveForTurn(eff.reasoning_effort, turn_content);
@@ -425,11 +439,17 @@ pub const Engine = struct {
                 }
             }
 
+            bridge.beginStep(steps + 1);
+            const ctx_t0_ns = std.Io.Clock.awake.now(self.store.io).nanoseconds;
             var branch = try self.store.linearizeBranch(session_id, target_branch);
             defer branch.deinit();
 
             var resolved = try self.resolveNodesForLlm(gpa, session_id, branch.nodes, client);
             defer resolved.deinit();
+            const ctx_ms: i64 = @intCast(@max(@as(i96, 0), @divTrunc(std.Io.Clock.awake.now(self.store.io).nanoseconds - ctx_t0_ns, std.time.ns_per_ms)));
+            if (ctx_ms > progress_mod.context_wait_threshold_ms) {
+                bridge.emitStage("context", null, @intCast(ctx_ms));
+            }
 
             const step_effort: ?[]const u8 = if (auto_thinking.effort.len > 0) auto_thinking.effort else null;
             var kv_id_buf: [store.vault.kv_key_id_len]u8 = undefined;
@@ -437,7 +457,6 @@ pub const Engine = struct {
             const kv_key_id = if (is_priv) null else self.store.sessionKvKeyId(session_id, &kv_id_buf);
             const asst_started_ms: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(self.store.io).nanoseconds, std.time.ns_per_ms));
             const asst_t0_ns = std.Io.Clock.awake.now(self.store.io).nanoseconds;
-            bridge.resetTiming();
             var completion = try client.completeStream(gpa, .{
                 .model = owned_refs.refs.model,
                 .nodes = resolved.nodes,
@@ -778,6 +797,7 @@ pub const Engine = struct {
 
             // Commit model-driven `(ctx/compact {...})` or 92% safety-net fallback atomically after tool batch (`#36`).
             if (pending_compact) |*pc| {
+                bridge.emitStage("compact", null, 0);
                 var cmp = try compact_mod.commitModelCompact(self, gpa, session_id, pc, client);
                 defer cmp.deinit(gpa);
                 gpa.free(last_head);
@@ -788,6 +808,7 @@ pub const Engine = struct {
                 pc.deinit(gpa);
                 pending_compact = null;
             } else if (!auto_compacted_this_turn and branch.nodes.len > 4 and session_max_ctx > 0 and (@as(u64, last_prompt_toks) * 100) / session_max_ctx >= eval_ctx_mod.auto_fallback_pct) {
+                bridge.emitStage("compact", null, 0);
                 if (compact_mod.runCompact(self, gpa, session_id, .{}, client, cancel_flag)) |*cmp_val| {
                     var cmp = cmp_val.*;
                     defer cmp.deinit(gpa);
@@ -926,54 +947,11 @@ pub const isToolAllowed = tool_dispatch.isToolAllowed;
 /// Recommended default sampling temperature (`1.0` for thinking turns, `0.7` for non-thinking turns).
 pub const defaultTemperatureForEffort = thinking_mod.defaultTemperatureForEffort;
 
-const SinkBridge = struct {
-    sink: ?EventSink,
-    io: std.Io,
-    first_reasoning_ns: ?i96 = null,
-    last_reasoning_ns: ?i96 = null,
-
-    fn resetTiming(self: *SinkBridge) void {
-        self.first_reasoning_ns = null;
-        self.last_reasoning_ns = null;
-    }
-
-    fn thinkingMs(self: *const SinkBridge) u64 {
-        const s = self.first_reasoning_ns orelse return 0;
-        const e = self.last_reasoning_ns orelse return 0;
-        if (e <= s) return 0;
-        return @intCast(@divTrunc(e - s, std.time.ns_per_ms));
-    }
-
-    fn onReasoning(ctx: *anyopaque, text: []const u8) void {
-        const self: *SinkBridge = @ptrCast(@alignCast(ctx));
-        const now = std.Io.Clock.awake.now(self.io).nanoseconds;
-        if (self.first_reasoning_ns == null) self.first_reasoning_ns = now;
-        self.last_reasoning_ns = now;
-        if (self.sink) |s| s.emit(.{ .type = .reasoning, .text = text });
-    }
-
-    fn onContent(ctx: *anyopaque, text: []const u8) void {
-        const self: *SinkBridge = @ptrCast(@alignCast(ctx));
-        if (self.sink) |s| s.emit(.{ .type = .delta, .text = text });
-    }
-
-    fn onProgress(ctx: *anyopaque, progress: protocol.LiveProgress) void {
-        const self: *SinkBridge = @ptrCast(@alignCast(ctx));
-        if (self.sink) |s| s.emit(.{
-            .type = .progress,
-            .phase = progress.phase.label(),
-            .prefill_done = progress.prefill_done,
-            .prefill_total = progress.prefill_total,
-            .cached_tokens = @intCast(@min(progress.cached_tokens, std.math.maxInt(u32))),
-            .elapsed_ms = progress.elapsed_ms,
-            .live_tps = progress.live_tps,
-        });
-    }
-};
-
 test {
+    _ = progress_mod;
     _ = mcp_bridge_mod;
     _ = mcp_pool_mod;
+    _ = @import("mcp_coerce.zig");
     _ = judge_mod;
     _ = tasks_mod;
     _ = explore;

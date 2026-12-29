@@ -35,6 +35,8 @@ pub const notify = @import("notify.zig");
 pub const vault = @import("vault.zig");
 /// Persisted step timelines, `TaskAction`, and cross-session search wire types (`#50`, `#51`).
 pub const timeline = @import("timeline.zig");
+/// Per-session live progress wire types (`#100`, `neutrino#188`).
+pub const progress_wire = @import("progress.zig");
 /// Canonical step category (`#50`).
 pub const StepKind = timeline.StepKind;
 /// Granular termination reason (`Neutrino #156` / `tau #30`).
@@ -558,39 +560,36 @@ pub const CompleteResponse = struct {
     completion_tokens: u32 = 0,
 };
 
-/// Upstream live inference phase reported by `neutrino-serve` (`GET /v1/metrics` -> `live.phase`).
-pub const LivePhase = enum {
-    idle,
-    prefilling,
-    decoding,
+/// Upstream live inference phase kept for backward compatibility with existing UIs (`#100`).
+pub const LivePhase = progress_wire.LivePhase;
 
-    /// Parses a wire phase string, defaulting unknown strings to `.idle`.
-    pub fn parse(raw: []const u8) LivePhase {
-        if (std.mem.eql(u8, raw, "prefilling")) return .prefilling;
-        if (std.mem.eql(u8, raw, "decoding")) return .decoding;
-        return .idle;
-    }
+/// Live per-session progress snapshot streamed over SSE `.progress` and voice WebSocket (`#100`).
+pub const LiveProgress = progress_wire.LiveProgress;
 
-    /// Wire string representation.
-    pub fn label(self: LivePhase) []const u8 {
-        return switch (self) {
-            .idle => "idle",
-            .prefilling => "prefilling",
-            .decoding => "decoding",
-        };
-    }
-};
-
-/// Live lock-free inference progress snapshot (`GET /v1/metrics` -> `"live"` and SSE `.progress`).
-pub const LiveProgress = struct {
-    phase: LivePhase = .idle,
-    prefill_done: u64 = 0,
-    prefill_total: u64 = 0,
-    cached_tokens: u64 = 0,
-    decode_tokens: u64 = 0,
-    elapsed_ms: u64 = 0,
-    live_tps: f64 = 0.0,
-};
+/// Builds a canonical `.progress` `TurnEvent` from `raw`, populating both `#100` stage fields
+/// and legacy `phase`/`prefill_done`/`prefill_total` fields.
+pub fn progressTurnEvent(raw: LiveProgress) TurnEvent {
+    const p = raw.normalized();
+    return .{
+        .type = .progress,
+        .stage = if (p.stage.len > 0) p.stage else null,
+        .done = p.done,
+        .total = p.total,
+        .unit = if (p.unit.len > 0) p.unit else null,
+        .cached = p.cached,
+        .tps = p.tps,
+        .stage_ms = p.stage_ms,
+        .elapsed_ms = p.elapsed_ms,
+        .detail = if (p.detail) |d| (if (d.len > 0) d else null) else null,
+        .step = if (p.step) |st| .{ .num = st } else null,
+        .task_id = p.task_id,
+        .phase = p.phase.label(),
+        .prefill_done = p.prefill_done,
+        .prefill_total = p.prefill_total,
+        .cached_tokens = @intCast(@min(p.cached_tokens, std.math.maxInt(u32))),
+        .live_tps = p.live_tps,
+    };
+}
 
 /// Tagged JSON event streamed over SSE on `POST /sessions/:id/turns` and `GET /sessions/:id/events`.
 pub const TurnEvent = struct {
@@ -609,6 +608,13 @@ pub const TurnEvent = struct {
     phase: ?[]const u8 = null,
     prefill_done: ?u64 = null,
     prefill_total: ?u64 = null,
+    done: ?u64 = null,
+    total: ?u64 = null,
+    unit: ?[]const u8 = null,
+    cached: ?u64 = null,
+    tps: ?f64 = null,
+    stage_ms: ?u64 = null,
+    detail: ?[]const u8 = null,
     elapsed_ms: ?u64 = null,
     live_tps: ?f64 = null,
     task_id: ?[]const u8 = null,

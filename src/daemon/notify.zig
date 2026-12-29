@@ -540,6 +540,10 @@ pub const NotificationManager = struct {
 
     fn publishDualEvent(self: *NotificationManager, ev_unlocked: nw.DaemonEvent, ev_locked: nw.DaemonEvent, notify_id_opt: ?[]const u8) void {
         self.mu.lockUncancelable(self.io);
+        if (self.stopping) {
+            self.mu.unlock(self.io);
+            return;
+        }
         const seq = self.next_seq;
         self.next_seq += 1;
         var eu = ev_unlocked;
@@ -568,6 +572,7 @@ pub const NotificationManager = struct {
     }
 
     fn publishEventLocked(self: *NotificationManager, ev_in: nw.DaemonEvent, notify_id_opt: ?[]const u8) void {
+        if (self.stopping) return;
         const seq = self.next_seq;
         self.next_seq += 1;
         var ev = ev_in;

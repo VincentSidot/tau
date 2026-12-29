@@ -11,7 +11,7 @@ const Allocator = std.mem.Allocator;
 pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: llm.ChatRequest) Allocator.Error!void {
     try out.appendSlice(gpa, "{\"model\":");
     try protocol.appendJsonString(gpa, out, req.model);
-    try out.appendSlice(gpa, ",\"stream\":true");
+    try out.appendSlice(gpa, ",\"stream\":true,\"stream_options\":{\"include_progress\":true}");
     if (req.temperature) |temp| {
         try out.print(gpa, ",\"temperature\":{d:.3}", .{temp});
     }

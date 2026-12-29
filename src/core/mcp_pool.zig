@@ -7,6 +7,7 @@ const std = @import("std");
 const protocol = @import("protocol");
 const tools = @import("tools");
 const mcp = @import("mcp");
+const mcp_coerce = @import("mcp_coerce.zig");
 
 const log = std.log.scoped(.mcp);
 const Allocator = std.mem.Allocator;
@@ -18,12 +19,20 @@ pub const CallContext = struct {
     model: []const u8 = "",
 };
 
-/// Options controlling `McpPool.syncAndSnapshotOpts` (`#62`).
+/// Optional callback fired right before `McpPool` starts/reloads an MCP server (`#100`).
+pub const StartProgressHook = struct {
+    ctx: *anyopaque,
+    onStartingFn: *const fn (ctx: *anyopaque, server_name: []const u8) void,
+};
+
+/// Options controlling `McpPool.syncAndSnapshotOpts` (`#62`, `#100`).
 pub const SnapshotOptions = struct {
     /// When `true` (e.g. a new session or post-compaction), stale servers are
     /// re-initialized before snapshotting. Running sessions pass `false` so
     /// their instructions and prompt KV cache stay unchanged.
     allow_reload: bool = true,
+    /// Optional hook notified before starting/reloading an MCP server (`stage = "tools"`, `#100`).
+    on_server_start: ?StartProgressHook = null,
 };
 
 /// Formats `params._meta` JSON for a session-attributed MCP `tools/call` (`#62`).
@@ -143,6 +152,18 @@ const PooledServer = struct {
     discovered: bool = false,
     needs_reload: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     reconnect_count: u32 = 0,
+    ref_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(1),
+
+    fn retain(self: *PooledServer) void {
+        _ = self.ref_count.fetchAdd(1, .acq_rel);
+    }
+
+    fn release(self: *PooledServer, gpa: Allocator) void {
+        if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
+            self.deinit(gpa);
+            gpa.destroy(self);
+        }
+    }
 
     fn deinit(self: *PooledServer, gpa: Allocator) void {
         if (self.client) |*c| c.deinit();
@@ -205,11 +226,76 @@ pub const McpPool = struct {
     pub fn deinit(self: *McpPool) void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        for (self.servers.items) |s| {
-            s.deinit(self.gpa);
-            self.gpa.destroy(s);
-        }
+        for (self.servers.items) |s| s.release(self.gpa);
         self.servers.deinit(self.gpa);
+    }
+
+    /// Stops and removes any pooled server that belongs to the global scope or `cwd`
+    /// and is no longer present in `specs` (`#99`). In-flight calls finish cleanly
+    /// before the child process is terminated and the struct is freed.
+    pub fn pruneRemovedServers(
+        self: *McpPool,
+        specs: []const tools.config.McpServerSpec,
+        cwd: []const u8,
+    ) Allocator.Error!usize {
+        var active_keys: std.ArrayList([]u8) = .empty;
+        defer {
+            for (active_keys.items) |k| self.gpa.free(k);
+            active_keys.deinit(self.gpa);
+        }
+        try active_keys.ensureTotalCapacity(self.gpa, specs.len);
+        for (specs) |spec| {
+            const eff_cwd: []const u8 = switch (spec.scope) {
+                .global => "",
+                .cwd => cwd,
+            };
+            try active_keys.append(self.gpa, try makeServerKey(self.gpa, spec, eff_cwd));
+        }
+
+        var removed: std.ArrayList(*PooledServer) = .empty;
+        defer removed.deinit(self.gpa);
+
+        {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            var i: usize = 0;
+            while (i < self.servers.items.len) {
+                const srv = self.servers.items[i];
+                const in_scope = (srv.cwd.len == 0) or std.mem.eql(u8, srv.cwd, cwd);
+                if (!in_scope) {
+                    i += 1;
+                    continue;
+                }
+                var still_configured = false;
+                for (active_keys.items) |ak| {
+                    if (std.mem.eql(u8, srv.key, ak)) {
+                        still_configured = true;
+                        break;
+                    }
+                }
+                if (still_configured) {
+                    i += 1;
+                    continue;
+                }
+                _ = self.servers.orderedRemove(i);
+                removed.append(self.gpa, srv) catch {
+                    self.servers.append(self.gpa, srv) catch srv.release(self.gpa);
+                    return error.OutOfMemory;
+                };
+            }
+        }
+
+        for (removed.items) |srv| {
+            srv.call_mu.lockUncancelable(self.io);
+            if (srv.client) |*c| {
+                c.deinit();
+                srv.client = null;
+            }
+            srv.call_mu.unlock(self.io);
+            self.emitChanged("removed", srv.name);
+            srv.release(self.gpa);
+        }
+        return removed.items.len;
     }
 
     /// Marks every pooled instance named `server_name` to re-initialize before the next
@@ -245,7 +331,8 @@ pub const McpPool = struct {
         errdefer arena.deinit();
         const a = arena.allocator();
 
-        var changed = false;
+        const pruned = try self.pruneRemovedServers(specs, cwd);
+        var changed = pruned > 0;
         if (opts.start_missing and specs.len > 0) {
             const StartJob = struct {
                 pool: *McpPool,
@@ -266,6 +353,11 @@ pub const McpPool = struct {
 
             const jobs = try a.alloc(StartJob, specs.len);
             const threads = try a.alloc(?std.Thread, specs.len);
+            var spawned: usize = 0;
+            errdefer {
+                for (threads[0..spawned]) |th_opt| if (th_opt) |th| th.join();
+                for (jobs[0..spawned]) |j| j.srv.release(self.gpa);
+            }
             for (specs, 0..) |spec, i| {
                 const srv = try self.ensureServer(spec, cwd);
                 srv.call_mu.lockUncancelable(self.io);
@@ -276,12 +368,14 @@ pub const McpPool = struct {
                     StartJob.run(&jobs[i]);
                     break :blk null;
                 };
+                spawned = i + 1;
             }
             for (threads) |th_opt| {
                 if (th_opt) |th| th.join();
             }
             for (jobs) |*j| {
                 if (j.did_change.load(.acquire)) changed = true;
+                j.srv.release(self.gpa);
             }
         }
 
@@ -292,6 +386,7 @@ pub const McpPool = struct {
                 .cwd => cwd,
             };
             const srv_opt = try self.findExistingServer(spec, effective_cwd);
+            defer if (srv_opt) |srv| srv.release(self.gpa);
             var state: ServerState = .asleep;
             var title_opt: ?[]const u8 = spec.title;
             var desc_opt: ?[]const u8 = spec.description;
@@ -363,8 +458,11 @@ pub const McpPool = struct {
         var inst_buf: std.ArrayList(u8) = .empty;
         errdefer inst_buf.deinit(a);
 
+        _ = try self.pruneRemovedServers(specs, cwd);
+
         for (specs) |spec| {
             const srv = try self.ensureServer(spec, cwd);
+            defer srv.release(self.gpa);
             srv.call_mu.lockUncancelable(self.io);
             defer srv.call_mu.unlock(self.io);
 
@@ -376,6 +474,7 @@ pub const McpPool = struct {
             }
 
             if (!srv.discovered or (opts.allow_reload and srv.needs_reload.load(.acquire))) {
+                if (opts.on_server_start) |hook| hook.onStartingFn(hook.ctx, srv.name);
                 self.connectAndDiscoverLocked(srv) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => {
@@ -436,10 +535,14 @@ pub const McpPool = struct {
             for (self.servers.items) |srv| {
                 if (cand_len >= cands.len) break;
                 if (matchesExposedPrefix(exposed_name, srv.name)) {
+                    srv.retain();
                     cands[cand_len] = srv;
                     cand_len += 1;
                 }
             }
+        }
+        defer {
+            for (cands[0..cand_len]) |srv| srv.release(self.gpa);
         }
 
         for (cands[0..cand_len]) |srv| {
@@ -447,14 +550,25 @@ pub const McpPool = struct {
             defer srv.call_mu.unlock(self.io);
 
             var matched_remote: ?[]u8 = null;
+            var matched_schema: ?[]u8 = null;
             for (srv.tools.items) |t| {
                 if (std.mem.eql(u8, t.exposed_name, exposed_name)) {
                     matched_remote = try gpa.dupe(u8, t.remote_name);
+                    errdefer gpa.free(matched_remote.?);
+                    matched_schema = try gpa.dupe(u8, t.schema_json);
                     break;
                 }
             }
             const remote_name = matched_remote orelse continue;
             defer gpa.free(remote_name);
+            defer if (matched_schema) |ms| gpa.free(ms);
+
+            const coerced_args = if (matched_schema) |ms|
+                try mcp_coerce.coerceArgumentsAlloc(gpa, arguments_json, ms)
+            else
+                null;
+            defer if (coerced_args) |ca| gpa.free(ca);
+            const eff_args = coerced_args orelse arguments_json;
 
             const meta_json = try buildSourceMetaJson(gpa, srv.source_meta_key, call_ctx);
             defer if (meta_json) |mj| gpa.free(mj);
@@ -470,7 +584,7 @@ pub const McpPool = struct {
                         else => return .{ .output = try gpa.print("error: mcp '{s}' reconnect failed: {t}", .{ exposed_name, err }), .exit_code = 1 },
                     };
                 }
-                if (srv.client.?.callToolWithOptions(remote_name, arguments_json, .{
+                if (srv.client.?.callToolWithOptions(remote_name, eff_args, .{
                     .meta_json = meta_json,
                     .instructions_rev_key = rev_key,
                 })) |res| {
@@ -538,7 +652,10 @@ pub const McpPool = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         for (self.servers.items) |s| {
-            if (std.mem.eql(u8, s.key, key)) return s;
+            if (std.mem.eql(u8, s.key, key)) {
+                s.retain();
+                return s;
+            }
         }
         const key_dup = try self.gpa.dupe(u8, key);
         errdefer self.gpa.free(key_dup);
@@ -569,6 +686,7 @@ pub const McpPool = struct {
             .source_meta_key = src_dup,
         };
         try self.servers.append(self.gpa, srv);
+        srv.retain();
         return srv;
     }
 
@@ -578,7 +696,10 @@ pub const McpPool = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         for (self.servers.items) |s| {
-            if (std.mem.eql(u8, s.key, key)) return s;
+            if (std.mem.eql(u8, s.key, key)) {
+                s.retain();
+                return s;
+            }
         }
         return null;
     }
@@ -761,7 +882,10 @@ test "McpPool scope .global shares one child across cwds while .cwd isolates per
     ;
     const argv = [_][]const u8{ "/bin/sh", "-c", script };
     const global_specs = [_]tools.config.McpServerSpec{.{ .name = "kerr", .exec = &argv, .mode = .eval, .scope = .global }};
-    const cwd_specs = [_]tools.config.McpServerSpec{.{ .name = "local", .exec = &argv, .mode = .direct, .scope = .cwd }};
+    const merged_specs = [_]tools.config.McpServerSpec{
+        .{ .name = "kerr", .exec = &argv, .mode = .eval, .scope = .global },
+        .{ .name = "local", .exec = &argv, .mode = .direct, .scope = .cwd },
+    };
 
     var pool = McpPool.init(gpa, io);
     defer pool.deinit();
@@ -772,9 +896,9 @@ test "McpPool scope .global shares one child across cwds while .cwd isolates per
     defer snap_b.deinit();
     try std.testing.expectEqual(@as(usize, 1), pool.serverCount());
 
-    var cwd_snap_a = try pool.syncAndSnapshot(gpa, &cwd_specs, path_a);
+    var cwd_snap_a = try pool.syncAndSnapshot(gpa, &merged_specs, path_a);
     defer cwd_snap_a.deinit();
-    var cwd_snap_b = try pool.syncAndSnapshot(gpa, &cwd_specs, path_b);
+    var cwd_snap_b = try pool.syncAndSnapshot(gpa, &merged_specs, path_b);
     defer cwd_snap_b.deinit();
     try std.testing.expectEqual(@as(usize, 3), pool.serverCount());
 }

@@ -19,6 +19,8 @@ pub const ProgressHooks = struct {
     drainInboxFn: *const fn (ctx: *anyopaque, gpa: Allocator) Allocator.Error![][]u8,
     /// Optional live phase + bounded trace callback (reasoning, generation, and tool call streams).
     onTraceFn: ?*const fn (ctx: *anyopaque, phase: protocol.TaskPhase, text: []const u8, reset: bool) void = null,
+    /// Optional live inference progress callback tagged with step (`#100`).
+    onLiveProgressFn: ?*const fn (ctx: *anyopaque, progress: protocol.LiveProgress) void = null,
     /// When `false` (inline `fork_distill`), streams live telemetry & steering without exposing `report_progress`.
     enable_report_progress: bool = true,
 };
@@ -258,6 +260,9 @@ pub fn runEphemeralExplorationOpts(
         const TraceBridge = struct {
             h: ?ProgressHooks = null,
             prog: ?llm.DeltaSink = null,
+            step_num: u32 = 1,
+            io: std.Io,
+            gate: core.progress_mod.ProgressGate = .{},
             fn onReasoning(raw: *anyopaque, text: []const u8) void {
                 const self_b: *@This() = @ptrCast(@alignCast(raw));
                 if (self_b.h) |hh| if (hh.onTraceFn) |cb| cb(hh.ctx, .thinking, text, false);
@@ -268,12 +273,23 @@ pub fn runEphemeralExplorationOpts(
             }
             fn onProgress(raw: *anyopaque, p: protocol.LiveProgress) void {
                 const self_b: *@This() = @ptrCast(@alignCast(raw));
-                if (self_b.prog) |ps| ps.onProgress(p);
+                var stamped = p.normalized();
+                if (stamped.step == null) stamped.step = self_b.step_num;
+                if (self_b.prog) |ps| ps.onProgress(stamped);
+                if (self_b.h) |hh| {
+                    if (hh.onLiveProgressFn) |cb| {
+                        const now_ns = std.Io.Clock.awake.now(self_b.io).nanoseconds;
+                        if (self_b.gate.shouldEmit(stamped.stage, stamped.detail, stamped.step, now_ns)) {
+                            cb(hh.ctx, stamped);
+                        }
+                    }
+                }
             }
         };
         const has_trace = if (hooks) |h| h.onTraceFn != null else false;
-        const has_prog = if (progress_sink) |ps| ps.onProgressFn != null else false;
-        var tb: TraceBridge = .{ .h = hooks, .prog = progress_sink };
+        const has_hook_prog = if (hooks) |h| h.onLiveProgressFn != null else false;
+        const has_prog = (if (progress_sink) |ps| ps.onProgressFn != null else false) or has_hook_prog;
+        var tb: TraceBridge = .{ .h = hooks, .prog = progress_sink, .step_num = steps + 1, .io = engine.store.io };
         const sink: ?llm.DeltaSink = if (has_trace or has_prog) .{
             .ctx = &tb,
             .onReasoningFn = TraceBridge.onReasoning,

@@ -10,6 +10,7 @@ const protocol = @import("protocol");
 const core = @import("core");
 const voice = @import("voice");
 const daemon_mod = @import("root.zig");
+const voice_features = @import("voice_features.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -332,11 +333,18 @@ pub const VoiceTap = struct {
     detached: bool = false,
     finished: bool = false,
     cb: voice.backend.TurnCallback,
+    /// Optional active voice WebSocket receiving `{"type":"progress",...}` frames live (`#100`).
+    progress_conn: ?*voice_features.ActiveVoiceConn = null,
 
     /// Allocates a new refcounted tap with initial refcount 2 (caller + run worker).
-    pub fn create(gpa: Allocator, io: std.Io, cb: voice.backend.TurnCallback) Allocator.Error!*VoiceTap {
+    pub fn create(
+        gpa: Allocator,
+        io: std.Io,
+        cb: voice.backend.TurnCallback,
+        progress_conn: ?*voice_features.ActiveVoiceConn,
+    ) Allocator.Error!*VoiceTap {
         const self = try gpa.create(VoiceTap);
-        self.* = .{ .gpa = gpa, .io = io, .cb = cb };
+        self.* = .{ .gpa = gpa, .io = io, .cb = cb, .progress_conn = progress_conn };
         return self;
     }
 
@@ -355,8 +363,19 @@ pub const VoiceTap = struct {
     fn onEvent(raw: *anyopaque, ev: protocol.TurnEvent) void {
         const self: *VoiceTap = @ptrCast(@alignCast(raw));
         self.mu.lockUncancelable(self.io);
-        if (!self.detached) self.cb.onEventFn(self.cb.ctx, ev);
+        const attached = !self.detached;
+        const conn = if (attached) self.progress_conn else null;
+        if (attached) self.cb.onEventFn(self.cb.ctx, ev);
         self.mu.unlock(self.io);
+
+        if (ev.type == .progress) {
+            if (conn) |c| {
+                if (std.json.Stringify.valueAlloc(self.gpa, ev, .{ .emit_null_optional_fields = false }) catch null) |json| {
+                    defer self.gpa.free(json);
+                    _ = c.sendText(json);
+                }
+            }
+        }
     }
 
     /// Completion callback invoked by the detached `SessionRun` worker thread.

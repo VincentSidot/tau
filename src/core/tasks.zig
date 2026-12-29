@@ -82,12 +82,43 @@ pub const TaskManager = struct {
     entry_order: std.ArrayList(*TaskEntry) = .empty,
     events: EventRing = .{ .cap = default_max_events },
     event_hook: ?te.TaskEventHook = null,
+    progress_hook: ?te.TaskProgressHook = null,
 
     /// Installs an optional daemon event callback for `task_started|task_progress|task_done` (`#64`).
     pub fn setEventHook(self: *TaskManager, hook: te.TaskEventHook) void {
         self.mu.lockUncancelable(self.io);
         self.event_hook = hook;
         self.mu.unlock(self.io);
+    }
+
+    /// Installs an optional daemon live-progress callback for sub-agent `.progress` events (`#100`).
+    pub fn setProgressHook(self: *TaskManager, hook: te.TaskProgressHook) void {
+        self.mu.lockUncancelable(self.io);
+        self.progress_hook = hook;
+        self.mu.unlock(self.io);
+    }
+
+    /// Records the latest live `.progress` snapshot on `entry` and notifies any daemon listener (`#100`).
+    pub fn recordLiveProgressEntry(self: *TaskManager, entry: *TaskEntry, raw: protocol.LiveProgress) void {
+        var p = raw.normalized();
+        p.task_id = entry.id;
+        const ev = protocol.progressTurnEvent(p);
+        const json = std.json.Stringify.valueAlloc(self.gpa, ev, .{ .emit_null_optional_fields = false }) catch return;
+        self.mu.lockUncancelable(self.io);
+        if (entry.current_progress_json) |old| self.gpa.free(old);
+        entry.current_progress_json = json;
+        entry.progress_gen += 1;
+        const phook = self.progress_hook;
+        self.cond.broadcast(self.io);
+        self.mu.unlock(self.io);
+        if (phook) |h| h.onProgressFn(h.ctx, entry.session_id, ev);
+    }
+
+    /// Snapshots serialized `.progress` JSON of all running sub-agents for `session_id` (`#100`).
+    pub fn snapshotRunningProgressAlloc(self: *TaskManager, gpa: Allocator, session_id: []const u8) Allocator.Error![][]u8 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return te.snapshotSessionProgressAlloc(gpa, self.entry_order.items, session_id);
     }
 
     fn emitTaskHook(self: *TaskManager, ev_type: []const u8, session_id: []const u8, task_id: []const u8, goal_opt: ?[]const u8, status_opt: ?[]const u8) void {
@@ -807,6 +838,11 @@ pub const TaskManager = struct {
                 const c: *@This() = @ptrCast(@alignCast(raw));
                 c.manager.recordTraceEntry(c.entry, phase, text, reset);
             }
+
+            fn onLiveProgress(raw: *anyopaque, p: protocol.LiveProgress) void {
+                const c: *@This() = @ptrCast(@alignCast(raw));
+                c.manager.recordLiveProgressEntry(c.entry, p);
+            }
         };
         var hook_ctx: HookCtx = .{ .manager = self, .entry = entry };
         const hooks: core.explore.ProgressHooks = .{
@@ -815,6 +851,7 @@ pub const TaskManager = struct {
             .onReportFn = HookCtx.onReport,
             .drainInboxFn = HookCtx.drainInbox,
             .onTraceFn = HookCtx.onTrace,
+            .onLiveProgressFn = HookCtx.onLiveProgress,
         };
 
         self.mu.lockUncancelable(self.io);
@@ -891,6 +928,10 @@ pub const TaskManager = struct {
 
         entry.status = status;
         entry.phase = .idle;
+        if (entry.current_progress_json) |cp| {
+            self.gpa.free(cp);
+            entry.current_progress_json = null;
+        }
         entry.steps = steps;
         entry.tool_calls_executed = tool_calls_executed;
         entry.summary = summary_owned;

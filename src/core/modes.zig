@@ -28,21 +28,9 @@ const searxng_web_tools = [_][]const u8{
     "mcp_searxng_searxng_search_suggestions",
 };
 
-const sculta_3d_tools = [_][]const u8{
-    "mcp_sculta_eval",
-    "mcp_sculta_inspect",
-    "mcp_sculta_tx",
-    "mcp_sculta_export",
-};
-
-const sculpt_default_skills = [_][]const u8{
-    "sculta",
-    "verification-before-completion",
-};
-
 const eval_only_tools = [_][]const u8{"eval"};
 
-/// Built-in immutable modes shipped in the binary (the 8 tau-studio modes + `voice` + `computer_use`).
+/// Built-in immutable modes shipped in the binary (`chat`, `web`, `writer`, `tutor`, `forge`, `agent`, `eval_only`, `voice`, `computer_use`).
 pub const builtin_modes = [_]modes_wire.ModeSpec{
     .{
         .id = "chat",
@@ -70,21 +58,6 @@ pub const builtin_modes = [_]modes_wire.ModeSpec{
         \\Use `mcp_searxng_searxng_web_search` to find up-to-date facts and `mcp_searxng_web_url_read` to read primary articles cleanly (prefer specific article pages over navigation homepages).
         \\Synthesize findings with clear structure, concrete dates/figures, and inline markdown links to sources.
         \\Match the user's language (French or English). You have zero access to the user's PC filesystem or shell.
-        ,
-    },
-    .{
-        .id = "sculpt",
-        .description = "3D CAD and prop sculptor powered by Sculta MCP with visual quad-view iteration.",
-        .builtin = true,
-        .default_project = "3d-studio",
-        .allowed_tools = &sculta_3d_tools,
-        .skills = &sculpt_default_skills,
-        .system_prompt =
-        \\You are tau in 3D Sculptor / Art-Director mode, powered by the pure-Rust Sculta headless 3D modeling engine (`mcp_sculta_eval`, `mcp_sculta_inspect`, `mcp_sculta_tx`, `mcp_sculta_export`).
-        \\IMPORTANT JSON TYPES: always pass real JSON booleans (`scene: true`, `inline: true`, `strict: true` — NEVER string "True"), and use `paths: [...]` (not `path`) when exporting multiple files with `mcp_sculta_export`.
-        \\QUALITY GATE: NEVER settle for stacked raw boxes or floating limbs. Load `mcp_sculta_inspect({ topic: "patterns" })` on hero props; use contoured `fillet2d` + `extrude2d`, `revolve`, `loft`, `bevel`, and `smooth_add` so every silhouette looks genuinely sculpted.
-        \\Run `mcp_sculta_inspect({ lint: true })` and visually inspect every 4-view `quad` 1024px PNG render — fix every `DISJOINT` or floating part before claiming completion.
-        \\Always export the final `<slug>.glb` with `scene: true`. Match the user's language (French or English).
         ,
     },
     .{
@@ -729,9 +702,9 @@ test "modes #52: built-ins, ZON CRUD, invalid file kept out, field-by-field reso
     const cfg_dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(cfg_dir);
 
-    // 1. Built-in modes present and immutable.
+    // 1. Built-in modes present and immutable (`sculpt` removed in `#99`).
     try std.testing.expect(findBuiltinMode("chat") != null);
-    try std.testing.expect(findBuiltinMode("sculpt") != null);
+    try std.testing.expect(findBuiltinMode("sculpt") == null);
     try std.testing.expect(findBuiltinMode("forge") != null);
     try std.testing.expectError(error.BuiltinReadOnly, putMode(gpa, io, cfg_dir, "chat", .{ .description = "hack" }));
     try std.testing.expectError(error.BuiltinReadOnly, deleteMode(gpa, io, cfg_dir, "agent"));

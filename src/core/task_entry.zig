@@ -95,6 +95,12 @@ pub const TaskEventHook = struct {
     ) void,
 };
 
+/// Callback invoked by `TaskManager` on live sub-agent progress updates (`#100`).
+pub const TaskProgressHook = struct {
+    ctx: *anyopaque,
+    onProgressFn: *const fn (ctx: *anyopaque, session_id: []const u8, ev: protocol.TurnEvent) void,
+};
+
 /// Delivery outcome for `TaskManager.sendMessage`.
 pub const SendMessageOutcome = enum {
     delivered,
@@ -154,6 +160,9 @@ pub const TaskEntry = struct {
     prompt_tokens: u32 = 0,
     completion_tokens: u32 = 0,
     cached_tokens: u32 = 0,
+    /// Latest serialized `.progress` JSON for this running sub-agent (`#100`, cleared on finish).
+    current_progress_json: ?[]u8 = null,
+    progress_gen: u64 = 0,
     cancel_flag: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
     /// Shared ownership count between `entry_order` (+1) and `events` ring (+1).
@@ -296,6 +305,7 @@ pub const TaskEntry = struct {
         if (self.cache_namespace) |n| gpa.free(n);
         if (self.response_format_json) |rf| gpa.free(rf);
         if (self.tool_mode) |tm| gpa.free(tm);
+        if (self.current_progress_json) |cp| gpa.free(cp);
         gpa.destroy(self);
     }
 };
@@ -411,4 +421,25 @@ pub fn cloneEntryInfo(a: Allocator, entry: *const TaskEntry, now_s: i64) Allocat
         .name = if (entry.name) |n| try a.dupe(u8, n) else null,
         .actions = timed,
     };
+}
+
+/// Clones the latest serialized `.progress` JSON of all running tasks belonging to `session_id` (`#100`).
+pub fn snapshotSessionProgressAlloc(
+    gpa: Allocator,
+    entries: []const *TaskEntry,
+    session_id: []const u8,
+) Allocator.Error![][]u8 {
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (out.items) |s| gpa.free(s);
+        out.deinit(gpa);
+    }
+    for (entries) |entry| {
+        if (entry.status != .running) continue;
+        if (!std.mem.eql(u8, entry.session_id, session_id)) continue;
+        if (entry.current_progress_json) |pj| {
+            try out.append(gpa, try gpa.dupe(u8, pj));
+        }
+    }
+    return out.toOwnedSlice(gpa);
 }

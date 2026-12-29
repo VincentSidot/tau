@@ -218,6 +218,7 @@ pub const Daemon = struct {
             self.default_folder = null;
         }
         self.runs.deinit();
+        self.engine.deinit();
         self.notify.deinit();
         self.pending_calls.deinit(self.gpa);
         self.grants.deinit(self.gpa);
@@ -227,7 +228,6 @@ pub const Daemon = struct {
             self.gpa.free(img.req_id);
         }
         self.active_images.deinit(self.gpa);
-        self.engine.deinit();
         if (self.unix_path) |p| {
             std.Io.Dir.cwd().deleteFile(self.io, p) catch |err| {
                 log.warn("failed to remove socket {s}: {t}", .{ p, err });
@@ -458,10 +458,23 @@ pub const Daemon = struct {
             .ctx = self,
             .onEventFn = onTaskLifecycleEvent,
         });
+        self.engine.tasks.setProgressHook(.{
+            .ctx = self,
+            .onProgressFn = onTaskProgressEvent,
+        });
         self.engine.mcp_pool.setEventHook(.{
             .ctx = self,
             .onChangedFn = onMcpPoolChanged,
         });
+    }
+
+    fn onTaskProgressEvent(raw: *anyopaque, session_id: []const u8, ev: protocol.TurnEvent) void {
+        const self: *Daemon = @ptrCast(@alignCast(raw));
+        if (self.runs.activeForSession(session_id)) |run| {
+            defer run.release();
+            run.pushEvent(ev);
+        }
+        self.notify.wakeWaiters();
     }
 
     fn onMcpPoolChanged(raw: *anyopaque, reason: []const u8, server_name: ?[]const u8) void {
@@ -765,6 +778,7 @@ test {
     _ = @import("folders_87_test.zig");
     _ = @import("folders_titles_95_96_test.zig");
     _ = @import("private_91_test.zig");
+    _ = @import("progress_100_test.zig");
     _ = @import("media_routes.zig");
     _ = @import("vault_routes.zig");
     _ = grants_mod;

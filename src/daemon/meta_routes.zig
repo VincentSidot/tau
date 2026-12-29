@@ -44,6 +44,18 @@ pub fn handlePatchSession(
         },
     };
 
+    switch (patch.mode) {
+        .set => |mid| {
+            var om = core.modes_mod.getMode(d.gpa, d.io, d.config.global_config_dir, mid) catch |err| {
+                const msg = if (err == error.NotFound) "mode not found" else "invalid mode";
+                try routes.respondError(d.gpa, req, .bad_request, msg);
+                return;
+            };
+            om.deinit();
+        },
+        .keep, .clear => {},
+    }
+
     var cwd_changed = false;
     switch (patch.cwd) {
         .set => |raw_cwd| {

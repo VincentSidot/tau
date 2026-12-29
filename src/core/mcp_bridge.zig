@@ -6,6 +6,7 @@ const std = @import("std");
 const tools = @import("tools");
 const mcp = @import("mcp");
 const mcp_pool_mod = @import("mcp_pool.zig");
+const mcp_coerce = @import("mcp_coerce.zig");
 
 const log = std.log.scoped(.mcp);
 const Allocator = std.mem.Allocator;
@@ -20,12 +21,14 @@ pub const Entry = struct {
     mode: tools.config.McpMode = .direct,
 };
 
-/// Options passed when constructing a turn-scoped `McpBridge` from `McpPool` (`#62`).
+/// Options passed when constructing a turn-scoped `McpBridge` from `McpPool` (`#62`, `#100`).
 pub const PoolBridgeOptions = struct {
     session_id: []const u8 = "",
     model: []const u8 = "",
     /// When `true` (new session / post-compaction), stale servers are re-initialized.
     allow_reload: bool = true,
+    /// Optional hook notified when an MCP server is starting (`stage = "tools"`, `#100`).
+    on_server_start: ?mcp_pool_mod.StartProgressHook = null,
 };
 
 /// Active set of MCP server connections for a single agent turn
@@ -64,9 +67,15 @@ pub const McpBridge = struct {
         errdefer b.deinit(gpa);
         if (opts.session_id.len > 0) b.session_id = try gpa.dupe(u8, opts.session_id);
         if (opts.model.len > 0) b.model = try gpa.dupe(u8, opts.model);
-        if (servers.len == 0) return b;
+        if (servers.len == 0) {
+            _ = try pool.pruneRemovedServers(servers, cwd);
+            return b;
+        }
 
-        var snap = try pool.syncAndSnapshotOpts(gpa, servers, cwd, .{ .allow_reload = opts.allow_reload });
+        var snap = try pool.syncAndSnapshotOpts(gpa, servers, cwd, .{
+            .allow_reload = opts.allow_reload,
+            .on_server_start = opts.on_server_start,
+        });
         defer snap.deinit();
 
         if (snap.instructions.len > 0) {
@@ -196,10 +205,13 @@ pub const McpBridge = struct {
         }
         for (self.entries.items) |e| {
             if (std.mem.eql(u8, e.exposed_name, name)) {
+                const coerced = try mcp_coerce.coerceArgumentsAlloc(gpa, arguments_json, e.schema_json);
+                defer if (coerced) |ca| gpa.free(ca);
+                const eff_args = coerced orelse arguments_json;
                 const src_key = if (e.client_idx < self.client_sources.items.len) self.client_sources.items[e.client_idx] else null;
                 const meta_json = try mcp_pool_mod.buildSourceMetaJson(gpa, src_key, call_ctx);
                 defer if (meta_json) |mj| gpa.free(mj);
-                const res = self.clients.items[e.client_idx].callToolWithOptions(e.remote_name, arguments_json, .{
+                const res = self.clients.items[e.client_idx].callToolWithOptions(e.remote_name, eff_args, .{
                     .meta_json = meta_json,
                 }) catch |err| {
                     return .{ .output = try gpa.print("error: mcp tool '{s}' failed: {t}", .{ name, err }), .exit_code = 1 };

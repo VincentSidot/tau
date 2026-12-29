@@ -91,8 +91,8 @@ test "parseArgs covers fork, distill, compact, vault, skills, watch, and chat --
     try std.testing.expect(c26.vault.opts.frozen);
     const c27 = try parseArgs(&.{ "vault", "revoke", "g-1234abcd" });
     try std.testing.expectEqualStrings("g-1234abcd", c27.vault.opts.grant_id.?);
-    const c28 = try parseArgs(&.{ "skills", "show", "sculta", "--json" });
-    try std.testing.expectEqualStrings("sculta", c28.skills.show_name.?);
+    const c28 = try parseArgs(&.{ "skills", "show", "code-review", "--json" });
+    try std.testing.expectEqualStrings("code-review", c28.skills.show_name.?);
     try std.testing.expect(c28.skills.conn.json);
 
     // #41: tau chat --desktop[=live|pip] & --desktop-socket

@@ -601,6 +601,25 @@ pub fn handleSessionEvents(
     var dummy_cancel = std.atomic.Value(bool).init(false);
     var emitter: turn_routes.SseEmitter = .{ .gpa = d.gpa, .io = d.io, .bw = &bw, .cancel_flag = &dummy_cancel };
 
+    // `#100`: Mid-turn joiners on `GET /sessions/:id/events` receive the current
+    // live progress snapshot (active run + running sub-agents) FIRST, never replayed one by one.
+    var emitted_initial_progress = false;
+    if (d.runs.activeForSession(sid)) |run| {
+        defer run.release();
+        if (try run.snapshotCurrentProgressAlloc(d.gpa)) |pjson| {
+            defer d.gpa.free(pjson);
+            if (writeRawSseData(&bw, pjson)) emitted_initial_progress = true;
+        }
+    }
+    const task_progs = try d.engine.tasks.snapshotRunningProgressAlloc(d.gpa, sid);
+    defer {
+        for (task_progs) |tp| d.gpa.free(tp);
+        d.gpa.free(task_progs);
+    }
+    for (task_progs) |tp| {
+        if (writeRawSseData(&bw, tp)) emitted_initial_progress = true;
+    }
+
     const deadline_ns = std.Io.Clock.awake.now(d.io).nanoseconds + @as(i96, @intCast(wait_ms)) * std.time.ns_per_ms;
     while (!emitter.failed and !d.stop_flag.load(.acquire)) {
         var batch = try d.engine.tasks.collectEvents(sid, cursor);
@@ -610,7 +629,7 @@ pub fn handleSessionEvents(
             turn_routes.SseEmitter.emit(&emitter, ev);
         }
         const now_ns = std.Io.Clock.awake.now(d.io).nanoseconds;
-        if (batch.events.len > 0 or now_ns >= deadline_ns) break;
+        if (batch.events.len > 0 or emitted_initial_progress or now_ns >= deadline_ns) break;
         const rem_ms: i64 = @intCast(@min(@divTrunc(deadline_ns - now_ns, std.time.ns_per_ms), 250));
         d.notify.mu.lockUncancelable(d.io);
         d.notify.cond.waitTimeout(d.io, &d.notify.mu, .{
@@ -626,6 +645,15 @@ pub fn handleSessionEvents(
             log.warn("failed ending events SSE response: {t}", .{err});
         };
     }
+}
+
+fn writeRawSseData(bw: *std.http.BodyWriter, json: []const u8) bool {
+    bw.writer.writeAll("data: ") catch return false;
+    bw.writer.writeAll(json) catch return false;
+    bw.writer.writeAll("\n\n") catch return false;
+    bw.writer.flush() catch return false;
+    bw.flush() catch return false;
+    return true;
 }
 
 /// Handles `POST /sessions/:id/fork`.

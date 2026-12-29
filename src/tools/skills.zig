@@ -271,27 +271,27 @@ test "discoverSkills loads global + project SKILL.md with project override and c
     const base = try gpa.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer gpa.free(base);
 
-    const g_sculta = try gpa.print("{s}/cfg/skills/sculta", .{base});
-    defer gpa.free(g_sculta);
+    const g_review = try gpa.print("{s}/cfg/skills/code-review", .{base});
+    defer gpa.free(g_review);
     const g_verify = try gpa.print("{s}/cfg/skills/verify", .{base});
     defer gpa.free(g_verify);
-    const p_sculta = try gpa.print("{s}/proj/.tau/skills/sculta", .{base});
-    defer gpa.free(p_sculta);
+    const p_review = try gpa.print("{s}/proj/.tau/skills/code-review", .{base});
+    defer gpa.free(p_review);
 
-    try std.Io.Dir.cwd().createDirPath(io, g_sculta);
+    try std.Io.Dir.cwd().createDirPath(io, g_review);
     try std.Io.Dir.cwd().createDirPath(io, g_verify);
-    try std.Io.Dir.cwd().createDirPath(io, p_sculta);
+    try std.Io.Dir.cwd().createDirPath(io, p_review);
 
-    const f1 = try gpa.print("{s}/SKILL.md", .{g_sculta});
+    const f1 = try gpa.print("{s}/SKILL.md", .{g_review});
     defer gpa.free(f1);
     const f2 = try gpa.print("{s}/SKILL.md", .{g_verify});
     defer gpa.free(f2);
-    const f3 = try gpa.print("{s}/SKILL.md", .{p_sculta});
+    const f3 = try gpa.print("{s}/SKILL.md", .{p_review});
     defer gpa.free(f3);
 
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = f1,
-        .data = "---\nname: sculta\ndescription: Global 3D\n---\n\nGlobal body",
+        .data = "---\nname: code-review\ndescription: Global review\n---\n\nGlobal body",
     });
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = f2,
@@ -299,7 +299,7 @@ test "discoverSkills loads global + project SKILL.md with project override and c
     });
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = f3,
-        .data = "---\nname: sculta\ndescription: Project 3D override\n---\n\nProject override body",
+        .data = "---\nname: code-review\ndescription: Project review override\n---\n\nProject override body",
     });
 
     const cfg_dir = try gpa.print("{s}/cfg", .{base});
@@ -310,13 +310,13 @@ test "discoverSkills loads global + project SKILL.md with project override and c
     var listed = try discoverSkills(gpa, io, cfg_dir, proj_dir);
     defer listed.deinit();
     try std.testing.expectEqual(@as(usize, 2), listed.items.len);
-    try std.testing.expectEqualStrings("sculta", listed.items[0].name);
+    try std.testing.expectEqualStrings("code-review", listed.items[0].name);
     try std.testing.expectEqualStrings("project", listed.items[0].scope);
-    try std.testing.expectEqualStrings("Project 3D override", listed.items[0].description);
+    try std.testing.expectEqualStrings("Project review override", listed.items[0].description);
     try std.testing.expectEqualStrings("verification-before-completion", listed.items[1].name);
     try std.testing.expectEqualStrings("Iron law", listed.items[1].description);
 
-    const sel = [_][]const u8{ "sculta", "verification-before-completion" };
+    const sel = [_][]const u8{ "code-review", "verification-before-completion" };
     const composed = (try composeSystemWithSkills(gpa, io, cfg_dir, proj_dir, "Base system.", &sel)).?;
     defer gpa.free(composed);
     try std.testing.expect(std.mem.find(u8, composed, "Base system.") != null);

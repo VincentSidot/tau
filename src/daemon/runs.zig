@@ -6,6 +6,7 @@ const std = @import("std");
 const protocol = @import("protocol");
 const core = @import("core");
 const client_tools = @import("client_tools.zig");
+const run_sse = @import("run_sse.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -45,17 +46,7 @@ const CallGenState = struct {
     active: bool = false,
 };
 
-const CompletedImage = struct {
-    call_id: []u8,
-    call_gen: u32,
-    image_idx: u32,
-    media: []u8,
-
-    fn deinit(self: *CompletedImage, gpa: Allocator) void {
-        gpa.free(self.call_id);
-        gpa.free(self.media);
-    }
-};
+const CompletedImage = run_sse.CompletedImage;
 
 /// One daemon-owned run (turn, loop, or cron) with a refcounted lifecycle so
 /// concurrent subscribers never use-after-free even if the finished run is evicted.
@@ -90,6 +81,12 @@ pub const SessionRun = struct {
     oldest_seq: u64 = 1,
     call_gens: std.StringHashMapUnmanaged(CallGenState) = .empty,
     completed_images: std.ArrayList(CompletedImage) = .empty,
+    /// Ephemeral latest `.progress` JSON for this run (NEVER stored in ring or JSONL, `#100`).
+    current_progress: ?[]u8 = null,
+    progress_gen: u64 = 0,
+    /// Ephemeral latest sub-agent `.progress` JSON (`task_id != null`) relayed live (`#100`).
+    task_progress: ?[]u8 = null,
+    task_progress_gen: u64 = 0,
 
     thread: ?std.Thread = null,
     thread_joined: bool = false,
@@ -157,6 +154,8 @@ pub const SessionRun = struct {
             self.call_gens.deinit(self.gpa);
             for (self.completed_images.items) |*ci| ci.deinit(self.gpa);
             self.completed_images.deinit(self.gpa);
+            if (self.current_progress) |cp| self.gpa.free(cp);
+            if (self.task_progress) |tp| self.gpa.free(tp);
             self.gpa.free(self.run_id);
             self.gpa.free(self.session_id);
             self.gpa.free(self.prompt);
@@ -189,8 +188,44 @@ pub const SessionRun = struct {
     }
 
     /// Appends one `TurnEvent` to the bounded ring and wakes all waiting subscribers.
-    /// Never blocks on slow subscribers.
+    /// Ephemeral `.progress` events are stored ONLY as the latest snapshot (never in the
+    /// replay ring or JSONL, `#100`) so mid-turn joiners get the current one first.
     pub fn pushEvent(self: *SessionRun, ev: protocol.TurnEvent) void {
+        if (ev.type == .progress) {
+            const pjson = std.json.Stringify.valueAlloc(self.gpa, ev, .{ .emit_null_optional_fields = false }) catch return;
+            var emit_phase: ?[]const u8 = null;
+            self.mu.lockUncancelable(self.io);
+            if (self.dropped_for_lock or self.status != .running) {
+                self.mu.unlock(self.io);
+                self.gpa.free(pjson);
+                return;
+            }
+            if (ev.task_id != null) {
+                if (self.task_progress) |old| self.gpa.free(old);
+                self.task_progress = pjson;
+                self.task_progress_gen += 1;
+            } else {
+                if (self.current_progress) |old| self.gpa.free(old);
+                self.current_progress = pjson;
+                self.progress_gen += 1;
+                if (ev.stage orelse ev.phase) |ph| {
+                    const changed = if (self.last_phase) |prev| !std.mem.eql(u8, prev, ph) else true;
+                    if (changed) {
+                        self.last_phase = ph;
+                        emit_phase = ph;
+                    }
+                }
+            }
+            self.cond.broadcast(self.io);
+            self.mu.unlock(self.io);
+            if (emit_phase) |ph| {
+                if (self.onPhaseFn) |cb| {
+                    if (self.on_event_ctx) |ctx| cb(ctx, self.session_id, self.run_id, ph);
+                }
+            }
+            return;
+        }
+
         // Prepare payload outside the lock so JSON serialization never contends with readers.
         var payload: []u8 = &.{};
         var cid: []u8 = &.{};
@@ -332,13 +367,34 @@ pub const SessionRun = struct {
         }
     }
 
+    fn clearProgressLocked(self: *SessionRun) void {
+        if (self.current_progress) |cp| {
+            self.gpa.free(cp);
+            self.current_progress = null;
+        }
+        if (self.task_progress) |tp| {
+            self.gpa.free(tp);
+            self.task_progress = null;
+        }
+    }
+
     /// Marks the run finished with `final_status` and wakes all waiting subscribers.
     pub fn finish(self: *SessionRun, final_status: protocol.RunStatus) void {
         self.mu.lockUncancelable(self.io);
         self.status = final_status;
         self.finished_ts = nowUnixSec(self.io);
+        self.clearProgressLocked();
         self.cond.broadcast(self.io);
         self.mu.unlock(self.io);
+    }
+
+    /// Returns a cloned copy of the run's current `.progress` JSON while running (`#100`).
+    pub fn snapshotCurrentProgressAlloc(self: *SessionRun, gpa: Allocator) Allocator.Error!?[]u8 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.status != .running or self.dropped_for_lock) return null;
+        const cp = self.current_progress orelse return null;
+        return try gpa.dupe(u8, cp);
     }
 
     /// Requests cancellation and wakes waiting subscribers.
@@ -356,28 +412,7 @@ pub const SessionRun = struct {
         defer self.mu.unlock(self.io);
         if (self.dropped_for_lock) return;
         const cur_gen: u32 = if (self.call_gens.get(call_id)) |st| st.gen else 0;
-        for (self.completed_images.items) |*ci| {
-            if (ci.call_gen == cur_gen and ci.image_idx == image_idx and std.mem.eql(u8, ci.call_id, call_id)) {
-                const dup = self.gpa.dupe(u8, media_ref) catch return;
-                self.gpa.free(ci.media);
-                ci.media = dup;
-                return;
-            }
-        }
-        const cid_dup = self.gpa.dupe(u8, call_id) catch return;
-        const med_dup = self.gpa.dupe(u8, media_ref) catch {
-            self.gpa.free(cid_dup);
-            return;
-        };
-        self.completed_images.append(self.gpa, .{
-            .call_id = cid_dup,
-            .call_gen = cur_gen,
-            .image_idx = image_idx,
-            .media = med_dup,
-        }) catch {
-            self.gpa.free(cid_dup);
-            self.gpa.free(med_dup);
-        };
+        run_sse.recordCompletedImage(self.gpa, &self.completed_images, call_id, cur_gen, image_idx, media_ref);
     }
 
     /// Extracts and clears all completed `media:...` references for the active invocation of `call_id`,
@@ -386,37 +421,7 @@ pub const SessionRun = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         const cur_gen: u32 = if (self.call_gens.get(call_id)) |st| st.gen else 0;
-        var matched: std.ArrayList(CompletedImage) = .empty;
-        defer {
-            for (matched.items) |*ci| ci.deinit(self.gpa);
-            matched.deinit(gpa);
-        }
-        var i: usize = 0;
-        while (i < self.completed_images.items.len) {
-            const ci = self.completed_images.items[i];
-            if (ci.call_gen == cur_gen and std.mem.eql(u8, ci.call_id, call_id)) {
-                try matched.append(gpa, self.completed_images.orderedRemove(i));
-            } else {
-                i += 1;
-            }
-        }
-        if (matched.items.len == 0) return &.{};
-        std.mem.sort(CompletedImage, matched.items, {}, struct {
-            fn lessThan(_: void, a: CompletedImage, b: CompletedImage) bool {
-                return a.image_idx < b.image_idx;
-            }
-        }.lessThan);
-        const out = try gpa.alloc([]u8, matched.items.len);
-        var filled: usize = 0;
-        errdefer {
-            for (out[0..filled]) |s| gpa.free(s);
-            gpa.free(out);
-        }
-        for (matched.items) |ci| {
-            out[filled] = try gpa.dupe(u8, ci.media);
-            filled += 1;
-        }
-        return out;
+        return run_sse.takeCompletedImagesAlloc(self.gpa, gpa, &self.completed_images, call_id, cur_gen);
     }
 
     fn resolveCallGenLocked(self: *SessionRun, kind: protocol.EventKind, cid: []const u8) u32 {
@@ -454,6 +459,7 @@ pub const SessionRun = struct {
         self.cancel_flag.store(true, .release);
         self.mu.lockUncancelable(self.io);
         self.dropped_for_lock = true;
+        self.clearProgressLocked();
         for (self.ring) |*e| e.deinit(self.gpa);
         for (self.completed_images.items) |*ci| ci.deinit(self.gpa);
         self.completed_images.clearRetainingCapacity();
@@ -529,6 +535,8 @@ pub const SessionRun = struct {
         };
 
         var cursor: u64 = after_seq;
+        var sent_prog_gen: u64 = 0;
+        var sent_task_prog_gen: u64 = 0;
         var batch: std.ArrayList(BatchItem) = .empty;
         defer {
             for (batch.items) |it| gpa.free(it.data);
@@ -545,8 +553,24 @@ pub const SessionRun = struct {
             var need_resync = false;
             var is_done = false;
             var is_replay = false;
+            var pending_prog: ?[]u8 = null;
+            var pending_task_prog: ?[]u8 = null;
 
             self.mu.lockUncancelable(self.io);
+            if (!self.dropped_for_lock and self.status == .running) {
+                if (self.progress_gen != sent_prog_gen) {
+                    if (self.current_progress) |cp| {
+                        pending_prog = gpa.dupe(u8, cp) catch null;
+                        sent_prog_gen = self.progress_gen;
+                    }
+                }
+                if (self.task_progress_gen != sent_task_prog_gen) {
+                    if (self.task_progress) |tp| {
+                        pending_task_prog = gpa.dupe(u8, tp) catch null;
+                        sent_task_prog_gen = self.task_progress_gen;
+                    }
+                }
+            }
             if (self.dropped_for_lock) {
                 need_resync = true;
             } else if (self.ring_len > 0 and cursor + 1 < self.oldest_seq and (cursor > 0 or self.oldest_seq > 1)) {
@@ -619,6 +643,8 @@ pub const SessionRun = struct {
                     drained += 1;
                 }
                 if (pos >= self.ring_len and cursor < self.last_seq) cursor = self.last_seq;
+            } else if (pending_prog != null or pending_task_prog != null) {
+                // Emit live/joiner progress immediately without waiting.
             } else if (self.status != .running) {
                 is_done = true;
             } else {
@@ -631,17 +657,30 @@ pub const SessionRun = struct {
             }
             self.mu.unlock(self.io);
 
+            defer if (pending_prog) |p| gpa.free(p);
+            defer if (pending_task_prog) |tp| gpa.free(tp);
+
             if (need_resync) {
-                _ = writeSseResync(writer, flushFn, flush_ctx);
+                _ = run_sse.writeSseResync(writer, flushFn, flush_ctx);
                 finished_cleanly = true;
                 return;
             }
 
+            // Deliver current progress FIRST for mid-turn joiners and immediately on live updates (`#100`).
+            if (pending_prog) |pj| {
+                if (!run_sse.writeSseDataOnly(writer, flushFn, flush_ctx, pj)) return;
+                last_ping_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
+            }
+            if (pending_task_prog) |tpj| {
+                if (!run_sse.writeSseDataOnly(writer, flushFn, flush_ctx, tpj)) return;
+                last_ping_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
+            }
+
             for (batch.items) |it| {
                 const ok = if (it.is_raw_text)
-                    writeSseTextEvent(gpa, writer, flushFn, flush_ctx, it.seq, it.kind, it.data)
+                    run_sse.writeSseTextEvent(gpa, writer, flushFn, flush_ctx, it.seq, it.kind, it.data)
                 else
-                    writeSseFrame(writer, flushFn, flush_ctx, it.seq, it.data);
+                    run_sse.writeSseFrame(writer, flushFn, flush_ctx, it.seq, it.data);
                 if (!ok) return;
                 last_ping_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
             }
@@ -651,13 +690,13 @@ pub const SessionRun = struct {
                 return;
             }
 
-            if (batch.items.len == 0) {
+            if (batch.items.len == 0 and pending_prog == null and pending_task_prog == null) {
                 if (client_fd) |fd| {
                     if (client_tools.isPeerDisconnected(fd)) return;
                 }
                 const now_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
                 if (now_ns - last_ping_ns >= ping_ns) {
-                    if (!writeSsePing(writer, flushFn, flush_ctx)) return;
+                    if (!run_sse.writeSsePing(writer, flushFn, flush_ctx)) return;
                     last_ping_ns = now_ns;
                 }
             }
@@ -753,6 +792,17 @@ pub const RunRegistry = struct {
         self.mu.lockUncancelable(self.io);
         self.cond.broadcast(self.io);
         self.mu.unlock(self.io);
+    }
+
+    /// Returns a retained pointer to the currently active `.running` run for `session_id` (`#100`).
+    pub fn activeForSession(self: *RunRegistry, session_id: []const u8) ?*SessionRun {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.findActiveLocked(session_id)) |r| {
+            r.retain();
+            return r;
+        }
+        return null;
     }
 
     /// Returns a retained pointer to the active or most recent finished run for `session_id`.
@@ -892,64 +942,6 @@ pub const RunRegistry = struct {
         return null;
     }
 };
-
-fn flushWriter(writer: *std.Io.Writer, flushFn: ?*const fn (ctx: *anyopaque) anyerror!void, flush_ctx: ?*anyopaque) bool {
-    writer.flush() catch return false;
-    if (flushFn) |f| {
-        f(flush_ctx orelse return false) catch return false;
-    }
-    return true;
-}
-
-fn writeSseFrame(
-    writer: *std.Io.Writer,
-    flushFn: ?*const fn (ctx: *anyopaque) anyerror!void,
-    flush_ctx: ?*anyopaque,
-    seq: u64,
-    json: []const u8,
-) bool {
-    var id_buf: [32]u8 = undefined;
-    const id_line = std.mem.print(&id_buf, "id: {d}\ndata: ", .{seq}) catch return false;
-    writer.writeAll(id_line) catch return false;
-    writer.writeAll(json) catch return false;
-    writer.writeAll("\n\n") catch return false;
-    return flushWriter(writer, flushFn, flush_ctx);
-}
-
-fn writeSseTextEvent(
-    gpa: Allocator,
-    writer: *std.Io.Writer,
-    flushFn: ?*const fn (ctx: *anyopaque) anyerror!void,
-    flush_ctx: ?*anyopaque,
-    seq: u64,
-    kind: protocol.EventKind,
-    text: []const u8,
-) bool {
-    const json = std.json.Stringify.valueAlloc(gpa, protocol.TurnEvent{
-        .type = kind,
-        .text = text,
-    }, .{ .emit_null_optional_fields = false }) catch return false;
-    defer gpa.free(json);
-    return writeSseFrame(writer, flushFn, flush_ctx, seq, json);
-}
-
-fn writeSseResync(
-    writer: *std.Io.Writer,
-    flushFn: ?*const fn (ctx: *anyopaque) anyerror!void,
-    flush_ctx: ?*anyopaque,
-) bool {
-    writer.writeAll("data: {\"type\":\"resync\",\"message\":\"event ring overwritten; reload session state\"}\n\n") catch return false;
-    return flushWriter(writer, flushFn, flush_ctx);
-}
-
-fn writeSsePing(
-    writer: *std.Io.Writer,
-    flushFn: ?*const fn (ctx: *anyopaque) anyerror!void,
-    flush_ctx: ?*anyopaque,
-) bool {
-    writer.writeAll(": ping\n\n") catch return false;
-    return flushWriter(writer, flushFn, flush_ctx);
-}
 
 fn nowUnixSec(io: std.Io) i64 {
     return @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));

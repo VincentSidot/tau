@@ -792,7 +792,7 @@ const DaemonVoiceBackend = struct {
         const self: *@This() = @ptrCast(@alignCast(raw));
         const d = self.daemon;
 
-        const tap = try voice_ts.VoiceTap.create(gpa, d.io, cb);
+        const tap = try voice_ts.VoiceTap.create(gpa, d.io, cb, self.conn);
         var tap_released = false;
         defer if (!tap_released) tap.release();
 

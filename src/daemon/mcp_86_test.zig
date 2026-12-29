@@ -343,4 +343,24 @@ test "#86: GET /mcp (lazy + start=1 with failing/slow + zero secrets + share 403
         if (std.mem.find(u8, f.json, "\"type\":\"mcp_changed\"") != null) saw_mcp_changed = true;
     }
     try std.testing.expect(saw_mcp_changed);
+
+    // 8. #99: GET /modes omits sculpt, and PATCH /sessions/:id refuses unknown mode 'sculpt' with 400.
+    {
+        const raw_modes = try ws_test.sendHttpSimple(gpa, io, d_port, "GET /modes HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        defer gpa.free(raw_modes);
+        try std.testing.expect(std.mem.find(u8, raw_modes, "200 OK") != null);
+        try std.testing.expect(std.mem.find(u8, raw_modes, "\"id\":\"sculpt\"") == null);
+    }
+    {
+        const body = "{\"mode\":\"sculpt\"}";
+        const req = try gpa.print(
+            "PATCH /sessions/{s} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ sid, body.len, body },
+        );
+        defer gpa.free(req);
+        const raw = try ws_test.sendHttpSimple(gpa, io, d_port, req);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.find(u8, raw, "400 Bad Request") != null);
+        try std.testing.expect(std.mem.find(u8, raw, "mode not found") != null);
+    }
 }

@@ -529,18 +529,16 @@ pub const HttpClient = struct {
         sw.interface.writeAll(body.items) catch return error.IoFailed;
         sw.interface.flush() catch return error.IoFailed;
 
-        // Spawn lightweight prefill poller + cancel watchdog only while waiting for the first SSE token.
-        var poller: live_metrics.PrefillPoller = .{
+        // Spawn lightweight per-request cancel watchdog (no `/v1/metrics` polling, `#100`).
+        var watchdog: live_metrics.CancelWatchdog = .{
             .io = self.io,
-            .gpa = gpa,
             .base_url = self.base_url,
             .stream_fd = stream.socket.handle,
             .request_id = req.request_id,
-            .sink = sink,
             .cancel_flag = cancel_flag,
         };
-        poller.start();
-        defer poller.stopAndJoin();
+        watchdog.start();
+        defer watchdog.stopAndJoin();
 
         var rbuf: [8192]u8 = undefined;
         var sr = stream.reader(self.io, &rbuf);
@@ -586,7 +584,7 @@ pub const HttpClient = struct {
         defer acc.deinit();
 
         if (is_chunked) {
-            readChunkedSse(gpa, &sr.interface, &acc, sink, &poller, cancel_flag) catch |err| {
+            readChunkedSse(gpa, &sr.interface, &acc, sink, cancel_flag) catch |err| {
                 return if (cancel_flag.load(.acquire)) error.Cancelled else err;
             };
         } else {
@@ -597,7 +595,6 @@ pub const HttpClient = struct {
                     else => return if (cancel_flag.load(.acquire)) error.Cancelled else error.IoFailed,
                 };
                 defer gpa.free(line);
-                if (std.mem.startsWith(u8, line, "data:")) poller.markFirstToken();
                 if (try acc.feedLine(line, sink)) break;
             }
         }
@@ -613,7 +610,6 @@ fn readChunkedSse(
     reader: *std.Io.Reader,
     acc: *sse.StreamAccumulator,
     sink: ?DeltaSink,
-    poller: *live_metrics.PrefillPoller,
     cancel_flag: *const std.atomic.Value(bool),
 ) Error!void {
     var line_buf: std.ArrayList(u8) = .empty;
@@ -643,7 +639,6 @@ fn readChunkedSse(
             for (tmp[0..want], 0..) |b, idx| {
                 if (b == '\n') {
                     try line_buf.appendSlice(gpa, tmp[start..idx]);
-                    if (std.mem.startsWith(u8, line_buf.items, "data:")) poller.markFirstToken();
                     const done = try acc.feedLine(line_buf.items, sink);
                     line_buf.clearRetainingCapacity();
                     if (done) return;

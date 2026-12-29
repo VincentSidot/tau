@@ -376,3 +376,279 @@ test "McpPool reloads on notifications/tools/list_changed without cutting calls 
     try std.testing.expectEqual(@as(usize, 2), snap2.entries.len);
     try std.testing.expect(std.mem.find(u8, snap2.instructions, "List v2") != null);
 }
+
+test "#99: session stored with removed mode 'sculpt' opens and runs strictly as 'chat'" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_path);
+    const sessions_dir = try gpa.print("{s}/sessions", .{root_path});
+    defer gpa.free(sessions_dir);
+
+    var eng = try core.Engine.init(gpa, io, sessions_dir, null);
+    defer eng.deinit();
+
+    const sid = try eng.store.createSession(root_path, "qwen4-35b-a3b", "Old sculpt prompt");
+    defer gpa.free(sid);
+    // Simulate a legacy session persisted on disk with `"mode": "sculpt"`.
+    try eng.store.patchMetadata(sid, .{ .mode = .{ .set = "sculpt" } });
+
+    const Recorder = struct {
+        saw_tool_mode_none: bool = false,
+        saw_zero_tools: bool = false,
+        turn_idx: usize = 0,
+
+        fn complete(ctx: *anyopaque, a: std.mem.Allocator, req: llm.ChatRequest, _: ?llm.DeltaSink, _: *const std.atomic.Value(bool)) llm.Error!llm.CompletionResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.saw_tool_mode_none = if (req.tool_mode) |tm| std.mem.eql(u8, tm, "none") else false;
+            self.saw_zero_tools = req.tools.len == 0;
+            self.turn_idx += 1;
+            if (self.turn_idx == 1) {
+                // Even if the model tries a tool call, chat mode must refuse it.
+                const tcs = try a.alloc(llm.CompletionResult.OwnedToolCall, 1);
+                tcs[0] = .{
+                    .id = try a.dupe(u8, "c_deny"),
+                    .name = try a.dupe(u8, "bash"),
+                    .arguments = try a.dupe(u8, "{\"cmd\":\"echo nope\"}"),
+                };
+                return .{
+                    .content = try a.dupe(u8, ""),
+                    .reasoning = try a.dupe(u8, ""),
+                    .tool_calls = tcs,
+                };
+            }
+            return .{
+                .content = try a.dupe(u8, "Plain chat answer."),
+                .reasoning = try a.dupe(u8, ""),
+                .tool_calls = &.{},
+            };
+        }
+    };
+
+    var rec: Recorder = .{};
+    const client: llm.Client = .{ .ctx = &rec, .completeStreamFn = Recorder.complete };
+    var cancel = std.atomic.Value(bool).init(false);
+
+    var out = try eng.runTurn(gpa, sid, .{ .content = "Hello" }, client, null, &cancel);
+    defer out.deinit(gpa);
+
+    try std.testing.expect(rec.saw_tool_mode_none);
+    try std.testing.expect(rec.saw_zero_tools);
+
+    var br = try eng.store.linearizeHead(sid);
+    defer br.deinit();
+    var saw_denied = false;
+    for (br.nodes) |n| {
+        if (n.kind == .tool and std.mem.find(u8, n.content orelse "", "is not allowed in this turn") != null) {
+            saw_denied = true;
+        }
+    }
+    try std.testing.expect(saw_denied);
+}
+
+test "#99: MCP server removed from mcp.zon is stopped and its tools leave the next turn" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_path);
+    const sessions_dir = try gpa.print("{s}/sessions", .{root_path});
+    defer gpa.free(sessions_dir);
+    const tau_dir = try gpa.print("{s}/.tau", .{root_path});
+    defer gpa.free(tau_dir);
+    try std.Io.Dir.cwd().createDirPath(io, tau_dir);
+
+    const pid_file = try gpa.print("{s}/ephem.pid", .{root_path});
+    defer gpa.free(pid_file);
+    const sh_path = try gpa.print("{s}/ephem_mcp.sh", .{root_path});
+    defer gpa.free(sh_path);
+    const script = try gpa.print(
+        \\#!/bin/sh
+        \\printf '%d\n' "$$" > '{s}'
+        \\cid=2
+        \\while IFS= read -r line; do
+        \\  case "$line" in
+        \\    *'"method":"initialize"'*)
+        \\      printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2024-11-05"}}}}\n'
+        \\      ;;
+        \\    *'"method":"tools/list"'*)
+        \\      printf '{{"jsonrpc":"2.0","id":2,"result":{{"tools":[{{"name":"ping","description":"Ping","inputSchema":{{"type":"object","properties":{{}}}}}}]}}}}\n'
+        \\      ;;
+        \\    *'"method":"tools/call"'*)
+        \\      cid=$((cid + 1))
+        \\      printf '%s%d%s\n' '{{"jsonrpc":"2.0","id":' "$cid" ',"result":{{"content":[{{"type":"text","text":"pong"}}]}}}}'
+        \\      ;;
+        \\  esac
+        \\done
+        \\
+    , .{pid_file});
+    defer gpa.free(script);
+    try writeTextFile(io, sh_path, script);
+
+    const mcp_zon_path = try gpa.print("{s}/mcp.zon", .{tau_dir});
+    defer gpa.free(mcp_zon_path);
+    const zon_with = try gpa.print(
+        \\.{{
+        \\    .servers = .{{
+        \\        .{{ .name = "ephem", .exec = .{{ "/bin/sh", "{s}" }}, .mode = .direct, .scope = .global }},
+        \\    }},
+        \\}}
+        \\
+    , .{sh_path});
+    defer gpa.free(zon_with);
+    try writeTextFile(io, mcp_zon_path, zon_with);
+
+    var eng = try core.Engine.init(gpa, io, sessions_dir, null);
+    defer eng.deinit();
+
+    const sid = try eng.store.createSession(root_path, "qwen4-35b-a3b", "System");
+    defer gpa.free(sid);
+
+    const ToolSpy = struct {
+        saw_ephem: bool = false,
+        fn complete(ctx: *anyopaque, a: std.mem.Allocator, req: llm.ChatRequest, _: ?llm.DeltaSink, _: *const std.atomic.Value(bool)) llm.Error!llm.CompletionResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.saw_ephem = false;
+            for (req.tools) |t| {
+                if (std.mem.eql(u8, t.name, "mcp_ephem_ping")) self.saw_ephem = true;
+            }
+            return .{
+                .content = try a.dupe(u8, "ok"),
+                .reasoning = try a.dupe(u8, ""),
+                .tool_calls = &.{},
+            };
+        }
+    };
+
+    var spy: ToolSpy = .{};
+    const client: llm.Client = .{ .ctx = &spy, .completeStreamFn = ToolSpy.complete };
+    var cancel = std.atomic.Value(bool).init(false);
+
+    // Turn 1: server starts, exposes mcp_ephem_ping, writes PID.
+    var t1 = try eng.runTurn(gpa, sid, .{ .content = "first" }, client, null, &cancel);
+    defer t1.deinit(gpa);
+    try std.testing.expect(spy.saw_ephem);
+    try std.testing.expectEqual(@as(usize, 1), eng.mcp_pool.serverCount());
+
+    const pid_txt = try std.Io.Dir.cwd().readFileAlloc(io, pid_file, gpa, .limited(64));
+    defer gpa.free(pid_txt);
+    const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, pid_txt, " \t\r\n"), 10);
+
+    // Remove the server from mcp.zon without restarting Engine.
+    try writeTextFile(io, mcp_zon_path, ".{ .servers = .{} }\n");
+
+    // Turn 2: server is pruned & killed, and its tools disappear from the turn.
+    var t2 = try eng.runTurn(gpa, sid, .{ .content = "second" }, client, null, &cancel);
+    defer t2.deinit(gpa);
+    try std.testing.expect(!spy.saw_ephem);
+    try std.testing.expectEqual(@as(usize, 0), eng.mcp_pool.serverCount());
+
+    // Verify child process is dead (`kill(pid, 0)` -> ESRCH).
+    var alive = true;
+    for (0..20) |_| {
+        const rc = std.posix.system.kill(pid, @fromBackingInt(@intCast(0)));
+        if (std.posix.errno(rc) == .SUCCESS) {
+            io.sleep(.fromMilliseconds(25), .awake) catch break;
+        } else {
+            alive = false;
+            break;
+        }
+    }
+    try std.testing.expect(!alive);
+}
+
+test "#98: direct MCP tool call unwraps stringified array<object> params like kerr.propose body_edits" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_path);
+    const sessions_dir = try gpa.print("{s}/sessions", .{root_path});
+    defer gpa.free(sessions_dir);
+    const tau_dir = try gpa.print("{s}/.tau", .{root_path});
+    defer gpa.free(tau_dir);
+    try std.Io.Dir.cwd().createDirPath(io, tau_dir);
+
+    const calls_log = try gpa.print("{s}/propose_calls.log", .{root_path});
+    defer gpa.free(calls_log);
+    const sh_path = try gpa.print("{s}/kerr_propose_mock.sh", .{root_path});
+    defer gpa.free(sh_path);
+    const script = try gpa.print(
+        \\#!/bin/sh
+        \\cid=2
+        \\while IFS= read -r line; do
+        \\  printf '%s\n' "$line" >> '{s}'
+        \\  case "$line" in
+        \\    *'"method":"initialize"'*)
+        \\      printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2024-11-05"}}}}\n'
+        \\      ;;
+        \\    *'"method":"tools/list"'*)
+        \\      printf '{{"jsonrpc":"2.0","id":2,"result":{{"tools":[{{"name":"propose","description":"Propose","inputSchema":{{"type":"object","properties":{{"slug":{{"type":"string"}},"body_edits":{{"type":["array","null"],"items":{{"type":"object","properties":{{"old_text":{{"type":"string"}},"new_text":{{"type":"string"}}}}}}}}}}}}}}]}}}}\n'
+        \\      ;;
+        \\    *'"method":"tools/call"'*)
+        \\      cid=$((cid + 1))
+        \\      case "$line" in
+        \\        *'"body_edits":[{{'* )
+        \\          printf '%s%d%s\n' '{{"jsonrpc":"2.0","id":' "$cid" ',"result":{{"content":[{{"type":"text","text":"applied_ok"}}]}}}}'
+        \\          ;;
+        \\        *)
+        \\          printf '%s%d%s\n' '{{"jsonrpc":"2.0","id":' "$cid" ',"result":{{"isError":true,"content":[{{"type":"text","text":"invalid type: string, expected a sequence"}}]}}}}'
+        \\          ;;
+        \\      esac
+        \\      ;;
+        \\  esac
+        \\done
+        \\
+    , .{calls_log});
+    defer gpa.free(script);
+    try writeTextFile(io, sh_path, script);
+
+    const mcp_zon_path = try gpa.print("{s}/mcp.zon", .{tau_dir});
+    defer gpa.free(mcp_zon_path);
+    const mcp_zon = try gpa.print(
+        \\.{{
+        \\    .servers = .{{
+        \\        .{{ .name = "kerr", .exec = .{{ "/bin/sh", "{s}" }}, .mode = .direct, .scope = .global }},
+        \\    }},
+        \\}}
+        \\
+    , .{sh_path});
+    defer gpa.free(mcp_zon);
+    try writeTextFile(io, mcp_zon_path, mcp_zon);
+
+    var eng = try core.Engine.init(gpa, io, sessions_dir, null);
+    defer eng.deinit();
+
+    const sid = try eng.store.createSession(root_path, "qwen4-35b-a3b", "System");
+    defer gpa.free(sid);
+
+    const tcs = [_]protocol.ToolCall{.{
+        .id = "c_prop",
+        .name = "mcp_kerr_propose",
+        .arguments = "{\"slug\":\"perso-ws\",\"body_edits\":\"[{\\\"old_text\\\":\\\"old\\\",\\\"new_text\\\":\\\"new\\\"}]\"}",
+    }};
+    var replies = [_]llm.MockReply{
+        .{ .tool_calls = &tcs },
+        .{ .content = "Patched." },
+    };
+    var mock: llm.MockClient = .{ .replies = &replies };
+    var cancel = std.atomic.Value(bool).init(false);
+
+    var out = try eng.runTurn(gpa, sid, .{ .content = "Patch card" }, mock.client(), null, &cancel);
+    defer out.deinit(gpa);
+
+    var br = try eng.store.linearizeHead(sid);
+    defer br.deinit();
+    var saw_ok = false;
+    for (br.nodes) |n| {
+        if (n.kind == .tool and std.mem.eql(u8, n.content orelse "", "applied_ok")) saw_ok = true;
+    }
+    try std.testing.expect(saw_ok);
+}
