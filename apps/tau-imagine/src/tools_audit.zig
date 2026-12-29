@@ -14,6 +14,71 @@ const Allocator = std.mem.Allocator;
 
 /// Token budget for blind single and pairwise audits (matches `#116` prompt writer budget, `#121`).
 pub const audit_max_tokens: u32 = 4096;
+/// Default longest-side pixel cap for images sent to the blind auditor (`#123`).
+pub const audit_default_max_side: u32 = 768;
+/// Higher longest-side cap used when the checklist mentions text or fine details (`#123`).
+pub const audit_detail_max_side: u32 = 1024;
+
+/// Picks the auditor image resolution cap (`#123`): `768` by default, `1024` when any
+/// active checklist item (or the request if no checklist exists) involves quoted text or
+/// small/fine details (text, labels, readouts, hands, faces, logos, numbers).
+pub fn selectAuditImageMaxSide(request: []const u8, active_items: []const dstore.ChecklistItem) u32 {
+    if (active_items.len > 0) {
+        for (active_items) |item| {
+            if (needsDetailResolution(item.text)) return audit_detail_max_side;
+        }
+        return audit_default_max_side;
+    }
+    return if (needsDetailResolution(request)) audit_detail_max_side else audit_default_max_side;
+}
+
+fn needsDetailResolution(text: []const u8) bool {
+    if (std.mem.findScalar(u8, text, '"') != null or
+        std.mem.find(u8, text, "\xC2\xAB") != null or
+        std.mem.find(u8, text, "\xE2\x80\x9C") != null)
+    {
+        return true;
+    }
+    const keywords = [_][]const u8{
+        "text",    "word",    "letter",  "font",     "sign",    "label",
+        "readout", "number",  "digit",   "hud",      "hand",    "finger",
+        "face",    "eye",     "logo",    "title",    "caption", "watermark",
+        "small",   "tiny",    "legible", "readable", "spell",   "detail",
+        "texte",   "mot",     "lettre",  "main",     "doigt",   "visage",
+        "chiffre", "lisible",
+    };
+    for (keywords) |kw| {
+        if (containsAsciiIgnoreCase(text, kw)) return true;
+    }
+    return false;
+}
+
+fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn checkBareTransparentLayer(
+    gpa: Allocator,
+    ctx: *v1.ToolContext,
+    source: []const u8,
+) Allocator.Error!?[]u8 {
+    const iter_n = ctx.tracker.resolveSourceIter(source) orelse return null;
+    if (iter_n == 0) return null;
+    var owned_ver = (try dstore.loadVersionRecord(gpa, ctx.backend, ctx.session_id, iter_n)) orelse return null;
+    defer owned_ver.deinit();
+    if ((owned_ver.record.rgba orelse false) and !std.mem.eql(u8, owned_ver.record.op, "compose")) {
+        return try gpa.print(
+            "compose it first: iteration {d} is a bare transparent layer (rgba=true) not yet composited onto the background. Call compose_layers first, then audit the composed picture (0 rounds used).",
+            .{iter_n},
+        );
+    }
+    return null;
+}
 
 /// Executes `audit_image` (single-image or pairwise `compare_with`), verifying that every active
 /// checklist item receives a verdict and retrying once for missing items when cut/incomplete (`#121`).
@@ -43,39 +108,15 @@ pub fn execAuditImage(
         };
     }
 
-    var imgs: std.ArrayList([]u8) = .empty;
-    defer {
-        for (imgs.items) |im| gpa.free(im);
-        imgs.deinit(gpa);
+    // `#123.2`: Never spend GPU or an audit round reviewing a bare `rgba: true` transparent layer
+    // before it has been composed onto the background with `compose_layers`.
+    if (try checkBareTransparentLayer(gpa, ctx, args.source)) |msg| {
+        return .{ .output = msg, .exit_code = 2 };
     }
-
-    const is_edit = if (args.mode) |m| std.mem.eql(u8, m, "edit") else false;
-    var edit_ref_note: ?[]u8 = null;
-    defer if (edit_ref_note) |n| gpa.free(n);
-    if (is_edit) {
-        var ref = try plan_helpers.loadAuditEditReference(gpa, ctx, args.source);
-        errdefer ref.deinit(gpa);
-        if (ref.data_uri) |uri| {
-            try imgs.append(gpa, uri);
-            ref.data_uri = null;
-        }
-        edit_ref_note = ref.fallback_note;
-        ref.fallback_note = null;
-    }
-
-    const b1 = art.readSourceBytes(gpa, ctx.io, ctx.backend, ctx.session_id, args.source) catch |err| {
-        return .{ .output = try gpa.print("error: cannot read source '{s}': {t}", .{ args.source, err }), .exit_code = 2 };
-    };
-    defer gpa.free(b1);
-    try imgs.append(gpa, try art.encodePngDataUri(gpa, b1));
-
-    var pairwise = false;
     if (args.compare_with) |cw| {
         if (cw.len > 0) {
-            if (art.readSourceBytes(gpa, ctx.io, ctx.backend, ctx.session_id, cw) catch null) |b2| {
-                defer gpa.free(b2);
-                try imgs.append(gpa, try art.encodePngDataUri(gpa, b2));
-                pairwise = true;
+            if (try checkBareTransparentLayer(gpa, ctx, cw)) |msg| {
+                return .{ .output = msg, .exit_code = 2 };
             }
         }
     }
@@ -110,6 +151,47 @@ pub fn execAuditImage(
             try active_items.append(cla, .{ .id = cid, .text = item });
             try active_ids.append(cla, cid);
             try active_clauses.append(cla, item);
+        }
+    }
+
+    // `#123.1`: Cap auditor vision inputs at 768 px by default, or 1024 px when the checklist
+    // inspects text or fine details (keeping `inspect_region` at full resolution).
+    const max_img_side = selectAuditImageMaxSide(args.request, active_items.items);
+
+    var imgs: std.ArrayList([]u8) = .empty;
+    defer {
+        for (imgs.items) |im| gpa.free(im);
+        imgs.deinit(gpa);
+    }
+
+    const is_edit = if (args.mode) |m| std.mem.eql(u8, m, "edit") else false;
+    var edit_ref_note: ?[]u8 = null;
+    defer if (edit_ref_note) |n| gpa.free(n);
+    if (is_edit) {
+        var ref = try plan_helpers.loadAuditEditReference(gpa, ctx, args.source, max_img_side);
+        errdefer ref.deinit(gpa);
+        if (ref.data_uri) |uri| {
+            try imgs.append(gpa, uri);
+            ref.data_uri = null;
+        }
+        edit_ref_note = ref.fallback_note;
+        ref.fallback_note = null;
+    }
+
+    const b1 = art.readSourceBytes(gpa, ctx.io, ctx.backend, ctx.session_id, args.source) catch |err| {
+        return .{ .output = try gpa.print("error: cannot read source '{s}': {t}", .{ args.source, err }), .exit_code = 2 };
+    };
+    defer gpa.free(b1);
+    try imgs.append(gpa, try art.encodePngDataUriCapped(gpa, b1, max_img_side));
+
+    var pairwise = false;
+    if (args.compare_with) |cw| {
+        if (cw.len > 0) {
+            if (art.readSourceBytes(gpa, ctx.io, ctx.backend, ctx.session_id, cw) catch null) |b2| {
+                defer gpa.free(b2);
+                try imgs.append(gpa, try art.encodePngDataUriCapped(gpa, b2, max_img_side));
+                pairwise = true;
+            }
         }
     }
 

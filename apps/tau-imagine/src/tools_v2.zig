@@ -204,7 +204,7 @@ fn execComposeLayers(
 
     const imgs = try gpa.alloc([]u8, 1);
     errdefer gpa.free(imgs);
-    imgs[0] = try art.encodePngDataUri(gpa, final_png);
+    imgs[0] = try art.encodePngDataUriCapped(gpa, final_png, 768);
     return .{
         .output = try gpa.print("composited {d} layer(s) onto '{s}' -> saved as iteration {d} ({d}x{d}, harmonized={}){s}", .{
             args.layers.len, args.background, iter_n, canvas.width, canvas.height, owned_harm != null, overflow_notes.items,

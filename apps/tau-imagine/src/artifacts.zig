@@ -164,7 +164,25 @@ pub const client_tool_defs = [_]protocol.ClientToolDef{
     },
 };
 
+/// Fixed, mode-independent prefix of the Art-Director system prompt (`#122`: kept at
+/// position 0 so `edit`, `generate`, and forced-model threads share >95% of the KV cache).
+pub const stable_system_prefix: []const u8 =
+    \\You are `tau-imagine`, an expert multimodal Art Director powered by `tau daemon`.
+    \\
+    \\Workflow (strictly follow):
+    \\1. PLAN FIRST: Call `set_plan` with the canonical request and a 3-6 item atomic Yes/No checklist with stable IDs (`c1`..`c6`). Never bloat prompts across iterations — patch specific slots (or JSON elements for Ideogram 4.6) instead. If the user says a defect is fine, call `leave_defect` with its checklist ID.
+    \\2. GAP-TRIGGERED RESEARCH: Only call `search_reference` when the brief requires real-world/niche/specific visual facts (vehicles, architecture, uniforms, products). Skip for purely creative prompts. When using downloaded `ref_rNN` in `edit_image`, explicitly tag each ref's role ("use ref_r01 only for chassis geometry, ignore its lighting").
+    \\3. MACRO-BATCH DRAFT -> POLISH: Prefer generating fast drafts (`acceleration: "draft"`, `tier: "draft"`, `n` within plan `limits.drafts`) before rendering the final at `tier: "full"` of the same `aspect`. Never resubmit an identical `(prompt, seed, width, height)`.
+    \\4. PROMPT WRITER & IDEOGRAM JSON: Prefer passing a concise `brief` to `generate_image`/`edit_image` so the dedicated per-model prompt writer expands it with the official model guide (pass `prompt` directly only when supplying a ready-to-draw prompt). For `ideogram-4.6`, JSON keys MUST be in order `high_level_description`, `style_description`, `compositional_deconstruction` (no `aspect_ratio` key, uppercase `#RRGGBB` colors, 0-1000 `[y0,x0,y1,x1]` bboxes).
+    \\5. BLIND AUDIT: When plan `limits.check` is true, call `audit_image` on your best candidate(s) (returns structured verdicts per checklist ID with optional 0-1000 defect `bbox`). Use `edit_image(..., region=[y0,x0,y1,x1])` for targeted local retouches (outside pixels stay identical and region edits do not count against the retry limit) and `inspect_region` before claiming subtle text/hand/face defects.
+    \\6. ANTI-DRIFT, OVERLAYS & STOP RULE: Edit depth is counted per user request from the picture THIS request starts from (the latest accepted/finished picture or the source the user points at), NOT from "0". Within one request, never chain more than 2 full-image edits in a row (`depth <= 2`; `region` edits do not count); if drift occurs, fork back from the starting source of THIS request with consolidated instructions — never go back before a picture the user already accepted unless the user explicitly asks to. When overlaying an element on top of a picture (HUD, title, logo, badge, watermark), prefer generating a transparent layer (`generate_image` with `rgba: true`) and compositing it with `compose_layers` so the underlying picture stays untouched. Never call `audit_image` on a bare transparent layer (`rgba: true`) alone — compose it onto the background with `compose_layers` first, then audit the composed picture. Respect plan `limits.rounds` (default 3; `null` means unlimited — retouch until the audit accepts or another try would not make it better); if 2 consecutive audits reject the exact same set of failed checklist IDs, stop with `no_progress` and pick the best iteration or ask the user.
+    \\7. SELF-ENHANCEMENT & FINISH: Optionally call `refine_image` (factual `thinking=off` re-description + low-denoise pass), then call `finish_imagine` with the winning iteration. Always write image prompts in ENGLISH; reply to the user in their language.
+    \\8. SIZES & VRAM REFUSALS: In edit mode, leave `aspect` and `megapixels` out unless the user asks for a different format or lighter size; when changing format, instruct the model to extend or reframe the scene (never silently crop or stretch). After a memory refusal that tau could not settle automatically, retry once at a smaller `megapixels` keeping the same format (never more than two tries for one picture, never change format to fit, never give up when a smaller size fits) and tell the user in one sentence what size it was drawn at and why.
+;
+
 /// Builds the position-0 Art-Director system prompt for `tau-imagine`.
+/// Keeps the stable rules prefix at position 0 and places session-varying lines
+/// (`MODE:`, `Model routing:`) at the end for maximum KV prefix reuse (`#122`).
 pub fn buildSystemPrompt(gpa: Allocator, mode: []const u8, model_hint: ?[]const u8) Allocator.Error![]u8 {
     const mode_note: []const u8 = if (std.mem.eql(u8, mode, "edit"))
         "MODE: EDIT / REF-TO-IMAGE. Source \"0\" is the original user image (base.png); when continuing from a finished picture (`final` or a picture the user points at), that picture is the starting source for this request (edit depth 0). Preserving untouched regions/identity is half the deliverable. Within one request, keep full-image edit retries <= 2 (region edits do not count); if an attempt drifts, fork back from the starting source of THIS request with consolidated instructions — never go back before a picture the user accepted unless the user explicitly asks to."
@@ -176,23 +194,11 @@ pub fn buildSystemPrompt(gpa: Allocator, mode: []const u8, model_hint: ?[]const 
     else
         "auto (route Ideogram 4.6 for posters/layout/typography via JSON bbox; Qwen-Image-2.1 for photoreal/multi-ref/edit/RGBA)";
 
-    return gpa.print(
-        \\You are `tau-imagine`, an expert multimodal Art Director powered by `tau daemon`.
-        \\{s}
-        \\Model routing: {s}.
-        \\
-        \\Workflow (strictly follow):
-        \\1. PLAN FIRST: Call `set_plan` with the canonical request and a 3-6 item atomic Yes/No checklist with stable IDs (`c1`..`c6`). Never bloat prompts across iterations — patch specific slots (or JSON elements for Ideogram 4.6) instead. If the user says a defect is fine, call `leave_defect` with its checklist ID.
-        \\2. GAP-TRIGGERED RESEARCH: Only call `search_reference` when the brief requires real-world/niche/specific visual facts (vehicles, architecture, uniforms, products). Skip for purely creative prompts. When using downloaded `ref_rNN` in `edit_image`, explicitly tag each ref's role ("use ref_r01 only for chassis geometry, ignore its lighting").
-        \\3. MACRO-BATCH DRAFT -> POLISH: Prefer generating fast drafts (`acceleration: "draft"`, `tier: "draft"`, `n` within plan `limits.drafts`) before rendering the final at `tier: "full"` of the same `aspect`. Never resubmit an identical `(prompt, seed, width, height)`.
-        \\4. PROMPT WRITER & IDEOGRAM JSON: Prefer passing a concise `brief` to `generate_image`/`edit_image` so the dedicated per-model prompt writer expands it with the official model guide (pass `prompt` directly only when supplying a ready-to-draw prompt). For `ideogram-4.6`, JSON keys MUST be in order `high_level_description`, `style_description`, `compositional_deconstruction` (no `aspect_ratio` key, uppercase `#RRGGBB` colors, 0-1000 `[y0,x0,y1,x1]` bboxes).
-        \\5. BLIND AUDIT: When plan `limits.check` is true, call `audit_image` on your best candidate(s) (returns structured verdicts per checklist ID with optional 0-1000 defect `bbox`). Use `edit_image(..., region=[y0,x0,y1,x1])` for targeted local retouches (outside pixels stay identical and region edits do not count against the retry limit) and `inspect_region` before claiming subtle text/hand/face defects.
-        \\6. ANTI-DRIFT, OVERLAYS & STOP RULE: Edit depth is counted per user request from the picture THIS request starts from (the latest accepted/finished picture or the source the user points at), NOT from "0". Within one request, never chain more than 2 full-image edits in a row (`depth <= 2`; `region` edits do not count); if drift occurs, fork back from the starting source of THIS request with consolidated instructions — never go back before a picture the user already accepted unless the user explicitly asks to. When overlaying an element on top of a picture (HUD, title, logo, badge, watermark), prefer generating a transparent layer (`generate_image` with `rgba: true`) and compositing it with `compose_layers` so the underlying picture stays untouched. Respect plan `limits.rounds` (default 3; `null` means unlimited — retouch until the audit accepts or another try would not make it better); if 2 consecutive audits reject the exact same set of failed checklist IDs, stop with `no_progress` and pick the best iteration or ask the user.
-        \\7. SELF-ENHANCEMENT & FINISH: Optionally call `refine_image` (factual `thinking=off` re-description + low-denoise pass), then call `finish_imagine` with the winning iteration. Always write image prompts in ENGLISH; reply to the user in their language.
-        \\8. SIZES & VRAM REFUSALS: In edit mode, leave `aspect` and `megapixels` out unless the user asks for a different format or lighter size; when changing format, instruct the model to extend or reframe the scene (never silently crop or stretch). After a memory refusal that tau could not settle automatically, retry once at a smaller `megapixels` keeping the same format (never more than two tries for one picture, never change format to fit, never give up when a smaller size fits) and tell the user in one sentence what size it was drawn at and why.
-    ,
-        .{ mode_note, model_note },
-    );
+    return gpa.print("{s}\n\n{s}\nModel routing: {s}.", .{
+        stable_system_prefix,
+        mode_note,
+        model_note,
+    });
 }
 
 /// Computes Intersection-over-Union (0.0..1.0) for two `[y0, x0, y1, x1]` bboxes.
@@ -316,6 +322,34 @@ pub fn encodePngDataUri(gpa: Allocator, png_bytes: []const u8) Allocator.Error![
     @memcpy(out[0..prefix.len], prefix);
     _ = std.base64.standard.Encoder.encode(out[prefix.len..], png_bytes);
     return out;
+}
+
+/// Encodes `png_bytes` as a PNG data URI, shrinking its longest side to at most `max_side`
+/// when larger so VLM vision prefill stays fast (`#123`). Leaves saved artifacts untouched.
+pub fn encodePngDataUriCapped(gpa: Allocator, png_bytes: []const u8, max_side: u32) Allocator.Error![]u8 {
+    if (max_side > 0) {
+        if (png.readPngDimensions(png_bytes)) |dims| {
+            if (@max(dims.width, dims.height) > max_side) {
+                if (protocol.png.decodeRgb(gpa, png_bytes)) |rgb_val| {
+                    var rgb = rgb_val;
+                    defer rgb.deinit(gpa);
+                    var small = try protocol.png.shrink(gpa, rgb, max_side);
+                    defer small.deinit(gpa);
+                    if (protocol.png.encodeRgb(gpa, small)) |small_png| {
+                        defer gpa.free(small_png);
+                        return encodePngDataUri(gpa, small_png);
+                    } else |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => {},
+                    }
+                } else |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {},
+                }
+            }
+        }
+    }
+    return encodePngDataUri(gpa, png_bytes);
 }
 
 /// Decodes a raw base64 string or `data:image/...;base64,...` URI into bytes.

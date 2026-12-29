@@ -52,6 +52,8 @@ pub const MockBackend = struct {
     last_complete_response_format: ?[]u8 = null,
     /// Last `.max_tokens` received by `complete()`.
     last_complete_max_tokens: ?u32 = null,
+    /// Last `.thinking_budget_tokens` received by `complete()` (`#123`).
+    last_complete_thinking_budget: ?u32 = null,
     /// Last `.images` URIs received by `complete()` (`#115`).
     last_complete_images: [][]u8 = &.{},
     complete_calls: u32 = 0,
@@ -168,6 +170,7 @@ pub const MockBackend = struct {
         if (self.last_complete_response_format) |old| self.gpa.free(old);
         self.last_complete_response_format = if (req.response_format_json) |rf| try self.gpa.dupe(u8, rf) else null;
         self.last_complete_max_tokens = req.max_tokens;
+        self.last_complete_thinking_budget = req.thinking_budget_tokens;
         for (self.last_complete_images) |im| self.gpa.free(im);
         if (self.last_complete_images.len > 0) self.gpa.free(self.last_complete_images);
         if (req.images.len > 0) {

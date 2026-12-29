@@ -124,6 +124,23 @@ fn dispatch(
         return;
     }
 
+    // Ahead-of-time Imagine prefix warm (`POST /modes/imagine/warm`, `#122`): forwards the stable
+    // Art-Director prefix + 15 client_tools to `tau daemon` and responds immediately.
+    if (method == .POST and std.mem.eql(u8, path, "/modes/imagine/warm")) {
+        const warm_body = try std.json.Stringify.valueAlloc(gpa, .{
+            .system = art.stable_system_prefix,
+            .client_tools = art.client_tool_defs,
+        }, .{ .emit_null_optional_fields = false });
+        defer gpa.free(warm_body);
+        var resp = http.requestJson(gpa, io, cfg.daemon_endpoint, "POST", "/modes/imagine/warm", warm_body) catch {
+            try req.respond("{\"error\":\"cannot reach tau daemon\"}", .{ .status = .bad_gateway, .extra_headers = &json_headers });
+            return;
+        };
+        defer resp.deinit(gpa);
+        try req.respond(resp.body, .{ .status = @fromBackingInt(@intCast(resp.status)), .extra_headers = &json_headers });
+        return;
+    }
+
     // Per-model image prompting guides CRUD (`GET /image-guides`, `GET|PUT|DELETE /image-guides/:id`, `#61`).
     if (std.mem.eql(u8, path, "/image-guides") or std.mem.startsWith(u8, path, "/image-guides/")) {
         try handleImageGuides(gpa, io, cfg, req, method, path);

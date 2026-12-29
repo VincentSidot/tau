@@ -621,6 +621,7 @@ pub fn loadAuditEditReference(
     gpa: Allocator,
     ctx: *v1.ToolContext,
     source: []const u8,
+    max_side: u32,
 ) Allocator.Error!AuditEditRef {
     const target_iter = ctx.tracker.resolveSourceIter(source);
     const anchor_iter: u32 = if (target_iter) |tn| ctx.tracker.requestAnchorForIter(tn) else 0;
@@ -629,7 +630,7 @@ pub fn loadAuditEditReference(
 
     if (art.readSourceBytes(gpa, ctx.io, ctx.backend, ctx.session_id, anchor_label) catch null) |raw| {
         defer gpa.free(raw);
-        return .{ .data_uri = try art.encodePngDataUri(gpa, raw) };
+        return .{ .data_uri = try art.encodePngDataUriCapped(gpa, raw, max_side) };
     }
 
     // Fallback: read the direct recorded parent of `target_iter` (from version record or tracker).
@@ -659,7 +660,7 @@ pub fn loadAuditEditReference(
             if (art.readSourceBytes(gpa, ctx.io, ctx.backend, ctx.session_id, pl) catch null) |raw_p| {
                 defer gpa.free(raw_p);
                 return .{
-                    .data_uri = try art.encodePngDataUri(gpa, raw_p),
+                    .data_uri = try art.encodePngDataUriCapped(gpa, raw_p, max_side),
                     .fallback_note = try gpa.print(
                         "[NOTE: request starting source '{s}' could not be read; compared against recorded parent '{s}' instead.]",
                         .{ anchor_label, pl },

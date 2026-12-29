@@ -94,6 +94,9 @@ pub const WriteRequest = struct {
     edit_images: []const []const u8 = &.{},
 };
 
+/// Thinking token budget for the prompt writer (`#123`: caps verbose `<think>` essays).
+pub const writer_thinking_budget_tokens: u32 = 600;
+
 /// Expands a short `brief` using the resolved model's official guide via a separate
 /// ephemeral `POST /complete` call. Verifies every quoted text from `brief`/`checklist`
 /// appears verbatim and, for `json_bbox` models (`#112`), enforces `json_schema` +
@@ -183,6 +186,7 @@ pub fn writePrompt(
             .prompt = user_msg,
             .images = req.edit_images,
             .reasoning_effort = "low",
+            .thinking_budget_tokens = writer_thinking_budget_tokens,
             .max_tokens = writer_max_tokens,
             .response_format_json = if (is_json_bbox) ideo_lint.writer_response_format_json else null,
         }) catch |err| {

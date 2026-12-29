@@ -823,7 +823,7 @@ fn execGenerateOrEdit(
             .aspect = eff_aspect,
             .exempt_from_depth = region_applied,
         });
-        try out_imgs.append(gpa, try art.encodePngDataUri(gpa, final_png));
+        try out_imgs.append(gpa, try art.encodePngDataUriCapped(gpa, final_png, 768));
         if (idx > 0) try summary.append(gpa, '\n');
         var layer_size_note_buf: [96]u8 = undefined;
         const layer_size_note: []const u8 = if (layer_matched_w > 0 and layer_matched_h > 0) blk: {
