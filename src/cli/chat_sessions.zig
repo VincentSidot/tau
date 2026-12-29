@@ -7,6 +7,7 @@ const tui = @import("tui");
 const chat_away = @import("chat_away.zig");
 const chat_history = @import("chat_history.zig");
 const chat_perms = @import("chat_perms.zig");
+const chat_shelf = @import("chat_shelf.zig");
 const chat_steps = @import("chat_steps.zig");
 const chat_stream = @import("chat_stream.zig");
 const chat_tui = @import("chat_tui.zig");
@@ -37,6 +38,8 @@ pub const Item = struct {
     detail: []const u8 = "",
     ts: i64 = 0,
     ribbon: []const Ribbon = &.{},
+    pinned: bool = false,
+    archived: bool = false,
 };
 
 /// What the daemon answered: all the sessions, or those that hold `query`.
@@ -61,6 +64,8 @@ pub const SessionsUi = struct {
     asked_ms: ?i64 = null,
     /// Names may have changed unseen: the next list says that of the open thread too.
     missed: bool = false,
+    /// What is being done to one of them.
+    hand: chat_shelf.Hand = .{},
     /// When the words to search last changed.
     typed_ms: ?i64 = null,
     /// Now, in seconds since 1970: set before drawing.
@@ -75,10 +80,64 @@ pub const SessionsUi = struct {
 
     /// Keeps a new answer.
     pub fn apply(self: *SessionsUi, snap: Snapshot) void {
+        const was = self.chosen();
         const place = if (snap.query.len == 0) &self.all else &self.found;
         if (place.*) |*old| old.deinit();
         place.* = snap;
+        self.choose(was);
+        // The row in hand may have gone, elsewhere.
+        const it = self.at(self.selected);
+        if (self.hand.on != .nothing and (it == null or !std.mem.eql(u8, it.?.id, self.hand.id.slice()))) self.hand.drop();
+    }
+
+    fn chosen(self: *const SessionsUi) chat_shelf.Id {
+        return .of(if (self.at(self.selected)) |it| it.id else "");
+    }
+
+    /// Goes to the session `id`, wherever it is now; else stays where it is.
+    fn choose(self: *SessionsUi, id: chat_shelf.Id) void {
+        var n: usize = 0;
+        // The first row is where one is before choosing: it stays the first.
+        if (self.selected > 0 or self.hand.on != .nothing) while (self.at(n)) |it| : (n += 1) if (std.mem.eql(u8, it.id, id.slice())) {
+            self.selected = n;
+            return;
+        };
         self.selected = @min(self.selected, self.count() -| 1);
+    }
+
+    /// Pins a session, or not. The chosen one stays the chosen one.
+    pub fn pin(self: *SessionsUi, id: []const u8, on: bool) void {
+        const was = self.chosen();
+        for ([_]*?Snapshot{ &self.all, &self.found }) |place| if (place.*) |*snap| for (snap.items) |*it| {
+            if (std.mem.eql(u8, it.id, id)) it.pinned = on;
+        };
+        var n: usize = 0;
+        while (self.at(n)) |it| : (n += 1) if (std.mem.eql(u8, it.id, was.slice())) {
+            self.selected = n;
+        };
+    }
+
+    /// Takes a session out of the list.
+    pub fn remove(self: *SessionsUi, id: []const u8) void {
+        if (std.mem.eql(u8, self.hand.id.slice(), id)) self.hand.drop();
+        for ([_]*?Snapshot{ &self.all, &self.found }) |place| if (place.*) |*snap| {
+            var n: usize = 0;
+            for (snap.items) |it| if (!std.mem.eql(u8, it.id, id)) {
+                snap.items[n] = it;
+                n += 1;
+            };
+            snap.items.len = n;
+        };
+        self.selected = @min(self.selected, self.count() -| 1);
+    }
+
+    /// Whether the pinned ones stand apart: not while one searches.
+    fn apart(self: *const SessionsUi) bool {
+        const all = self.all orelse return false;
+        if (self.query.text().len > 0) return false;
+        return for (all.items) |it| {
+            if (it.pinned) break true;
+        } else false;
     }
 
     /// The session `id` has another name. Returns whether it is in the list.
@@ -96,6 +155,7 @@ pub const SessionsUi = struct {
     pub fn show(self: *SessionsUi) void {
         self.open = true;
         self.query = .{};
+        self.hand.drop();
         self.selected = 0;
         self.asked_ms = null;
     }
@@ -123,11 +183,11 @@ pub const SessionsUi = struct {
         const q = self.query.text();
         const all: []const Item = if (self.all) |s| s.items else &.{};
         var left = n;
-        for (all) |it| {
-            if (!matches(it, q)) continue;
+        for ([_]bool{ true, false }) |first| for (all) |it| {
+            if (it.pinned != first or !matches(it, q)) continue;
             if (left == 0) return it;
             left -= 1;
-        }
+        };
         const found = self.found orelse return null;
         if (q.len < min_query or !std.mem.eql(u8, found.query, q)) return null;
         for (found.items) |it| {
@@ -135,7 +195,14 @@ pub const SessionsUi = struct {
                 if (std.mem.eql(u8, a.id, it.id)) break matches(a, q);
             } else false;
             if (known) continue;
-            if (left == 0) return it;
+            if (left == 0) {
+                // The list holds all of them but those that were put away.
+                var away = it;
+                away.archived = for (all) |a| {
+                    if (std.mem.eql(u8, a.id, it.id)) break false;
+                } else self.all != null;
+                return away;
+            }
             left -= 1;
         }
         return null;
@@ -144,13 +211,34 @@ pub const SessionsUi = struct {
     /// One row, for `Drawer`.
     pub fn row(self: *const SessionsUi, i: usize, buf: *drawer.RowBuf) drawer.Row {
         const it = self.at(i) orelse return .{ .name = "" };
-        return .{ .name = it.name, .detail = it.detail, .right = ago(buf, it.ts, self.now_s), .ribbon = it.ribbon };
+        const hand = &self.hand;
+        if (hand.on != .nothing and std.mem.eql(u8, hand.id.slice(), it.id)) switch (hand.on) {
+            .naming => return .{ .name = hand.name.text(), .typing = true, .head = self.headOf(it) },
+            .sure => return .{ .name = if (hand.works) "At work: stop it and delete for good? enter yes, esc no" else "Delete for good? enter yes, esc no", .detail = it.name, .alarm = .bad, .head = self.headOf(it) },
+            .asked, .nothing => {},
+        };
+        const mark: []const u8 = if (it.pinned) "◆" else "";
+        return .{ .name = it.name, .detail = it.detail, .right = if (it.archived) "Archived" else ago(buf, it.ts, self.now_s), .ribbon = it.ribbon, .mark = mark, .head = self.headOf(it) };
+    }
+
+    fn headOf(self: *const SessionsUi, it: Item) []const u8 {
+        return if (!self.apart()) "" else if (it.pinned) "Pinned" else "The others";
+    }
+
+    /// The keys that do something now.
+    pub fn keys(self: *const SessionsUi, wide: bool) []const u8 {
+        return switch (self.hand.on) {
+            .naming => "enter keeps it   esc gives up",
+            .sure => "enter deletes it   esc keeps it",
+            .asked => "",
+            .nothing => if (self.at(self.selected)) |it| chat_shelf.keys[@intFromBool(!wide)][@intFromBool(it.pinned)] else "esc goes back",
+        };
     }
 
     /// The list as it is drawn.
     pub fn list(self: *const SessionsUi) drawer.Drawer {
         const n = self.count();
-        return .{ .title = "Sessions", .count = n, .selected = self.selected, .name_cols = 36, .empty = if (self.all == null) "Asking the daemon" else "Nothing with these words" };
+        return .{ .title = "Sessions", .count = n, .selected = self.selected, .name_cols = 36, .heads = if (self.apart()) 2 else 0, .empty = if (self.all == null) "Asking the daemon" else "Nothing with these words" };
     }
 };
 
@@ -164,8 +252,9 @@ pub fn renamed(m: *Model, id: []const u8, title: []const u8) Allocator.Error!voi
     if (name.len == 0) return;
     if (std.mem.eql(u8, id, m.state.session_id)) m.setTitle(name);
     if (m.away) |*a| if (std.mem.eql(u8, id, a.session_id)) a.setTitle(name);
-    // A new one is not in the list yet.
-    if (!try m.sessions.rename(id, name)) m.sessions.asked_ms = null;
+    _ = try m.sessions.rename(id, name);
+    // It may be new, or have changed in other ways too.
+    m.sessions.asked_ms = null;
 }
 
 /// Names may have been given while nobody listened: the list is asked for, and `arrived` reads them.
@@ -210,6 +299,7 @@ pub fn handleKey(m: *Model, k: tui.input.KeyEvent, ctx: *tui.app.Context(chat_st
     const ui = &m.sessions;
     if (!ui.open) return false;
     ctx.markDirty();
+    if (try chat_shelf.handleKey(m, k, ctx)) return true;
     if (k.isCtrlC() or k.code == .escape) {
         ui.open = false;
     } else if (k.code == .up) {
@@ -300,6 +390,7 @@ fn fromSummaries(a: Allocator, all: []const protocol.SessionSummary) Allocator.E
             .named = s.title != null,
             .detail = s.project orelse std.Io.Dir.path.basename(s.cwd),
             .ts = if (s.updated_ts > 0) s.updated_ts else s.created_ts,
+            .pinned = s.pinned,
         });
     }
     return out.toOwnedSlice(a);

@@ -81,8 +81,11 @@ fn read(gpa: Allocator, line: []const u8) ?Event {
     if (std.mem.eql(u8, parsed.value.type, "session_updated")) {
         // Without a title nothing is known of it: it has none, or the vault is locked.
         const id = parsed.value.session_id orelse return null;
-        const title = parsed.value.title orelse return null;
+        const title = parsed.value.title orelse return .sessions_changed;
         return .{ .renamed = Renamed.init(gpa, id, title) catch return null };
+    }
+    if (std.mem.eql(u8, parsed.value.type, "session_deleted")) {
+        return .{ .session_gone = Renamed.init(gpa, parsed.value.session_id orelse return null, "") catch return null };
     }
     return null;
 }
@@ -109,7 +112,10 @@ test "only what changes something here is kept of what the daemon tells" {
     var named = read(gpa, "{\"seq\":7,\"type\":\"session_updated\",\"session_id\":\"s-1\",\"title\":\"Tides\"}").?;
     defer named.deinit(gpa);
     try std.testing.expectEqualStrings("Tides", named.renamed.title);
-    try std.testing.expect(read(gpa, "{\"seq\":8,\"type\":\"session_updated\",\"session_id\":\"s-1\"}") == null);
+    try std.testing.expectEqual(Event.sessions_changed, read(gpa, "{\"seq\":8,\"type\":\"session_updated\",\"session_id\":\"s-1\"}").?);
+    var gone = read(gpa, "{\"seq\":9,\"type\":\"session_deleted\",\"session_id\":\"s-1\"}").?;
+    defer gone.deinit(gpa);
+    try std.testing.expectEqualStrings("s-1", gone.session_gone.id);
 }
 
 test "no sound while someone talks with tau in another window" {

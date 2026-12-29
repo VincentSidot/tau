@@ -15,6 +15,7 @@ const chat_perms = @import("chat_perms.zig");
 const chat_look = @import("chat_look.zig");
 const chat_pictures = @import("chat_pictures.zig");
 const chat_sessions = @import("chat_sessions.zig");
+const chat_shelf = @import("chat_shelf.zig");
 const chat_shell = @import("chat_shell.zig");
 const chat_start = @import("chat_start.zig");
 const chat_talk = @import("chat_talk.zig");
@@ -93,6 +94,18 @@ pub fn handleAsyncEvent(
             var own = told;
             defer own.deinit(self.gpa);
             try chat_sessions.renamed(self, own.id, own.title);
+            ctx.markDirty();
+        },
+        .sessions_changed => self.sessions.asked_ms = null,
+        .session_gone => |told| {
+            var own = told;
+            defer own.deinit(self.gpa);
+            self.sessions.remove(own.id);
+            if (std.mem.eql(u8, own.id, self.state.session_id)) try chat_shelf.gone(self, own.id, ctx.io);
+            ctx.markDirty();
+        },
+        .session_done => |told| {
+            try chat_shelf.take(self, told, ctx);
             ctx.markDirty();
         },
         .listening => chat_dictate.clock(self, ctx),

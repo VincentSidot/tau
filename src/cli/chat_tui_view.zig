@@ -347,7 +347,7 @@ pub const Page = struct {
             _ = p.surf.putText(margin_x, y, "/", t.muted);
             const x = at.putText(0, 0, q[0], t.text);
             if (x == 0) _ = at.putText(0, 0, q[1], t.muted);
-            at.setCursor(x, 0, true);
+            at.setCursor(x, 0, !m.sessions.open or m.palette.open or m.sessions.hand.on == .nothing);
             return;
         }
         if (m.model_ui.list.open) {
@@ -445,7 +445,7 @@ pub const Page = struct {
             p.keys = "enter does it   esc closes";
             m.palette.render(p.take(m.palette.measure(avail).preferred.h), t);
         } else if (m.sessions.open) {
-            p.keys = "enter opens it   esc goes back";
+            p.keys = m.sessions.keys(p.w >= 112);
             var list = m.sessions.list();
             var buf: [32]u8 = undefined;
             list.aside = std.mem.print(&buf, "{d} of {d}", .{ list.count, @max(list.count, m.sessions.total()) }) catch "";

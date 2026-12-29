@@ -755,6 +755,7 @@ test {
     _ = @import("chat_doing.zig");
     _ = @import("chat_sentence.zig");
     _ = @import("chat_sessions.zig");
+    _ = @import("chat_shelf.zig");
     _ = @import("chat_feed.zig");
     _ = @import("chat_folder.zig");
     _ = @import("chat_know_test.zig");

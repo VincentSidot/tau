@@ -11,6 +11,7 @@ const chat_know = @import("chat_know.zig");
 const chat_look = @import("chat_look.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_sessions = @import("chat_sessions.zig");
+const chat_shelf = @import("chat_shelf.zig");
 const chat_spaces = @import("chat_spaces.zig");
 const chat_start = @import("chat_start.zig");
 const chat_talk = @import("chat_talk.zig");
@@ -78,6 +79,10 @@ pub const palette_commands = [_]tui.widgets.command_palette.PaletteItem{
     .{ .id = "start_thread", .label = "Chat", .description = "back to the thread", .keybind = "F1" },
     .{ .id = "start_picture", .label = "Imagine", .description = "say what to draw, watch it appear", .keybind = "F2" },
     .{ .id = "open_sessions", .label = "Sessions", .description = "find an old one, open it", .keybind = "F3" },
+    .{ .id = "session_pin", .label = "Pin a session", .description = "keeps it first, or lets it go", .keybind = "F3 ctrl+f" },
+    .{ .id = "session_name", .label = "Rename a session", .keybind = "F3 ctrl+r" },
+    .{ .id = "session_away", .label = "Archive a session", .description = "ctrl+z brings it back", .keybind = "F3 ctrl+a" },
+    .{ .id = "session_delete", .label = "Delete a session", .description = "for good, asks first", .keybind = "F3 ctrl+d" },
     .{ .id = "open_models", .label = "Models", .description = "load one, free the card", .keybind = "F4" },
     .{ .id = "open_usage", .label = "Usage", .description = "tokens, card, memory, speed", .keybind = "F5" },
     .{ .id = "open_knowledge", .label = "Knowledge", .description = "what tau knows, what it proposes", .keybind = "F6" },
@@ -547,6 +552,14 @@ fn handleLeaderSecondKey(
     }
 }
 
+/// What the commands of the sessions are in their list, with ctrl.
+const session_ids = std.StaticStringMap(u21).initComptime(.{
+    .{ "session_pin", 'f' },
+    .{ "session_name", 'r' },
+    .{ "session_away", 'a' },
+    .{ "session_delete", 'd' },
+});
+
 const space_ids: std.StaticStringMap(chat_spaces.Space) = .initComptime(.{
     .{ "start_thread", .chat },
     .{ "start_picture", .imagine },
@@ -582,6 +595,8 @@ pub fn executePaletteCommand(
         self.toggleAgentsPanel(ctx);
     } else if (std.mem.eql(u8, cmd_id, "start_new")) {
         try chat_spaces.startNew(self, ctx);
+    } else if (session_ids.get(cmd_id)) |letter| {
+        try chat_shelf.command(self, letter, ctx);
     } else if (space_ids.get(cmd_id)) |space| {
         try chat_spaces.open(self, space, ctx);
     } else if (std.mem.eql(u8, cmd_id, "loop_status")) {

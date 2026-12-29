@@ -65,6 +65,14 @@ pub const Row = struct {
     hollow: bool = false,
     /// Cannot be chosen now.
     off: bool = false,
+    /// A sign at the left of the name, out of the text.
+    mark: []const u8 = "",
+    /// The color of the bar when it is not the usual one: this row asks something grave.
+    alarm: ?style.Hue = null,
+    /// The name is being written: its end is in sight, with the cursor after it.
+    typing: bool = false,
+    /// The title of the rows from here on, drawn once above them.
+    head: []const u8 = "",
 };
 
 /// Room for the texts a row is made of.
@@ -85,10 +93,12 @@ pub const Drawer = struct {
     name_cols: u16 = 20,
     /// Some rows have a square: the others leave its place empty.
     squares: bool = false,
+    /// How many titles the rows have between them.
+    heads: u16 = 0,
 
     /// Rows it needs, title and sentence included.
     pub fn height(self: Drawer, max_rows: u16) u16 {
-        const rows: u16 = @intCast(@min(@max(self.count, 1), max_rows));
+        const rows: u16 = @intCast(@min(@max(self.count, 1) + self.heads, max_rows));
         return 1 + rows + if (self.note.len > 0) @as(u16, 2) else 0;
     }
 
@@ -108,10 +118,28 @@ pub const Drawer = struct {
             _ = surf.putText(x0, 1, unicode.truncateToWidth(self.empty, edge - x0).slice, theme.muted);
         } else {
             const sel = @min(self.selected orelse 0, self.count - 1);
-            const start = if (sel >= vis) sel - vis + 1 else 0;
-            for (start..@min(self.count, start + vis), 1..) |i, y| {
-                var buf: RowBuf = undefined;
-                self.renderRow(surf, theme, @intCast(y), edge, source.row(i, &buf), self.selected != null and i == sel);
+            var buf: RowBuf = undefined;
+            // Back from the chosen row, with the title over each group.
+            var start = sel;
+            var used: usize = if (source.row(sel, &buf).head.len > 0) 2 else 1;
+            while (start > 0) : (start -= 1) {
+                const more = 1 + @as(usize, @intFromBool(!std.mem.eql(u8, source.row(start - 1, &buf).head, source.row(start, &buf).head)));
+                if (used + more > vis) break;
+                used += more;
+            }
+            var y: u16 = 1;
+            var under: []const u8 = "";
+            for (start..self.count) |i| {
+                const row = source.row(i, &buf);
+                if (!std.mem.eql(u8, row.head, under)) {
+                    under = row.head;
+                    if (y + 1 > vis) break;
+                    _ = surf.putText(x0, y, under, theme.muted);
+                    y += 1;
+                }
+                if (y > vis) break;
+                self.renderRow(surf, theme, y, edge, row, self.selected != null and i == sel);
+                y += 1;
             }
         }
         if (foot > 0) _ = surf.putText(x0, surf.height() - 1, unicode.truncateToWidth(self.note, edge - x0).slice, theme.muted);
@@ -143,10 +171,20 @@ pub const Place = struct {
 
     /// Draws `row` there.
     pub fn render(p: Place, surf: buffer.Surface, theme: style.Theme, row: Row, on: bool) void {
-        if (on) surf.fill(.{ .x = p.bar, .y = p.y, .w = p.edge - p.bar, .h = 1 }, ' ', theme.selection);
-        var plain = if (on) theme.selection else theme.muted;
+        const bar = if (row.alarm) |h| theme.fill(h) else theme.selection;
+        if (on) surf.fill(.{ .x = p.bar, .y = p.y, .w = p.edge - p.bar, .h = 1 }, ' ', bar);
+        var plain = if (on) bar else theme.muted;
         plain.attrs.bold = false;
         if (row.hue) |h| surf.putChar(p.square, p.y, if (row.hollow) '□' else '■', if (on) theme.selection else theme.ink(h));
+
+        if (row.mark.len > 0) _ = surf.putText(p.bar + 1, p.y, row.mark, if (on) bar else theme.soft);
+        if (row.typing) {
+            const room_w = (p.edge - 2) -| p.name;
+            var text = row.name;
+            while (unicode.displayWidth(text) > room_w) text = text[std.unicode.utf8ByteSequenceLength(text[0]) catch 1 ..];
+            const n = surf.putText(p.name, p.y, text, bar);
+            return surf.setCursor(p.name + n, p.y, true);
+        }
 
         var right_w: u16 = @intCast(unicode.displayWidth(row.right));
         if (row.ribbon.len > 0 and p.edge >= 96) {
@@ -158,7 +196,7 @@ pub const Place = struct {
         }
         const room = (p.edge - 1) -| (p.name + if (right_w > 0) right_w + 2 else 0);
         const name = unicode.truncateToWidth(row.name, room).slice;
-        const name_w = surf.putText(p.name, p.y, name, if (on) theme.selection else if (row.off) theme.muted else theme.soft);
+        const name_w = surf.putText(p.name, p.y, name, if (on) bar else if (row.off) theme.muted else theme.soft);
         const at = @max(name_w + 2, p.name_cols);
         if (row.detail.len > 0 and at + 4 < room) {
             _ = surf.putText(p.name + at, p.y, unicode.truncateToWidth(row.detail, room - at).slice, plain);
