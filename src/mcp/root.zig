@@ -23,6 +23,35 @@ pub const ToolInfo = struct {
     }
 };
 
+/// One resource advertised by an MCP server via `resources/list` (`#110`).
+pub const ResourceInfo = struct {
+    uri: []u8,
+    name: []u8,
+    title: ?[]u8 = null,
+    description: ?[]u8 = null,
+    last_modified: ?[]u8 = null,
+
+    /// Releases owned strings.
+    pub fn deinit(self: *ResourceInfo, gpa: Allocator) void {
+        gpa.free(self.uri);
+        gpa.free(self.name);
+        if (self.title) |t| gpa.free(t);
+        if (self.description) |d| gpa.free(d);
+        if (self.last_modified) |lm| gpa.free(lm);
+    }
+
+    /// Returns the preferred human title (`title`, falling back to `description`, else `null`).
+    pub fn displayTitle(self: *const ResourceInfo) ?[]const u8 {
+        if (self.title) |t| {
+            if (std.mem.trim(u8, t, " \t\r\n").len > 0) return t;
+        }
+        if (self.description) |d| {
+            if (std.mem.trim(u8, d, " \t\r\n").len > 0) return d;
+        }
+        return null;
+    }
+};
+
 /// Optional per-call metadata and revision tracking parameters (`#62`).
 pub const CallOptions = struct {
     /// Optional raw JSON object attached as `params._meta` on `tools/call`.
@@ -82,6 +111,12 @@ pub const Client = struct {
     server_description: ?[]u8 = null,
     /// Set to `true` when `notifications/tools/list_changed` is observed from the server (`#62`).
     tools_list_changed: bool = false,
+    /// Set to `true` when `initialize` advertises `capabilities.resources.subscribe == true` (`#110`).
+    resources_subscribe: bool = false,
+    /// Set to `true` when `notifications/resources/updated` is observed (`#110`).
+    resources_updated: bool = false,
+    /// Set to `true` when `notifications/resources/list_changed` is observed (`#110`).
+    resources_list_changed: bool = false,
 
     /// Spawns `argv` in `cwd` and completes the MCP `initialize` handshake.
     pub fn connect(gpa: Allocator, io: std.Io, argv: []const []const u8, cwd: []const u8) Error!Client {
@@ -148,6 +183,17 @@ pub const Client = struct {
                             }
                         }
                     }
+                    if (res.object.get("capabilities")) |cap_v| {
+                        if (cap_v == .object) {
+                            if (cap_v.object.get("resources")) |res_cap| {
+                                if (res_cap == .object) {
+                                    if (res_cap.object.get("subscribe")) |sub_v| {
+                                        if (sub_v == .bool and sub_v.bool) c.resources_subscribe = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     c.instructions_rev = try extractInstructionsRev(gpa, res.object, null);
                 }
             }
@@ -188,6 +234,27 @@ pub const Client = struct {
         const changed = self.tools_list_changed;
         self.tools_list_changed = false;
         return changed;
+    }
+
+    /// Returns and clears whether the server emitted `notifications/resources/updated` (`#110`).
+    pub fn takeResourcesUpdated(self: *Client) bool {
+        const changed = self.resources_updated;
+        self.resources_updated = false;
+        return changed;
+    }
+
+    /// Returns and clears whether the server emitted `notifications/resources/list_changed` (`#110`).
+    pub fn takeResourcesListChanged(self: *Client) bool {
+        const changed = self.resources_list_changed;
+        self.resources_list_changed = false;
+        return changed;
+    }
+
+    /// Returns and clears whether any resource change notification arrived (`#110`).
+    pub fn takeResourcesChanged(self: *Client) bool {
+        const u = self.takeResourcesUpdated();
+        const l = self.takeResourcesListChanged();
+        return u or l;
     }
 
     /// Non-blocking check for any asynchronous JSON-RPC notifications already queued on
@@ -275,6 +342,116 @@ pub const Client = struct {
             });
         }
         return out.toOwnedSlice(self.gpa);
+    }
+
+    /// Fetches available resources via `resources/list` (following optional `nextCursor`
+    /// pagination up to 16 pages, `#110`). Caller owns slice and each `ResourceInfo`.
+    pub fn listResources(self: *Client) Error![]ResourceInfo {
+        var out: std.ArrayList(ResourceInfo) = .empty;
+        errdefer {
+            for (out.items) |*r| r.deinit(self.gpa);
+            out.deinit(self.gpa);
+        }
+
+        var cursor: ?[]u8 = null;
+        defer if (cursor) |cur| self.gpa.free(cur);
+
+        var page: usize = 0;
+        while (page < 16) : (page += 1) {
+            const params = if (cursor) |cur| blk: {
+                const cur_json = try std.json.Stringify.valueAlloc(self.gpa, cur, .{});
+                defer self.gpa.free(cur_json);
+                break :blk try self.gpa.print("{{\"cursor\":{s}}}", .{cur_json});
+            } else try self.gpa.dupe(u8, "{}");
+            defer self.gpa.free(params);
+
+            const resp_line = try self.rpc("resources/list", params);
+            defer self.gpa.free(resp_line);
+
+            const parsed = std.json.parseFromSlice(std.json.Value, self.gpa, resp_line, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.ProtocolError,
+            };
+            defer parsed.deinit();
+            if (parsed.value != .object) return error.ProtocolError;
+            if (parsed.value.object.get("error") != null) return error.ServerError;
+            const res = parsed.value.object.get("result") orelse return error.ProtocolError;
+            if (res != .object) return error.ProtocolError;
+
+            if (res.object.get("resources")) |res_val| {
+                if (res_val != .array) return error.ProtocolError;
+                for (res_val.array.items) |item| {
+                    if (item != .object) continue;
+                    const uri_v = item.object.get("uri") orelse continue;
+                    if (uri_v != .string or uri_v.string.len == 0) continue;
+
+                    const name_s: []const u8 = if (item.object.get("name")) |nv|
+                        (if (nv == .string and nv.string.len > 0) nv.string else uri_v.string)
+                    else
+                        uri_v.string;
+
+                    const title_c: ?[]u8 = if (item.object.get("title")) |tv|
+                        (if (tv == .string and tv.string.len > 0) try self.gpa.dupe(u8, tv.string) else null)
+                    else
+                        null;
+                    errdefer if (title_c) |t| self.gpa.free(t);
+
+                    const desc_c: ?[]u8 = if (item.object.get("description")) |dv|
+                        (if (dv == .string and dv.string.len > 0) try self.gpa.dupe(u8, dv.string) else null)
+                    else
+                        null;
+                    errdefer if (desc_c) |d| self.gpa.free(d);
+
+                    const lm_c = try extractResourceLastModified(self.gpa, item.object);
+                    errdefer if (lm_c) |lm| self.gpa.free(lm);
+
+                    const uri_c = try self.gpa.dupe(u8, uri_v.string);
+                    errdefer self.gpa.free(uri_c);
+                    const name_c = try self.gpa.dupe(u8, name_s);
+                    errdefer self.gpa.free(name_c);
+
+                    try out.append(self.gpa, .{
+                        .uri = uri_c,
+                        .name = name_c,
+                        .title = title_c,
+                        .description = desc_c,
+                        .last_modified = lm_c,
+                    });
+                }
+            }
+
+            if (cursor) |old| {
+                self.gpa.free(old);
+                cursor = null;
+            }
+            if (res.object.get("nextCursor")) |nc| {
+                if (nc == .string and nc.string.len > 0) {
+                    cursor = try self.gpa.dupe(u8, nc.string);
+                    continue;
+                }
+            }
+            break;
+        }
+        return out.toOwnedSlice(self.gpa);
+    }
+
+    /// Subscribes to change notifications for `uri` via `resources/subscribe` (`#110`).
+    pub fn subscribeResource(self: *Client, uri: []const u8) Error!void {
+        const uri_json = try std.json.Stringify.valueAlloc(self.gpa, uri, .{});
+        defer self.gpa.free(uri_json);
+        const params = try self.gpa.print("{{\"uri\":{s}}}", .{uri_json});
+        defer self.gpa.free(params);
+
+        const resp_line = try self.rpc("resources/subscribe", params);
+        defer self.gpa.free(resp_line);
+
+        const parsed = std.json.parseFromSlice(std.json.Value, self.gpa, resp_line, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.ProtocolError,
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.ProtocolError;
+        if (parsed.value.object.get("error") != null) return error.ServerError;
     }
 
     /// Invokes `tools/call` for `tool_name` with raw JSON object `arguments_json`
@@ -437,8 +614,13 @@ pub const Client = struct {
 
     fn recordNotification(self: *Client, obj: std.json.ObjectMap) void {
         const mv = obj.get("method") orelse return;
-        if (mv == .string and std.mem.eql(u8, mv.string, "notifications/tools/list_changed")) {
+        if (mv != .string) return;
+        if (std.mem.eql(u8, mv.string, "notifications/tools/list_changed")) {
             self.tools_list_changed = true;
+        } else if (std.mem.eql(u8, mv.string, "notifications/resources/updated")) {
+            self.resources_updated = true;
+        } else if (std.mem.eql(u8, mv.string, "notifications/resources/list_changed")) {
+            self.resources_list_changed = true;
         }
     }
 
@@ -513,6 +695,26 @@ fn extractInstructionsRev(
         if (std.mem.eql(u8, key, "instructions_rev") or std.mem.endsWith(u8, key, "/instructions_rev")) {
             return formatRevValue(gpa, entry.value_ptr.*);
         }
+    }
+    return null;
+}
+
+fn extractResourceLastModified(gpa: Allocator, obj: std.json.ObjectMap) Allocator.Error!?[]u8 {
+    if (obj.get("annotations")) |ann| {
+        if (ann == .object) {
+            if (ann.object.get("lastModified")) |v| {
+                if (try formatRevValue(gpa, v)) |s| return s;
+            }
+            if (ann.object.get("last_modified")) |v| {
+                if (try formatRevValue(gpa, v)) |s| return s;
+            }
+        }
+    }
+    if (obj.get("lastModified")) |v| {
+        if (try formatRevValue(gpa, v)) |s| return s;
+    }
+    if (obj.get("last_modified")) |v| {
+        if (try formatRevValue(gpa, v)) |s| return s;
     }
     return null;
 }
@@ -665,4 +867,54 @@ test "MCP Client sends clientInfo/version, params._meta, reads instructions_rev 
     try std.testing.expectEqualStrings("2", res.instructions_rev.?);
     try std.testing.expect(client.takeToolsListChanged());
     try std.testing.expect(!client.takeToolsListChanged());
+}
+
+test "MCP Client parses capabilities.resources.subscribe, lists/subscribes resources, and tracks notifications (#110)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const mock_script =
+        \\while IFS= read -r line; do
+        \\  case "$line" in
+        \\    *'"method":"initialize"'*)
+        \\      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"resources":{"subscribe":true,"listChanged":true}},"instructions":"Essential rules."}}\n'
+        \\      ;;
+        \\    *'"method":"resources/list"'*)
+        \\      printf '{"jsonrpc":"2.0","id":2,"result":{"resources":[{"uri":"kb://entry/eng","name":"engineering-principles","title":"Engineering principles","annotations":{"lastModified":"2026-12-29T10:00:00Z"}},{"uri":"kb://entry/ops","name":"ops-rules","description":"Ops rules","lastModified":"2026-12-29T11:00:00Z"}]}}\n'
+        \\      ;;
+        \\    *'"method":"resources/subscribe"'*)
+        \\      printf '{"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":"kb://entry/eng"}}\n'
+        \\      printf '{"jsonrpc":"2.0","id":3,"result":{}}\n'
+        \\      printf '{"jsonrpc":"2.0","method":"notifications/resources/list_changed"}\n'
+        \\      ;;
+        \\  esac
+        \\done
+    ;
+
+    var client = try Client.connect(gpa, io, &.{ "/bin/sh", "-c", mock_script }, "/tmp");
+    defer client.deinit();
+    try std.testing.expect(client.resources_subscribe);
+
+    const res = try client.listResources();
+    defer {
+        for (res) |*r| r.deinit(gpa);
+        gpa.free(res);
+    }
+    try std.testing.expectEqual(@as(usize, 2), res.len);
+    try std.testing.expectEqualStrings("kb://entry/eng", res[0].uri);
+    try std.testing.expectEqualStrings("engineering-principles", res[0].name);
+    try std.testing.expectEqualStrings("Engineering principles", res[0].displayTitle().?);
+    try std.testing.expectEqualStrings("2026-12-29T10:00:00Z", res[0].last_modified.?);
+    try std.testing.expectEqualStrings("Ops rules", res[1].displayTitle().?);
+    try std.testing.expectEqualStrings("2026-12-29T11:00:00Z", res[1].last_modified.?);
+
+    try client.subscribeResource("kb://entry/eng");
+    try std.testing.expect(client.takeResourcesUpdated());
+    try std.testing.expect(!client.takeResourcesUpdated());
+
+    // Give child a moment to flush the trailing list_changed notification, then poll.
+    try io.sleep(.fromMilliseconds(20), .awake);
+    client.pollNotifications();
+    try std.testing.expect(client.takeResourcesListChanged());
+    try std.testing.expect(!client.takeResourcesChanged());
 }

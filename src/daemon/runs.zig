@@ -324,7 +324,7 @@ pub const SessionRun = struct {
                 "image",
             .image_step, .image_done => "image",
             .progress => ev.phase,
-            .steer_applied, .usage, .approval_resolved, .tool_end, .turn_done, .task_progress, .task_done, .resync, .image_plan, .image_version, .image_audit, .image_kept, .@"error" => null,
+            .steer_applied, .usage, .approval_resolved, .tool_end, .turn_done, .task_progress, .task_done, .resync, .notice, .image_plan, .image_version, .image_audit, .image_kept, .@"error" => null,
         };
         var emit_phase: ?[]const u8 = null;
         if (next_phase) |ph| {

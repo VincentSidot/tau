@@ -39,6 +39,8 @@ pub const vault = @import("vault.zig");
 pub const timeline = @import("timeline.zig");
 /// Per-session live progress wire types (`#100`, `neutrino#188`).
 pub const progress_wire = @import("progress.zig");
+/// Structured MCP resource snapshot and change-notice wire types (`#110`).
+pub const mcp_notice = @import("mcp_notice.zig");
 /// Canonical step category (`#50`).
 pub const StepKind = timeline.StepKind;
 /// Granular termination reason (`Neutrino #156` / `tau #30`).
@@ -148,6 +150,13 @@ pub const SessionNode = struct {
     duration_ms: ?u64 = null,
     thinking_ms: ?u64 = null,
     step: ?StepKind = null,
+    /// Optional structured notice discriminator on `.system` nodes (e.g. `"mcp_changed"`, `#110`).
+    notice: ?[]const u8 = null,
+    /// Optional structured MCP change metadata when `notice == "mcp_changed"` (`#110`).
+    mcp_changed: ?mcp_notice.McpChangedMeta = null,
+    /// Optional per-server MCP resource snapshots persisted on instruction & notice nodes (`#110`).
+    /// Never serialized to LLM prompts.
+    mcp_resources: ?[]const mcp_notice.ServerResourcesSnapshot = null,
 };
 
 /// Named branch pointer stored inside `<id>.refs.json`.
@@ -657,6 +666,10 @@ pub const TurnEvent = struct {
     h: ?u32 = null,
     /// Seed used for a finished picture (`image_done`, `#89`).
     seed: ?i64 = null,
+    /// Optional structured notice kind (e.g. `"mcp_changed"`, `#110`).
+    notice: ?[]const u8 = null,
+    /// Optional structured MCP change metadata when `notice == "mcp_changed"` (`#110`).
+    mcp_changed: ?mcp_notice.McpChangedMeta = null,
 };
 
 /// Discriminator for `TurnEvent` SSE payloads.
@@ -675,6 +688,7 @@ pub const EventKind = enum {
     task_progress,
     task_done,
     resync,
+    notice,
     image_plan,
     image_version,
     image_audit,
@@ -849,4 +863,5 @@ test {
     _ = dictated;
     _ = notify;
     _ = vault;
+    _ = mcp_notice;
 }

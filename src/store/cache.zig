@@ -126,6 +126,44 @@ pub fn cloneOwnedNodes(gpa: Allocator, src: []const protocol.SessionNode) Alloca
             };
         }
 
+        var cloned_mcp_changed: ?protocol.mcp_notice.McpChangedMeta = null;
+        if (n.mcp_changed) |mc| {
+            const entries = try a.alloc(protocol.mcp_notice.ChangedEntry, mc.entries.len);
+            for (mc.entries, 0..) |e, j| {
+                entries[j] = .{
+                    .uri = try a.dupe(u8, e.uri),
+                    .name = try a.dupe(u8, e.name),
+                    .title = if (e.title) |t| try a.dupe(u8, t) else null,
+                    .status = try a.dupe(u8, e.status),
+                };
+            }
+            cloned_mcp_changed = .{
+                .server = try a.dupe(u8, mc.server),
+                .entries = entries,
+            };
+        }
+
+        var cloned_mcp_res: ?[]const protocol.mcp_notice.ServerResourcesSnapshot = null;
+        if (n.mcp_resources) |srvs| {
+            const out_srvs = try a.alloc(protocol.mcp_notice.ServerResourcesSnapshot, srvs.len);
+            for (srvs, 0..) |srv, j| {
+                const res_list = try a.alloc(protocol.mcp_notice.ResourceSnapshot, srv.resources.len);
+                for (srv.resources, 0..) |r, k| {
+                    res_list[k] = .{
+                        .uri = try a.dupe(u8, r.uri),
+                        .name = try a.dupe(u8, r.name),
+                        .title = if (r.title) |t| try a.dupe(u8, t) else null,
+                        .last_modified = if (r.last_modified) |lm| try a.dupe(u8, lm) else null,
+                    };
+                }
+                out_srvs[j] = .{
+                    .server = try a.dupe(u8, srv.server),
+                    .resources = res_list,
+                };
+            }
+            cloned_mcp_res = out_srvs;
+        }
+
         out[i] = .{
             .id = try a.dupe(u8, n.id),
             .parent = if (n.parent) |p| try a.dupe(u8, p) else null,
@@ -145,6 +183,9 @@ pub fn cloneOwnedNodes(gpa: Allocator, src: []const protocol.SessionNode) Alloca
             .neutrino_ns = if (n.neutrino_ns) |ns| try a.dupe(u8, ns) else null,
             .heard_bytes = n.heard_bytes,
             .target_node_id = if (n.target_node_id) |t| try a.dupe(u8, t) else null,
+            .notice = if (n.notice) |nt| try a.dupe(u8, nt) else null,
+            .mcp_changed = cloned_mcp_changed,
+            .mcp_resources = cloned_mcp_res,
         };
     }
     return .{ .arena = arena, .nodes = out };

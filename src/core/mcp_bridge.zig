@@ -3,6 +3,7 @@
 //! `instructions` (e.g. `kerr` essential knowledge) for append-only injection.
 
 const std = @import("std");
+const protocol = @import("protocol");
 const tools = @import("tools");
 const mcp = @import("mcp");
 const mcp_pool_mod = @import("mcp_pool.zig");
@@ -14,6 +15,7 @@ const Allocator = std.mem.Allocator;
 /// One MCP tool mapped to its backing client connection.
 pub const Entry = struct {
     exposed_name: []u8,
+    server_name: []u8,
     remote_name: []u8,
     description: []u8,
     schema_json: []u8,
@@ -44,6 +46,12 @@ pub const McpBridge = struct {
     /// Session attribution context forwarded on `tools/call` when `.source` is configured (`#62`).
     session_id: ?[]u8 = null,
     model: ?[]u8 = null,
+    /// Optional arena owning `server_resources` and `initial_resources` slices (`#110`).
+    resources_arena: ?std.heap.ArenaAllocator = null,
+    /// Current resource lists for all servers declaring `capabilities.resources.subscribe` (`#110`).
+    server_resources: []const protocol.mcp_notice.ServerResourcesSnapshot = &.{},
+    /// Subset of `server_resources` for servers that contributed non-empty `instructions` (`#110`).
+    initial_resources: []const protocol.mcp_notice.ServerResourcesSnapshot = &.{},
 
     /// Populates a turn-scoped `McpBridge` view backed by the persistent `McpPool` (`#24`).
     pub fn fromPool(
@@ -81,9 +89,19 @@ pub const McpBridge = struct {
         if (snap.instructions.len > 0) {
             try b.instructions.appendSlice(gpa, snap.instructions);
         }
+        if (snap.server_resources.len > 0 or snap.initial_resources.len > 0) {
+            var r_arena = std.heap.ArenaAllocator.init(gpa);
+            errdefer r_arena.deinit();
+            const ra = r_arena.allocator();
+            b.server_resources = try cloneServerResourcesSlice(ra, snap.server_resources);
+            b.initial_resources = try cloneServerResourcesSlice(ra, snap.initial_resources);
+            b.resources_arena = r_arena;
+        }
         for (snap.entries) |e| {
             const exposed = try gpa.dupe(u8, e.exposed_name);
             errdefer gpa.free(exposed);
+            const srv_name = try gpa.dupe(u8, e.server_name);
+            errdefer gpa.free(srv_name);
             const remote = try gpa.dupe(u8, e.remote_name);
             errdefer gpa.free(remote);
             const desc = try gpa.dupe(u8, e.description);
@@ -92,6 +110,7 @@ pub const McpBridge = struct {
             errdefer gpa.free(schema);
             try b.entries.append(gpa, .{
                 .exposed_name = exposed,
+                .server_name = srv_name,
                 .remote_name = remote,
                 .description = desc,
                 .schema_json = schema,
@@ -147,6 +166,8 @@ pub const McpBridge = struct {
             for (list) |t| {
                 const exposed = try gpa.print("mcp_{s}_{s}", .{ srv.name, t.name });
                 errdefer gpa.free(exposed);
+                const srv_name = try gpa.dupe(u8, srv.name);
+                errdefer gpa.free(srv_name);
                 const remote = try gpa.dupe(u8, t.name);
                 errdefer gpa.free(remote);
                 const desc = try gpa.dupe(u8, t.description);
@@ -155,6 +176,7 @@ pub const McpBridge = struct {
                 errdefer gpa.free(schema);
                 try b.entries.append(gpa, .{
                     .exposed_name = exposed,
+                    .server_name = srv_name,
                     .remote_name = remote,
                     .description = desc,
                     .schema_json = schema,
@@ -168,11 +190,13 @@ pub const McpBridge = struct {
 
     /// Terminates all child MCP servers and frees all bridge memory.
     pub fn deinit(self: *McpBridge, gpa: Allocator) void {
+        if (self.resources_arena) |*ra| ra.deinit();
         if (self.session_id) |sid| gpa.free(sid);
         if (self.model) |m| gpa.free(m);
         self.instructions.deinit(gpa);
         for (self.entries.items) |e| {
             gpa.free(e.exposed_name);
+            gpa.free(e.server_name);
             gpa.free(e.remote_name);
             gpa.free(e.description);
             gpa.free(e.schema_json);
@@ -227,6 +251,29 @@ pub const McpBridge = struct {
         return .{ .output = try gpa.print("error: unknown mcp tool '{s}'", .{name}), .exit_code = 1 };
     }
 };
+
+fn cloneServerResourcesSlice(
+    a: Allocator,
+    src: []const protocol.mcp_notice.ServerResourcesSnapshot,
+) Allocator.Error![]const protocol.mcp_notice.ServerResourcesSnapshot {
+    const out = try a.alloc(protocol.mcp_notice.ServerResourcesSnapshot, src.len);
+    for (src, 0..) |srv, i| {
+        const res = try a.alloc(protocol.mcp_notice.ResourceSnapshot, srv.resources.len);
+        for (srv.resources, 0..) |r, j| {
+            res[j] = .{
+                .uri = try a.dupe(u8, r.uri),
+                .name = try a.dupe(u8, r.name),
+                .title = if (r.title) |t| try a.dupe(u8, t) else null,
+                .last_modified = if (r.last_modified) |lm| try a.dupe(u8, lm) else null,
+            };
+        }
+        out[i] = .{
+            .server = try a.dupe(u8, srv.server),
+            .resources = res,
+        };
+    }
+    return out;
+}
 
 test "McpBridge discovers tools, aggregates instructions, and routes calls" {
     const gpa = std.testing.allocator;

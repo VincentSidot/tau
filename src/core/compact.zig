@@ -370,6 +370,7 @@ fn reinjectMcpInstructions(
         .id = "",
         .kind = .system,
         .content = mcp_bridge.instructions.items,
+        .mcp_resources = if (mcp_bridge.initial_resources.len > 0) mcp_bridge.initial_resources else null,
     });
     gpa.free(head_id.*);
     head_id.* = inst_id;

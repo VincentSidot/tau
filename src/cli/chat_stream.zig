@@ -549,6 +549,16 @@ pub fn sseTurnWorker(
                     self.sent.append(self.gpa, own) catch self.gpa.free(own);
                 },
                 .resync => self.queue.putOneUncancelable(self.io, .{ .custom = .stale }) catch return,
+                .notice => {
+                    if (ev.notice) |kind| {
+                        if (std.mem.eql(u8, kind, protocol.mcp_notice.notice_mcp_changed)) {
+                            if (ev.mcp_changed) |mc| {
+                                const msg = protocol.mcp_notice.formatCompactNoticeAlloc(self.gpa, mc) catch return;
+                                self.queue.putOneUncancelable(self.io, .{ .custom = .{ .system_note = msg } }) catch self.gpa.free(msg);
+                            }
+                        }
+                    }
+                },
                 .image_plan, .image_version, .image_audit, .image_kept => {},
                 .usage => {
                     const pt = ev.prompt_tokens orelse 0;

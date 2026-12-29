@@ -149,6 +149,10 @@ const PooledServer = struct {
     instructions: ?[]u8 = null,
     instructions_rev: ?[]u8 = null,
     tools: std.ArrayList(PoolToolEntry) = .empty,
+    resources_subscribe: bool = false,
+    resources: std.ArrayList(mcp.ResourceInfo) = .empty,
+    resources_dirty: bool = false,
+    resources_list_dirty: bool = false,
     discovered: bool = false,
     needs_reload: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     reconnect_count: u32 = 0,
@@ -175,6 +179,8 @@ const PooledServer = struct {
         if (self.source_meta_key) |sk| gpa.free(sk);
         for (self.tools.items) |*t| t.deinit(gpa);
         self.tools.deinit(gpa);
+        for (self.resources.items) |*r| r.deinit(gpa);
+        self.resources.deinit(gpa);
         for (self.exec) |arg| gpa.free(arg);
         gpa.free(self.exec);
         gpa.free(self.cwd);
@@ -183,11 +189,15 @@ const PooledServer = struct {
     }
 };
 
-/// Lightweight snapshot of pooled MCP entries & aggregated instructions for a turn.
+/// Lightweight snapshot of pooled MCP entries, instructions, and subscribed resource lists for a turn.
 pub const TurnMcpSnapshot = struct {
     arena: std.heap.ArenaAllocator,
     entries: []PoolToolEntry,
     instructions: []const u8,
+    /// Current resources for every server advertising `capabilities.resources.subscribe` (`#110`).
+    server_resources: []protocol.mcp_notice.ServerResourcesSnapshot = &.{},
+    /// Subset of `server_resources` for servers that contributed non-empty `instructions` (`#110`).
+    initial_resources: []protocol.mcp_notice.ServerResourcesSnapshot = &.{},
 
     /// Releases arena memory (underlying live MCP connections remain in `McpPool`).
     pub fn deinit(self: *TurnMcpSnapshot) void {
@@ -457,6 +467,10 @@ pub const McpPool = struct {
         errdefer entries.deinit(a);
         var inst_buf: std.ArrayList(u8) = .empty;
         errdefer inst_buf.deinit(a);
+        var srv_res_list: std.ArrayList(protocol.mcp_notice.ServerResourcesSnapshot) = .empty;
+        errdefer srv_res_list.deinit(a);
+        var init_res_list: std.ArrayList(protocol.mcp_notice.ServerResourcesSnapshot) = .empty;
+        errdefer init_res_list.deinit(a);
 
         _ = try self.pruneRemovedServers(specs, cwd);
 
@@ -471,6 +485,13 @@ pub const McpPool = struct {
             if (srv.client) |*c| {
                 c.pollNotifications();
                 if (c.takeToolsListChanged()) srv.needs_reload.store(true, .release);
+                const r_upd = c.takeResourcesUpdated();
+                const r_lst = c.takeResourcesListChanged();
+                if (r_upd or r_lst) {
+                    srv.needs_reload.store(true, .release);
+                    srv.resources_dirty = true;
+                    if (r_lst) srv.resources_list_dirty = true;
+                }
             }
 
             if (!srv.discovered or (opts.allow_reload and srv.needs_reload.load(.acquire))) {
@@ -482,11 +503,32 @@ pub const McpPool = struct {
                         if (!srv.discovered) continue;
                     },
                 };
+            } else if (srv.resources_dirty and srv.resources_subscribe and srv.client != null) {
+                try self.refreshServerResourcesLocked(srv);
             }
             if (srv.instructions) |ins| {
                 if (ins.len > 0) {
                     if (inst_buf.items.len > 0) try inst_buf.appendSlice(a, "\n\n");
                     try inst_buf.print(a, "[MCP:{s} instructions]\n{s}", .{ srv.name, ins });
+                }
+            }
+            if (srv.resources_subscribe) {
+                const res_snap = try a.alloc(protocol.mcp_notice.ResourceSnapshot, srv.resources.items.len);
+                for (srv.resources.items, 0..) |r, ri| {
+                    res_snap[ri] = .{
+                        .uri = try a.dupe(u8, r.uri),
+                        .name = try a.dupe(u8, r.name),
+                        .title = if (r.displayTitle()) |t| try a.dupe(u8, t) else null,
+                        .last_modified = if (r.last_modified) |lm| try a.dupe(u8, lm) else null,
+                    };
+                }
+                const entry_snap: protocol.mcp_notice.ServerResourcesSnapshot = .{
+                    .server = try a.dupe(u8, srv.name),
+                    .resources = res_snap,
+                };
+                try srv_res_list.append(a, entry_snap);
+                if (srv.instructions) |ins| {
+                    if (ins.len > 0) try init_res_list.append(a, entry_snap);
                 }
             }
             for (srv.tools.items) |t| {
@@ -504,6 +546,8 @@ pub const McpPool = struct {
             .arena = arena,
             .entries = try entries.toOwnedSlice(a),
             .instructions = try inst_buf.toOwnedSlice(a),
+            .server_resources = try srv_res_list.toOwnedSlice(a),
+            .initial_resources = try init_res_list.toOwnedSlice(a),
         };
     }
 
@@ -590,6 +634,13 @@ pub const McpPool = struct {
                 })) |res| {
                     if (srv.client.?.takeToolsListChanged()) {
                         srv.needs_reload.store(true, .release);
+                    }
+                    const r_upd = srv.client.?.takeResourcesUpdated();
+                    const r_lst = srv.client.?.takeResourcesListChanged();
+                    if (r_upd or r_lst) {
+                        srv.needs_reload.store(true, .release);
+                        srv.resources_dirty = true;
+                        if (r_lst) srv.resources_list_dirty = true;
                     }
                     if (res.instructions_rev) |rev| {
                         const changed = if (srv.instructions_rev) |known| !std.mem.eql(u8, known, rev) else true;
@@ -729,7 +780,26 @@ pub const McpPool = struct {
             for (list) |*t| t.deinit(self.gpa);
             self.gpa.free(list);
         }
-        // Clear startup deadline now that handshake + tools/list succeeded.
+
+        var fresh_resources: ?[]mcp.ResourceInfo = null;
+        errdefer if (fresh_resources) |fr| {
+            for (fr) |*r| r.deinit(self.gpa);
+            self.gpa.free(fr);
+        };
+        if (client.resources_subscribe) {
+            if (client.listResources()) |rlist| {
+                fresh_resources = rlist;
+                for (rlist) |r| {
+                    client.subscribeResource(r.uri) catch |err| {
+                        log.debug("mcp pool '{s}' subscribe '{s}' failed: {t}", .{ srv.name, r.uri, err });
+                    };
+                }
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => log.debug("mcp pool '{s}' initial resources/list failed: {t}", .{ srv.name, err }),
+            }
+        }
+        // Clear startup deadline now that handshake + discovery succeeded.
         client.read_deadline_ns = null;
 
         if (srv.instructions) |old| self.gpa.free(old);
@@ -770,11 +840,61 @@ pub const McpPool = struct {
                 .mode = srv.mode,
             });
         }
+        for (srv.resources.items) |*old| old.deinit(self.gpa);
+        srv.resources.clearRetainingCapacity();
+        srv.resources_subscribe = client.resources_subscribe;
+        srv.resources_dirty = client.takeResourcesUpdated();
+        srv.resources_list_dirty = client.takeResourcesListChanged();
+        if (srv.resources_list_dirty) srv.resources_dirty = true;
+        if (fresh_resources) |fr| {
+            try srv.resources.ensureTotalCapacity(self.gpa, fr.len);
+            for (fr) |r| srv.resources.appendAssumeCapacity(r);
+            self.gpa.free(fr);
+            fresh_resources = null;
+        }
         if (srv.client) |*old| old.deinit();
         srv.client = client;
         srv.discovered = true;
         srv.needs_reload.store(false, .release);
         self.emitChanged("ready", srv.name);
+    }
+
+    fn refreshServerResourcesLocked(self: *McpPool, srv: *PooledServer) Allocator.Error!void {
+        const c = if (srv.client) |*cl| cl else return;
+        const fresh = c.listResources() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                log.debug("mcp pool '{s}' resources/list refresh failed: {t}", .{ srv.name, err });
+                return;
+            },
+        };
+        if (srv.resources_list_dirty) {
+            for (fresh) |r| {
+                var already = false;
+                for (srv.resources.items) |old| {
+                    if (std.mem.eql(u8, old.uri, r.uri)) {
+                        already = true;
+                        break;
+                    }
+                }
+                if (!already) {
+                    c.subscribeResource(r.uri) catch |err| {
+                        log.debug("mcp pool '{s}' subscribe '{s}' failed: {t}", .{ srv.name, r.uri, err });
+                    };
+                }
+            }
+        }
+        for (srv.resources.items) |*old| old.deinit(self.gpa);
+        srv.resources.clearRetainingCapacity();
+        srv.resources.ensureTotalCapacity(self.gpa, fresh.len) catch |err| {
+            for (fresh) |*r| r.deinit(self.gpa);
+            self.gpa.free(fresh);
+            return err;
+        };
+        for (fresh) |r| srv.resources.appendAssumeCapacity(r);
+        self.gpa.free(fresh);
+        srv.resources_dirty = false;
+        srv.resources_list_dirty = false;
     }
 
     fn recordFailureLocked(self: *McpPool, srv: *PooledServer, err: anyerror) void {
@@ -812,137 +932,4 @@ fn makeServerKey(gpa: Allocator, spec: tools.config.McpServerSpec, effective_cwd
     }
     for (spec.exec) |arg| try out.print(gpa, "|{s}", .{arg});
     return out.toOwnedSlice(gpa);
-}
-
-test "McpPool reuses persistent child across calls and survives reconnect" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const script =
-        \\while IFS= read -r line; do
-        \\  case "$line" in
-        \\    *'"method":"initialize"'*)
-        \\      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","instructions":"Pooled rule."}}\n'
-        \\      ;;
-        \\    *'"method":"tools/list"'*)
-        \\      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ping","description":"Ping","inputSchema":{"type":"object","properties":{}}}]}}\n'
-        \\      ;;
-        \\    *'"method":"tools/call"'*)
-        \\      printf '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"pong"}]}}\n'
-        \\      ;;
-        \\  esac
-        \\done
-    ;
-    const argv = [_][]const u8{ "/bin/sh", "-c", script };
-    const specs = [_]tools.config.McpServerSpec{.{ .name = "demo", .exec = &argv, .mode = .eval }};
-
-    var pool = McpPool.init(gpa, io);
-    defer pool.deinit();
-
-    var snap1 = try pool.syncAndSnapshot(gpa, &specs, "/tmp");
-    defer snap1.deinit();
-    try std.testing.expectEqual(@as(usize, 1), snap1.entries.len);
-    try std.testing.expectEqual(tools.config.McpMode.eval, snap1.entries[0].mode);
-    try std.testing.expectEqual(@as(usize, 1), pool.serverCount());
-
-    var snap2 = try pool.syncAndSnapshot(gpa, &specs, "/tmp");
-    defer snap2.deinit();
-    try std.testing.expectEqual(@as(usize, 1), pool.serverCount());
-
-    var res = try pool.callTool(gpa, "mcp_demo_ping", "{}");
-    defer res.deinit(gpa);
-    try std.testing.expectEqual(@as(i32, 0), res.exit_code);
-    try std.testing.expectEqualStrings("pong", res.output);
-}
-
-test "McpPool scope .global shares one child across cwds while .cwd isolates per dir (#58)" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    var dir_a = std.testing.tmpDir(.{});
-    defer dir_a.cleanup();
-    const path_a = try dir_a.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(path_a);
-
-    var dir_b = std.testing.tmpDir(.{});
-    defer dir_b.cleanup();
-    const path_b = try dir_b.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(path_b);
-
-    const script =
-        \\while IFS= read -r line; do
-        \\  case "$line" in
-        \\    *'"method":"initialize"'*)
-        \\      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","instructions":"Global KB."}}\n'
-        \\      ;;
-        \\    *'"method":"tools/list"'*)
-        \\      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ping","description":"Ping","inputSchema":{"type":"object","properties":{}}}]}}\n'
-        \\      ;;
-        \\  esac
-        \\done
-    ;
-    const argv = [_][]const u8{ "/bin/sh", "-c", script };
-    const global_specs = [_]tools.config.McpServerSpec{.{ .name = "kerr", .exec = &argv, .mode = .eval, .scope = .global }};
-    const merged_specs = [_]tools.config.McpServerSpec{
-        .{ .name = "kerr", .exec = &argv, .mode = .eval, .scope = .global },
-        .{ .name = "local", .exec = &argv, .mode = .direct, .scope = .cwd },
-    };
-
-    var pool = McpPool.init(gpa, io);
-    defer pool.deinit();
-
-    var snap_a = try pool.syncAndSnapshot(gpa, &global_specs, path_a);
-    defer snap_a.deinit();
-    var snap_b = try pool.syncAndSnapshot(gpa, &global_specs, path_b);
-    defer snap_b.deinit();
-    try std.testing.expectEqual(@as(usize, 1), pool.serverCount());
-
-    var cwd_snap_a = try pool.syncAndSnapshot(gpa, &merged_specs, path_a);
-    defer cwd_snap_a.deinit();
-    var cwd_snap_b = try pool.syncAndSnapshot(gpa, &merged_specs, path_b);
-    defer cwd_snap_b.deinit();
-    try std.testing.expectEqual(@as(usize, 3), pool.serverCount());
-}
-
-test "McpPool propagates result.isError as exit_code=1 without reconnecting (#58)" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    const script =
-        \\cid=2
-        \\while IFS= read -r line; do
-        \\  case "$line" in
-        \\    *'"method":"initialize"'*)
-        \\      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05"}}\n'
-        \\      ;;
-        \\    *'"method":"tools/list"'*)
-        \\      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"knowledge","description":"KB","inputSchema":{"type":"object","properties":{}}}]}}\n'
-        \\      ;;
-        \\    *'"method":"tools/call"'*)
-        \\      cid=$((cid + 1))
-        \\      printf '%s%d%s\n' '{"jsonrpc":"2.0","id":' "$cid" ',"result":{"isError":true,"content":[{"type":"text","text":"dlp_violation"}]}}'
-        \\      ;;
-        \\  esac
-        \\done
-    ;
-    const argv = [_][]const u8{ "/bin/sh", "-c", script };
-    const specs = [_]tools.config.McpServerSpec{.{ .name = "kerr", .exec = &argv, .mode = .eval, .scope = .global }};
-
-    var pool = McpPool.init(gpa, io);
-    defer pool.deinit();
-
-    var snap = try pool.syncAndSnapshot(gpa, &specs, "/tmp");
-    defer snap.deinit();
-
-    var r1 = try pool.callTool(gpa, "mcp_kerr_knowledge", "{}");
-    defer r1.deinit(gpa);
-    try std.testing.expectEqual(@as(i32, 1), r1.exit_code);
-    try std.testing.expectEqualStrings("dlp_violation", r1.output);
-    try std.testing.expectEqual(@as(u32, 0), pool.servers.items[0].reconnect_count);
-
-    // Second call must hit the same warm process (no kill/reconnect on tool-level error).
-    var r2 = try pool.callTool(gpa, "mcp_kerr_knowledge", "{}");
-    defer r2.deinit(gpa);
-    try std.testing.expectEqual(@as(i32, 1), r2.exit_code);
-    try std.testing.expectEqualStrings("dlp_violation", r2.output);
-    try std.testing.expectEqual(@as(u32, 0), pool.servers.items[0].reconnect_count);
 }

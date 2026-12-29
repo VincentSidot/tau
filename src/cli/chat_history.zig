@@ -107,7 +107,22 @@ pub fn populateHistoryFromDetail(
     for (chain.items) |idx| {
         const node = detail.nodes[idx];
         switch (node.kind) {
-            .meta, .system, .heard => {},
+            .meta, .heard => {},
+            .system => {
+                if (node.notice) |kind| {
+                    if (std.mem.eql(u8, kind, protocol.mcp_notice.notice_mcp_changed)) {
+                        if (node.mcp_changed) |mc| {
+                            prev_was_asst_turn = false;
+                            const line = try protocol.mcp_notice.formatCompactNoticeAlloc(gpa, mc);
+                            defer gpa.free(line);
+                            var e: chat_stream.ChatEntry = .{ .role = .system };
+                            errdefer e.deinit(gpa);
+                            try e.text.appendSlice(gpa, line);
+                            try entries.append(gpa, e);
+                        }
+                    }
+                }
+            },
             .compact => {
                 prev_was_asst_turn = false;
                 if (node.content) |txt| {
@@ -205,4 +220,47 @@ pub fn reloadSessionHistory(model: *chat_tui.ChatTuiModel) void {
     model.doc_version +%= 1;
     model.pictures_wanted = true;
     model.join_wanted = true;
+}
+
+test "#110: populateHistoryFromDetail renders structured mcp_changed notice as compact system line" {
+    const gpa = std.testing.allocator;
+    const entries_meta = [_]protocol.mcp_notice.ChangedEntry{.{
+        .uri = "kerr://entry/eng",
+        .name = "engineering-principles",
+        .title = "Engineering principles",
+        .status = "changed",
+    }};
+    const nodes = [_]protocol.SessionNode{
+        .{ .id = "n0", .kind = .meta },
+        .{ .id = "n1", .parent = "n0", .kind = .system, .content = "System prompt" },
+        .{ .id = "n2", .parent = "n1", .kind = .system, .content = "[MCP:kerr instructions]\nold" },
+        .{ .id = "n3", .parent = "n2", .kind = .user, .content = "Hello" },
+        .{ .id = "n4", .parent = "n3", .kind = .assistant, .content = "Hi" },
+        .{
+            .id = "n5",
+            .parent = "n4",
+            .kind = .system,
+            .content = "Free text ignored by UI",
+            .notice = protocol.mcp_notice.notice_mcp_changed,
+            .mcp_changed = .{ .server = "kerr", .entries = &entries_meta },
+        },
+        .{ .id = "n6", .parent = "n5", .kind = .user, .content = "Next" },
+    };
+    const detail: protocol.SessionDetailResponse = .{
+        .summary = .{ .id = "s-1", .cwd = "/tmp", .model = "m", .head = "n6", .node_count = 7, .created_ts = 1 },
+        .nodes = &nodes,
+    };
+
+    var out: std.ArrayList(chat_stream.ChatEntry) = .empty;
+    defer {
+        for (out.items) |*e| e.deinit(gpa);
+        out.deinit(gpa);
+    }
+    try populateHistoryFromDetail(gpa, detail, "main", &out);
+    try std.testing.expectEqual(@as(usize, 4), out.items.len);
+    try std.testing.expect(out.items[0].role == .user);
+    try std.testing.expect(out.items[1].role == .assistant);
+    try std.testing.expect(out.items[2].role == .system);
+    try std.testing.expectEqualStrings("[kerr] updated \"Engineering principles\"", out.items[2].text.items);
+    try std.testing.expect(out.items[3].role == .user);
 }

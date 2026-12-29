@@ -652,3 +652,141 @@ test "#98: direct MCP tool call unwraps stringified array<object> params like ke
     }
     try std.testing.expect(saw_ok);
 }
+
+test "McpPool reuses persistent child across calls and survives reconnect" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const tools = @import("tools");
+    const McpPool = core.mcp_pool_mod.McpPool;
+    const script =
+        \\while IFS= read -r line; do
+        \\  case "$line" in
+        \\    *'"method":"initialize"'*)
+        \\      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","instructions":"Pooled rule."}}\n'
+        \\      ;;
+        \\    *'"method":"tools/list"'*)
+        \\      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ping","description":"Ping","inputSchema":{"type":"object","properties":{}}}]}}\n'
+        \\      ;;
+        \\    *'"method":"tools/call"'*)
+        \\      printf '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"pong"}]}}\n'
+        \\      ;;
+        \\  esac
+        \\done
+    ;
+    const argv = [_][]const u8{ "/bin/sh", "-c", script };
+    const specs = [_]tools.config.McpServerSpec{.{ .name = "demo", .exec = &argv, .mode = .eval }};
+
+    var pool = McpPool.init(gpa, io);
+    defer pool.deinit();
+
+    var snap1 = try pool.syncAndSnapshot(gpa, &specs, "/tmp");
+    defer snap1.deinit();
+    try std.testing.expectEqual(@as(usize, 1), snap1.entries.len);
+    try std.testing.expectEqual(tools.config.McpMode.eval, snap1.entries[0].mode);
+    try std.testing.expectEqual(@as(usize, 1), pool.serverCount());
+
+    var snap2 = try pool.syncAndSnapshot(gpa, &specs, "/tmp");
+    defer snap2.deinit();
+    try std.testing.expectEqual(@as(usize, 1), pool.serverCount());
+
+    var res = try pool.callTool(gpa, "mcp_demo_ping", "{}");
+    defer res.deinit(gpa);
+    try std.testing.expectEqual(@as(i32, 0), res.exit_code);
+    try std.testing.expectEqualStrings("pong", res.output);
+}
+
+test "McpPool scope .global shares one child across cwds while .cwd isolates per dir (#58)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const tools = @import("tools");
+    const McpPool = core.mcp_pool_mod.McpPool;
+
+    var dir_a = std.testing.tmpDir(.{});
+    defer dir_a.cleanup();
+    const path_a = try dir_a.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path_a);
+
+    var dir_b = std.testing.tmpDir(.{});
+    defer dir_b.cleanup();
+    const path_b = try dir_b.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path_b);
+
+    const script =
+        \\while IFS= read -r line; do
+        \\  case "$line" in
+        \\    *'"method":"initialize"'*)
+        \\      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","instructions":"Global KB."}}\n'
+        \\      ;;
+        \\    *'"method":"tools/list"'*)
+        \\      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ping","description":"Ping","inputSchema":{"type":"object","properties":{}}}]}}\n'
+        \\      ;;
+        \\  esac
+        \\done
+    ;
+    const argv = [_][]const u8{ "/bin/sh", "-c", script };
+    const global_specs = [_]tools.config.McpServerSpec{.{ .name = "kerr", .exec = &argv, .mode = .eval, .scope = .global }};
+    const merged_specs = [_]tools.config.McpServerSpec{
+        .{ .name = "kerr", .exec = &argv, .mode = .eval, .scope = .global },
+        .{ .name = "local", .exec = &argv, .mode = .direct, .scope = .cwd },
+    };
+
+    var pool = McpPool.init(gpa, io);
+    defer pool.deinit();
+
+    var snap_a = try pool.syncAndSnapshot(gpa, &global_specs, path_a);
+    defer snap_a.deinit();
+    var snap_b = try pool.syncAndSnapshot(gpa, &global_specs, path_b);
+    defer snap_b.deinit();
+    try std.testing.expectEqual(@as(usize, 1), pool.serverCount());
+
+    var cwd_snap_a = try pool.syncAndSnapshot(gpa, &merged_specs, path_a);
+    defer cwd_snap_a.deinit();
+    var cwd_snap_b = try pool.syncAndSnapshot(gpa, &merged_specs, path_b);
+    defer cwd_snap_b.deinit();
+    try std.testing.expectEqual(@as(usize, 3), pool.serverCount());
+}
+
+test "McpPool propagates result.isError as exit_code=1 without reconnecting (#58)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const tools = @import("tools");
+    const McpPool = core.mcp_pool_mod.McpPool;
+
+    const script =
+        \\cid=2
+        \\while IFS= read -r line; do
+        \\  case "$line" in
+        \\    *'"method":"initialize"'*)
+        \\      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05"}}\n'
+        \\      ;;
+        \\    *'"method":"tools/list"'*)
+        \\      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"knowledge","description":"KB","inputSchema":{"type":"object","properties":{}}}]}}\n'
+        \\      ;;
+        \\    *'"method":"tools/call"'*)
+        \\      cid=$((cid + 1))
+        \\      printf '%s%d%s\n' '{"jsonrpc":"2.0","id":' "$cid" ',"result":{"isError":true,"content":[{"type":"text","text":"dlp_violation"}]}}'
+        \\      ;;
+        \\  esac
+        \\done
+    ;
+    const argv = [_][]const u8{ "/bin/sh", "-c", script };
+    const specs = [_]tools.config.McpServerSpec{.{ .name = "kerr", .exec = &argv, .mode = .eval, .scope = .global }};
+
+    var pool = McpPool.init(gpa, io);
+    defer pool.deinit();
+
+    var snap = try pool.syncAndSnapshot(gpa, &specs, "/tmp");
+    defer snap.deinit();
+
+    var r1 = try pool.callTool(gpa, "mcp_kerr_knowledge", "{}");
+    defer r1.deinit(gpa);
+    try std.testing.expectEqual(@as(i32, 1), r1.exit_code);
+    try std.testing.expectEqualStrings("dlp_violation", r1.output);
+    try std.testing.expectEqual(@as(u32, 0), pool.servers.items[0].reconnect_count);
+
+    var r2 = try pool.callTool(gpa, "mcp_kerr_knowledge", "{}");
+    defer r2.deinit(gpa);
+    try std.testing.expectEqual(@as(i32, 1), r2.exit_code);
+    try std.testing.expectEqualStrings("dlp_violation", r2.output);
+    try std.testing.expectEqual(@as(u32, 0), pool.servers.items[0].reconnect_count);
+}

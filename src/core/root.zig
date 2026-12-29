@@ -25,6 +25,8 @@ const compact_mod = @import("compact.zig");
 pub const workspace_pool_mod = @import("workspace_pool.zig");
 /// Persistent daemon-lifetime lazy-connect MCP stdio pool (`#24`).
 pub const mcp_pool_mod = @import("mcp_pool.zig");
+/// Open-thread MCP resource change detection and one-line notice formatting (`#110`).
+pub const mcp_notice_mod = @import("mcp_notice.zig");
 /// Core `eval` Clojure-EDN host bridge (`#22`).
 pub const eval_bridge_mod = @import("eval_bridge.zig");
 /// 3-scope shell permissions pool, `POST /v1/judge` client & interactive approvals (`#26`).
@@ -317,16 +319,47 @@ pub const Engine = struct {
         try judge_mod.syncVoidPermissions(self, gpa, session_id, owned_refs.refs.cwd);
         try judge_mod.syncVoidStatus(self, gpa, session_id, owned_refs.refs, target_branch);
         const turn_num = self.workspaces.bumpTurn(session_id);
+        const is_priv = protocol.isPrivateSessionId(session_id);
+        var resolved_tools = try tool_dispatch.resolveTurnTools(self, gpa, &cfg, &mcp_bridge, owned_refs.refs, req, eff, is_priv);
+        defer resolved_tools.deinit(gpa);
+        const schemas = resolved_tools.schemas;
+        const eff_tool_mode = resolved_tools.tool_mode;
+        const eff_allowed_tools = resolved_tools.allowed_tools;
+        const llm_allowed_tools = resolved_tools.llm_allowed_tools;
 
         // Append-only MCP essential instructions injection on the first user turn
         // of a fresh session (keeps position-0 system prompt `n1` immutable for 100% KV hit).
-        if (mcp_bridge.instructions.items.len > 0 and owned_refs.refs.next_seq == 2) {
-            const inst_id = try self.store.appendNodeOnBranch(session_id, target_branch, null, .{
-                .id = "",
-                .kind = .system,
-                .content = mcp_bridge.instructions.items,
-            });
-            gpa.free(inst_id);
+        if (owned_refs.refs.next_seq == 2) {
+            if (owned_refs.refs.first_turn_tools == null) {
+                self.store.patchMetadata(session_id, .{
+                    .first_turn_tools = .{ .set = resolved_tools.schemas.len > 0 },
+                }) catch |err| {
+                    log.debug("recording first_turn_tools skipped: {t}", .{err});
+                };
+            }
+            if (mcp_bridge.instructions.items.len > 0) {
+                const inst_id = try self.store.appendNodeOnBranch(session_id, target_branch, null, .{
+                    .id = "",
+                    .kind = .system,
+                    .content = mcp_bridge.instructions.items,
+                    .mcp_resources = if (mcp_bridge.initial_resources.len > 0) mcp_bridge.initial_resources else null,
+                });
+                gpa.free(inst_id);
+            }
+        } else {
+            // Append one-line notice right before this user message if any subscribed
+            // MCP server's essential resources changed since the thread's last snapshot (`#110`).
+            try mcp_notice_mod.emitOpenThreadNotices(
+                self,
+                gpa,
+                session_id,
+                target_branch,
+                &mcp_bridge,
+                eff_tool_mode,
+                eff_allowed_tools,
+                is_priv,
+                sink,
+            );
         }
 
         // Emit any runtime permission guard toggle (`disabled` on <-> off) as a genuine
@@ -371,21 +404,6 @@ pub const Engine = struct {
         if (eff.vram_mib) |vm| {
             _ = client.setVramFreeMib(gpa, vm, false);
         }
-
-        const is_priv = protocol.isPrivateSessionId(session_id);
-        var resolved_tools = try tool_dispatch.resolveTurnTools(self, gpa, &cfg, &mcp_bridge, owned_refs.refs, req, eff, is_priv);
-        defer resolved_tools.deinit(gpa);
-        if (owned_refs.refs.next_seq == 2 and owned_refs.refs.first_turn_tools == null) {
-            self.store.patchMetadata(session_id, .{
-                .first_turn_tools = .{ .set = resolved_tools.schemas.len > 0 },
-            }) catch |err| {
-                log.debug("recording first_turn_tools skipped: {t}", .{err});
-            };
-        }
-        const schemas = resolved_tools.schemas;
-        const eff_tool_mode = resolved_tools.tool_mode;
-        const eff_allowed_tools = resolved_tools.allowed_tools;
-        const llm_allowed_tools = resolved_tools.llm_allowed_tools;
 
         const max_steps: ?u32 = if (req.max_steps) |m| (if (m > 0) m else null) else null;
         var steps: u32 = 0;
@@ -955,6 +973,7 @@ test {
     _ = progress_mod;
     _ = mcp_bridge_mod;
     _ = mcp_pool_mod;
+    _ = mcp_notice_mod;
     _ = @import("mcp_coerce.zig");
     _ = judge_mod;
     _ = tasks_mod;
@@ -973,6 +992,7 @@ test {
     _ = @import("tests_autonomy.zig");
     _ = @import("tests_mcp.zig");
     _ = @import("tests_modes_109.zig");
+    _ = @import("tests_mcp_110.zig");
     _ = step_kind;
     _ = search;
 }
