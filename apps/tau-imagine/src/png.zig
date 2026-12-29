@@ -199,6 +199,46 @@ pub fn layerCoveragePercent(dst_w: u32, dst_h: u32, fg_w: u32, fg_h: u32, x_norm
     return @intCast((vis_w * vis_h * 100) / canvas_area);
 }
 
+/// Overflow metrics when placing an RGBA layer onto a background canvas (`#120`).
+pub const LayerOverflow = struct {
+    /// Percentage (0..100) of the scaled layer's area that falls outside the canvas.
+    outside_percent: u32,
+    /// Scale factor that fits the entire layer inside the canvas from `(x_norm, y_norm)`.
+    fit_scale: f32,
+};
+
+/// Computes how much of `fg` placed at `(x_norm, y_norm)` scaled by `scale` falls outside `dst` (`#120`).
+pub fn measureLayerOverflow(
+    dst_w: u32,
+    dst_h: u32,
+    fg_w: u32,
+    fg_h: u32,
+    x_norm: u32,
+    y_norm: u32,
+    scale: f32,
+) LayerOverflow {
+    if (dst_w == 0 or dst_h == 0 or fg_w == 0 or fg_h == 0) {
+        return .{ .outside_percent = 0, .fit_scale = 1.0 };
+    }
+    const s = std.math.clamp(scale, 0.05, 2.0);
+    const out_w: u64 = @max(1, @as(u64, @intFromFloat(@round(@as(f32, @floatFromInt(fg_w)) * s))));
+    const out_h: u64 = @max(1, @as(u64, @intFromFloat(@round(@as(f32, @floatFromInt(fg_h)) * s))));
+    const x0: u64 = (@as(u64, @min(x_norm, 1000)) * dst_w) / 1000;
+    const y0: u64 = (@as(u64, @min(y_norm, 1000)) * dst_h) / 1000;
+    const avail_w: u64 = if (x0 >= dst_w) 0 else @as(u64, dst_w) - x0;
+    const avail_h: u64 = if (y0 >= dst_h) 0 else @as(u64, dst_h) - y0;
+    const vis_w: u64 = @min(out_w, avail_w);
+    const vis_h: u64 = @min(out_h, avail_h);
+    const total_area: u64 = out_w * out_h;
+    const vis_area: u64 = vis_w * vis_h;
+    const out_area: u64 = total_area -| vis_area;
+    const outside_pct: u32 = if (total_area == 0) 0 else @intCast((out_area * 100 + total_area / 2) / total_area);
+    const fit_w: f32 = @as(f32, @floatFromInt(avail_w)) / @as(f32, @floatFromInt(fg_w));
+    const fit_h: f32 = @as(f32, @floatFromInt(avail_h)) / @as(f32, @floatFromInt(fg_h));
+    const fit_s: f32 = std.math.clamp(@min(fit_w, fit_h), 0.05, 2.0);
+    return .{ .outside_percent = outside_pct, .fit_scale = fit_s };
+}
+
 /// Alpha-over composites an `RgbaImage` foreground onto `dst` (`RgbImage`) at normalized
 /// `0..1000` top-left position `(x_norm, y_norm)` scaled by `scale` (`0.05..2.0`, `tau#16`).
 pub fn compositeRgbaOver(dst: *RgbImage, fg: RgbaImage, x_norm: u32, y_norm: u32, scale: f32) void {

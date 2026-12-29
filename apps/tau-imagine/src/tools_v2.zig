@@ -75,6 +75,9 @@ fn execComposeLayers(
     };
     defer canvas.deinit(gpa);
 
+    var overflow_notes: std.ArrayList(u8) = .empty;
+    defer overflow_notes.deinit(gpa);
+
     for (args.layers) |layer| {
         const l_raw = art.readSourceBytes(gpa, ctx.io, ctx.backend, ctx.session_id, layer.source) catch |err| {
             return .{ .output = try gpa.print("error: cannot read layer '{s}': {t}", .{ layer.source, err }), .exit_code = 2 };
@@ -97,6 +100,19 @@ fn execComposeLayers(
                 ),
                 .exit_code = 2,
             };
+        }
+
+        // `#120`: When a layer overflows the background at the asked scale, allow it (cropping can be
+        // wanted) but tell the director plainly with the scale that would fit.
+        const ov = art.png.measureLayerOverflow(canvas.width, canvas.height, fg.width, fg.height, layer.x, layer.y, layer.scale);
+        if (ov.outside_percent > 0) {
+            var sbuf: [24]u8 = undefined;
+            const fit_str = formatScaleShort(&sbuf, ov.fit_scale);
+            try overflow_notes.print(
+                gpa,
+                " (note: layer {s} is {d}x{d}, {d}% falls outside the {d}x{d} background; scale {s} fits)",
+                .{ layer.source, fg.width, fg.height, ov.outside_percent, canvas.width, canvas.height, fit_str },
+            );
         }
 
         art.png.compositeRgbaOver(&canvas, fg, layer.x, layer.y, layer.scale);
@@ -190,12 +206,21 @@ fn execComposeLayers(
     errdefer gpa.free(imgs);
     imgs[0] = try art.encodePngDataUri(gpa, final_png);
     return .{
-        .output = try gpa.print("composited {d} layer(s) onto '{s}' -> saved as iteration {d} ({d}x{d}, harmonized={})", .{
-            args.layers.len, args.background, iter_n, canvas.width, canvas.height, owned_harm != null,
+        .output = try gpa.print("composited {d} layer(s) onto '{s}' -> saved as iteration {d} ({d}x{d}, harmonized={}){s}", .{
+            args.layers.len, args.background, iter_n, canvas.width, canvas.height, owned_harm != null, overflow_notes.items,
         }),
         .images = imgs,
         .exit_code = 0,
     };
+}
+
+fn formatScaleShort(buf: *[24]u8, scale: f32) []const u8 {
+    var s = std.mem.print(buf, "{d:.2}", .{scale}) catch return "1";
+    if (std.mem.findScalar(u8, s, '.') != null) {
+        while (s.len > 0 and s[s.len - 1] == '0') s = s[0 .. s.len - 1];
+        if (s.len > 0 and s[s.len - 1] == '.') s = s[0 .. s.len - 1];
+    }
+    return s;
 }
 
 fn execExtractLayoutJson(

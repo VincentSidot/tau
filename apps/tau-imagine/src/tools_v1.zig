@@ -70,6 +70,11 @@ pub const ToolContext = struct {
     pub fn completeForThread(self: *const ToolContext, gpa: Allocator, req: protocol.CompleteRequest) dc.BackendError![]u8 {
         return self.backend.completeForSession(gpa, self.session_id, req);
     }
+    /// Executes a stateless `POST /complete` call scoped to this thread's live model,
+    /// returning both content and `finish_reason`/`completion_tokens` (`#111`, `#121`).
+    pub fn completeDetailedForThread(self: *const ToolContext, gpa: Allocator, req: protocol.CompleteRequest) dc.BackendError!dc.CompleteReply {
+        return self.backend.completeDetailedForSession(gpa, self.session_id, req);
+    }
 };
 
 /// Dispatches `generate_image`, `edit_image`, `inspect_region`, and `compare_images`.
@@ -309,8 +314,10 @@ fn execGenerateOrEdit(
     var layer_aspect_buf: [32]u8 = undefined;
     var src_edit_size: sfmt.EditSizeResult = .{ .width = 1024, .height = 1024 };
     var aspect_from_source = false;
+    var layer_matched_w: u32 = 0;
+    var layer_matched_h: u32 = 0;
 
-    // `#118`: A transparent overlay layer drawn for an existing picture defaults to that picture's
+    // `#118`, `#120`: A transparent overlay layer drawn for an existing picture defaults to that picture's
     // exact size (unless user or director explicitly specified pixel size / megapixels / user aspect).
     if (!is_edit and (eff_rgba orelse false) and
         user_img.megapixels == null and !iprefs.isExplicit(user_img.aspect) and
@@ -346,10 +353,11 @@ fn execGenerateOrEdit(
             const aligned_h: u32 = @max(@as(u32, 16), ((tgt_h + 8) / 16) * 16);
             req_w = aligned_w;
             req_h = aligned_h;
+            layer_matched_w = aligned_w;
+            layer_matched_h = aligned_h;
             eff_aspect = sfmt.formatAspectLabel(&layer_aspect_buf, aligned_w, aligned_h);
             aspect_from_source = true;
             size_why = "source";
-            try user_notes.print(gpa, " (matched session picture size {d}x{d} for transparent layer)", .{ req_w, req_h });
         }
     }
 
@@ -529,8 +537,8 @@ fn execGenerateOrEdit(
                 }
             }
         }
-        // User aspect always wins; for edits the prompt writer has NO say in format (`#97`).
-        if (!is_edit and !region_matched_source and !iprefs.isExplicit(user_img.aspect) and !iprefs.isExplicit(args.aspect)) {
+        // User aspect always wins; for edits and source-matched transparent layers the prompt writer has NO say in format (`#97`, `#120`).
+        if (!is_edit and !aspect_from_source and !region_matched_source and !iprefs.isExplicit(user_img.aspect) and !iprefs.isExplicit(args.aspect)) {
             if (written_opt.?.aspect) |wa| {
                 if (iprefs.resolveTargetSize(ctx.caps, eff_model, wa, eff_tier, user_img.megapixels, is_draft_call)) |sz| {
                     eff_aspect = wa;
@@ -817,8 +825,15 @@ fn execGenerateOrEdit(
         });
         try out_imgs.append(gpa, try art.encodePngDataUri(gpa, final_png));
         if (idx > 0) try summary.append(gpa, '\n');
-        try summary.print(gpa, "saved iteration {d} (iters/iter_{d:0>2}.png, model={s}, {d}x{d}, tier={s}, seed={d}){s} — image attached for visual inspection", .{
-            iter_n, iter_n, model_used, rec.w, rec.h, eff_tier, item_seed, user_notes.items,
+        var layer_size_note_buf: [96]u8 = undefined;
+        const layer_size_note: []const u8 = if (layer_matched_w > 0 and layer_matched_h > 0) blk: {
+            if (rec.w == layer_matched_w and rec.h == layer_matched_h) {
+                break :blk std.mem.print(&layer_size_note_buf, " (matched session picture size {d}x{d} for transparent layer)", .{ rec.w, rec.h }) catch "";
+            }
+            break :blk std.mem.print(&layer_size_note_buf, " (transparent layer targeted {d}x{d}, drawn at {d}x{d})", .{ layer_matched_w, layer_matched_h, rec.w, rec.h }) catch "";
+        } else "";
+        try summary.print(gpa, "saved iteration {d} (iters/iter_{d:0>2}.png, model={s}, {d}x{d}, tier={s}, seed={d}){s}{s} — image attached for visual inspection", .{
+            iter_n, iter_n, model_used, rec.w, rec.h, eff_tier, item_seed, layer_size_note, user_notes.items,
         });
         // `#118`: Verify alpha channel after drawing with `rgba: true` so opaque layers are flagged immediately.
         if (eff_rgba orelse false) {
