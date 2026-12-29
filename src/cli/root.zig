@@ -11,8 +11,14 @@ const chat = @import("chat.zig");
 const chat_models = @import("chat_models.zig");
 const vault_cmd = @import("vault_cmd.zig");
 const watch_tui = @import("watch_tui.zig");
+const endpoint_mod = @import("endpoint.zig");
 /// Pure CLI argument parser and command definitions.
 pub const args_mod = @import("args.zig");
+/// Shared client daemon endpoint resolution (`#105`).
+pub const resolveClientEndpoint = endpoint_mod.resolveClientEndpoint;
+/// Shared `tau daemon` listener endpoint resolution (`#105`).
+pub const resolveDaemonListenEndpoint = endpoint_mod.resolveDaemonListenEndpoint;
+const resolveEndpoint = endpoint_mod.resolveEndpoint;
 
 const Allocator = std.mem.Allocator;
 const ConnOpts = args_mod.ConnOpts;
@@ -91,76 +97,6 @@ pub fn run(
     };
 }
 
-const ResolvedEndpoint = struct {
-    endpoint: protocol.Endpoint,
-    owned_sock: ?[]u8 = null,
-    owned_sessions_dir: ?[]u8 = null,
-    owned_cfg_dir: ?[]u8 = null,
-    embedded: ?daemon.Embedded = null,
-
-    fn deinit(self: *ResolvedEndpoint, gpa: Allocator) void {
-        if (self.embedded) |*emb| emb.deinit();
-        if (self.owned_sock) |p| gpa.free(p);
-        if (self.owned_sessions_dir) |p| gpa.free(p);
-        if (self.owned_cfg_dir) |p| gpa.free(p);
-    }
-};
-
-fn resolveEndpoint(gpa: Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, conn: ConnOpts) ?ResolvedEndpoint {
-    if (conn.no_daemon) {
-        if (conn.host != null or conn.socket != null) {
-            render.writeStderr(io, "tau: --no-daemon cannot be combined with --host or --socket\n");
-            return null;
-        }
-        var owned_sessions: ?[]u8 = null;
-        errdefer if (owned_sessions) |p| gpa.free(p);
-        const sessions_dir = conn.data_dir orelse blk: {
-            const p = protocol.defaultSessionsDir(gpa, environ_map) catch {
-                render.writeStderr(io, "tau: out of memory\n");
-                return null;
-            };
-            owned_sessions = p;
-            break :blk p;
-        };
-        const cfg_dir = protocol.defaultConfigDir(gpa, environ_map) catch {
-            if (owned_sessions) |p| gpa.free(p);
-            render.writeStderr(io, "tau: out of memory\n");
-            return null;
-        };
-        const neutrino_url = conn.neutrino_url orelse environ_map.get("TAU_NEUTRINO") orelse protocol.default_neutrino_url;
-        const emb = daemon.Embedded.start(gpa, io, sessions_dir, cfg_dir, neutrino_url, null) catch |err| {
-            gpa.free(cfg_dir);
-            if (owned_sessions) |p| gpa.free(p);
-            render.writeStderr(io, switch (err) {
-                error.StoreInitFailed => "tau: failed to open sessions directory\n",
-                error.OutOfMemory => "tau: out of memory\n",
-                else => "tau: failed to start in-process standalone engine\n",
-            });
-            return null;
-        };
-        return .{
-            .endpoint = .{ .unix = emb.socketPath() },
-            .owned_sessions_dir = owned_sessions,
-            .owned_cfg_dir = cfg_dir,
-            .embedded = emb,
-        };
-    }
-    const effective_host = conn.host orelse environ_map.get("TAU_HOST");
-    if (conn.socket) |s| return .{ .endpoint = .{ .unix = s } };
-    if (effective_host) |raw_h| {
-        const hp = protocol.parseHostPort(raw_h) catch {
-            render.writeStderr(io, "tau: invalid --host / TAU_HOST (expected host:port)\n");
-            return null;
-        };
-        return .{ .endpoint = .{ .tcp = hp } };
-    }
-    const sock = protocol.defaultSocketPath(gpa, environ_map) catch {
-        render.writeStderr(io, "tau: out of memory\n");
-        return null;
-    };
-    return .{ .endpoint = .{ .unix = sock }, .owned_sock = sock };
-}
-
 fn reportClientError(io: std.Io, err: http.ClientError) u8 {
     render.writeStderr(io, switch (err) {
         error.DaemonNotRunning => "tau: daemon is not running (start with: tau daemon)\n",
@@ -184,22 +120,15 @@ fn runDaemon(
     neutrino_url: []const u8,
     default_model: []const u8,
 ) u8 {
-    var owned_sock: ?[]u8 = null;
-    defer if (owned_sock) |p| gpa.free(p);
+    var owned_ep = resolveDaemonListenEndpoint(gpa, environ_map, socket_opt, listen_opt) catch |err| {
+        if (err == error.OutOfMemory) return 1;
+        render.writeStderr(io, "tau: invalid --listen address (expected host:port)\n");
+        return 2;
+    };
+    defer owned_ep.deinit(gpa);
+    const endpoint = owned_ep.endpoint;
     var owned_data: ?[]u8 = null;
     defer if (owned_data) |p| gpa.free(p);
-
-    const endpoint: protocol.Endpoint = if (listen_opt) |raw| blk: {
-        const hp = protocol.parseHostPort(raw) catch {
-            render.writeStderr(io, "tau: invalid --listen address (expected host:port)\n");
-            return 2;
-        };
-        break :blk .{ .tcp = hp };
-    } else blk: {
-        const sock = socket_opt orelse (protocol.defaultSocketPath(gpa, environ_map) catch return 1);
-        if (socket_opt == null) owned_sock = @constCast(sock);
-        break :blk .{ .unix = sock };
-    };
 
     const sessions_dir = data_dir_opt orelse blk: {
         const p = protocol.defaultSessionsDir(gpa, environ_map) catch return 1;
@@ -951,7 +880,7 @@ const usage_text =
     \\
     \\Standalone (in-process, no external daemon):
     \\  Add --no-daemon (or --standalone) [--neutrino <url>] [--data-dir <dir>] to any client command.
-    \\  Environment: TAU_HOST=<host:port>, TAU_NEUTRINO=<url>.
+    \\  Environment: TAU_SOCKET=<path>, TAU_HOST=<host:port>, TAU_NEUTRINO=<url>.
     \\
     \\Suite apps (separate binaries built via `zig build apps` on top of `tau daemon`):
     \\  tau-assistant  voice & hands-free assistant
@@ -991,5 +920,6 @@ test {
     _ = @import("chat_motion.zig");
     _ = @import("doors.zig");
     _ = talk_choices;
+    _ = @import("endpoint_105_test.zig");
     _ = @import("qa_test.zig");
 }
