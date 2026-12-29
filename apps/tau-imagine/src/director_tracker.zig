@@ -89,6 +89,10 @@ pub const DirectorTracker = struct {
     user_drafts_explicit: bool = false,
     /// Latest stop reason determined by audit/stop-rule (`accepted|no_progress|round_limit`, `#68`).
     stop_reason: ?[]const u8 = null,
+    /// Latest finished/kept iteration from a prior request, captured at `beginRequest` (`#119`).
+    prior_kept_source: ?u32 = null,
+    /// Explicit starting source recorded by `set_plan` for the current request (`#119`).
+    plan_starting_source: ?u32 = null,
     /// Consecutive identical tool-error tracking to block 3rd repeat retries (`#74.4`).
     last_error_op_hash: u64 = 0,
     last_error_cause_hash: u64 = 0,
@@ -112,6 +116,8 @@ pub const DirectorTracker = struct {
         self.user_limits = .{};
         self.user_drafts_explicit = false;
         self.stop_reason = null;
+        self.prior_kept_source = null;
+        self.plan_starting_source = null;
         self.last_error_op_hash = 0;
         self.last_error_cause_hash = 0;
         self.same_error_streak = 0;
@@ -121,12 +127,48 @@ pub const DirectorTracker = struct {
         }
     }
 
-    /// Marks every currently tracked iteration as belonging to a previous user request so
-    /// whichever picture the user resumes from in the new request starts at edit depth 0 (`#113`).
+    /// Marks every currently tracked iteration as belonging to a previous user request and
+    /// resets per-request audit, stop-rule, and error counters so each new user request starts
+    /// with a fresh round budget and edit depth 0 (`#113`, `#117`, `#119`).
     pub fn beginRequest(self: *DirectorTracker) void {
         for (self.iters.items) |*it| {
             it.from_prior_request = true;
         }
+        self.audit_rounds = 0;
+        self.stale_reject_streak = 0;
+        self.last_issue_hash = 0;
+        self.stop_reason = null;
+        self.clearErrorStreak();
+        self.prior_kept_source = self.latestFinalIter();
+        self.plan_starting_source = null;
+    }
+
+    /// Returns the highest iteration index marked `final` (kept at end of a request), if any (`#119`).
+    pub fn latestFinalIter(self: *const DirectorTracker) ?u32 {
+        var latest: ?u32 = null;
+        for (self.iters.items) |it| {
+            if (it.is_final) {
+                if (latest == null or it.n > latest.?) latest = it.n;
+            }
+        }
+        return latest;
+    }
+
+    /// Returns the active starting source for the current request (`set_plan.starting_source`
+    /// if recorded, else the kept picture from the previous request, `#119`).
+    pub fn requestStartingSource(self: *const DirectorTracker) ?u32 {
+        return self.plan_starting_source orelse self.prior_kept_source;
+    }
+
+    /// Looks up recorded `(width, height)` for the most recently tracked iteration, if any (`#118`).
+    pub fn latestIterDims(self: *const DirectorTracker) ?struct { w: u32, h: u32 } {
+        var i: usize = self.iters.items.len;
+        while (i > 0) {
+            i -= 1;
+            const it = self.iters.items[i];
+            if (it.width > 0 and it.height > 0) return .{ .w = it.width, .h = it.height };
+        }
+        return null;
     }
 
     /// Marks iteration `iter_n` as finished/accepted (`status == "final"`) in memory (`#113`).
@@ -286,7 +328,10 @@ pub const DirectorTracker = struct {
             const rec = self.findIter(cur) orelse {
                 return .{ .current_depth = edits, .next_depth = edits + 1, .anchor_iter = cur };
             };
-            if (rec.is_final or rec.from_prior_request or (rec.parent_source == null and !rec.exempt_from_depth)) {
+            if (rec.is_final or rec.from_prior_request or
+                (self.plan_starting_source != null and cur == self.plan_starting_source.?) or
+                (rec.parent_source == null and !rec.exempt_from_depth))
+            {
                 return .{ .current_depth = edits, .next_depth = edits + 1, .anchor_iter = cur };
             }
             if (!rec.exempt_from_depth) {

@@ -121,6 +121,30 @@ pub fn execSetPlan(
         },
     };
 
+    var start_src_buf: [32]u8 = undefined;
+    var plan_starting_source: ?[]const u8 = null;
+    if (obj.get("starting_source")) |sv| switch (sv) {
+        .null => {},
+        .string => |s| {
+            const tr = std.mem.trim(u8, s, " \t\r\n");
+            if (tr.len > 0) plan_starting_source = tr;
+        },
+        .integer => |n| {
+            if (n >= 0) {
+                plan_starting_source = std.mem.print(&start_src_buf, "{d}", .{n}) catch null;
+            }
+        },
+        else => {
+            return .{ .output = try gpa.dupe(u8, "error: set_plan field 'starting_source' must be a source ID string (e.g. \"1\" or \"0\")"), .exit_code = 2 };
+        },
+    };
+    if (plan_starting_source == null) {
+        if (ctx.tracker.prior_kept_source) |kept_n| {
+            plan_starting_source = std.mem.print(&start_src_buf, "{d}", .{kept_n}) catch null;
+        }
+    }
+    ctx.tracker.plan_starting_source = if (plan_starting_source) |ss| ctx.tracker.resolveSourceIter(ss) else null;
+
     const model_req: dstore.PlanLimits = .{
         .drafts = req_drafts,
         .check = req_check,
@@ -149,6 +173,7 @@ pub fn execSetPlan(
         .steps_reason = plan_draw.steps_reason,
         .guidance_reason = plan_draw.guidance_reason,
         .guide = plan_guide,
+        .starting_source = plan_starting_source,
     }) catch |err| {
         return .{ .output = try gpa.print("error: failed to save plan.json: {t}", .{err}), .exit_code = 1 };
     };
@@ -157,12 +182,18 @@ pub fn execSetPlan(
         (std.mem.print(&rounds_buf, "{d}", .{r}) catch "0")
     else
         "unlimited";
+    var start_note_buf: [64]u8 = undefined;
+    const start_note: []const u8 = if (plan_starting_source) |ss|
+        (std.mem.print(&start_note_buf, ", starting_source={s}", .{ss}) catch "")
+    else
+        "";
     return .{
-        .output = try gpa.print("saved plan.json ({d} checklist items, limits: drafts={d}, check={}, rounds={s}{s})", .{
+        .output = try gpa.print("saved plan.json ({d} checklist items, limits: drafts={d}, check={}, rounds={s}{s}{s})", .{
             cl_items.items.len,
             limits.drafts,
             limits.check,
             rounds_str,
+            start_note,
             if (plan_guide != null) ", guide=generic (no dedicated prompt guide for this model)" else "",
         }),
         .exit_code = 0,

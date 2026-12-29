@@ -168,6 +168,8 @@ pub const PlanRecord = struct {
     guide: ?[]const u8 = null,
     /// Set to `"source"` when an edit/refine kept the source picture's framing (`#97`).
     aspect_from: ?[]const u8 = null,
+    /// Starting source ID for the current request (e.g. `"1"` for kept picture, `"0"` for base photo, `#119`).
+    starting_source: ?[]const u8 = null,
 };
 
 /// Guide provenance recorded on `VersionRecord` when the prompt writer ran (`#61`, `#65`).
@@ -591,6 +593,27 @@ pub fn formatLimitsDirective(gpa: Allocator, lim: PlanLimits) Allocator.Error![]
     );
 }
 
+/// Formats a per-turn directive naming the picture kept at the end of the previous request
+/// so the director knows which source to start from without relying on visual memory (`#119`).
+/// Returns `null` when no prior request has finished a picture yet.
+pub fn formatStartingSourceDirective(
+    gpa: Allocator,
+    tracker: *const v1.DirectorTracker,
+    has_base_photo: bool,
+) Allocator.Error!?[]u8 {
+    const kept = tracker.prior_kept_source orelse return null;
+    if (has_base_photo) {
+        return try gpa.print(
+            "[STARTING PICTURE: Starting picture for this request: source {d} (kept at the end of the previous request). Source 0 is the original photo.]",
+            .{kept},
+        );
+    }
+    return try gpa.print(
+        "[STARTING PICTURE: Starting picture for this request: source {d} (kept at the end of the previous request).]",
+        .{kept},
+    );
+}
+
 /// Saves `plan.json` into the session Artifact Store.
 pub fn savePlan(gpa: Allocator, backend: dc.Backend, sid: []const u8, plan: PlanRecord) dc.BackendError!void {
     const body = try std.json.Stringify.valueAlloc(gpa, plan, .{ .emit_null_optional_fields = false });
@@ -747,6 +770,8 @@ pub fn rebuildTrackerFromArtifacts(
 ) Allocator.Error!void {
     tracker.reset();
 
+    var saved_starting_source: ?[]u8 = null;
+    defer if (saved_starting_source) |ss| gpa.free(ss);
     if (try loadPlan(gpa, backend, sid)) |plan_val| {
         var plan = plan_val;
         defer plan.deinit();
@@ -755,6 +780,9 @@ pub fn rebuildTrackerFromArtifacts(
         tracker.limits = PlanLimits.clampToCeiling(plan.record.limits, u_lim);
         tracker.user_drafts_explicit = plan.record.user_limits != null;
         try tracker.setImagePrefs(gpa, plan.record.image);
+        if (plan.record.starting_source) |ss| {
+            if (ss.len > 0) saved_starting_source = try gpa.dupe(u8, ss);
+        }
     }
 
     const list_json = backend.listArtifacts(gpa, sid) catch |err| switch (err) {
@@ -816,6 +844,10 @@ pub fn rebuildTrackerFromArtifacts(
                 }
             }
         }
+    }
+
+    if (saved_starting_source) |ss| {
+        tracker.plan_starting_source = tracker.resolveSourceIter(ss);
     }
 
     // 2. Replay audits in ascending `n` order to restore exact stop-rule streak & audit count.
