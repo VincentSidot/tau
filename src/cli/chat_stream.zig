@@ -310,11 +310,18 @@ pub fn sseTurnWorker(
         start_ns: i96,
         /// `/sessions/<id>`, where the pictures are.
         session_path: []const u8,
+        /// Pictures of the drawing under way that were shown already.
+        sent: std.ArrayList([]u8) = .empty,
         /// Last event that came, and whether the turn told that it was over.
         seq: u64 = 0,
         joins: Joins,
         heard: bool = false,
         over: bool = false,
+
+        fn forget(self: *@This()) void {
+            for (self.sent.items) |s| self.gpa.free(s);
+            self.sent.clearAndFree(self.gpa);
+        }
 
         fn onSeq(raw_ctx: *anyopaque, seq: u64) void {
             const self: *@This() = @ptrCast(@alignCast(raw_ctx));
@@ -445,8 +452,9 @@ pub fn sseTurnWorker(
                         var buf: [64]u8 = undefined;
                         chat_pictures.sendKept(self.gpa, self.io, self.endpoint, self.session_path, ev.call_id orelse "", chat_imagine.keptPicture(ev.output orelse "", &buf), self.queue);
                     } else if (act.draws()) {
-                        chat_pictures.sendDrawn(self.gpa, self.io, self.endpoint, self.session_path, ev.call_id orelse "", self.queue);
+                        chat_pictures.sendDrawn(self.gpa, self.io, self.endpoint, self.session_path, ev.call_id orelse "", self.sent.items, self.queue);
                     }
+                    self.forget();
                 },
                 .turn_done => {
                     self.over = true;
@@ -498,13 +506,9 @@ pub fn sseTurnWorker(
                     self.queue.putOneUncancelable(self.io, .{ .custom = .{ .drawing = how } }) catch return;
                     if (ev.type == .image_step) chat_pictures.sendPreview(self.gpa, self.io, self.queue, ev);
                 },
-                .image_done => {
-                    const msg = self.gpa.print("[image {d}/{d} ready: {s}]", .{
-                        (ev.image orelse 0) + 1,
-                        ev.images orelse 1,
-                        ev.media orelse "media",
-                    }) catch return;
-                    self.queue.putOneUncancelable(self.io, .{ .custom = .{ .system_note = msg } }) catch self.gpa.free(msg);
+                .image_done => if (chat_pictures.sendDone(self.gpa, self.io, self.endpoint, self.session_path, self.queue, ev)) |src| {
+                    const own = self.gpa.dupe(u8, src) catch return;
+                    self.sent.append(self.gpa, own) catch self.gpa.free(own);
                 },
                 .resync => self.queue.putOneUncancelable(self.io, .{ .custom = .stale }) catch return,
                 .image_plan, .image_version, .image_audit, .image_kept => {},
@@ -536,6 +540,7 @@ pub fn sseTurnWorker(
         .start_ns = std.Io.Clock.awake.now(io).nanoseconds,
         .session_path = path[0 .. std.mem.findLast(u8, path, "/") orelse path.len],
     };
+    defer bridge.forget();
 
     const cb: http.LineCallback = .{ .ctx = &bridge, .onJsonLineFn = Bridge.onLine, .onSeqFn = Bridge.onSeq };
     var trouble: ?http.ClientError = null;

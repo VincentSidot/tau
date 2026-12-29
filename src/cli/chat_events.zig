@@ -286,7 +286,7 @@ fn placePicture(self: *ChatTuiModel, got: *chat_pictures.Arrival, ctx: *tui.app.
     img.state = .ready;
     if (got.call_id.len > 0) std.mem.swap([]u8, &img.src, &got.src);
     // The last preview is not the drawing: that one has a place of its own.
-    if (got.call_id.len > 0 and img.src.len > 0 and (!self.state.draws or img.isKept())) if (img.mosaic) |small| chat_films.pictureReady(self, small);
+    if (got.last and got.call_id.len > 0 and img.src.len > 0 and (!self.state.draws or img.isKept())) if (img.mosaic) |small| chat_films.pictureReady(self, small);
 }
 
 /// Shows a question. Returns `false` when it is on the screen already.

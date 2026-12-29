@@ -64,6 +64,8 @@ pub const Arrival = struct {
     call_id: []u8,
     index: u32 = 0,
     src: []u8,
+    /// Nothing more comes from this action.
+    last: bool = true,
     /// `null` when it cannot be shown.
     picture: ?Picture,
 
@@ -191,7 +193,20 @@ pub fn sendPreview(gpa: Allocator, io: std.Io, queue: *Queue, ev: protocol.TurnE
     const file = soften(gpa, bytes) catch |err| return log.debug("preview skipped: {t}", .{err});
     defer gpa.free(file);
     var picture = Picture.fromFile(gpa, file) catch |err| return log.debug("preview skipped: {t}", .{err});
-    send(gpa, io, queue, ev.call_id orelse "", ev.image orelse 0, "", picture) catch picture.deinit(gpa);
+    send(gpa, io, queue, .{ .call_id = ev.call_id orelse "", .index = ev.image orelse 0 }, picture) catch picture.deinit(gpa);
+}
+
+/// Fetches a picture that is finished while the others of its group are still being drawn. Returns
+/// the name the session gives it, when it could be read.
+pub fn sendDone(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, session_path: []const u8, queue: *Queue, ev: protocol.TurnEvent) ?[]const u8 {
+    const src = ev.media orelse return null;
+    const index = ev.image orelse 0;
+    var picture = fetch(gpa, io, endpoint, session_path, src) orelse return null;
+    send(gpa, io, queue, .{ .call_id = ev.call_id orelse "", .index = index, .src = src, .last = index + 1 >= ev.images orelse 1 }, picture) catch {
+        picture.deinit(gpa);
+        return null;
+    };
+    return src;
 }
 
 /// A preview is worked out by squares of two by two pixels that do not quite agree: a mesh of thin
@@ -221,8 +236,8 @@ fn mean(before: u8, own: u8, after: u8) u8 {
     return @intCast((@as(u16, before) + 2 * @as(u16, own) + after + 2) / 4);
 }
 
-/// Fetches what the action `call_id` drew, as the session keeps it.
-pub fn sendDrawn(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, session_path: []const u8, call_id: []const u8, queue: *Queue) void {
+/// Fetches what the action `call_id` drew, as the session keeps it, but for those already `sent`.
+pub fn sendDrawn(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, session_path: []const u8, call_id: []const u8, sent: []const []const u8, queue: *Queue) void {
     if (call_id.len == 0) return;
     var resp = http.requestJsonLimited(gpa, io, endpoint, "GET", session_path, null, max_file) catch return;
     defer resp.deinit(gpa);
@@ -237,9 +252,10 @@ pub fn sendDrawn(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, sessio
     while (i > 0) {
         i -= 1;
         if (!std.mem.eql(u8, nodes[i].call_id orelse "", call_id) or nodes[i].images.len == 0) continue;
-        for (nodes[i].images, 0..) |src, n| {
+        next: for (nodes[i].images, 0..) |src, n| {
+            for (sent) |s| if (std.mem.eql(u8, s, src)) continue :next;
             var picture = fetch(gpa, io, endpoint, session_path, src) orelse continue;
-            send(gpa, io, queue, call_id, @intCast(n), src, picture) catch picture.deinit(gpa);
+            send(gpa, io, queue, .{ .call_id = call_id, .index = @intCast(n), .src = src }, picture) catch picture.deinit(gpa);
         }
         return;
     }
@@ -248,7 +264,7 @@ pub fn sendDrawn(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, sessio
 /// Fetches the picture that was kept in the end, as `chat_imagine.keptPicture` names it.
 pub fn sendKept(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, session_path: []const u8, call_id: []const u8, src: []const u8, queue: *Queue) void {
     var picture = fetch(gpa, io, endpoint, session_path, src) orelse return;
-    send(gpa, io, queue, call_id, 0, src, picture) catch picture.deinit(gpa);
+    send(gpa, io, queue, .{ .call_id = call_id, .src = src }, picture) catch picture.deinit(gpa);
 }
 
 /// Fetches the pictures of an old session one after the other. Takes ownership of `srcs`.
@@ -261,7 +277,7 @@ pub fn oldPicturesWorker(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint
     for (srcs) |src| {
         io.checkCancel() catch return;
         var picture = fetch(gpa, io, endpoint, session_path, src);
-        send(gpa, io, queue, "", 0, src, picture) catch if (picture) |*p| p.deinit(gpa);
+        send(gpa, io, queue, .{ .src = src }, picture) catch if (picture) |*p| p.deinit(gpa);
     }
 }
 
@@ -309,13 +325,16 @@ fn fetchFile(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, session_pa
     return gpa.dupe(u8, resp.body) catch null;
 }
 
+/// Where a picture goes.
+const Place = struct { call_id: []const u8 = "", index: u32 = 0, src: []const u8 = "", last: bool = true };
+
 /// Hands `picture` over to the interface; it still belongs to the caller when this fails.
-fn send(gpa: Allocator, io: std.Io, queue: *Queue, call_id: []const u8, index: u32, src: []const u8, picture: ?Picture) !void {
-    const own_id = try gpa.dupe(u8, call_id);
+fn send(gpa: Allocator, io: std.Io, queue: *Queue, to: Place, picture: ?Picture) !void {
+    const own_id = try gpa.dupe(u8, to.call_id);
     errdefer gpa.free(own_id);
-    const own_src = try gpa.dupe(u8, src);
+    const own_src = try gpa.dupe(u8, to.src);
     errdefer gpa.free(own_src);
-    try queue.putOneUncancelable(io, .{ .custom = .{ .picture = .{ .call_id = own_id, .index = index, .src = own_src, .picture = picture } } });
+    try queue.putOneUncancelable(io, .{ .custom = .{ .picture = .{ .call_id = own_id, .index = to.index, .src = own_src, .last = to.last, .picture = picture } } });
 }
 
 test "a large picture is shrunk for the terminal, and keeps a small copy for the others" {

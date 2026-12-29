@@ -417,12 +417,12 @@ pub const ChatEntry = struct {
         return &self.images.items[self.images.items.len - 1];
     }
 
-    /// The drawing `call_id` failed: its last preview is not a picture.
+    /// The drawing `call_id` failed: its last preview is not a picture. Those that were finished stay.
     pub fn dropDrawing(self: *ChatEntry, gpa: Allocator, call_id: []const u8) void {
         const block = self.callAt(call_id) orelse 0;
         var i: usize = 0;
         while (i < self.images.items.len) {
-            if (call_id.len == 0 or self.images.items[i].block != block or !std.mem.eql(u8, self.images.items[i].call_id, call_id)) {
+            if (call_id.len == 0 or self.images.items[i].src.len > 0 or self.images.items[i].block != block or !std.mem.eql(u8, self.images.items[i].call_id, call_id)) {
                 i += 1;
                 continue;
             }
@@ -562,6 +562,10 @@ test "an action with the name of one that is over is another action, and so are 
     e.dropDrawing(gpa, "call_1");
     try std.testing.expectEqual(1, e.images.items.len);
     try std.testing.expectEqual(1, e.images.items[0].block);
+    // One that was finished before it was stopped.
+    e.images.items[0].src = try gpa.dupe(u8, "media:a.png");
+    e.dropDrawing(gpa, "call_1");
+    try std.testing.expectEqual(1, e.images.items.len);
 }
 
 test "arguments that are not JSON still give an action" {
