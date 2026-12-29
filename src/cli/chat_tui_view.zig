@@ -614,8 +614,8 @@ pub const Page = struct {
             ln.voice = .{ .ctx = &said, .height = dictation.Levels.heightOf };
         }
         // Without the cloud, the line is the voice.
-        if (m.talking.isOn() and m.motion != .off and !p.isWide() and !chat_talk_view.isStage(m, p.w, p.h)) {
-            ln.voice = .{ .ctx = &m.talking.levels, .height = dictation.Levels.heightOf };
+        if (m.talking.isOn() and m.motion != .off and !chat_talk_view.hasCloud(m, p.w, p.h)) {
+            ln.voice = .{ .ctx = &m.talking.levels, .height = dictation.Levels.heightOf, .tau = m.talking.speaking };
         }
         m.horizon.render(m.gpa, p.surf, t, ln);
     }

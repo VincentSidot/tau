@@ -131,7 +131,8 @@ pub fn sceneOf(m: *const Model) Scene {
     if (t.muted) return .mute;
     if (t.holding) return .hear;
     return switch (t.phase) {
-        .listening => .hear,
+        // Without hands free tau hears only while the key is held.
+        .listening => if (t.hands) .hear else .rest,
         .transcribing, .thinking, .speaking => .think,
         .idle => if (m.streaming) .think else if (t.hands) .hear else .rest,
     };
@@ -334,12 +335,13 @@ pub fn take(m: *Model, told: talk.Told, ctx: *Ctx) Allocator.Error!void {
                 .no_daemon => "The daemon does not answer",
                 .no_door => "The daemon refused the conversation",
                 .lost => if (was_live) "The line dropped. What was asked goes on in writing" else "tau did not pick up",
-                .more_tools => "By voice this tau would use more tools than this thread may. Update the daemon first",
+                .more_tools => "By voice, this tau does not say which settings it keeps to. Update the daemon first",
                 .replaced => "You are talking from another place now",
                 .no_memory => "Not enough room on the card for the voice",
                 .no_voice => "The voice could not be loaded",
                 .bad_settings => "The daemon refused the settings of this thread",
                 .no_microphone => dictation.no_microphone,
+                .deaf => "The microphone stopped",
                 .no_speaker => "Nothing here can play a voice: pw-cat or pacat is needed",
             });
         },
@@ -564,6 +566,6 @@ pub fn press(m: *Model, col: u16, row: u16, ctx: *Ctx) Allocator.Error!void {
 /// What is wrong now, if something is, written in `buf`.
 pub fn trouble(m: *const Model, buf: []u8) ?[]const u8 {
     const t = &m.talking;
-    if (t.silent.items.len == 0 or t.muted) return null;
+    if (t.silent.items.len == 0 or t.muted or !(t.hands or t.holding)) return null;
     return std.mem.print(buf, "No sound from {s}", .{protocol.truncateUtf8(t.silent.items, buf.len -| 14)}) catch "No sound";
 }

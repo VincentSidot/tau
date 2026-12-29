@@ -31,7 +31,7 @@ const fades = 40;
 pub const Phase = enum { idle, listening, transcribing, thinking, speaking };
 
 /// Why it is over, when nobody ended it.
-pub const Why = enum { no_daemon, no_door, lost, more_tools, replaced, no_memory, no_voice, bad_settings, no_microphone, no_speaker };
+pub const Why = enum { no_daemon, no_door, lost, more_tools, replaced, no_memory, no_voice, bad_settings, no_microphone, deaf, no_speaker };
 
 /// From `at_ms` of the answer on, the voice says these bytes of its text.
 pub const Say = struct { from: usize, to: usize, at_ms: u64 };
@@ -377,7 +377,7 @@ pub const Talk = struct {
             .ready => {
                 if (!try self.keepsTo(m.turn)) return .more_tools;
                 if (self.mic == null) {
-                    self.mic = devices.audio.MicStream.start(self.gpa, self.io, .{ .ctx = self, .onSamplesFn = onSamples }) catch return .no_microphone;
+                    self.mic = devices.audio.MicStream.start(self.gpa, self.io, .{ .ctx = self, .onSamplesFn = onSamples, .onEndFn = onDeaf }) catch return .no_microphone;
                     self.live.store(true, .release);
                 }
                 self.tell(.{ .ready = .of(m.voices, m.voice) });
@@ -468,6 +468,11 @@ pub const Talk = struct {
         if ((busy and self.beat % show_every == 0) or was != busy) self.tellSound();
     }
 
+    fn onDeaf(ctx: *anyopaque) void {
+        const self: *Talk = @ptrCast(@alignCast(ctx));
+        self.tell(.{ .over = .deaf });
+    }
+
     fn onNoSpeaker(ctx: *anyopaque) void {
         const self: *Talk = @ptrCast(@alignCast(ctx));
         self.tell(.{ .over = .no_speaker });
@@ -508,7 +513,7 @@ const Asked = struct {
 
 /// Whether `turn` says the same of all that is set in `want`.
 fn repeats(want: *const Asked, turn: ?std.json.Value) bool {
-    const t = turn orelse return want.tool_mode == null and want.allowed_tools == null;
+    const t = turn orelse return false;
     if (t != .object) return false;
     inline for (.{ "tool_mode", "reasoning_effort", "branch" }) |name| if (@as(?[]const u8, @field(want, name))) |w| {
         const got = t.object.get(name) orelse return false;
@@ -525,7 +530,7 @@ test "tau must repeat the settings it was given" {
     const gpa = std.testing.allocator;
     const Case = struct { asked: []const u8, turn: []const u8, ok: bool };
     for ([_]Case{
-        .{ .asked = "{}", .turn = "null", .ok = true },
+        .{ .asked = "{}", .turn = "null", .ok = false },
         .{ .asked = "{}", .turn = "{\"tool_mode\":\"auto\",\"allowed_tools\":null}", .ok = true },
         .{ .asked = "{\"tool_mode\":\"none\"}", .turn = "null", .ok = false },
         .{ .asked = "{\"tool_mode\":\"none\"}", .turn = "{\"tool_mode\":\"none\",\"allowed_tools\":null}", .ok = true },

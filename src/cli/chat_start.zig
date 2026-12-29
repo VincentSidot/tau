@@ -303,7 +303,9 @@ fn about(p: *Page, y: u16) void {
         .nothing => if (model == null) "ctrl+x l loads one" else std.Io.Dir.path.basename(m.state.cwd),
     };
     x += 3;
-    if (x + 8 < p.edge) _ = p.surf.putText(x, y, tui.unicode.truncateToWidth(hint, p.edge - x).slice, t.muted);
+    if (x + 8 < p.edge) x += p.surf.putText(x, y, tui.unicode.truncateToWidth(hint, p.edge - x).slice, t.muted) + 3;
+    const talks = "ctrl+o talks";
+    if (m.picked == .nothing and model != null and x + talks.len < p.edge) _ = p.surf.putText(x, y, talks, t.muted);
 }
 
 /// The last threads, with the strip of their steps.

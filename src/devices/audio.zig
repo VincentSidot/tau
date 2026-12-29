@@ -30,6 +30,8 @@ pub const AudioError = error{
 pub const MicCallback = struct {
     ctx: *anyopaque,
     onSamplesFn: *const fn (ctx: *anyopaque, samples: []const i16) void,
+    /// The capture ended by itself: nothing comes any more.
+    onEndFn: ?*const fn (ctx: *anyopaque) void = null,
 };
 
 /// Streaming microphone subprocess pushing 20 ms PCM16 16 kHz frames into `MicCallback`.
@@ -84,6 +86,7 @@ pub const MicStream = struct {
                 self.cb.onSamplesFn(self.cb.ctx, tmp_s[0..s_count]);
             }
         }
+        if (!self.stop_flag.load(.acquire)) if (self.cb.onEndFn) |end| end(self.cb.ctx);
     }
 };
 

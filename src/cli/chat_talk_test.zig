@@ -79,9 +79,15 @@ test "a conversation goes in the thread, and its keys never reach the line" {
         _ = try harness.feedBytes("\t\r\x1b[B\r\x1b[27u");
         try std.testing.expect(!model.talking.hands);
 
+        try std.testing.expectEqual(chat_talk.Scene.rest, chat_talk.sceneOf(&model));
+
+        // A microphone that gives nothing only matters while one speaks.
+        try line.tells(.{ .silent = try gpa.dupe(u8, "Desk") });
+        try chat_test.expectNotOnPage(gpa, &harness, "No sound");
         // Hold to talk, with the presses that Ghostty repeats.
         _ = try harness.feedBytes("\x1b[32;;32u\x1b[32;;32u\x1b[32;;32u");
         try std.testing.expect(model.talking.holding);
+        if (size[0] > 44) try chat_test.expectOnPage(gpa, &harness, &.{ "No sound from Desk", "ctrl+o ends" });
         _ = try harness.feedBytes("\x1b[32;1:3u");
         try std.testing.expect(!model.talking.holding);
 

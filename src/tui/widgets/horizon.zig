@@ -66,6 +66,8 @@ pub const Line = struct {
 pub const Voice = struct {
     ctx: *const anyopaque,
     height: *const fn (ctx: *const anyopaque, i: usize) f32,
+    /// tau speaks: its voice has its own color.
+    tau: bool = false,
 };
 
 /// Columns the ball needs at the end of the line on the row under it.
@@ -549,7 +551,7 @@ fn drawVoice(surf: buffer.Surface, theme: style.Theme, x0: u16, x1: u16, row: u1
         const right = stepOf(voice.height(voice.ctx, i));
         const left = stepOf(voice.height(voice.ctx, i + 1));
         const loud = left > 0 or right > 0;
-        surf.putChar(@intCast(x), row, 0x2800 + (dots[left][0] | dots[right][1]), if (loud) theme.text else theme.mark);
+        surf.putChar(@intCast(x), row, 0x2800 + (dots[left][0] | dots[right][1]), if (!loud) theme.mark else if (voice.tau) theme.ink(.write) else theme.text);
     }
 }
 

@@ -23,6 +23,11 @@ pub fn isStage(m: *const Model, w: u16, h: u16) bool {
     return m.talking.isOn() and m.talking.face != null and !m.talking.thread and w >= 44 and w < tui.layout.side_from and h >= 14;
 }
 
+/// Whether the cloud is somewhere on the screen: on the page, or in the panel beside it.
+pub fn hasCloud(m: *const Model, w: u16, h: u16) bool {
+    return isStage(m, w, h) or (m.talking.face != null and w >= tui.layout.side_from);
+}
+
 /// The cloud, from under the name of the thread to the first row taken at the bottom.
 pub fn cloud(p: *Page) void {
     const f = p.m.talking.face orelse return;
@@ -120,10 +125,8 @@ pub fn state(p: *Page, y: u16, end: u16) void {
     };
     var x = text_x + p.surf.putText(text_x, y, word, st) + 2;
     var buf: [120]u8 = undefined;
-    if (chat_talk.trouble(m, &buf)) |why| {
-        _ = p.surf.putText(x, y, tui.unicode.truncateToWidth(why, end -| x).slice, t.ink(.ask));
-        return;
-    }
+    if (chat_talk.trouble(m, &buf)) |why|
+        x += p.surf.putText(x, y, tui.unicode.truncateToWidth(why, end -| x).slice, t.ink(.ask)) + 3;
     const picked = m.picked == .choice;
     const busy = scene == .speak or scene == .think;
     const keys = if (picked) [_][]const u8{
@@ -136,7 +139,7 @@ pub fn state(p: *Page, y: u16, end: u16) void {
         if (busy) "esc quiets it" else if (talking.hands) "" else if (talking.holding) "let go when done" else "hold space",
         "ctrl+o ends",
         if (talking.muted) "m hears again" else "m mutes",
-        if (p.isWide()) "" else if (talking.thread) "t the cloud" else "t the thread",
+        if (p.isWide() or talking.face == null) "" else if (talking.thread) "t the cloud" else "t the thread",
         "tab changes it",
     };
     for (keys) |k| {
