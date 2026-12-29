@@ -129,6 +129,7 @@ pub const Client = struct {
         cancel_flag: *const std.atomic.Value(bool),
     ) Error!CompletionResult,
     evictNamespaceFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, namespace: []const u8) bool = null,
+    checkCacheNamespaceFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, namespace: []const u8) ?bool = null,
     setVramFreeMibFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, free_mib: ?u64, auto_vram: bool) bool = null,
     fetchCapabilitiesFn: ?*const fn (ctx: *anyopaque, gpa: Allocator) ?[]u8 = null,
     postImageFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, is_edit: bool, json_body: []const u8) Error![]u8 = null,
@@ -163,6 +164,13 @@ pub const Client = struct {
     pub fn evictNamespace(self: Client, gpa: Allocator, namespace: []const u8) bool {
         if (self.evictNamespaceFn) |f| return f(self.ctx, gpa, namespace);
         return false;
+    }
+
+    /// Probes whether `namespace` is still resident in Neutrino's cache (`#125`).
+    /// Returns `true` if resident, `false` if evicted/absent/restarted, `null` if unsupported.
+    pub fn checkCacheNamespace(self: Client, gpa: Allocator, namespace: []const u8) ?bool {
+        if (self.checkCacheNamespaceFn) |f| return f(self.ctx, gpa, namespace);
+        return null;
     }
 
     /// Best-effort Neutrino media purge (`DELETE /v1/media/:sha256`, `#91`).
@@ -294,6 +302,7 @@ pub const HttpClient = struct {
             .ctx = self,
             .completeStreamFn = completeStreamErased,
             .evictNamespaceFn = evictNamespaceErased,
+            .checkCacheNamespaceFn = checkCacheNamespaceErased,
             .setVramFreeMibFn = setVramFreeMibErased,
             .fetchCapabilitiesFn = fetchCapabilitiesErased,
             .postImageFn = postImageErased,
@@ -414,6 +423,11 @@ pub const HttpClient = struct {
     fn evictNamespaceErased(ctx: *anyopaque, gpa: Allocator, namespace: []const u8) bool {
         const self: *HttpClient = @ptrCast(@alignCast(ctx));
         return self.evictNamespace(gpa, namespace);
+    }
+
+    fn checkCacheNamespaceErased(ctx: *anyopaque, gpa: Allocator, namespace: []const u8) ?bool {
+        const self: *HttpClient = @ptrCast(@alignCast(ctx));
+        return proxy.checkCacheNamespace(self.io, self.base_url, gpa, namespace);
     }
 
     fn setVramFreeMibErased(ctx: *anyopaque, gpa: Allocator, free_mib: ?u64, auto_vram: bool) bool {

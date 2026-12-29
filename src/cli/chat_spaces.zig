@@ -80,10 +80,12 @@ pub fn open(m: *Model, space: Space, ctx: *Ctx) Allocator.Error!void {
             // Asked for where one is already, it starts another one.
             if (chat_away.isPicture(m) != picture) try chat_away.turnTo(m, picture, ctx.io) else if (!covered) return startNew(m, ctx);
             if (picture) chat_kit.refresh(m, ctx);
-            // `#122`: Ask daemon/studio to warm the space's mode rules ahead of time (non-blocking).
+            // `#122`, `#125`: Ask daemon/studio to warm the space's mode rules ahead of time (non-blocking),
+            // forwarding `private` so the warmed prefix matches the thread's exact tool/cache settings.
             const warm_ep = if (picture) m.state.doors.imagine else m.state.endpoint;
             const warm_path: []const u8 = if (picture) "/modes/imagine/warm" else "/modes/chat/warm";
-            ctx.spawn(warmSpaceWorker, .{ m.gpa, ctx.io, warm_ep, warm_path }) catch |err| {
+            const warm_priv = if (picture) m.imagine.forgets else m.state.private;
+            ctx.spawn(warmSpaceWorker, .{ m.gpa, ctx.io, warm_ep, warm_path, warm_priv }) catch |err| {
                 std.log.scoped(.chat).debug("mode warm spawn skipped: {t}", .{err});
             };
         },
@@ -120,8 +122,9 @@ fn go(m: *Model, space: Space, ctx: *Ctx) Allocator.Error!void {
     try open(m, space, ctx);
 }
 
-fn warmSpaceWorker(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, path: []const u8) void {
-    var resp = http.requestJson(gpa, io, endpoint, "POST", path, "{}") catch return;
+fn warmSpaceWorker(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, path: []const u8, private: bool) void {
+    const body: []const u8 = if (private) "{\"private\":true}" else "{}";
+    var resp = http.requestJson(gpa, io, endpoint, "POST", path, body) catch return;
     resp.deinit(gpa);
 }
 

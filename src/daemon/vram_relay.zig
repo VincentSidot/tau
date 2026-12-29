@@ -26,6 +26,9 @@ pub const VramRelay = struct {
     io: std.Io,
     neutrino_url: []const u8,
     notify: *notify_mod.NotificationManager,
+    /// Optional hook fired whenever the upstream `/v1/vram/events` stream drops (Neutrino restart, `#125`).
+    on_disconnect_ctx: ?*anyopaque = null,
+    onDisconnectFn: ?*const fn (ctx: *anyopaque) void = null,
     stop_flag: std.atomic.Value(bool) = .init(false),
     mu: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
@@ -60,6 +63,11 @@ pub const VramRelay = struct {
         while (!self.stop_flag.load(.acquire)) {
             const res = runOnceWithFd(self.gpa, self.io, self.neutrino_url, self.notify, &self.stop_flag, self);
             if (self.stop_flag.load(.acquire)) break;
+            if (res == .stream_ended or res == .io_error) {
+                if (self.onDisconnectFn) |cb| {
+                    if (self.on_disconnect_ctx) |ctx| cb(ctx);
+                }
+            }
             const wait_ms: u32 = switch (res) {
                 .stream_ended => blk: {
                     backoff_ms = 250;

@@ -435,6 +435,186 @@ pub fn resolveTurnTools(
     };
 }
 
+/// Input specification for `resolveFirstTurnPrefix`, shared by real first turns and
+/// ahead-of-time mode warming (`#125`).
+pub const FirstTurnPrefixInput = struct {
+    cwd: []const u8,
+    model: []const u8,
+    mode_id: ?[]const u8 = null,
+    explicit_system: ?[]const u8 = null,
+    explicit_skills: []const []const u8 = &.{},
+    client_tools: []const protocol.ClientToolDef = &.{},
+    explicit_profile: ?[]const u8 = null,
+    profile_specified: bool = false,
+    explicit_reasoning_effort: ?[]const u8 = null,
+    is_private: bool = false,
+};
+
+/// Arena-owned exact first-turn system messages, tool schemas, `tool_mode`,
+/// `llm_allowed_tools`, and `reasoning_effort` (`#125`).
+pub const FirstTurnPrefix = struct {
+    arena: std.heap.ArenaAllocator,
+    system_nodes: []const protocol.SessionNode,
+    schemas: []const llm.ToolSchema,
+    tool_mode: ?[]const u8 = null,
+    llm_allowed_tools: ?[]const []const u8 = null,
+    reasoning_effort: ?[]const u8 = null,
+
+    /// Releases all owned arena allocations.
+    pub fn deinit(self: *FirstTurnPrefix) void {
+        self.arena.deinit();
+    }
+};
+
+/// Single source of truth assembling the exact system messages and tools sent on a
+/// real first turn (position-0 system prompt + skills, optional MCP `instructions` node,
+/// full unfiltered tool schemas from `resolveTurnTools`, `tool_mode`, `llm_allowed_tools`,
+/// and resolved `reasoning_effort`, `#125`). Used directly by `daemon.mode_warm` so
+/// reading ahead can NEVER diverge from a real first turn.
+pub fn resolveFirstTurnPrefix(
+    engine: *core.Engine,
+    gpa: Allocator,
+    input: FirstTurnPrefixInput,
+) (Allocator.Error || error{ModeNotFound})!FirstTurnPrefix {
+    var owned_mode: ?core.modes_mod.OwnedMode = null;
+    defer if (owned_mode) |*om| om.deinit();
+    var mode_spec: ?protocol.modes.ModeSpec = null;
+    if (input.explicit_system == null) {
+        if (input.mode_id) |mid| {
+            owned_mode = core.modes_mod.getMode(gpa, engine.tools_reg.io, engine.tools_reg.global_config_dir, mid) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.ModeNotFound,
+            };
+            mode_spec = owned_mode.?.mode;
+        }
+    }
+
+    const mode_sys: ?[]const u8 = if (mode_spec) |ms|
+        (if (ms.system_prompt.len > 0) ms.system_prompt else null)
+    else
+        null;
+    const base_sys: []const u8 = input.explicit_system orelse mode_sys orelse protocol.default_system_prompt;
+    const eff_skills: []const []const u8 = if (input.explicit_skills.len > 0)
+        input.explicit_skills
+    else if (mode_spec) |ms|
+        ms.skills
+    else
+        &.{};
+    const composed_sys = try tools.skills.composeSystemWithSkills(
+        gpa,
+        engine.tools_reg.io,
+        engine.tools_reg.global_config_dir,
+        input.cwd,
+        base_sys,
+        eff_skills,
+    );
+    defer if (composed_sys) |cs| gpa.free(cs);
+
+    // Resolve profile identically to `session_routes.zig` + `core/root.zig`.
+    var def_prof_owned: ?[]u8 = null;
+    defer if (def_prof_owned) |dp| gpa.free(dp);
+    const prof_id: ?[]const u8 = if (input.profile_specified)
+        input.explicit_profile
+    else if (mode_spec != null and mode_spec.?.profile != null)
+        mode_spec.?.profile
+    else blk: {
+        def_prof_owned = try core.modes_mod.getDefaultProfile(gpa, engine.tools_reg.io, engine.tools_reg.global_config_dir, input.model);
+        break :blk def_prof_owned;
+    };
+    var owned_profile: ?core.modes_mod.OwnedProfile = if (prof_id) |pid|
+        core.modes_mod.getProfile(gpa, engine.tools_reg.io, engine.tools_reg.global_config_dir, input.model, pid) catch null
+    else
+        null;
+    defer if (owned_profile) |*op| op.deinit();
+
+    const turn_req: protocol.TurnRequest = .{
+        .content = "",
+        .reasoning_effort = input.explicit_reasoning_effort,
+    };
+    const eff = core.modes_mod.resolveTurnParams(
+        turn_req,
+        if (owned_profile) |op| op.profile else null,
+        mode_spec,
+    );
+
+    // Load tools & MCP pool identically to `core/root.zig` (runs for ALL modes, Imagine, and private threads!).
+    var cfg = try engine.tools_reg.loadConfig(gpa, input.cwd);
+    defer cfg.deinit();
+    var mcp_bridge = try McpBridge.fromPoolWithContext(gpa, &engine.mcp_pool, cfg.mcp_servers, input.cwd, .{
+        .model = input.model,
+        .allow_reload = true,
+    });
+    defer mcp_bridge.deinit(gpa);
+
+    const synth_refs: protocol.SessionRefs = .{
+        .head = "n1",
+        .pinned = "n1",
+        .active_branch = "main",
+        .next_seq = 2,
+        .cwd = input.cwd,
+        .model = input.model,
+        .neutrino_ns = "",
+        .created_ts = 0,
+        .mode = if (input.explicit_system == null) input.mode_id else null,
+        .client_tools = input.client_tools,
+    };
+    var resolved = try resolveTurnTools(engine, gpa, &cfg, &mcp_bridge, synth_refs, turn_req, eff, input.is_private);
+    defer resolved.deinit(gpa);
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    // System nodes: n1 (composed system prompt) + optional n2 (MCP instructions), matching `core/root.zig`.
+    var nodes_list: std.ArrayList(protocol.SessionNode) = .empty;
+    errdefer nodes_list.deinit(a);
+    try nodes_list.append(a, .{
+        .id = "n1",
+        .kind = .system,
+        .content = try a.dupe(u8, composed_sys orelse base_sys),
+    });
+    if (mcp_bridge.instructions.items.len > 0) {
+        try nodes_list.append(a, .{
+            .id = "n2",
+            .kind = .system,
+            .content = try a.dupe(u8, mcp_bridge.instructions.items),
+        });
+    }
+
+    var schemas_dup = try a.alloc(llm.ToolSchema, resolved.schemas.len);
+    for (resolved.schemas, 0..) |sc, i| {
+        schemas_dup[i] = .{
+            .name = try a.dupe(u8, sc.name),
+            .description = try a.dupe(u8, sc.description),
+            .parameters_json = try a.dupe(u8, sc.parameters_json),
+        };
+    }
+
+    var allowed_dup: ?[]const []const u8 = null;
+    if (resolved.llm_allowed_tools) |al| {
+        const list = try a.alloc([]const u8, al.len);
+        for (al, 0..) |name, i| list[i] = try a.dupe(u8, name);
+        allowed_dup = list;
+    }
+
+    const eff_reasoning: ?[]const u8 = if (eff.reasoning_effort) |re| blk: {
+        if (re.len == 0) break :blk null;
+        const resolved_re: []const u8 = if (std.mem.eql(u8, re, "auto")) "low" else re;
+        break :blk try a.dupe(u8, resolved_re);
+    } else null;
+
+    const sys_nodes_owned = try nodes_list.toOwnedSlice(a);
+    const tool_mode_dup = if (resolved.tool_mode) |tm| try a.dupe(u8, tm) else null;
+    return .{
+        .arena = arena,
+        .system_nodes = sys_nodes_owned,
+        .schemas = schemas_dup,
+        .tool_mode = tool_mode_dup,
+        .llm_allowed_tools = allowed_dup,
+        .reasoning_effort = eff_reasoning,
+    };
+}
+
 fn schemaListContains(schemas: []const llm.ToolSchema, name: []const u8) bool {
     for (schemas) |s| {
         if (std.mem.eql(u8, s.name, name)) return true;

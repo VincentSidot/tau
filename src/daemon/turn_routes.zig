@@ -320,14 +320,17 @@ fn turnRunWorker(job: *TurnJob) void {
     const dur_s: u32 = if (now_s > run.started_ts) @intCast(@min(now_s - run.started_ts, std.math.maxInt(u32))) else 0;
     if (res) |*outcome_const| {
         var outcome = outcome_const.*;
+        const cached_toks = outcome.cached_tokens;
         outcome.deinit(d.gpa);
         d.runs.completeRun(run, .done);
         d.notify.emitRun("run_done", run.session_id, run.run_id, null, "done");
         d.notify.maybeNotify(.answer_ready, run.session_id, run.run_id, run.prompt, dur_s, run.detach, d.isVaultLocked());
-        // Emit `session_updated` at end of every completed turn (`#64`).
+        // Emit `session_updated` at end of every completed turn (`#64`), and clear stale warm
+        // tracking if a real turn observed zero cached tokens (`#125`).
         if (d.engine.store.loadRefs(run.session_id)) |refs_val| {
             var refs = refs_val;
             defer refs.deinit();
+            if (cached_toks == 0) d.warmer.noteCacheMiss(d.io, refs.refs.mode);
             d.notify.emitSession("session_updated", run.session_id, refs.refs.title);
         } else |_| {
             d.notify.emitSession("session_updated", run.session_id, null);

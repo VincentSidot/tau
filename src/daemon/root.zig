@@ -265,10 +265,11 @@ pub const Daemon = struct {
         return self.config.llm_override == null;
     }
 
-    /// Returns `true` when automatic post-load mode prefix warming is active (`#122`).
+    /// Returns `true` when automatic post-load mode prefix warming is active (`#122`, `#125`).
+    /// Off by default until neutrino `#204` supports instant mid-prefill cancel so a real
+    /// message right after a model load never waits behind a warm job.
     pub fn isAutoWarmEnabled(self: *const Daemon) bool {
-        if (self.config.auto_warm) |v| return v;
-        return self.config.llm_override == null;
+        return self.config.auto_warm orelse false;
     }
 
     /// Immediately preempts any in-flight low-priority mode prefix warming (`#122`).
@@ -690,9 +691,16 @@ pub const Daemon = struct {
             .io = self.io,
             .neutrino_url = self.config.neutrino_url,
             .notify = &self.notify,
+            .on_disconnect_ctx = self,
+            .onDisconnectFn = onVramRelayDisconnect,
         };
         vr.start();
         self.vram_relay = vr;
+    }
+
+    fn onVramRelayDisconnect(raw: *anyopaque) void {
+        const self: *Daemon = @ptrCast(@alignCast(raw));
+        self.warmer.clearAllLocal(self.io);
     }
 
     /// Accepts and handles one client connection synchronously (used in unit tests).

@@ -31,6 +31,56 @@ pub fn evictNamespace(io: std.Io, base_url: []const u8, gpa: Allocator, namespac
     return simpleControlRequest(io, base_url, "DELETE", path, null);
 }
 
+/// Probes whether `namespace` is still resident in Neutrino's cache (`GET /v1/cache/namespace/<ns>`, `#125`):
+/// - `true` when upstream confirms it is still present (`200` without `"present":false`/`"exists":false`/`"tokens":0`),
+/// - `false` when evicted, absent (`404`), or upstream unreachable/restarted,
+/// - `null` when upstream does not implement `GET` on that route (`405`/`501`).
+pub fn checkCacheNamespace(io: std.Io, base_url: []const u8, gpa: Allocator, namespace: []const u8) ?bool {
+    const hp = protocol.parseHostPort(base_url) catch return false;
+    const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch return false;
+    const stream = addr.connect(io, .{ .mode = .stream }) catch return false;
+    defer stream.close(io);
+    @import("live_metrics.zig").setSocketTimeout(stream.socket.handle, 350);
+
+    const enc_ns = protocol.urlEncode(gpa, namespace) catch return null;
+    defer gpa.free(enc_ns);
+    const req_head = gpa.print(
+        "GET /v1/cache/namespace/{s} HTTP/1.1\r\nHost: {s}:{d}\r\nConnection: close\r\n\r\n",
+        .{ enc_ns, hp.host, hp.port },
+    ) catch return null;
+    defer gpa.free(req_head);
+
+    var wbuf: [512]u8 = undefined;
+    var sw = stream.writer(io, &wbuf);
+    sw.interface.writeAll(req_head) catch return false;
+    sw.interface.flush() catch return false;
+
+    var rbuf: [1024]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+    var line_buf: [512]u8 = undefined;
+    const status_line = wire.readLineBuf(&sr.interface, &line_buf) catch return false;
+    const status = wire.parseHttpStatus(status_line) orelse return false;
+    if (status == 405 or status == 501) return null;
+    if (status == 404) return false;
+    if (status < 200 or status >= 300) return false;
+
+    while (true) {
+        const hl = wire.readLineBuf(&sr.interface, &line_buf) catch break;
+        if (hl.len == 0) break;
+    }
+    const body = readHttpBodyAlloc(gpa, &sr.interface, 16 * 1024) catch return true;
+    defer gpa.free(body);
+    if (std.mem.find(u8, body, "\"present\":false") != null or
+        std.mem.find(u8, body, "\"exists\":false") != null or
+        std.mem.find(u8, body, "\"cached\":false") != null or
+        std.mem.find(u8, body, "\"tokens\":0") != null or
+        std.mem.find(u8, body, "\"entries\":0") != null)
+    {
+        return false;
+    }
+    return true;
+}
+
 /// Pushes a derived 32-byte L3 KV encryption key (`POST /v1/cache/key`, `neutrino #160`).
 /// Key material is formatted strictly on the stack and wiped with `std.crypto.secureZero` before return.
 pub fn pushKvKey(io: std.Io, base_url: []const u8, key_b64: []const u8, key_id: []const u8) bool {
