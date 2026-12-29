@@ -27,6 +27,8 @@ const show_every = 2;
 /// It goes on for so long after the last sound.
 const fades = 40;
 
+const look_away = "{\"type\":\"attach\",\"images\":[]}";
+
 /// What the daemon does, in its own words.
 pub const Phase = enum { idle, listening, transcribing, thinking, speaking };
 
@@ -106,13 +108,17 @@ pub const Told = struct {
         silent: []u8,
         /// Some sound went by.
         sound,
+        /// The picture of the screen that waited went with what was said.
+        saw,
+        /// The screen cannot be seen.
+        blind,
     };
 
     /// Releases the words.
     pub fn deinit(self: *Told, gpa: Allocator) void {
         switch (self.what) {
             .heard, .trouble, .silent => |t| gpa.free(t),
-            .ready, .phase, .say, .cut, .turn, .over, .sound => {},
+            .ready, .phase, .say, .cut, .turn, .over, .sound, .saw, .blind => {},
         }
     }
 };
@@ -160,6 +166,12 @@ pub const Talk = struct {
     told: std.atomic.Value(bool) = .init(false),
     /// Answers since the beginning.
     turns: std.atomic.Value(u32) = .init(0),
+    /// tau says its last answer again: what still comes of another one is dropped.
+    again: std.atomic.Value(bool) = .init(false),
+    /// Whether tau may see the screen, and the look at it under way.
+    sees: std.atomic.Value(bool) = .init(false),
+    looking: std.atomic.Value(bool) = .init(false),
+    look: ?Io.Future(void) = null,
     /// Moments of loudspeaker.
     beat: u32 = 0,
 
@@ -198,6 +210,7 @@ pub const Talk = struct {
             if (self.line) |*l| l.hangUp();
         }
         if (self.thread) |t| t.join();
+        if (self.look) |*l| l.cancel(self.io);
         if (self.mic) |m| m.stop();
         if (self.out) |o| o.close();
         if (self.line) |*l| l.close();
@@ -234,7 +247,7 @@ pub const Talk = struct {
     }
 
     fn send(self: *Talk, message: []const u8) void {
-        if (self.line) |*l| if (!l.sendText(message)) log.debug("not sent: {s}", .{message});
+        if (self.line) |*l| if (!l.sendText(message)) log.debug("not sent: {s}", .{message[0..@min(message.len, 80)]});
     }
 
     fn sendPlayed(self: *Talk, ms: u64) void {
@@ -261,6 +274,50 @@ pub const Talk = struct {
         if (!self.isLive()) return;
         self.send("{\"type\":\"stop\"}");
         self.cut();
+    }
+
+    /// tau says its last answer once more.
+    pub fn replay(self: *Talk) void {
+        if (!self.isLive()) return;
+        self.cut();
+        self.again.store(true, .release);
+        self.send("{\"type\":\"replay\"}");
+    }
+
+    /// Lets tau see the screen each time one speaks, or not any more.
+    pub fn see(self: *Talk, on: bool) void {
+        self.sees.store(on, .release);
+        if (!on and self.isLive()) self.send(look_away);
+    }
+
+    /// One speaks: the screen as it is now goes with it. Runs on the thread that listens to the daemon.
+    fn glance(self: *Talk) void {
+        if (!self.sees.load(.acquire) or self.looking.load(.acquire)) return;
+        if (self.look) |*l| l.await(self.io);
+        self.looking.store(true, .release);
+        self.look = self.io.concurrent(lookAtScreen, .{self}) catch |err| {
+            self.look = null;
+            self.looking.store(false, .release);
+            log.warn("the screen was not looked at: {t}", .{err});
+            return;
+        };
+    }
+
+    fn lookAtScreen(self: *Talk) void {
+        defer self.looking.store(false, .release);
+        const uri = devices.screen.captureDesktopDataUri(self.gpa, self.io) catch |err| {
+            if (self.closing.load(.acquire)) return;
+            log.warn("no picture of the screen: {t}", .{err});
+            self.sees.store(false, .release);
+            return self.tell(.blind);
+        };
+        defer self.gpa.free(uri);
+        const message = self.gpa.print("{{\"type\":\"attach\",\"images\":[\"{s}\"]}}", .{uri}) catch return;
+        defer self.gpa.free(message);
+        if (!self.sees.load(.acquire)) return;
+        self.send(message);
+        // It was turned off while this went out.
+        if (!self.sees.load(.acquire)) self.send(look_away);
     }
 
     fn cut(self: *Talk) void {
@@ -353,7 +410,7 @@ pub const Talk = struct {
         var room: std.ArrayList(u8) = .empty;
         defer room.deinit(self.gpa);
         while (line.next(self.gpa, &room)) |m| switch (m) {
-            .binary => |pcm| self.out.?.push(pcm) catch return .no_memory,
+            .binary => |pcm| if (!self.again.load(.acquire)) self.out.?.push(pcm) catch return .no_memory,
             .text => |t| if (self.take(t) catch .no_memory) |why| return why,
         };
         return .lost;
@@ -372,6 +429,8 @@ pub const Talk = struct {
                 const p = std.meta.stringToEnum(Phase, m.state) orelse return null;
                 // You speak: it does not go on over you.
                 if (p == .listening and self.isSpeaking()) self.cut();
+                if (p == .listening) self.glance();
+                if (p == .speaking and self.again.swap(false, .acq_rel)) self.out.?.fresh();
                 self.tell(.{ .phase = p });
             },
             .ready => {
@@ -388,7 +447,9 @@ pub const Talk = struct {
                 self.cut();
                 self.tell(.cut);
             },
+            .attached => if (m.count == 0 and self.sees.load(.acquire)) self.tell(.saw),
             .turn => {
+                self.again.store(false, .release);
                 self.out.?.fresh();
                 self.speaks.store(false, .release);
                 _ = self.turns.fetchAdd(1, .acq_rel);
@@ -403,7 +464,12 @@ pub const Talk = struct {
                     .{ "bad_turn_settings", .bad_settings },
                 });
                 if (ends.get(m.code)) |why| return why;
-                self.tell(.{ .trouble = try self.gpa.dupe(u8, m.message) });
+                const plain: std.StaticStringMap([]const u8) = .initComptime(.{
+                    .{ "nothing_to_replay", "tau said nothing yet" },
+                    .{ "image_too_large", "The picture of your screen is too large for tau" },
+                });
+                self.again.store(false, .release);
+                self.tell(.{ .trouble = try self.gpa.dupe(u8, plain.get(m.code) orelse m.message) });
             },
         }
         return null;
@@ -479,7 +545,7 @@ pub const Talk = struct {
     }
 };
 
-const Kind = enum { ready, state, heard, say, cut, turn, @"error" };
+const Kind = enum { ready, state, heard, say, cut, turn, attached, @"error" };
 
 const Message = struct {
     type: []const u8 = "",
@@ -491,6 +557,7 @@ const Message = struct {
     from: usize = 0,
     to: usize = 0,
     at_ms: u64 = 0,
+    count: u32 = 0,
     turn: ?std.json.Value = null,
     voices: []const Entry = &.{},
 

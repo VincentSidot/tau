@@ -2,6 +2,7 @@
 //! it the words that are said. With the thread in sight, only the words.
 
 const tui = @import("tui");
+const chat_entry = @import("chat_entry.zig");
 const chat_start = @import("chat_start.zig");
 const chat_talk = @import("chat_talk.zig");
 const chat_tui = @import("chat_tui.zig");
@@ -53,6 +54,10 @@ pub fn words(p: *Page) void {
         lyrics.bare(copy);
         const s = lyrics.sung(copy, t.at) orelse return;
         return say(p, copy[s.from..s.to], if (s.word) |w| w - s.from else null, scene == .speak);
+    }
+    if (chat_entry.agentReport(t.heard.items)) |_| {
+        _ = p.surf.putText(text_x, p.top, "An agent came back", p.theme.muted);
+        return;
     }
     if (t.heard.items.len > 0) {
         _ = p.surf.putText(margin_x, p.top, "▄▄", p.theme.text);
@@ -125,6 +130,7 @@ pub fn state(p: *Page, y: u16, end: u16) void {
         .ask => .{ " ALLOW? ", t.fill(.ask) },
     };
     var x = text_x + p.surf.putText(text_x, y, word, st) + 2;
+    if (talking.sees) x += p.surf.putText(x, y, " SEES YOUR SCREEN ", t.fill(.ask)) + 2;
     var buf: [120]u8 = undefined;
     if (chat_talk.trouble(m, &buf)) |why|
         x += p.surf.putText(x, y, tui.unicode.truncateToWidth(why, end -| x).slice, t.ink(.ask)) + 3;
@@ -136,12 +142,14 @@ pub fn state(p: *Page, y: u16, end: u16) void {
         "",
         "",
         "",
+        "",
     } else [_][]const u8{
         if (busy) "esc quiets it" else if (talking.hands) "" else if (talking.holding) "let go when done" else "hold space",
         "ctrl+o ends",
         if (talking.muted) "m hears again" else "m mutes",
         if (p.isWide() or talking.face == null) "" else if (talking.thread) "t the cloud" else "t the thread",
         "tab changes it",
+        if (busy) "" else "r says it again",
     };
     for (keys) |k| {
         if (k.len == 0) continue;

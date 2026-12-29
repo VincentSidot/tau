@@ -118,9 +118,8 @@ pub fn populateHistoryFromDetail(
             },
             .user => {
                 prev_was_asst_turn = false;
-                var e: chat_stream.ChatEntry = .{ .role = .user };
+                var e: chat_stream.ChatEntry = try .fromSaid(gpa, node.content orelse "");
                 errdefer e.deinit(gpa);
-                if (node.content) |txt| try e.text.appendSlice(gpa, txt);
                 for (node.images) |src| try e.awaitImage(gpa, src);
                 if (e.text.items.len + e.images.items.len > 0) {
                     try entries.append(gpa, e);

@@ -2,7 +2,7 @@
 //! conversation module (`#76`).
 //!
 //! Owns ONLY terminal UI state, PipeWire/PulseAudio/macOS audio I/O (`audio.zig`),
-//! desktop screen capture (`screen.zig`), and daemon HTTP wiring (`daemon_backend.zig`).
+//! desktop screen capture (`devices.screen`), and daemon HTTP wiring (`daemon_backend.zig`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -16,7 +16,7 @@ pub const splitter = voice_mod.splitter;
 /// Voice-specific keymap and status-header adapter over `src/tui/`.
 pub const tui = @import("ui.zig");
 /// Zero-C-dep desktop screen capture (`grim` on Hyprland/Wayland, `screencapture` on macOS).
-pub const screen = @import("screen.zig");
+pub const screen = @import("devices").screen;
 /// Headless one-shot / TTFA benchmark modes and daemon HTTP helpers.
 pub const headless = @import("headless.zig");
 /// Interactive `tui.app.App` model & key handler for `tau-assistant`.

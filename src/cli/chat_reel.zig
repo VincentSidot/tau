@@ -144,6 +144,7 @@ const Painter = struct {
         const at = p.scroll.lineCount();
         try p.scroll.pushWrapped(p.gpa, e.text.items, p.look.edge, indent, p.look.theme.accent);
         p.scroll.setMark(at, .full, p.look.theme.selection);
+        if (e.meta.items.len > 0) try p.scroll.pushWrapped(p.gpa, e.meta.items, p.look.edge, indent, p.look.theme.muted);
         try p.images(e);
         try p.scroll.pushBlank(p.gpa);
     }

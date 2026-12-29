@@ -83,11 +83,14 @@ pub const WebSocket = struct {
         var n: usize = 2;
         if (payload.len <= 125) {
             buf[1] = 0x80 | @as(u8, @intCast(payload.len));
-        } else {
-            const len = std.math.cast(u16, payload.len) orelse return false;
+        } else if (std.math.cast(u16, payload.len)) |len| {
             buf[1] = 0x80 | 126;
             std.mem.writeInt(u16, buf[2..4], len, .big);
             n = 4;
+        } else {
+            buf[1] = 0x80 | 127;
+            std.mem.writeInt(u64, buf[2..10], payload.len, .big);
+            n = 10;
         }
         var mask: [4]u8 = undefined;
         self.io.random(&mask);

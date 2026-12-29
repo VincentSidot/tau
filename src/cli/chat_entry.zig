@@ -303,6 +303,14 @@ pub const EntryBlock = struct {
     }
 };
 
+/// What an agent brings back, when `text` is how the daemon tells it to tau; `null` for the words of
+/// somebody.
+pub fn agentReport(text: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, text, "[async task ")) return null;
+    const head = std.mem.findScalar(u8, text, '\n') orelse return "";
+    return text[head + 1 ..];
+}
+
 /// One chat conversation entry stored in `ChatTuiModel`.
 pub const ChatEntry = struct {
     role: Role,
@@ -396,6 +404,18 @@ pub const ChatEntry = struct {
             if (call_id.len > 0 and std.mem.eql(u8, call.call_id, call_id)) return i;
         }
         return null;
+    }
+
+    /// What was said to tau: words of the user, or what the daemon wrote when an agent came back.
+    pub fn fromSaid(gpa: Allocator, text: []const u8) Allocator.Error!ChatEntry {
+        const report = agentReport(text);
+        var e: ChatEntry = .{ .role = if (report == null) .user else .system };
+        errdefer e.deinit(gpa);
+        if (report) |r| {
+            const line = std.mem.trim(u8, r, " \t\r\n");
+            try e.text.print(gpa, "An agent came back\n{s}", .{line[0 .. std.mem.findScalar(u8, line, '\n') orelse line.len]});
+        } else try e.text.appendSlice(gpa, text);
+        return e;
     }
 
     /// Keeps the place of a picture that will be fetched from `src`.

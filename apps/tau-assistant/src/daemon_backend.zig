@@ -5,7 +5,7 @@ const std = @import("std");
 const protocol = @import("protocol");
 const http = @import("http");
 const voice_mod = @import("voice");
-const screen = @import("screen.zig");
+const screen = @import("devices").screen;
 const app_mod = @import("root.zig");
 
 const log = std.log.scoped(.voice);

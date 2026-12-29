@@ -163,3 +163,43 @@ test "asked for on the command line, it starts by itself, and leaves after one a
     try std.testing.expectEqual(0, model.talking.voice.len);
     try chat_test.expectOnPage(gpa, &harness, &.{"The voice you had is gone"});
 }
+
+test "the screen is only seen when asked, and an agent that comes back is not you" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var state = try chat_test.makeMockState(gpa, io, "s-talk-sees");
+    defer state.deinit();
+    var model = Model.init(gpa, &state);
+    defer model.deinit(io);
+    model.enable_network = false;
+    var harness = try tui.app.TestHarness(Model).init(gpa, io, &model, 100, 30, false);
+    defer harness.deinit();
+    harness.start();
+    const line: Line = .{ .model = &model, .harness = &harness };
+    _ = try harness.feedBytes("\x1b[111;5u\x1b[111;5:3u");
+    try line.tells(.{ .ready = .{} });
+    try std.testing.expect(!model.talking.sees);
+    _ = try harness.feedBytes("\t\t\t\t\t\r\x1b[B\r\x1b[27u");
+    try chat_test.expectOnPage(gpa, &harness, &.{" SEES YOUR SCREEN "});
+    try line.tells(.{ .heard = try gpa.dupe(u8, "what is this") });
+    try line.tells(.saw);
+    try line.tells(.turn);
+    try line.says("A garden.");
+    try line.tells(.{ .heard = try gpa.dupe(u8, "[async task t-1 (done) completed — tell it]\nSow in March.\nMore.") });
+    try chat_test.expectOnPage(gpa, &harness, &.{"An agent came back"});
+    try line.tells(.turn);
+    try std.testing.expectEqual(.system, model.entries.items[2].role);
+    try std.testing.expectEqualStrings("An agent came back\nSow in March.", model.entries.items[2].text.items);
+    model.streaming = false;
+    // The last answer is the one of the thread, not what the agent brought.
+    _ = try harness.feedBytes("rt");
+    try std.testing.expectEqualStrings("A garden.", model.talking.answer.items);
+    try chat_test.expectOnPage(gpa, &harness, &.{ "with your screen", "Sow in March." });
+    try line.tells(.blind);
+    try std.testing.expect(!model.talking.sees);
+    // The next conversation does not see it by itself.
+    model.talking.sees = true;
+    model.talking.key_ms = -5000;
+    _ = try harness.feedBytes("\x1b[111;5u\x1b[111;5:3u\x1b[111;5u\x1b[111;5:3u");
+    try std.testing.expect(model.talking.isOn() and !model.talking.sees);
+}

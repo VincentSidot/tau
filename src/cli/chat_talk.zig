@@ -4,6 +4,7 @@
 const std = @import("std");
 const protocol = @import("protocol");
 const tui = @import("tui");
+const chat_entry = @import("chat_entry.zig");
 const chat_start = @import("chat_start.zig");
 const chat_stream = @import("chat_stream.zig");
 const chat_tui = @import("chat_tui.zig");
@@ -108,6 +109,10 @@ pub const Talking = struct {
     space_down: bool = false,
     key_down: bool = true,
     key_ms: i64 = 0,
+    /// tau sees the screen when one speaks: never by itself, and not longer than a conversation.
+    sees: bool = false,
+    /// It did, for the turn that begins.
+    saw: bool = false,
     /// The settings the daemon has: of the voice, and of the turns.
     told_voice: []u8 = &.{},
     told_turn: []u8 = &.{},
@@ -174,6 +179,8 @@ pub fn toggle(m: *Model, ctx: *Ctx) Allocator.Error!void {
     t.turn = 0;
     t.scene = null;
     t.named = false;
+    t.sees = false;
+    t.saw = false;
     t.key_down = true;
     t.key_ms = m.now_ms;
     t.moved_ms = m.now_ms;
@@ -319,6 +326,42 @@ pub fn settle(m: *Model) Allocator.Error!void {
     try keep(m, voice, turn);
 }
 
+/// tau sees the screen when one speaks, from now on, or not any more.
+pub fn see(m: *Model, on: bool) void {
+    const t = &m.talking;
+    if (t.sees == on) return;
+    t.sees = on;
+    t.saw = false;
+    if (t.live) |l| l.see(on);
+}
+
+/// tau says its last answer once more, from the start.
+fn replay(m: *Model) Allocator.Error!void {
+    const t = &m.talking;
+    if (t.on != .live or t.holding or m.streaming) return;
+    const last = lastAnswer(m) orelse return m.setToast(.info, "tau said nothing yet");
+    forget(t);
+    try t.answer.appendSlice(m.gpa, last);
+    t.at = 0;
+    t.speaking = false;
+    if (t.live) |l| l.replay();
+}
+
+fn lastAnswer(m: *const Model) ?[]const u8 {
+    var i = m.entries.items.len;
+    while (i > 0) {
+        i -= 1;
+        const blocks = m.entries.items[i].blocks.items;
+        var b = blocks.len;
+        while (b > 0) {
+            b -= 1;
+            const text = std.mem.trim(u8, blocks[b].body.items, " \t\r\n");
+            if (blocks[b].kind == .text and text.len > 0) return text;
+        }
+    }
+    return null;
+}
+
 /// Takes what came from the conversation.
 pub fn take(m: *Model, told: talk.Told, ctx: *Ctx) Allocator.Error!void {
     var got = told;
@@ -360,11 +403,16 @@ pub fn take(m: *Model, told: talk.Told, ctx: *Ctx) Allocator.Error!void {
             try settle(m);
         },
         .phase => |p| t.phase = p,
+        .saw => t.saw = true,
+        .blind => {
+            t.sees = false;
+            m.setToast(.err, "Your screen cannot be seen from here");
+        },
         .heard => |text| {
             t.heard.clearRetainingCapacity();
             try t.heard.appendSlice(m.gpa, std.mem.trim(u8, text, " \t\r\n"));
             forget(t);
-            if (t.face) |f| f.say(lastWord(t.heard.items));
+            if (t.face) |f| if (chat_entry.agentReport(t.heard.items) == null) f.say(lastWord(t.heard.items));
         },
         .say => |s| try t.says.append(m.gpa, s),
         .cut => {
@@ -410,9 +458,10 @@ fn follow(m: *Model, ctx: *Ctx) Allocator.Error!void {
         m.cancelActiveTurn(ctx.io, false);
     }
     try m.entries.ensureUnusedCapacity(m.gpa, 2);
-    var said: chat_stream.ChatEntry = .{ .role = .user };
+    var said: chat_stream.ChatEntry = try .fromSaid(m.gpa, m.talking.heard.items);
     errdefer said.deinit(m.gpa);
-    try said.text.appendSlice(m.gpa, m.talking.heard.items);
+    if (m.talking.saw) try said.meta.appendSlice(m.gpa, "with your screen");
+    m.talking.saw = false;
     m.entries.appendAssumeCapacity(said);
     m.entries.appendAssumeCapacity(.{ .role = .assistant });
     m.agents.beginMainTurn(m.talking.heard.items);
@@ -589,6 +638,7 @@ pub fn handleKey(m: *Model, k: KeyEvent, ctx: *Ctx) Allocator.Error!bool {
                 if (t.live) |l| l.mute(t.muted);
             },
             't', 'T' => t.thread = !t.thread,
+            'r', 'R' => try replay(m),
             else => {},
         },
         else => {},

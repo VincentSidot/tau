@@ -8,6 +8,7 @@ const chat_folder = @import("chat_folder.zig");
 const chat_imagine = @import("chat_imagine.zig");
 const chat_start = @import("chat_start.zig");
 const chat_stream = @import("chat_stream.zig");
+const chat_talk = @import("chat_talk.zig");
 const chat_tools = @import("chat_tools.zig");
 const chat_tui = @import("chat_tui.zig");
 
@@ -18,10 +19,10 @@ const dropdown = tui.widgets.dropdown;
 const Option = dropdown.Option;
 
 /// What one part of a sentence is about.
-pub const Topic = enum { voice, tongue, pace, hands, tools, guard, effort, folder, memory, drafts, shape, painter, check, rounds };
+pub const Topic = enum { voice, tongue, pace, hands, sight, tools, guard, effort, folder, memory, drafts, shape, painter, check, rounds };
 
 /// Most parts a sentence has.
-pub const max_parts = 7;
+pub const max_parts = 8;
 
 /// A value of a setting: what the command takes, the words of the sentence, and the list.
 const Way = struct { value: []const u8, words: []const u8, hint: []const u8 = "" };
@@ -48,6 +49,10 @@ const hearings = [_]Way{
     .{ .value = "free", .words = "listens all the time", .hint = "it knows when you are done" },
     .{ .value = "hold", .words = "listens while you hold space", .hint = "in a noisy room" },
 };
+const sights = [_]Way{
+    .{ .value = "blind", .words = "does not see your screen" },
+    .{ .value = "sees", .words = "sees your screen", .hint = "each time you speak, until the end of this conversation" },
+};
 const tongues = [_]Way{
     .{ .value = "", .words = "in its own language", .hint = "the one of the voice" },
     .{ .value = "en", .words = "in English" },
@@ -70,7 +75,7 @@ pub const Room = struct {
 
 /// The parts of the sentence as it is now.
 pub fn topics(m: *const Model) []const Topic {
-    if (m.talking.isOn()) return &.{ .voice, .tongue, .pace, .hands, .tools, .guard, .effort };
+    if (m.talking.isOn()) return &.{ .voice, .tongue, .pace, .hands, .sight, .tools, .guard, .effort };
     if (!m.imagine.on) {
         const files = chat_tools.reachesFiles(m);
         // A thread that began keeps its kind.
@@ -85,7 +90,7 @@ pub fn lead(t: Topic, first: bool) []const u8 {
     return switch (t) {
         .tools => if (first) "tau " else ", ",
         .voice => "tau speaks as ",
-        .pace, .hands => ", ",
+        .pace, .hands, .sight => ", ",
         .drafts => "tau draws ",
         .guard, .check => ", ",
         .effort => ", thinks ",
@@ -120,7 +125,7 @@ pub fn wordsOf(m: *const Model, t: Topic, room: *Room) []const u8 {
             else => std.mem.print(&room.text, "retouches up to {d} times", .{n}) catch "retouches",
         } else "retouches as many times as it wants",
         .folder => chat_folder.word(m, &room.text),
-        .tongue, .hands, .tools, .guard, .effort, .memory => "",
+        .tongue, .hands, .sight, .tools, .guard, .effort, .memory => "",
     };
 }
 
@@ -166,7 +171,7 @@ pub fn choices(m: *const Model, t: Topic, room: *Room) dropdown.Choices {
             return .{ .options = o[0..2] };
         },
         .folder => return chat_folder.choices(m, o),
-        .tongue, .hands, .tools, .guard, .effort, .memory => return .{ .options = &.{} },
+        .tongue, .hands, .sight, .tools, .guard, .effort, .memory => return .{ .options = &.{} },
     }
 }
 
@@ -181,7 +186,7 @@ pub fn take(m: *Model, t: Topic, out: dropdown.Outcome, ctx: *Ctx) Allocator.Err
             .pace => m.talking.pace = @intCast(n),
             .drafts => ui.drafts = @intCast(n),
             .rounds => ui.rounds = @intCast(n),
-            .voice, .tongue, .hands, .tools, .guard, .effort, .folder, .memory, .shape, .painter, .check => {},
+            .voice, .tongue, .hands, .sight, .tools, .guard, .effort, .folder, .memory, .shape, .painter, .check => {},
         },
         .take => |i| switch (t) {
             .voice => {
@@ -190,6 +195,7 @@ pub fn take(m: *Model, t: Topic, out: dropdown.Outcome, ctx: *Ctx) Allocator.Err
             },
             .pace => m.talking.pace = paces[i].n,
             .hands => m.talking.hands = i == 0,
+            .sight => chat_talk.see(m, i == 1),
             .tongue => m.talking.lang = .of(tongues[i].value),
             .tools => if (i < tools.len) try chat_agents.handleSlashTui(m, .{ .allow = tools[i].value }, ctx) else try chat_tools.toggle(m, i - tools.len),
             .guard => try chat_agents.handleSlashTui(m, .{ .guard = guards[i].value }, ctx),
@@ -231,6 +237,7 @@ const round_ways = [_]struct { n: ?u8, name: []const u8, hint: []const u8 = "" }
 fn waysOf(t: Topic) ?[]const Way {
     return switch (t) {
         .hands => &hearings,
+        .sight => &sights,
         .tongue => &tongues,
         .tools => &tools,
         .guard => &guards,
@@ -243,6 +250,7 @@ fn waysOf(t: Topic) ?[]const Way {
 fn current(m: *const Model, t: Topic) []const u8 {
     return switch (t) {
         .hands => if (m.talking.hands) "free" else "hold",
+        .sight => if (m.talking.sees) "sees" else "blind",
         .tongue => m.talking.lang.slice(),
         .tools => @tagName(chat_tools.base(m)),
         .guard => m.sandbox_badge.guardSlice(),
