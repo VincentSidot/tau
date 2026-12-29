@@ -150,16 +150,34 @@ pub const CapabilitiesInfo = struct {
         self.* = .{};
     }
 
+    /// Returns `true` when `id` exactly matches the `id` of a served image model (case-sensitive, `#94`).
+    pub fn hasExactModelId(self: *const CapabilitiesInfo, id: []const u8) bool {
+        if (id.len == 0) return false;
+        for (self.image_models) |im| {
+            if (std.mem.eql(u8, im.id, id)) return true;
+        }
+        return false;
+    }
+
     /// Finds an `ImageModelInfo` by `requested_model` (or `default_image_model` when null/`"auto"`).
+    /// Searches exact `id` across the full list first, then exact `family`, then `id` prefix (`#94`).
     pub fn findModel(self: *const CapabilitiesInfo, requested_model: ?[]const u8) ?ImageModelInfo {
         const target = if (requested_model) |rm|
             if (rm.len > 0 and !std.ascii.eqlIgnoreCase(rm, "auto")) rm else (self.default_image_model orelse "")
         else
             (self.default_image_model orelse "");
+        if (target.len == 0) return null;
         for (self.image_models) |im| {
-            if (std.ascii.eqlIgnoreCase(im.id, target) or std.ascii.eqlIgnoreCase(im.family, target) or
-                (target.len > 0 and im.id.len >= target.len and std.ascii.eqlIgnoreCase(im.id[0..target.len], target)))
-            {
+            if (std.mem.eql(u8, im.id, target)) return im;
+        }
+        for (self.image_models) |im| {
+            if (std.ascii.eqlIgnoreCase(im.id, target)) return im;
+        }
+        for (self.image_models) |im| {
+            if (std.ascii.eqlIgnoreCase(im.family, target)) return im;
+        }
+        for (self.image_models) |im| {
+            if (im.id.len >= target.len and std.ascii.eqlIgnoreCase(im.id[0..target.len], target)) {
                 return im;
             }
         }

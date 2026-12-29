@@ -368,6 +368,119 @@ pub fn resolveForDraw(
     return res;
 }
 
+/// How well an `ImageModelInfo`'s limits accommodate a combined LoRA range + user overrides (`#94`).
+pub const RangeFit = enum {
+    none,
+    overlap,
+    exact,
+};
+
+/// Zero-allocation LoRA range intersection used by `pickAutoModelForPrefs` (`#94`).
+/// Returns `null` if two LoRAs have disjoint ranges.
+pub fn combineRangesNoAlloc(
+    caps: *const dc.CapabilitiesInfo,
+    active_loras: anytype,
+) ?CombinedRanges {
+    var s_min: u32 = 0;
+    var s_max: u32 = 0;
+    var has_steps = false;
+    var g_min: f32 = 0.0;
+    var g_max: f32 = 0.0;
+    var has_guid = false;
+
+    for (active_loras) |lr| {
+        const info = caps.findAnyLora(lr.id) orelse continue;
+        if (info.steps) |sr| {
+            if (!has_steps) {
+                has_steps = true;
+                s_min = sr.min;
+                s_max = sr.max;
+            } else {
+                s_min = @max(s_min, sr.min);
+                s_max = @min(s_max, sr.max);
+                if (s_min > s_max) return null;
+            }
+        }
+        if (info.guidance) |gr| {
+            if (!has_guid) {
+                has_guid = true;
+                g_min = gr.min;
+                g_max = gr.max;
+            } else {
+                g_min = @max(g_min, gr.min);
+                g_max = @min(g_max, gr.max);
+                if (g_min > g_max + 1e-5) return null;
+                if (g_min > g_max) g_min = g_max;
+            }
+        }
+    }
+    return .{
+        .steps = if (has_steps) .{ .min = s_min, .max = s_max } else null,
+        .guidance = if (has_guid) .{ .min = g_min, .max = g_max } else null,
+    };
+}
+
+/// Checks whether `m`'s advertised steps/guidance limits can satisfy `combined` and user overrides (`#94`).
+pub fn modelFitsRanges(
+    m: dc.ImageModelInfo,
+    combined: CombinedRanges,
+    user_steps: ?u32,
+    user_guidance: ?f32,
+) RangeFit {
+    var fit: RangeFit = .exact;
+    const ms_min: u32 = m.steps_min orelse 1;
+    const ms_max: ?u32 = m.steps_max;
+    if (user_steps) |us| {
+        if (us < ms_min) return .none;
+        if (ms_max) |mx| if (us > mx) return .none;
+    }
+    if (combined.steps) |sr| {
+        const eff_max = ms_max orelse std.math.maxInt(u32);
+        if (@max(sr.min, ms_min) > @min(sr.max, eff_max)) return .none;
+        if (sr.min < ms_min or sr.max > eff_max) fit = .overlap;
+    }
+
+    const mg_min: f32 = m.guidance_min orelse 0.0;
+    const mg_max: ?f32 = m.guidance_max;
+    if (user_guidance) |ug| {
+        if (!std.math.isFinite(ug) or ug < mg_min - 1e-5) return .none;
+        if (mg_max) |mx| if (ug > mx + 1e-5) return .none;
+    }
+    if (combined.guidance) |gr| {
+        const eff_max = mg_max orelse 1000.0;
+        if (@max(gr.min, mg_min) > @min(gr.max, eff_max) + 1e-5) return .none;
+        if (gr.min < mg_min - 1e-5 or gr.max > eff_max + 1e-5) fit = .overlap;
+    }
+    return fit;
+}
+
+/// Validates that active LoRA `combined` ranges overlap with an explicit `model`'s advertised limits (`#94`).
+pub fn validateCombinedRangesAgainstModel(
+    gpa: Allocator,
+    combined: CombinedRanges,
+    m: dc.ImageModelInfo,
+) Allocator.Error!?[]u8 {
+    if (combined.steps) |sr| {
+        const ms_min = m.steps_min orelse 1;
+        const ms_max = m.steps_max orelse std.math.maxInt(u32);
+        if (@max(sr.min, ms_min) > @min(sr.max, ms_max)) {
+            return try gpa.print("active LoRA steps range ({d}..{d}) is outside model '{s}' range ({d}..{d})", .{
+                sr.min, sr.max, m.id, ms_min, ms_max,
+            });
+        }
+    }
+    if (combined.guidance) |gr| {
+        const mg_min = m.guidance_min orelse 0.0;
+        const mg_max = m.guidance_max orelse 1000.0;
+        if (@max(gr.min, mg_min) > @min(gr.max, mg_max) + 1e-5) {
+            return try gpa.print("active LoRA guidance range ({d}..{d}) is outside model '{s}' range ({d}..{d})", .{
+                gr.min, gr.max, m.id, mg_min, mg_max,
+            });
+        }
+    }
+    return null;
+}
+
 /// Validates user-chosen `steps` and `guidance` against active LoRA ranges AND model limits (`#92`).
 /// Returns an owned human error message (including the valid range) when out of bounds, else `null`.
 pub fn validateUserStepsAndGuidance(

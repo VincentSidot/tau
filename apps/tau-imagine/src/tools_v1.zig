@@ -415,6 +415,7 @@ fn execGenerateOrEdit(
         }
     }
 
+    const has_model_constraints = eff_loras.len > 0 or (eff_rgba orelse false) or user_img.steps != null or user_img.guidance != null;
     const eff_model: ?[]const u8 = if (iprefs.isExplicit(user_img.model)) blk: {
         if (args.model) |am| {
             if (!std.ascii.eqlIgnoreCase(am, user_img.model.?)) {
@@ -422,16 +423,24 @@ fn execGenerateOrEdit(
             }
         }
         break :blk user_img.model;
-    } else if (eff_loras.len > 0 or (eff_rgba orelse false)) blk: {
-        const tmp_p: iprefs.ImagePrefs = .{ .model = "auto", .transparent = eff_rgba, .loras = eff_loras };
+    } else if (has_model_constraints) blk: {
+        const tmp_p: iprefs.ImagePrefs = .{
+            .model = "auto",
+            .transparent = eff_rgba,
+            .steps = user_img.steps,
+            .guidance = user_img.guidance,
+            .loras = eff_loras,
+        };
         break :blk iprefs.pickAutoModelForPrefs(ctx.caps, tmp_p) orelse args.model;
     } else args.model;
 
-    // Validate model-proposed LoRAs / transparent compatibility before spending GPU time.
-    if (eff_loras.len > 0 or (eff_rgba orelse false)) {
+    // Validate model-proposed LoRAs / transparent / steps / guidance compatibility before spending GPU time.
+    if (has_model_constraints) {
         if (try iprefs.validateImagePrefs(gpa, ctx.caps, .{
             .model = eff_model,
             .transparent = eff_rgba,
+            .steps = user_img.steps,
+            .guidance = user_img.guidance,
             .loras = eff_loras,
         })) |err_msg| {
             defer gpa.free(err_msg);

@@ -373,10 +373,10 @@ fn execRefineImage(
     const eff_seed: ?u64 = user_img.seed;
     const eff_model: ?[]const u8 = if (iprefs.isExplicit(user_img.model))
         user_img.model
+    else if (eff_loras.len > 0 or (eff_rgba orelse false) or user_img.steps != null or user_img.guidance != null)
+        (iprefs.pickAutoModelForPrefs(ctx.caps, user_img) orelse args.model)
     else if (args.model) |am|
         am
-    else if (eff_loras.len > 0 or (eff_rgba orelse false))
-        iprefs.pickAutoModelForPrefs(ctx.caps, user_img)
     else
         ctx.caps.default_image_model;
 
@@ -725,9 +725,9 @@ fn execFinishImagine(
         const eff_model: ?[]const u8 = if (iprefs.isExplicit(user_img.model))
             user_img.model
         else if (win_ver_opt) |wv|
-            (if (!std.mem.eql(u8, wv.record.model, "unknown")) wv.record.model else ctx.caps.default_image_model)
+            (if (!std.mem.eql(u8, wv.record.model, "unknown")) wv.record.model else (iprefs.pickAutoModelForPrefs(ctx.caps, user_img) orelse ctx.caps.default_image_model))
         else
-            ctx.caps.default_image_model;
+            (iprefs.pickAutoModelForPrefs(ctx.caps, user_img) orelse ctx.caps.default_image_model);
 
         if (iprefs.resolveTargetSize(ctx.caps, eff_model, eff_aspect, user_img.tier, user_img.megapixels, false)) |target_sz| {
             const cur_px = @as(u64, cur_w) * cur_h;
