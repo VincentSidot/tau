@@ -372,15 +372,20 @@ pub const Engine = struct {
             _ = client.setVramFreeMib(gpa, vm, false);
         }
 
-        const is_tool_mode_none = if (eff.tool_mode) |tm| std.ascii.eqlIgnoreCase(tm, "none") else false;
-        const schemas = if (is_tool_mode_none)
-            try gpa.alloc(llm.ToolSchema, 0)
-        else
-            try tool_dispatch.buildToolSchemasForTurn(self, gpa, &cfg, &mcp_bridge, owned_refs.refs.client_tools, eff.allowed_tools);
-        defer gpa.free(schemas);
-        const expanded_allowed = try tool_dispatch.expandAllowedToolsForLlm(gpa, eff.allowed_tools, &mcp_bridge);
-        defer if (expanded_allowed) |ea| gpa.free(ea);
-        const llm_allowed_tools: ?[]const []const u8 = expanded_allowed orelse eff.allowed_tools;
+        const is_priv = protocol.isPrivateSessionId(session_id);
+        var resolved_tools = try tool_dispatch.resolveTurnTools(self, gpa, &cfg, &mcp_bridge, owned_refs.refs, req, eff, is_priv);
+        defer resolved_tools.deinit(gpa);
+        if (owned_refs.refs.next_seq == 2 and owned_refs.refs.first_turn_tools == null) {
+            self.store.patchMetadata(session_id, .{
+                .first_turn_tools = .{ .set = resolved_tools.schemas.len > 0 },
+            }) catch |err| {
+                log.debug("recording first_turn_tools skipped: {t}", .{err});
+            };
+        }
+        const schemas = resolved_tools.schemas;
+        const eff_tool_mode = resolved_tools.tool_mode;
+        const eff_allowed_tools = resolved_tools.allowed_tools;
+        const llm_allowed_tools = resolved_tools.llm_allowed_tools;
 
         const max_steps: ?u32 = if (req.max_steps) |m| (if (m > 0) m else null) else null;
         var steps: u32 = 0;
@@ -453,7 +458,6 @@ pub const Engine = struct {
 
             const step_effort: ?[]const u8 = if (auto_thinking.effort.len > 0) auto_thinking.effort else null;
             var kv_id_buf: [store.vault.kv_key_id_len]u8 = undefined;
-            const is_priv = protocol.isPrivateSessionId(session_id);
             const kv_key_id = if (is_priv) null else self.store.sessionKvKeyId(session_id, &kv_id_buf);
             const asst_started_ms: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(self.store.io).nanoseconds, std.time.ns_per_ms));
             const asst_t0_ns = std.Io.Clock.awake.now(self.store.io).nanoseconds;
@@ -461,7 +465,7 @@ pub const Engine = struct {
                 .model = owned_refs.refs.model,
                 .nodes = resolved.nodes,
                 .tools = schemas,
-                .tool_mode = eff.tool_mode,
+                .tool_mode = eff_tool_mode,
                 .allowed_tools = llm_allowed_tools,
                 .reasoning_effort = step_effort,
                 .thinking_budget_tokens = auto_thinking.budget_tokens,
@@ -557,7 +561,7 @@ pub const Engine = struct {
             const ct_batch_started_ms: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(self.store.io).nanoseconds, std.time.ns_per_ms));
             const ct_batch_t0_ns = std.Io.Clock.awake.now(self.store.io).nanoseconds;
             for (completion.tool_calls) |tc| {
-                if (!isToolAllowed(eff.tool_mode, eff.allowed_tools, tc.name)) continue;
+                if ((is_priv and tool_dispatch.isPrivateBlockedTool(tc.name)) or !isToolAllowed(eff_tool_mode, eff_allowed_tools, tc.name)) continue;
                 if (tool_dispatch.findClientTool(owned_refs.refs.client_tools, tc.name)) |ct_def| {
                     if (client_bridge) |cb| {
                         try cb.registerFn(cb.ctx, tc.id, ct_def.timeout_ms);
@@ -583,13 +587,13 @@ pub const Engine = struct {
             var cancelled_mid_batch = false;
             var delegate_ok_count: usize = 0;
             for (completion.tool_calls, 0..) |tc, tc_idx| {
-                if (!isToolAllowed(eff.tool_mode, eff.allowed_tools, tc.name)) {
+                if ((is_priv and tool_dispatch.isPrivateBlockedTool(tc.name)) or !isToolAllowed(eff_tool_mode, eff_allowed_tools, tc.name)) {
                     const denied_msg = try gpa.print("error: tool '{s}' is not allowed in this turn", .{tc.name});
                     defer gpa.free(denied_msg);
                     log.warn("blocked disallowed tool call '{s}' (session={s}, tool_mode={s})", .{
                         tc.name,
                         session_id,
-                        eff.tool_mode orelse "auto",
+                        eff_tool_mode orelse "auto",
                     });
                     const tool_node_id = try self.store.appendNodeOnBranch(session_id, target_branch, null, .{
                         .id = "",
@@ -711,8 +715,8 @@ pub const Engine = struct {
                         .session_id = session_id,
                         .session_cwd = owned_refs.refs.cwd,
                         .turn_num = turn_num,
-                        .tool_mode = eff.tool_mode,
-                        .allowed_tools = eff.allowed_tools,
+                        .tool_mode = eff_tool_mode,
+                        .allowed_tools = eff_allowed_tools,
                         .user_goal = req.content,
                         .sink = sink,
                         .client = client,
@@ -968,6 +972,7 @@ test {
     _ = @import("tests_permissions.zig");
     _ = @import("tests_autonomy.zig");
     _ = @import("tests_mcp.zig");
+    _ = @import("tests_modes_109.zig");
     _ = step_kind;
     _ = search;
 }

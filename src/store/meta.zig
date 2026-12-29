@@ -48,6 +48,7 @@ pub const MetadataPatch = struct {
     profile: FieldPatch([]const u8) = .keep,
     cwd: FieldPatch([]const u8) = .keep,
     cwd_notice_pending: FieldPatch(bool) = .keep,
+    first_turn_tools: FieldPatch(bool) = .keep,
 };
 
 /// Optional query filters for `GET /sessions` (`#49`).
@@ -199,6 +200,11 @@ pub fn applyPatch(refs: protocol.SessionRefs, patch: MetadataPatch) protocol.Ses
         .keep => {},
         .clear => next.cwd_notice_pending = null,
         .set => |v| next.cwd_notice_pending = v,
+    }
+    switch (patch.first_turn_tools) {
+        .keep => {},
+        .clear => next.first_turn_tools = null,
+        .set => |v| next.first_turn_tools = v,
     }
     return next;
 }

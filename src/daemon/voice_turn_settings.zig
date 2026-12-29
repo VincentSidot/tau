@@ -288,7 +288,32 @@ pub fn appendReadyFrameJson(
         if (owned_profile) |op| op.profile else null,
         if (owned_mode) |om| om.mode else null,
     );
-    const eff_tool_mode: []const u8 = eff.tool_mode orelse "auto";
+    const is_priv = protocol.isPrivateSessionId(sid);
+    var cfg_opt: ?@import("tools").config.LoadedConfig = if (refs_opt) |r|
+        d.engine.tools_reg.loadConfig(gpa, r.refs.cwd) catch null
+    else
+        null;
+    defer if (cfg_opt) |*c| c.deinit();
+
+    var filtered_allowed: std.ArrayList([]const u8) = .empty;
+    defer filtered_allowed.deinit(gpa);
+    var eff_tool_mode: []const u8 = eff.tool_mode orelse "auto";
+    var eff_allowed: ?[]const []const u8 = eff.allowed_tools;
+    if (eff.allowed_tools) |list| {
+        if (!std.ascii.eqlIgnoreCase(eff_tool_mode, "none")) {
+            for (list) |name| {
+                if (is_priv and core.tool_dispatch.isPrivateBlockedTool(name)) continue;
+                if (std.mem.startsWith(u8, name, "mcp_")) {
+                    if (cfg_opt) |cfg| {
+                        if (!hasConfiguredDirectMcpForTool(cfg.mcp_servers, name)) continue;
+                    }
+                }
+                try filtered_allowed.append(gpa, name);
+            }
+            eff_allowed = filtered_allowed.items;
+            if (filtered_allowed.items.len == 0) eff_tool_mode = "none";
+        }
+    }
     const eff_branch: ?[]const u8 = override.branch orelse (if (refs_opt) |r| r.refs.active_branch else null);
 
     try out.appendSlice(gpa, "{\"type\":\"ready\",\"voices\":");
@@ -301,7 +326,7 @@ pub fn appendReadyFrameJson(
     try out.appendSlice(gpa, ",\"turn\":{\"tool_mode\":");
     try protocol.appendJsonString(gpa, out, eff_tool_mode);
     try out.appendSlice(gpa, ",\"allowed_tools\":");
-    if (eff.allowed_tools) |list| {
+    if (eff_allowed) |list| {
         try out.append(gpa, '[');
         for (list, 0..) |name, i| {
             if (i > 0) try out.append(gpa, ',');
@@ -320,6 +345,18 @@ pub fn appendReadyFrameJson(
         try protocol.appendJsonString(gpa, out, br);
     }
     try out.appendSlice(gpa, "}}");
+}
+
+fn hasConfiguredDirectMcpForTool(servers: []const @import("tools").config.McpServerSpec, tool_name: []const u8) bool {
+    if (!std.mem.startsWith(u8, tool_name, "mcp_")) return true;
+    const rest = tool_name["mcp_".len..];
+    for (servers) |srv| {
+        if (srv.mode == .eval) continue;
+        if (std.mem.startsWith(u8, rest, srv.name) and rest.len > srv.name.len and rest[srv.name.len] == '_') {
+            return true;
+        }
+    }
+    return false;
 }
 
 /// Refcounted tap bridging a detached `SessionRun` worker thread to `VoiceSession`

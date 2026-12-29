@@ -299,6 +299,156 @@ pub fn expandAllowedToolsForLlm(
     return try out.toOwnedSlice(gpa);
 }
 
+/// Returns `true` for knowledge-base write/feedback tools that are never granted
+/// to private (`p-*`) threads so private sessions stay strictly read-only (`#109`).
+pub fn isPrivateBlockedTool(name: []const u8) bool {
+    return std.mem.eql(u8, name, "mcp_kerr_propose") or
+        std.mem.eql(u8, name, "mcp_kerr_signal");
+}
+
+/// Resolved per-turn tool schemas, `tool_mode`, and allow-lists (`#109`).
+pub const ResolvedTurnTools = struct {
+    schemas: []llm.ToolSchema,
+    tool_mode: ?[]const u8 = null,
+    /// Policy allow-list enforced by `isToolAllowed` and `eval` (may retain `"mcp:<srv>"`).
+    allowed_tools: ?[]const []const u8 = null,
+    /// Concrete tool names forwarded to Neutrino `allowed_tools` masking.
+    llm_allowed_tools: ?[]const []const u8 = null,
+    owned_allowed: ?[]const []const u8 = null,
+    owned_llm_allowed: ?[]const []const u8 = null,
+
+    /// Releases owned schema and allow-list slices.
+    pub fn deinit(self: *ResolvedTurnTools, gpa: Allocator) void {
+        gpa.free(self.schemas);
+        if (self.owned_allowed) |oa| gpa.free(oa);
+        if (self.owned_llm_allowed) |ol| gpa.free(ol);
+    }
+};
+
+/// Resolves effective tool schemas, `tool_mode`, and `allowed_tools` for one turn (`#109`):
+/// - Keeps legacy pre-`#109` open `chat`/`writer` threads in `tool_mode = "none"` unless overridden.
+/// - Strips `mcp_kerr_propose` and `mcp_kerr_signal` on private (`p-*`) threads.
+/// - Degrades cleanly to `tool_mode = "none"` with zero schemas when an allow-list
+///   matches none of the turn's available direct tools (e.g. `chat`/`writer` without `kerr`).
+pub fn resolveTurnTools(
+    engine: *const core.Engine,
+    gpa: Allocator,
+    cfg: *const tools.config.LoadedConfig,
+    mcp_bridge: *const McpBridge,
+    refs: protocol.SessionRefs,
+    req: protocol.TurnRequest,
+    eff: core.modes_mod.EffectiveTurnParams,
+    is_private: bool,
+) Allocator.Error!ResolvedTurnTools {
+    const legacy_no_tools = req.tool_mode == null and
+        req.allowed_tools == null and
+        refs.next_seq > 2 and
+        !(refs.first_turn_tools orelse false) and
+        core.modes_mod.isLegacyNoToolsMode(refs.mode);
+    const is_none = legacy_no_tools or (if (eff.tool_mode) |tm| std.ascii.eqlIgnoreCase(tm, "none") else false);
+    if (is_none) {
+        return .{
+            .schemas = try gpa.alloc(llm.ToolSchema, 0),
+            .tool_mode = "none",
+            .allowed_tools = null,
+            .llm_allowed_tools = null,
+        };
+    }
+
+    var owned_allowed: ?[]const []const u8 = null;
+    errdefer if (owned_allowed) |oa| gpa.free(oa);
+    var eff_allowed: ?[]const []const u8 = eff.allowed_tools;
+    if (is_private) {
+        if (eff.allowed_tools) |list| {
+            var filtered: std.ArrayList([]const u8) = .empty;
+            errdefer filtered.deinit(gpa);
+            for (list) |item| {
+                if (isPrivateBlockedTool(item)) continue;
+                try filtered.append(gpa, item);
+            }
+            owned_allowed = try filtered.toOwnedSlice(gpa);
+            eff_allowed = owned_allowed;
+        }
+    }
+
+    const schemas = try buildToolSchemasForTurn(engine, gpa, cfg, mcp_bridge, refs.client_tools, eff_allowed);
+    errdefer gpa.free(schemas);
+
+    var owned_llm_allowed: ?[]const []const u8 = null;
+    errdefer if (owned_llm_allowed) |ol| gpa.free(ol);
+    var llm_allowed: ?[]const []const u8 = null;
+
+    if (eff_allowed) |list| {
+        const expanded = try expandAllowedToolsForLlm(gpa, list, mcp_bridge);
+        defer if (expanded) |ea| gpa.free(ea);
+        const candidates = expanded orelse list;
+
+        var matched: std.ArrayList([]const u8) = .empty;
+        errdefer matched.deinit(gpa);
+        for (candidates) |name| {
+            if (is_private and isPrivateBlockedTool(name)) continue;
+            if (!schemaListContains(schemas, name)) continue;
+            if (!sliceContainsStr(matched.items, name)) {
+                try matched.append(gpa, name);
+            }
+        }
+        if (matched.items.len == 0) {
+            matched.deinit(gpa);
+            gpa.free(schemas);
+            if (owned_allowed) |oa| gpa.free(oa);
+            return .{
+                .schemas = try gpa.alloc(llm.ToolSchema, 0),
+                .tool_mode = "none",
+                .allowed_tools = null,
+                .llm_allowed_tools = null,
+            };
+        }
+        owned_llm_allowed = try matched.toOwnedSlice(gpa);
+        llm_allowed = owned_llm_allowed;
+    } else if (is_private) {
+        var has_blocked = false;
+        for (schemas) |s| {
+            if (isPrivateBlockedTool(s.name)) {
+                has_blocked = true;
+                break;
+            }
+        }
+        if (has_blocked) {
+            var filtered: std.ArrayList([]const u8) = .empty;
+            errdefer filtered.deinit(gpa);
+            for (schemas) |s| {
+                if (isPrivateBlockedTool(s.name)) continue;
+                try filtered.append(gpa, s.name);
+            }
+            owned_llm_allowed = try filtered.toOwnedSlice(gpa);
+            llm_allowed = owned_llm_allowed;
+        }
+    }
+
+    return .{
+        .schemas = schemas,
+        .tool_mode = eff.tool_mode,
+        .allowed_tools = eff_allowed,
+        .llm_allowed_tools = llm_allowed,
+        .owned_allowed = owned_allowed,
+        .owned_llm_allowed = owned_llm_allowed,
+    };
+}
+
+fn schemaListContains(schemas: []const llm.ToolSchema, name: []const u8) bool {
+    for (schemas) |s| {
+        if (std.mem.eql(u8, s.name, name)) return true;
+    }
+    return false;
+}
+
+fn sliceContainsStr(list: []const []const u8, name: []const u8) bool {
+    for (list) |item| {
+        if (std.mem.eql(u8, item, name)) return true;
+    }
+    return false;
+}
+
 /// Returns true iff `name` is permitted to execute under the turn's `tool_mode`
 /// and `allowed_tools` policy (defense-in-depth independent of server-side logit masking).
 pub fn isToolAllowed(tool_mode: ?[]const u8, allowed_tools: ?[]const []const u8, name: []const u8) bool {

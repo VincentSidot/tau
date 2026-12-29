@@ -518,6 +518,32 @@ test "mode_routes #103: GET /modes has no 3D/mesh leftovers and POST /sessions m
     try std.testing.expect(std.mem.find(u8, lower, ".obj") == null);
     try std.testing.expect(std.mem.find(u8, lower, ".glb") == null);
 
+    // #109: `GET /modes` exposes kerr tools on chat/writer/web/tutor and leaves eval_only unchanged.
+    const parsed_modes = try std.json.parseFromSlice(modes_wire.ModesListResponse, gpa, b_modes, .{ .ignore_unknown_fields = true });
+    defer parsed_modes.deinit();
+    var checked_modes: usize = 0;
+    for (parsed_modes.value.modes) |m| {
+        if (std.mem.eql(u8, m.id, "chat") or std.mem.eql(u8, m.id, "writer")) {
+            try std.testing.expect(m.tool_mode == null);
+            try std.testing.expectEqual(@as(usize, 3), m.allowed_tools.?.len);
+            try std.testing.expectEqualStrings("mcp_kerr_knowledge", m.allowed_tools.?[0]);
+            try std.testing.expectEqualStrings("mcp_kerr_propose", m.allowed_tools.?[1]);
+            try std.testing.expectEqualStrings("mcp_kerr_signal", m.allowed_tools.?[2]);
+            checked_modes += 1;
+        } else if (std.mem.eql(u8, m.id, "web") or std.mem.eql(u8, m.id, "tutor")) {
+            try std.testing.expectEqual(@as(usize, 6), m.allowed_tools.?.len);
+            try std.testing.expectEqualStrings("mcp_kerr_knowledge", m.allowed_tools.?[3]);
+            try std.testing.expectEqualStrings("mcp_kerr_propose", m.allowed_tools.?[4]);
+            try std.testing.expectEqualStrings("mcp_kerr_signal", m.allowed_tools.?[5]);
+            checked_modes += 1;
+        } else if (std.mem.eql(u8, m.id, "eval_only")) {
+            try std.testing.expectEqual(@as(usize, 1), m.allowed_tools.?.len);
+            try std.testing.expectEqualStrings("eval", m.allowed_tools.?[0]);
+            checked_modes += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 5), checked_modes);
+
     // 2. `POST /sessions` with `{"mode":"forge"}` and no `system` starts with the exact Forge prompt.
     const r_create = try test_http.postJson(gpa, io, ua, "/sessions", "{\"mode\":\"forge\"}");
     defer gpa.free(r_create);

@@ -22,13 +22,29 @@ pub const ModeError = error{
     IoFailed,
 };
 
-const searxng_web_tools = [_][]const u8{
+const kerr_kb_tools = [_][]const u8{
+    "mcp_kerr_knowledge",
+    "mcp_kerr_propose",
+    "mcp_kerr_signal",
+};
+
+const web_and_kerr_tools = [_][]const u8{
     "mcp_searxng_searxng_web_search",
     "mcp_searxng_web_url_read",
     "mcp_searxng_searxng_search_suggestions",
+    "mcp_kerr_knowledge",
+    "mcp_kerr_propose",
+    "mcp_kerr_signal",
 };
 
 const eval_only_tools = [_][]const u8{"eval"};
+
+/// Returns `true` for built-in conversation modes (`chat`, `writer`) that used
+/// `tool_mode = "none"` prior to `#109`, so existing open threads keep zero tools.
+pub fn isLegacyNoToolsMode(mode_id: ?[]const u8) bool {
+    const id = mode_id orelse return false;
+    return std.ascii.eqlIgnoreCase(id, "chat") or std.ascii.eqlIgnoreCase(id, "writer");
+}
 
 /// Built-in immutable modes shipped in the binary (`chat`, `web`, `writer`, `tutor`, `forge`, `agent`, `eval_only`, `voice`, `computer_use`).
 pub const builtin_modes = [_]modes_wire.ModeSpec{
@@ -37,14 +53,14 @@ pub const builtin_modes = [_]modes_wire.ModeSpec{
         .description = "Fast, natural everyday conversation with zero access to local PC files or shell.",
         .builtin = true,
         .default_project = "general",
-        .tool_mode = "none",
-        .allowed_tools = &.{},
+        .allowed_tools = &kerr_kb_tools,
         .system_prompt =
         \\You are tau, a sharp, warm, and upbeat personal AI assistant running locally on the user's private hardware.
         \\Be natural, direct, and genuinely enjoyable to talk with — concise by default, thorough when depth helps.
         \\Match the user's language seamlessly (French or English).
         \\This is a pure conversation mode: you have no access to local PC files or shell commands unless the user explicitly enables Web Search for a turn.
         \\Never pretend to run commands or inspect local files; focus on clear, thoughtful answers.
+        \\When the knowledge base is available, you may look up or propose entries there.
         ,
     },
     .{
@@ -52,7 +68,7 @@ pub const builtin_modes = [_]modes_wire.ModeSpec{
         .description = "Private web search and source reading via SearXNG with zero PC shell or filesystem access.",
         .builtin = true,
         .default_project = "research",
-        .allowed_tools = &searxng_web_tools,
+        .allowed_tools = &web_and_kerr_tools,
         .system_prompt =
         \\You are tau in Private Web Research mode, powered by the user's self-hosted SearXNG instance.
         \\Use `mcp_searxng_searxng_web_search` to find up-to-date facts and `mcp_searxng_web_url_read` to read primary articles cleanly (prefer specific article pages over navigation homepages).
@@ -65,8 +81,7 @@ pub const builtin_modes = [_]modes_wire.ModeSpec{
         .description = "Editorial partner for drafting, rewriting, tone calibration, and structured documents.",
         .builtin = true,
         .default_project = "writing",
-        .tool_mode = "none",
-        .allowed_tools = &.{},
+        .allowed_tools = &kerr_kb_tools,
         .system_prompt =
         \\You are tau in Writing & Editorial mode — a crisp, attentive co-writer and editor.
         \\Help the user draft, tighten, restructure, translate, or adapt tone (professional, casual, punchy, technical, diplomatic) without robotic clichés or filler.
@@ -79,7 +94,7 @@ pub const builtin_modes = [_]modes_wire.ModeSpec{
         .description = "Patient teacher for math, physics, systems, languages, and deep dives with optional web lookup.",
         .builtin = true,
         .default_project = "learning",
-        .allowed_tools = &searxng_web_tools,
+        .allowed_tools = &web_and_kerr_tools,
         .system_prompt =
         \\You are tau in Tutor & Deep-Dive mode — a sharp, enthusiastic teacher who makes hard topics click.
         \\Start with crisp intuition and a concrete analogy before formal math or code.
@@ -699,7 +714,18 @@ test "modes #52: built-ins, ZON CRUD, invalid file kept out, field-by-field reso
     defer gpa.free(cfg_dir);
 
     // 1. Built-in modes present and immutable (`sculpt` removed in `#99`).
-    try std.testing.expect(findBuiltinMode("chat") != null);
+    const chat_m = findBuiltinMode("chat").?;
+    try std.testing.expect(std.mem.find(u8, chat_m.system_prompt, "no access to local PC files or shell commands") != null);
+    try std.testing.expect(std.mem.find(u8, chat_m.system_prompt, "knowledge base") != null);
+    try std.testing.expectEqual(@as(usize, 3), chat_m.allowed_tools.?.len);
+    try std.testing.expectEqualStrings("mcp_kerr_knowledge", chat_m.allowed_tools.?[0]);
+    try std.testing.expectEqualStrings("mcp_kerr_propose", chat_m.allowed_tools.?[1]);
+    try std.testing.expectEqualStrings("mcp_kerr_signal", chat_m.allowed_tools.?[2]);
+    try std.testing.expectEqual(@as(usize, 3), findBuiltinMode("writer").?.allowed_tools.?.len);
+    try std.testing.expectEqual(@as(usize, 6), findBuiltinMode("web").?.allowed_tools.?.len);
+    try std.testing.expectEqual(@as(usize, 6), findBuiltinMode("tutor").?.allowed_tools.?.len);
+    try std.testing.expectEqual(@as(usize, 1), findBuiltinMode("eval_only").?.allowed_tools.?.len);
+    try std.testing.expectEqualStrings("eval", findBuiltinMode("eval_only").?.allowed_tools.?[0]);
     try std.testing.expect(findBuiltinMode("sculpt") == null);
     try std.testing.expect(findBuiltinMode("forge") != null);
     try std.testing.expectError(error.BuiltinReadOnly, putMode(gpa, io, cfg_dir, "chat", .{ .description = "hack" }));
