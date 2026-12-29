@@ -271,7 +271,7 @@ pub const VersionRecord = struct {
     triggers: []const []const u8 = &.{},
     /// Optional 0..1000 `[y0, x0, y1, x1]` local retouch region.
     region: ?[4]u32 = null,
-    /// Linear edit depth (must stay `<= 2`).
+    /// Cumulative non-region edit depth since the original image (wear info; request-relative guard uses `<= 2`, `#113`).
     depth: u32 = 0,
     /// Lifecycle status: `"candidate" | "kept" | "dropped" | "final"`.
     status: []const u8 = "candidate",
@@ -863,11 +863,22 @@ pub fn rebuildTrackerFromArtifacts(
 
 fn applyVersionToTracker(gpa: Allocator, tracker: *v1.DirectorTracker, rec: VersionRecord) Allocator.Error!void {
     const parent_iter: ?u32 = if (rec.parents.len > 0)
-        std.fmt.parseInt(u32, rec.parents[0], 10) catch null
+        tracker.resolveSourceIter(rec.parents[0])
     else
         null;
     const seed_u64: u64 = if (rec.seed >= 0) @intCast(rec.seed) else 0;
-    try tracker.recordWithMeta(gpa, rec.n, rec.prompt, seed_u64, rec.w, rec.h, parent_iter, rec.depth, rec.aspect);
+    try tracker.recordFull(gpa, .{
+        .n = rec.n,
+        .prompt = rec.prompt,
+        .seed = seed_u64,
+        .width = rec.w,
+        .height = rec.h,
+        .parent_iter = parent_iter,
+        .depth = rec.depth,
+        .aspect = rec.aspect,
+        .exempt_from_depth = v1.DirectorTracker.isDepthExemptOp(rec.op),
+        .is_final = std.mem.eql(u8, rec.status, "final"),
+    });
 }
 
 fn parseVersionFlexible(a: Allocator, fallback_n: u32, raw_json: []const u8) ?VersionRecord {

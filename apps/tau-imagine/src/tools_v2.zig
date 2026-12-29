@@ -159,7 +159,17 @@ fn execComposeLayers(
     const iter_n = art.saveIteration(gpa, ctx.backend, ctx.session_id, next_n, final_png, comp_meta) catch |err| {
         return .{ .output = try gpa.print("error: failed to save composite iteration: {t}", .{err}), .exit_code = 1 };
     };
-    try ctx.tracker.record(gpa, iter_n, args.prompt orelse "", 0, out_w, out_h, null);
+    try ctx.tracker.recordFull(gpa, .{
+        .n = iter_n,
+        .prompt = args.prompt orelse "",
+        .seed = 0,
+        .width = out_w,
+        .height = out_h,
+        .parent_iter = null,
+        .depth = 0,
+        .aspect = comp_aspect,
+        .exempt_from_depth = true,
+    });
 
     const imgs = try gpa.alloc([]u8, 1);
     errdefer gpa.free(imgs);

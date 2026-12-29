@@ -15,286 +15,22 @@ const plan_helpers = @import("tools_director_plan.zig");
 const sfmt = @import("source_format.zig");
 const vram_retry = @import("vram_retry.zig");
 
+const dtracker = @import("director_tracker.zig");
+
 const Allocator = std.mem.Allocator;
 
-/// Maximum linear edit depth before enforcing an anti-drift ancestor fork.
-pub const max_edit_depth: u32 = 2;
-
+/// Maximum linear full-image edit retries within a single user request (`#113`).
+pub const max_edit_depth = dtracker.max_edit_depth;
 /// Recorded metadata for one generated or edited iteration in the current session.
-pub const IterRecord = struct {
-    n: u32,
-    prompt_hash: u64,
-    seed: u64,
-    width: u32,
-    height: u32,
-    parent_source: ?u32 = null,
-    edit_depth: u32 = 0,
-    accepted: bool = false,
-    aspect_buf: [16]u8 = @splat(0),
-    aspect_len: u8 = 0,
-
-    /// Returns the stored aspect ratio label (e.g. `"16:9"`), or `null` if unknown.
-    pub fn aspectSlice(self: *const IterRecord) ?[]const u8 {
-        if (self.aspect_len == 0) return null;
-        return self.aspect_buf[0..self.aspect_len];
-    }
-};
-
+pub const IterRecord = dtracker.IterRecord;
+/// Result of walking the current user request's non-region edit chain back to its anchor (`#113`).
+pub const RequestEditChain = dtracker.RequestEditChain;
+/// Parameters for recording a tracked iteration with full lineage metadata (`#113`).
+pub const RecordOpts = dtracker.RecordOpts;
 /// In-memory session guardrails for an Art-Director run (rebuilt from disk every turn, `#54`).
-pub const DirectorTracker = struct {
-    iters: std.ArrayList(IterRecord) = .empty,
-    stale_reject_streak: u32 = 0,
-    last_issue_hash: u64 = 0,
-    audit_rounds: u32 = 0,
-    limits: dstore.PlanLimits = .{},
-    /// Hard ceiling chosen by the user (`#57.4`); model may choose less, never more.
-    user_limits: dstore.PlanLimits = .{},
-    /// True when the user explicitly provided `limits` (so `drafts` is exact on round 1; when false, director chooses `n`, `#72.2`).
-    user_drafts_explicit: bool = false,
-    /// Latest stop reason determined by audit/stop-rule (`accepted|no_progress|round_limit`, `#68`).
-    stop_reason: ?[]const u8 = null,
-    /// Consecutive identical tool-error tracking to block 3rd repeat retries (`#74.4`).
-    last_error_op_hash: u64 = 0,
-    last_error_cause_hash: u64 = 0,
-    same_error_streak: u32 = 0,
-    /// User-chosen image orders (`#60`) persisted in `plan.json`.
-    image_prefs_owned: ?iprefs.OwnedImagePrefs = null,
-
-    /// Releases tracked iteration records and image preferences.
-    pub fn deinit(self: *DirectorTracker, gpa: Allocator) void {
-        self.iters.deinit(gpa);
-        if (self.image_prefs_owned) |*p| p.deinit();
-    }
-
-    /// Resets tracked state while keeping capacity for cross-turn rebuild.
-    pub fn reset(self: *DirectorTracker) void {
-        self.iters.clearRetainingCapacity();
-        self.stale_reject_streak = 0;
-        self.last_issue_hash = 0;
-        self.audit_rounds = 0;
-        self.limits = .{};
-        self.user_limits = .{};
-        self.user_drafts_explicit = false;
-        self.stop_reason = null;
-        self.last_error_op_hash = 0;
-        self.last_error_cause_hash = 0;
-        self.same_error_streak = 0;
-        if (self.image_prefs_owned) |*p| {
-            p.deinit();
-            self.image_prefs_owned = null;
-        }
-    }
-
-    /// Looks up recorded `(width, height)` for iteration `n`, if present.
-    pub fn iterDims(self: *const DirectorTracker, n: u32) ?struct { w: u32, h: u32 } {
-        for (self.iters.items) |it| {
-            if (it.n == n and it.width > 0 and it.height > 0) return .{ .w = it.width, .h = it.height };
-        }
-        return null;
-    }
-
-    /// Resets consecutive identical tool-error tracking after a successful draw (`#74.4`).
-    pub fn clearErrorStreak(self: *DirectorTracker) void {
-        self.last_error_op_hash = 0;
-        self.last_error_cause_hash = 0;
-        self.same_error_streak = 0;
-    }
-
-    /// True if `op_hash` already failed twice in a row for the same cause (blocks 3rd call, `#74.4`).
-    pub fn isErrorLoopBlocked(self: *const DirectorTracker, op_hash: u64) bool {
-        return self.same_error_streak >= 2 and self.last_error_op_hash == op_hash;
-    }
-
-    /// Records a tool failure cause; returns `true` when the same cause has now repeated twice (`#74.4`).
-    pub fn recordToolError(self: *DirectorTracker, op_hash: u64, cause_key: []const u8) bool {
-        const ch = std.hash.Wyhash.hash(0x74_74, cause_key);
-        if (self.last_error_op_hash == op_hash and self.last_error_cause_hash == ch) {
-            self.same_error_streak += 1;
-        } else {
-            self.last_error_op_hash = op_hash;
-            self.last_error_cause_hash = ch;
-            self.same_error_streak = 1;
-        }
-        return self.same_error_streak >= 2;
-    }
-
-    /// Returns the active user `ImagePrefs` (all-null/auto when unset).
-    pub fn imagePrefs(self: *const DirectorTracker) iprefs.ImagePrefs {
-        if (self.image_prefs_owned) |p| return p.prefs;
-        return .{};
-    }
-
-    /// Replaces the stored user `ImagePrefs` with an owned deep copy.
-    pub fn setImagePrefs(self: *DirectorTracker, gpa: Allocator, next: iprefs.ImagePrefs) Allocator.Error!void {
-        var arena = std.heap.ArenaAllocator.init(gpa);
-        errdefer arena.deinit();
-        const cloned = try iprefs.clonePrefs(arena.allocator(), next);
-        if (self.image_prefs_owned) |*old| old.deinit();
-        self.image_prefs_owned = .{ .arena = arena, .prefs = cloned };
-    }
-
-    /// Looks up the recorded aspect ratio of iteration `n`, if present.
-    pub fn aspectForIter(self: *const DirectorTracker, n: u32) ?[]const u8 {
-        for (self.iters.items) |*it| {
-            if (it.n == n) return it.aspectSlice();
-        }
-        return null;
-    }
-
-    /// Computes a stable 64-bit hash of `(prompt, seed, width, height)` for duplicate detection.
-    pub fn signatureHash(prompt: []const u8, seed: u64, width: u32, height: u32) u64 {
-        var h = std.hash.Wyhash.init(0);
-        h.update(prompt);
-        h.update(std.mem.asBytes(&seed));
-        h.update(std.mem.asBytes(&width));
-        h.update(std.mem.asBytes(&height));
-        return h.final();
-    }
-
-    /// Returns the existing iteration number if `(prompt, seed, width, height)` was already rendered.
-    pub fn findDuplicate(self: *const DirectorTracker, prompt: []const u8, seed: u64, width: u32, height: u32) ?u32 {
-        const sig = signatureHash(prompt, seed, width, height);
-        for (self.iters.items) |it| {
-            if (it.prompt_hash == sig and it.seed == seed and it.width == width and it.height == height) {
-                return it.n;
-            }
-        }
-        return null;
-    }
-
-    /// Computes the edit depth of `parent_iter` (`0` = base image -> depth `1`; `iter N` -> `depth(N) + 1`).
-    pub fn nextEditDepth(self: *const DirectorTracker, parent_iter: ?u32) u32 {
-        const pid = parent_iter orelse return 0;
-        if (pid == 0) return 1;
-        for (self.iters.items) |it| {
-            if (it.n == pid) return it.edit_depth + 1;
-        }
-        return 1;
-    }
-
-    /// True if chaining another edit onto `parent_iter` would violate `max_edit_depth` (`<= 2`).
-    pub fn exceedsEditDepth(self: *const DirectorTracker, parent_iter: ?u32) bool {
-        return self.nextEditDepth(parent_iter) > max_edit_depth;
-    }
-
-    /// Records a newly saved iteration.
-    pub fn record(
-        self: *DirectorTracker,
-        gpa: Allocator,
-        n: u32,
-        prompt: []const u8,
-        seed: u64,
-        width: u32,
-        height: u32,
-        parent_iter: ?u32,
-    ) Allocator.Error!void {
-        const depth = self.nextEditDepth(parent_iter);
-        try self.recordWithDepth(gpa, n, prompt, seed, width, height, parent_iter, depth);
-    }
-
-    /// Records an iteration with an explicit restored `depth` (used when rebuilding from disk).
-    pub fn recordWithDepth(
-        self: *DirectorTracker,
-        gpa: Allocator,
-        n: u32,
-        prompt: []const u8,
-        seed: u64,
-        width: u32,
-        height: u32,
-        parent_iter: ?u32,
-        depth: u32,
-    ) Allocator.Error!void {
-        try self.recordWithMeta(gpa, n, prompt, seed, width, height, parent_iter, depth, null);
-    }
-
-    /// Records an iteration with explicit `depth` and optional `aspect` label (`#60`).
-    pub fn recordWithMeta(
-        self: *DirectorTracker,
-        gpa: Allocator,
-        n: u32,
-        prompt: []const u8,
-        seed: u64,
-        width: u32,
-        height: u32,
-        parent_iter: ?u32,
-        depth: u32,
-        aspect_opt: ?[]const u8,
-    ) Allocator.Error!void {
-        var rec: IterRecord = .{
-            .n = n,
-            .prompt_hash = signatureHash(prompt, seed, width, height),
-            .seed = seed,
-            .width = width,
-            .height = height,
-            .parent_source = parent_iter,
-            .edit_depth = depth,
-        };
-        if (aspect_opt) |asp| {
-            const len = @min(asp.len, rec.aspect_buf.len);
-            @memcpy(rec.aspect_buf[0..len], asp[0..len]);
-            rec.aspect_len = @intCast(len);
-        }
-        try self.iters.append(gpa, rec);
-    }
-
-    /// Records an audit outcome using a canonical hash of the failed checklist ID set (`#54`),
-    /// returning `true` when the stop rule triggers (2 consecutive rejects on the same failed ID set).
-    pub fn recordAuditHash(self: *DirectorTracker, iter_n: u32, accepted: bool, failed_set_hash: u64) bool {
-        self.audit_rounds += 1;
-        for (self.iters.items) |*it| {
-            if (it.n == iter_n) it.accepted = accepted;
-        }
-        if (accepted) {
-            self.stale_reject_streak = 0;
-            self.last_issue_hash = 0;
-            return false;
-        }
-        if (failed_set_hash != 0 and failed_set_hash == self.last_issue_hash) {
-            self.stale_reject_streak += 1;
-        } else {
-            self.last_issue_hash = failed_set_hash;
-            self.stale_reject_streak = 1;
-        }
-        return self.stale_reject_streak >= 2;
-    }
-
-    /// True if `self.limits.rounds` is finite and has been reached on a rejected audit (`#68`).
-    pub fn roundsLimitReached(self: *const DirectorTracker, accepted: bool) bool {
-        if (accepted) return false;
-        const lim_r = self.limits.rounds orelse return false;
-        return lim_r == 0 or self.audit_rounds >= lim_r;
-    }
-
-    /// Updates `self.stop_reason` after recording an audit verdict (`#68`).
-    pub fn updateStopReason(self: *DirectorTracker, accepted: bool, stop_triggered: bool) void {
-        if (accepted) {
-            self.stop_reason = "accepted";
-        } else if (stop_triggered) {
-            self.stop_reason = "no_progress";
-        } else if (self.roundsLimitReached(accepted)) {
-            self.stop_reason = "round_limit";
-        } else {
-            self.stop_reason = null;
-        }
-    }
-
-    /// Convenience wrapper hashing raw text (kept for legacy tests).
-    pub fn recordAudit(self: *DirectorTracker, iter_n: u32, accepted: bool, issues_text: []const u8) bool {
-        const h = if (issues_text.len > 0) std.hash.Wyhash.hash(0, issues_text) else 0;
-        return self.recordAuditHash(iter_n, accepted, h);
-    }
-};
-
+pub const DirectorTracker = dtracker.DirectorTracker;
 /// One previously inspected `(source, bbox)` recorded for anti-re-zoom (`IoU > 0.6`).
-pub const InspectRecord = struct {
-    source: []u8,
-    bbox: [4]u32,
-
-    /// Releases owned source string.
-    pub fn deinit(self: *InspectRecord, gpa: Allocator) void {
-        gpa.free(self.source);
-    }
-};
+pub const InspectRecord = dtracker.InspectRecord;
 
 /// Shared per-session execution context for all `tau-imagine` `client_tools`.
 pub const ToolContext = struct {
@@ -396,23 +132,6 @@ fn execGenerateOrEdit(
         return .{ .output = try gpa.dupe(u8, "error: prompt (or brief) must be non-empty"), .exit_code = 2 };
     }
 
-    var primary_parent_iter: ?u32 = null;
-    if (is_edit) {
-        if (args.sources) |srcs| {
-            if (srcs.len > 0) {
-                primary_parent_iter = std.fmt.parseInt(u32, srcs[0], 10) catch null;
-                if (ctx.tracker.exceedsEditDepth(primary_parent_iter)) {
-                    return .{
-                        .output = try gpa.print("error: anti-drift guard blocked chaining onto source '{s}' (edit depth > {d}). Fork back from source \"0\" or an earlier clean iteration with consolidated instructions.", .{
-                            srcs[0], max_edit_depth,
-                        }),
-                        .exit_code = 2,
-                    };
-                }
-            }
-        }
-    }
-
     // Apply user `image` orders as hard overrides over model arguments (`#60`).
     const user_img = ctx.tracker.imagePrefs();
     var user_notes: std.ArrayList(u8) = .empty;
@@ -454,6 +173,33 @@ fn execGenerateOrEdit(
         };
         break :blk iprefs.pickAutoModelForPrefs(ctx.caps, tmp_p) orelse args.model;
     } else args.model;
+
+    // `#113`: Request-relative anti-drift guard (<= 2 full-image edit retries per user request;
+    // `region` edits are exempt, and refusals name the starting picture of THIS request).
+    const will_apply_region = is_edit and args.region != null and ctx.caps.supportsRegionEdit(eff_model);
+    var primary_parent_iter: ?u32 = null;
+    if (is_edit) {
+        if (args.sources) |srcs| {
+            if (srcs.len > 0) {
+                primary_parent_iter = ctx.tracker.resolveSourceIter(srcs[0]);
+                if (ctx.tracker.exceedsEditDepthForOp(primary_parent_iter, will_apply_region)) {
+                    const chain = ctx.tracker.inspectRequestEditChain(primary_parent_iter);
+                    var anchor_buf: [32]u8 = undefined;
+                    const anchor_str: []const u8 = if (chain.anchor_iter) |aid|
+                        (std.mem.print(&anchor_buf, "{d}", .{aid}) catch srcs[0])
+                    else
+                        srcs[0];
+                    return .{
+                        .output = try gpa.print(
+                            "error: anti-drift guard blocked chaining onto source '{s}' (edit depth > {d} in this request). Fork back from source \"{s}\" (the starting picture of this request) with consolidated instructions.",
+                            .{ srcs[0], max_edit_depth, anchor_str },
+                        ),
+                        .exit_code = 2,
+                    };
+                }
+            }
+        }
+    }
 
     // Validate model-proposed LoRAs / transparent / steps / guidance compatibility before spending GPU time.
     if (has_model_constraints) {
@@ -630,6 +376,8 @@ fn execGenerateOrEdit(
     var region_matched_source = false;
     var fitted_parent_str: ?[]u8 = null;
     defer if (fitted_parent_str) |fp| gpa.free(fp);
+    var fitted_src_png: ?[]u8 = null;
+    defer if (fitted_src_png) |fp| gpa.free(fp);
     if (is_edit and args.region != null and primary_src_bytes != null) {
         var src_w: u32 = 0;
         var src_h: u32 = 0;
@@ -647,6 +395,7 @@ fn execGenerateOrEdit(
                 if (try plan_helpers.fitSourceToMultiple16(gpa, ctx, primary_src_bytes.?, args.sources.?[0], eff_parent_iter, eff_model, eff_aspect)) |fit| {
                     if (fit.saved_iter) |sn| eff_parent_iter = sn;
                     fitted_parent_str = fit.parent_label;
+                    fitted_src_png = fit.png_bytes;
                     gpa.free(ref_uris.items[0]);
                     ref_uris.items[0] = fit.data_uri;
                     src_w = fit.width;
@@ -915,8 +664,17 @@ fn execGenerateOrEdit(
         if (b64_v != .string) continue;
         const png_bytes = art.decodeBase64OrDataUri(gpa, b64_v.string) catch continue;
         defer gpa.free(png_bytes);
+        var preserved_png: ?[]u8 = null;
+        defer if (preserved_png) |pp| gpa.free(pp);
+        if (region_applied and !(eff_rgba orelse false)) {
+            if (fitted_src_png orelse primary_src_bytes) |region_src| {
+                preserved_png = try art.png.preserveOutsideRegionPng(gpa, region_src, png_bytes, args.region.?);
+            }
+        }
+        const final_png = preserved_png orelse png_bytes;
+
         const item_seed: i64 = if (item.object.get("seed")) |sv| (if (sv == .integer) sv.integer else top_seed) else top_seed;
-        const depth = ctx.tracker.nextEditDepth(eff_parent_iter);
+        const depth = ctx.tracker.nextEditDepthForOp(eff_parent_iter, region_applied);
         const op_name: []const u8 = if (is_edit) (if (region_applied) "region" else "edit") else "generate";
         var fitted_parents_buf: [1][]const u8 = undefined;
         const parents_slice: []const []const u8 = if (fitted_parent_str) |fp| blk: {
@@ -969,12 +727,22 @@ fn execGenerateOrEdit(
         };
         const meta = try std.json.Stringify.valueAlloc(gpa, rec, .{ .emit_null_optional_fields = false });
         defer gpa.free(meta);
-        const iter_n = art.saveIteration(gpa, ctx.backend, ctx.session_id, next_iter, png_bytes, meta) catch |err| {
+        const iter_n = art.saveIteration(gpa, ctx.backend, ctx.session_id, next_iter, final_png, meta) catch |err| {
             return .{ .output = try gpa.print("error: failed to save iteration: {t}", .{err}), .exit_code = 1 };
         };
         next_iter += 1;
-        try ctx.tracker.recordWithMeta(gpa, iter_n, prompt, if (item_seed >= 0) @intCast(item_seed) else 0, req_w, req_h, primary_parent_iter, depth, eff_aspect);
-        try out_imgs.append(gpa, try art.encodePngDataUri(gpa, png_bytes));
+        try ctx.tracker.recordFull(gpa, .{
+            .n = iter_n,
+            .prompt = prompt,
+            .seed = if (item_seed >= 0) @intCast(item_seed) else 0,
+            .width = req_w,
+            .height = req_h,
+            .parent_iter = eff_parent_iter,
+            .depth = depth,
+            .aspect = eff_aspect,
+            .exempt_from_depth = region_applied,
+        });
+        try out_imgs.append(gpa, try art.encodePngDataUri(gpa, final_png));
         if (idx > 0) try summary.append(gpa, '\n');
         try summary.print(gpa, "saved iteration {d} (iters/iter_{d:0>2}.png, model={s}, {d}x{d}, tier={s}, seed={d}){s} — image attached for visual inspection", .{
             iter_n, iter_n, model_used, rec.w, rec.h, eff_tier, item_seed, user_notes.items,

@@ -301,6 +301,8 @@ pub fn promoteDraftToTargetSize(
     defer trig_arena.deinit();
     const ver_triggers = try iprefs.collectActiveTriggers(trig_arena.allocator(), ctx.caps, eff_loras);
 
+    const parent_num = ctx.tracker.resolveSourceIter(source_id);
+    const prom_depth = ctx.tracker.nextEditDepth(parent_num);
     const ref_meta = try std.json.Stringify.valueAlloc(gpa, dstore.VersionRecord{
         .v = 1,
         .n = next_n,
@@ -323,7 +325,7 @@ pub fn promoteDraftToTargetSize(
         .rgba = eff_rgba,
         .loras = ver_loras.items,
         .triggers = ver_triggers,
-        .depth = ctx.tracker.nextEditDepth(std.fmt.parseInt(u32, source_id, 10) catch null),
+        .depth = prom_depth,
         .status = "final",
         .stop_reason = eff_reason,
     }, .{ .emit_null_optional_fields = false });
@@ -332,6 +334,17 @@ pub fn promoteDraftToTargetSize(
     const saved_n = art.saveIteration(gpa, ctx.backend, ctx.session_id, next_n, out_png, ref_meta) catch |err| {
         return .{ .failed = try gpa.print("failed to save promoted iteration: {t}", .{err}) };
     };
+    try ctx.tracker.recordFull(gpa, .{
+        .n = saved_n,
+        .prompt = ref_prompt,
+        .seed = if (win_seed) |sd| (if (sd >= 0) @intCast(sd) else 0) else 0,
+        .width = out_w,
+        .height = out_h,
+        .parent_iter = parent_num,
+        .depth = prom_depth,
+        .aspect = eff_aspect,
+        .is_final = true,
+    });
     ctx.backend.putArtifact(gpa, ctx.session_id, "final.png", out_png) catch |err| {
         return .{ .failed = try gpa.print("failed to save final.png: {t}", .{err}) };
     };
@@ -343,6 +356,7 @@ pub const FittedSource = struct {
     width: u32,
     height: u32,
     data_uri: []u8,
+    png_bytes: []u8,
     saved_iter: ?u32 = null,
     parent_label: ?[]u8 = null,
 };
@@ -372,10 +386,11 @@ pub fn fitSourceToMultiple16(
         std.log.scoped(.imagine).debug("fitSourceToMultiple16 encode skipped: {t}", .{err});
         return null;
     };
-    defer gpa.free(fit_png);
+    errdefer gpa.free(fit_png);
 
     const fit_iter = try art.nextArtifactIndex(gpa, ctx.backend, ctx.session_id, "iters");
     const fit_parents = [_][]const u8{orig_source};
+    const fit_depth = ctx.tracker.parentCumulativeDepth(parent_iter);
     const fit_meta = try std.json.Stringify.valueAlloc(gpa, dstore.VersionRecord{
         .v = 1,
         .n = fit_iter,
@@ -387,7 +402,7 @@ pub fn fitSourceToMultiple16(
         .tier = "draft",
         .w = fit.width,
         .h = fit.height,
-        .depth = ctx.tracker.nextEditDepth(parent_iter),
+        .depth = fit_depth,
         .status = "candidate",
     }, .{ .emit_null_optional_fields = false });
     defer gpa.free(fit_meta);
@@ -396,7 +411,17 @@ pub fn fitSourceToMultiple16(
     var parent_lbl: ?[]u8 = null;
     errdefer if (parent_lbl) |p| gpa.free(p);
     if (art.saveIteration(gpa, ctx.backend, ctx.session_id, fit_iter, fit_png, fit_meta)) |saved_n| {
-        try ctx.tracker.recordWithMeta(gpa, saved_n, "fit", 0, fit.width, fit.height, parent_iter, ctx.tracker.nextEditDepth(parent_iter), eff_aspect);
+        try ctx.tracker.recordFull(gpa, .{
+            .n = saved_n,
+            .prompt = "fit",
+            .seed = 0,
+            .width = fit.width,
+            .height = fit.height,
+            .parent_iter = parent_iter,
+            .depth = fit_depth,
+            .aspect = eff_aspect,
+            .exempt_from_depth = true,
+        });
         saved_n_opt = saved_n;
         parent_lbl = try gpa.print("{d}", .{saved_n});
     } else |err| {
@@ -408,6 +433,7 @@ pub fn fitSourceToMultiple16(
         .width = fit.width,
         .height = fit.height,
         .data_uri = uri,
+        .png_bytes = fit_png,
         .saved_iter = saved_n_opt,
         .parent_label = parent_lbl,
     };

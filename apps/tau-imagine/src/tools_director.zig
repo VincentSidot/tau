@@ -384,7 +384,7 @@ fn execRefineImage(
     const desc = std.mem.trim(u8, raw_desc, " \t\r\n");
 
     const denoise: f32 = std.math.clamp(args.denoise orelse 0.32, 0.05, 0.85);
-    const parent_num = std.fmt.parseInt(u32, args.source, 10) catch null;
+    const parent_num = ctx.tracker.resolveSourceIter(args.source);
     const user_img = ctx.tracker.imagePrefs();
     // Preserve ALL user choices (`model`, `loras`, `seed`, `transparent`, `megapixels`/`tier`) in final refine pass (`#63.4`, `#94`).
     const eff_loras: []const iprefs.LoraRef = user_img.loras orelse &.{};
@@ -608,6 +608,7 @@ fn execRefineImage(
         .{ .w = asked_w, .h = asked_h }
     else
         null;
+    const ref_depth = ctx.tracker.nextEditDepth(parent_num);
     const ref_meta = try std.json.Stringify.valueAlloc(gpa, dstore.VersionRecord{
         .v = 1,
         .n = next_n,
@@ -630,7 +631,7 @@ fn execRefineImage(
         .rgba = eff_rgba,
         .loras = ver_loras.items,
         .triggers = ver_triggers,
-        .depth = ctx.tracker.nextEditDepth(parent_num),
+        .depth = ref_depth,
         .status = "final",
         .stop_reason = ctx.tracker.stop_reason orelse "accepted",
     }, .{ .emit_null_optional_fields = false });
@@ -638,7 +639,17 @@ fn execRefineImage(
     const iter_n = art.saveIteration(gpa, ctx.backend, ctx.session_id, next_n, out_png, ref_meta) catch |err| {
         return .{ .output = try gpa.print("error: failed to save refined iteration: {t}", .{err}), .exit_code = 1 };
     };
-    try ctx.tracker.recordWithMeta(gpa, iter_n, ref_prompt, if (rec_seed >= 0) @intCast(rec_seed) else 0, rec_w, rec_h, parent_num, ctx.tracker.nextEditDepth(parent_num), eff_aspect);
+    try ctx.tracker.recordFull(gpa, .{
+        .n = iter_n,
+        .prompt = ref_prompt,
+        .seed = if (rec_seed >= 0) @intCast(rec_seed) else 0,
+        .width = rec_w,
+        .height = rec_h,
+        .parent_iter = parent_num,
+        .depth = ref_depth,
+        .aspect = eff_aspect,
+        .is_final = true,
+    });
     ctx.backend.putArtifact(gpa, ctx.session_id, "final.png", out_png) catch |err| {
         std.log.scoped(.imagine).debug("non-fatal final.png upload failed: {t}", .{err});
     };
@@ -812,7 +823,7 @@ fn execFinishImagine(
     else
         (ctx.tracker.stop_reason orelse "accepted");
 
-    const win_num = std.fmt.parseInt(u32, parsed.value.source, 10) catch null;
+    const win_num = ctx.tracker.resolveSourceIter(parsed.value.source);
     var win_ver_opt: ?dstore.OwnedVersion = if (win_num) |wn| try dstore.loadVersionRecord(gpa, ctx.backend, ctx.session_id, wn) else null;
     defer if (win_ver_opt) |*wv| wv.deinit();
 
@@ -906,6 +917,7 @@ fn execFinishImagine(
                         };
                         if (win_num) |wn| {
                             try dstore.updateVersionStatusWithReason(gpa, ctx.backend, ctx.session_id, wn, "final", eff_reason);
+                            ctx.tracker.markFinal(wn);
                         }
                         return .{
                             .output = try gpa.print(
@@ -925,6 +937,7 @@ fn execFinishImagine(
     };
     if (win_num) |wn| {
         try dstore.updateVersionStatusWithReason(gpa, ctx.backend, ctx.session_id, wn, "final", eff_reason);
+        ctx.tracker.markFinal(wn);
     }
 
     return .{

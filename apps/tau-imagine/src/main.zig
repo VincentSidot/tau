@@ -621,6 +621,7 @@ fn runCliTurn(
     dstore.rebuildTrackerFromArtifacts(gpa, http_be.backend(), sid, &tool_ctx.tracker) catch |err| {
         std.log.scoped(.imagine).debug("tracker rebuild failed: {t}", .{err});
     };
+    tool_ctx.tracker.beginRequest();
     if (opt.drafts != null or opt.check != null or opt.rounds_set) {
         var next_lim = tool_ctx.tracker.user_limits;
         if (opt.drafts) |dr| next_lim.drafts = dr;
@@ -908,4 +909,5 @@ test {
     _ = @import("imagine_101_test.zig");
     _ = @import("imagine_111_test.zig");
     _ = @import("imagine_112_test.zig");
+    _ = @import("imagine_113_test.zig");
 }

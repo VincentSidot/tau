@@ -154,6 +154,71 @@ pub fn compositeRgbaOver(dst: *RgbImage, fg: RgbaImage, x_norm: u32, y_norm: u32
     }
 }
 
+/// Copies pixels from `src` into `edited` everywhere strictly outside the 0..1000
+/// `[y0, x0, y1, x1]` region, guaranteeing untouched pixels remain identical to the source (`#113`).
+pub fn preserveOutsideRegion(src: RgbImage, edited: *RgbImage, region: [4]u32) void {
+    if (src.width != edited.width or src.height != edited.height) return;
+    const w = src.width;
+    const h = src.height;
+    if (w == 0 or h == 0) return;
+
+    const y0: u32 = @min(h -| 1, @as(u32, @intCast((@as(u64, @min(region[0], 1000)) * h) / 1000)));
+    const x0: u32 = @min(w -| 1, @as(u32, @intCast((@as(u64, @min(region[1], 1000)) * w) / 1000)));
+    const y1: u32 = @max(y0 + 1, @min(h, @as(u32, @intCast((@as(u64, @min(region[2], 1000)) * h + 999) / 1000))));
+    const x1: u32 = @max(x0 + 1, @min(w, @as(u32, @intCast((@as(u64, @min(region[3], 1000)) * w + 999) / 1000))));
+
+    const row_bytes = @as(usize, w) * 3;
+    for (0..y0) |y| {
+        const off = y * row_bytes;
+        @memcpy(edited.pixels[off .. off + row_bytes], src.pixels[off .. off + row_bytes]);
+    }
+    for (y0..y1) |y| {
+        const off = y * row_bytes;
+        if (x0 > 0) {
+            const left_bytes = @as(usize, x0) * 3;
+            @memcpy(edited.pixels[off .. off + left_bytes], src.pixels[off .. off + left_bytes]);
+        }
+        if (x1 < w) {
+            const right_off = off + @as(usize, x1) * 3;
+            const right_bytes = @as(usize, w - x1) * 3;
+            @memcpy(edited.pixels[right_off .. right_off + right_bytes], src.pixels[right_off .. right_off + right_bytes]);
+        }
+    }
+    for (y1..h) |y| {
+        const off = y * row_bytes;
+        @memcpy(edited.pixels[off .. off + row_bytes], src.pixels[off .. off + row_bytes]);
+    }
+}
+
+/// Decodes `src_png` and `edited_png` as 8-bit RGB, restores all pixels outside `region`
+/// from `src_png`, and re-encodes as PNG (`#113`). Returns `null` when either PNG cannot be
+/// decoded or their dimensions differ.
+pub fn preserveOutsideRegionPng(
+    gpa: Allocator,
+    src_png: []const u8,
+    edited_png: []const u8,
+    region: [4]u32,
+) Allocator.Error!?[]u8 {
+    var src = decodePngRgb(gpa, src_png) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer src.deinit(gpa);
+    var edited = decodePngRgb(gpa, edited_png) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer edited.deinit(gpa);
+    if (src.width != edited.width or src.height != edited.height) return null;
+
+    preserveOutsideRegion(src, &edited, region);
+    const out = encodePngRgb(gpa, edited) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    return out;
+}
+
 test "PNG encode/decode round-trip, cropAndZoom, and composeSideBySide" {
     const gpa = std.testing.allocator;
     const pix = try gpa.alloc(u8, 4 * 4 * 3);

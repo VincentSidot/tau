@@ -335,8 +335,9 @@ fn handleTurnProxy(
     defer tool_ctx.deinit(gpa);
 
     // Rebuild durable director state (plan, versions, depths, audits, stop-rule streak)
-    // from the daemon's Artifact Store before starting the turn (`#54`).
+    // from the daemon's Artifact Store before starting the turn (`#54`, `#113`).
     try dstore.rebuildTrackerFromArtifacts(gpa, http_be.backend(), sid, &tool_ctx.tracker);
+    tool_ctx.tracker.beginRequest();
 
     // Parse optional `limits` and `image` orders from the turn request (`#57.4`, `#60`, `#68`).
     var req_content: []const u8 = "";
