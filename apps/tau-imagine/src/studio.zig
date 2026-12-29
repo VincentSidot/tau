@@ -124,13 +124,18 @@ fn dispatch(
         return;
     }
 
-    // Ahead-of-time Imagine prefix warm (`POST /modes/imagine/warm`, `#122`): forwards the stable
-    // Art-Director prefix + 15 client_tools to `tau daemon` and responds immediately.
+    // Ahead-of-time Imagine prefix warm (`POST /modes/imagine/warm`, `#122`, `#125`): preserves
+    // caller fields (`cwd`, `model`, `private`, `reasoning_effort`) and attaches the stable prefix + 15 client_tools.
     if (method == .POST and std.mem.eql(u8, path, "/modes/imagine/warm")) {
-        const warm_body = try std.json.Stringify.valueAlloc(gpa, .{
-            .system = art.stable_system_prefix,
-            .client_tools = art.client_tool_defs,
-        }, .{ .emit_null_optional_fields = false });
+        const raw_body = (try readBody(gpa, req)) orelse "";
+        defer if (raw_body.len > 0) gpa.free(raw_body);
+        const warm_body = executor.buildImagineWarmBody(gpa, raw_body) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidJson => {
+                try req.respond("{\"error\":\"invalid JSON payload\"}", .{ .status = .bad_request, .extra_headers = &json_headers });
+                return;
+            },
+        };
         defer gpa.free(warm_body);
         var resp = http.requestJson(gpa, io, cfg.daemon_endpoint, "POST", "/modes/imagine/warm", warm_body) catch {
             try req.respond("{\"error\":\"cannot reach tau daemon\"}", .{ .status = .bad_gateway, .extra_headers = &json_headers });
@@ -195,7 +200,6 @@ fn handleCreateSession(
     const a = arena.allocator();
 
     var cwd: ?[]const u8 = ".";
-    var mode: []const u8 = "generate";
     var opts: executor.CreateSessionOpts = .{ .system_prompt = "" };
 
     const trimmed = std.mem.trim(u8, body, " \t\r\n");
@@ -236,8 +240,7 @@ fn handleCreateSession(
             },
         };
         if (obj.get("mode")) |v| switch (v) {
-            .string => |s| mode = s,
-            .null => {},
+            .string, .null => {},
             else => {
                 try req.respond("{\"error\":\"mode must be a string\"}", .{ .status = .bad_request, .extra_headers = &json_headers });
                 return;
@@ -306,11 +309,11 @@ fn handleCreateSession(
         };
     }
 
-    // Single canonical Art-Director system prompt owned by `tau-imagine` (`#54`).
-    const eff_sys = try art.buildSystemPrompt(gpa, mode, opts.model);
-    defer gpa.free(eff_sys);
+    // Canonical stable Art-Director system prompt owned by `tau-imagine` (`#54`, `#125`):
+    // identical across `edit`, `generate`, and `POST /modes/imagine/warm` so 100% of tools,
+    // system rules, and MCP instructions are KV-cached.
     opts.cwd = cwd;
-    opts.system_prompt = eff_sys;
+    opts.system_prompt = art.stable_system_prefix;
 
     const fwd = try executor.buildCreateSessionBodyOpts(gpa, opts);
     defer gpa.free(fwd);

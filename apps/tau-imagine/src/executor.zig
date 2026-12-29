@@ -346,6 +346,24 @@ pub fn buildCreateSessionBodyOpts(gpa: Allocator, opts: CreateSessionOpts) Alloc
     return out.toOwnedSlice(gpa);
 }
 
+/// Merges an incoming `POST /modes/imagine/warm` JSON payload (`cwd`, `model`, `private`,
+/// `reasoning_effort`) with `tau-imagine`'s canonical stable system prefix and 15 `client_tools` (`#125`).
+pub fn buildImagineWarmBody(gpa: Allocator, raw_body: []const u8) (Allocator.Error || error{InvalidJson})![]u8 {
+    var warm_req: protocol.modes.ModeWarmRequest = .{};
+    var parsed_opt: ?std.json.Parsed(protocol.modes.ModeWarmRequest) = null;
+    defer if (parsed_opt) |p| p.deinit();
+    if (std.mem.trim(u8, raw_body, " \t\r\n").len > 0) {
+        const p = std.json.parseFromSlice(protocol.modes.ModeWarmRequest, gpa, raw_body, .{
+            .ignore_unknown_fields = true,
+        }) catch return error.InvalidJson;
+        parsed_opt = p;
+        warm_req = p.value;
+    }
+    warm_req.system = art.stable_system_prefix;
+    warm_req.client_tools = &art.client_tool_defs;
+    return std.json.Stringify.valueAlloc(gpa, warm_req, .{ .emit_null_optional_fields = false });
+}
+
 /// Computes the default client-side taste memory directory (`$XDG_DATA_HOME/tau-imagine`
 /// or `$HOME/.local/share/tau-imagine`, falling back to `/tmp/tau-imagine`).
 pub fn defaultTasteDir(gpa: Allocator, environ_map: *const std.process.Environ.Map) Allocator.Error![]u8 {

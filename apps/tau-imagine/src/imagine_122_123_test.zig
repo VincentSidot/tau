@@ -53,6 +53,21 @@ test "#122.4: Imagine edit and generate prompts share the exact stable prefix at
 
     // System prompt also instructs never to audit a bare transparent layer before compose_layers (`#123.2`):
     try testing.expect(std.mem.find(u8, p_edit, "Never call `audit_image` on a bare transparent layer") != null);
+
+    // `#125`: `buildImagineWarmBody` preserves caller fields (`cwd`, `model`, `private`, `reasoning_effort`)
+    // and attaches `stable_system_prefix` + all 15 `client_tools`.
+    const executor = @import("executor.zig");
+    const merged = try executor.buildImagineWarmBody(
+        gpa,
+        "{\"cwd\":\"/tmp/work\",\"model\":\"nemochonk\",\"private\":true,\"reasoning_effort\":\"low\"}",
+    );
+    defer gpa.free(merged);
+    try testing.expect(std.mem.find(u8, merged, "\"cwd\":\"/tmp/work\"") != null);
+    try testing.expect(std.mem.find(u8, merged, "\"model\":\"nemochonk\"") != null);
+    try testing.expect(std.mem.find(u8, merged, "\"private\":true") != null);
+    try testing.expect(std.mem.find(u8, merged, "\"reasoning_effort\":\"low\"") != null);
+    try testing.expect(std.mem.find(u8, merged, "\"generate_image\"") != null);
+    try testing.expect(std.mem.find(u8, merged, "You are `tau-imagine`") != null);
 }
 
 test "#123: auditor shrinks pictures to 768 default / 1024 for text or fine details, refuses bare rgba layer without spending a round, and prompt writer sends thinking_budget_tokens=600" {

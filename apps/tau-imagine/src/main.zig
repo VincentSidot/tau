@@ -540,9 +540,9 @@ fn runCliTurn(
     defer if (owned_sid) |s| gpa.free(s);
 
     const sid: []const u8 = opt.session_id orelse blk: {
-        const sys = art.buildSystemPrompt(gpa, mode, opt.model) catch return 1;
-        defer gpa.free(sys);
-        const new_body = executor.buildCreateSessionBody(gpa, opt.cwd orelse ".", sys, null) catch return 1;
+        // Use the exact canonical stable prefix as position-0 system prompt so CLI Imagine
+        // sessions share 100% of the warmed KV prefix (including MCP instructions, `#125`).
+        const new_body = executor.buildCreateSessionBody(gpa, opt.cwd orelse ".", art.stable_system_prefix, null) catch return 1;
         defer gpa.free(new_body);
 
         var resp = http.requestJson(gpa, io, endpoint, "POST", "/sessions", new_body) catch {
