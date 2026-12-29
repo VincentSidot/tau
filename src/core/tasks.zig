@@ -697,6 +697,18 @@ pub const TaskManager = struct {
         return self.waitMany(&.{task_id}, true, timeout_ms, &never);
     }
 
+    /// Lock-only lookup of a finished top-level task's summary/error text for voice
+    /// announcements (`#90`). Safe to call from `event_hook` (never calls `reapFinished`).
+    pub fn getSummaryForAnnounceAlloc(self: *TaskManager, gpa: Allocator, task_id: []const u8) Allocator.Error!?[]u8 {
+        const num_id = parseTaskId(task_id) orelse return null;
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const entry = self.entries_by_id.get(num_id) orelse return null;
+        if (entry.parent_id != null or entry.status == .cancelled) return null;
+        const text = entry.summary orelse entry.err_msg orelse entry.goal;
+        return try gpa.dupe(u8, text);
+    }
+
     /// Returns the number of currently active (`.running`) background sub-agent tasks.
     pub fn runningCount(self: *TaskManager) u32 {
         self.mu.lockUncancelable(self.io);

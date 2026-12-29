@@ -44,6 +44,7 @@ pub const VoiceSession = struct {
     hf_recording: bool = false,
     eou_holding: bool = false,
     turn_stream_done: bool = true,
+    is_replaying: bool = false,
     active_assistant_text: std.ArrayList(u8) = .empty,
     active_cut_emitted: bool = false,
     heard_mapper: splitter.HeardMapper = .{},
@@ -350,6 +351,22 @@ pub const VoiceSession = struct {
         }
     }
 
+    /// Returns `true` when the session is completely quiet (`.idle`, not PTT/VAD speaking,
+    /// no active turn or queued TTS audio), safe for announcing a finished background task (`#90`).
+    pub fn isIdleForAnnounce(self: *VoiceSession) bool {
+        if (self.quit_flag.load(.acquire) or self.transport_detached.load(.acquire)) return false;
+        if (self.ptt_active.load(.acquire)) return false;
+        const vad = self.snapshotVad();
+        if (vad.in_speech or vad.speech_ms > 0) return false;
+        self.tts_mu.lockUncancelable(self.io);
+        const q_empty = self.tts_q.isEmpty();
+        self.tts_mu.unlock(self.io);
+        if (!q_empty) return false;
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.state == .idle and self.turn_stream_done and !self.hf_recording and !self.eou_holding;
+    }
+
     /// Stops speaking / active turn / listening immediately and returns to `.idle` (`{"type":"stop"}`).
     pub fn stop(self: *VoiceSession) void {
         if (self.ptt_active.swap(false, .acq_rel)) {
@@ -371,6 +388,15 @@ pub const VoiceSession = struct {
 
     /// Interrupts active TTS + LLM turn, emits `.cut`, cancels backend turn, and records `heard_bytes`.
     pub fn interruptActive(self: *VoiceSession) void {
+        self.interruptActiveOpts(true, false);
+    }
+
+    /// Interrupts any active answer without appending a `.heard` node (used before `replay`, `#90`).
+    pub fn interruptActiveNoHeard(self: *VoiceSession) void {
+        self.interruptActiveOpts(false, true);
+    }
+
+    fn interruptActiveOpts(self: *VoiceSession, allow_record_heard: bool, reset_state_to_idle: bool) void {
         _ = self.epoch.fetchAdd(1, .acq_rel);
         self.turn_cancel.store(true, .release);
         self.speech_cancel.store(true, .release);
@@ -380,37 +406,45 @@ pub const VoiceSession = struct {
         const played_ms = self.currentPlayedMs();
         var heard_opt: ?usize = null;
         var should_emit_cut = false;
+        var was_replaying = false;
 
         self.mu.lockUncancelable(self.io);
+        was_replaying = self.is_replaying;
+        self.is_replaying = false;
         const was_busy = self.state == .speaking or self.state == .thinking or self.state == .transcribing;
         if (self.active_assistant_text.items.len > 0 and !self.active_cut_emitted) {
             const hb = self.heard_mapper.heardBytesAt(self.active_assistant_text.items, played_ms);
             self.active_cut_emitted = true;
-            if (hb < self.active_assistant_text.items.len) {
+            if (allow_record_heard and !was_replaying and hb < self.active_assistant_text.items.len) {
                 heard_opt = hb;
             }
-            if (self.last_cut_text.len > 0) {
-                self.gpa.free(self.last_cut_text);
-                self.last_cut_text = &.{};
-            }
-            self.last_cut_mapper.deinit(self.gpa);
-            self.last_cut_mapper = .{};
-            if (self.gpa.dupe(u8, self.active_assistant_text.items)) |dup_txt| {
-                if (self.heard_mapper.cloneAlloc(self.gpa)) |cloned| {
-                    self.last_cut_text = dup_txt;
-                    self.last_cut_mapper = cloned;
-                    self.last_cut_heard_bytes = hb;
-                    self.awaiting_post_cut_played = true;
-                } else |err| {
-                    log.warn("voice cut mapper clone failed: {t}", .{err});
-                    self.gpa.free(dup_txt);
+            if (allow_record_heard and !was_replaying) {
+                if (self.last_cut_text.len > 0) {
+                    self.gpa.free(self.last_cut_text);
+                    self.last_cut_text = &.{};
                 }
-            } else |err| {
-                log.warn("voice cut text dupe failed: {t}", .{err});
+                self.last_cut_mapper.deinit(self.gpa);
+                self.last_cut_mapper = .{};
+                if (self.gpa.dupe(u8, self.active_assistant_text.items)) |dup_txt| {
+                    if (self.heard_mapper.cloneAlloc(self.gpa)) |cloned| {
+                        self.last_cut_text = dup_txt;
+                        self.last_cut_mapper = cloned;
+                        self.last_cut_heard_bytes = hb;
+                        self.awaiting_post_cut_played = true;
+                    } else |err| {
+                        log.warn("voice cut mapper clone failed: {t}", .{err});
+                        self.gpa.free(dup_txt);
+                    }
+                } else |err| {
+                    log.warn("voice cut text dupe failed: {t}", .{err});
+                }
             }
             should_emit_cut = true;
         } else if (was_busy) {
             should_emit_cut = true;
+        }
+        if (reset_state_to_idle and was_busy) {
+            self.state = .idle;
         }
         self.turn_stream_done = true;
         self.mu.unlock(self.io);
@@ -418,7 +452,9 @@ pub const VoiceSession = struct {
         if (should_emit_cut) {
             self.emitEvent(.{ .cut = .{ .heard_bytes = heard_opt, .played_ms = played_ms } });
         }
-        self.backend.cancelTurnFn(self.backend.ctx, self.gpa);
+        if (!was_replaying) {
+            self.backend.cancelTurnFn(self.backend.ctx, self.gpa);
+        }
         if (heard_opt) |hb| {
             self.backend.recordHeardFn(self.backend.ctx, self.gpa, hb);
         }
@@ -499,14 +535,16 @@ pub const VoiceSession = struct {
         }, null, null, null, 0);
     }
 
-    /// Replays `raw_text` via TTS without invoking the LLM (used by `[p]` in `tau-assistant`).
+    /// Replays `raw_text` via TTS without invoking the LLM or adding thread nodes,
+    /// emitting the same `state`, `say`, `cut`, and `played` lifecycle as the first time (`#90`).
     pub fn replayText(self: *VoiceSession, raw_text: []const u8) void {
         if (raw_text.len == 0) return;
-        self.interruptActive();
+        self.interruptActiveNoHeard();
         const ep = self.epoch.fetchAdd(1, .acq_rel) + 1;
         self.turn_cancel.store(false, .release);
         self.speech_cancel.store(false, .release);
         self.speech_written_bytes.store(0, .release);
+        self.client_played_ms.store(0, .release);
 
         const cleaned = splitter.cleanForSpeech(self.gpa, raw_text) catch return;
         if (cleaned.len == 0) {
@@ -514,6 +552,14 @@ pub const VoiceSession = struct {
             return;
         }
         self.mu.lockUncancelable(self.io);
+        self.active_assistant_text.clearRetainingCapacity();
+        self.active_assistant_text.appendSlice(self.gpa, raw_text) catch |err| {
+            log.warn("voice replay text copy failed: {t}", .{err});
+        };
+        self.active_cut_emitted = false;
+        self.heard_mapper.reset();
+        self.awaiting_post_cut_played = false;
+        self.is_replaying = true;
         self.turn_stream_done = true;
         self.mu.unlock(self.io);
         self.setStateAndEmit(.speaking);
@@ -521,7 +567,7 @@ pub const VoiceSession = struct {
             .text = cleaned,
             .src_start = 0,
             .src_end = raw_text.len,
-        }, dsp.nowNs(self.io), false);
+        }, dsp.nowNs(self.io), true);
     }
 
     /// Waits until any active turn thread and TTS queue finish draining and state is `.idle`.
@@ -620,6 +666,7 @@ pub const VoiceSession = struct {
         const state_changed = self.state != next_state;
         self.state = next_state;
         self.turn_stream_done = false;
+        self.is_replaying = false;
         self.active_assistant_text.clearRetainingCapacity();
         self.active_cut_emitted = false;
         self.heard_mapper.reset();
@@ -802,6 +849,7 @@ pub const VoiceSession = struct {
                 (self.state == .speaking or (self.state == .thinking and self.turn_stream_done)))
             {
                 self.state = .idle;
+                self.is_replaying = false;
                 became_idle = true;
                 snap_metrics = self.active_metrics;
             }

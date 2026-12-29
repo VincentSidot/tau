@@ -74,6 +74,8 @@ pub const Config = struct {
     image_loras_json_override: ?[]const u8 = null,
     /// Enables stateless auto-title after the first complete turn (`null` = enabled unless `llm_override != null`, `#49`).
     auto_title: ?bool = null,
+    /// Maximum incoming WebSocket message size on `GET /sessions/:id/voice` (matches written turns, `#90`).
+    voice_max_message_bytes: usize = 32 << 20,
 };
 
 /// Errors returned while starting or serving the daemon listener.
@@ -458,6 +460,12 @@ pub const Daemon = struct {
     ) void {
         const self: *Daemon = @ptrCast(@alignCast(raw));
         self.notify.emitTask(ev_type, session_id, task_id, goal_opt, status_opt);
+        if (std.mem.eql(u8, ev_type, "task_done")) {
+            if (self.engine.tasks.getSummaryForAnnounceAlloc(self.gpa, task_id) catch null) |summary| {
+                defer self.gpa.free(summary);
+                self.voice_hub.notifyTaskDone(self.io, session_id, task_id, status_opt orelse "done", summary);
+            }
+        }
     }
 
     fn startVramRelay(self: *Daemon) void {
@@ -666,10 +674,12 @@ test {
     _ = voice_ws_mod;
     _ = @import("voice_turn_settings.zig");
     _ = @import("voice_playback.zig");
+    _ = @import("voice_features.zig");
     _ = @import("voice_ws_test.zig");
     _ = @import("voice_ws_79_test.zig");
     _ = @import("voice_ws_80_test.zig");
     _ = @import("voice_ws_82_test.zig");
+    _ = @import("voice_ws_90_test.zig");
     _ = @import("mcp_86_test.zig");
     _ = @import("dictated_85_test.zig");
     _ = @import("folders_87_test.zig");

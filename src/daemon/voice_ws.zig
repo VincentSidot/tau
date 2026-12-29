@@ -11,7 +11,6 @@
 //! - Microphone audio is kept strictly in RAM and never written to disk or logs.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const protocol = @import("protocol");
 const llm = @import("llm");
 const voice = @import("voice");
@@ -20,6 +19,7 @@ const routes = @import("routes.zig");
 const turn_routes = @import("turn_routes.zig");
 const voice_ts = @import("voice_turn_settings.zig");
 const voice_playback = @import("voice_playback.zig");
+const voice_features = @import("voice_features.zig");
 const mcp_routes = @import("mcp_routes.zig");
 
 const log = std.log.scoped(.voice);
@@ -33,168 +33,10 @@ pub fn handleListVoices(
     try routes.respondJson(d.gpa, req, .ok, voice.voices.VoicesResponse{});
 }
 
-/// Active voice WebSocket connection tracked by `VoiceHub` (one per session).
-pub const ActiveVoiceConn = struct {
-    io: std.Io,
-    client_fd: std.posix.fd_t,
-    ws: *std.http.Server.WebSocket,
-    write_mu: std.Io.Mutex = .init,
-    closed: std.atomic.Value(bool) = .init(false),
-    replaced: std.atomic.Value(bool) = .init(false),
-
-    /// Sends one JSON text WebSocket frame (thread-safe).
-    pub fn sendText(self: *ActiveVoiceConn, json: []const u8) bool {
-        if (self.closed.load(.acquire)) return false;
-        self.write_mu.lockUncancelable(self.io);
-        defer self.write_mu.unlock(self.io);
-        if (self.closed.load(.acquire)) return false;
-        self.ws.writeMessage(json, .text) catch {
-            self.closed.store(true, .release);
-            return false;
-        };
-        return true;
-    }
-
-    /// Sends one binary WebSocket frame (PCM16 mono 24 kHz, thread-safe).
-    pub fn sendBinary(self: *ActiveVoiceConn, data: []const u8) bool {
-        if (self.closed.load(.acquire)) return false;
-        self.write_mu.lockUncancelable(self.io);
-        defer self.write_mu.unlock(self.io);
-        if (self.closed.load(.acquire)) return false;
-        self.ws.writeMessage(data, .binary) catch {
-            self.closed.store(true, .release);
-            return false;
-        };
-        return true;
-    }
-
-    /// Sends a WebSocket pong frame in response to a client ping (thread-safe).
-    pub fn sendPong(self: *ActiveVoiceConn, payload: []const u8) void {
-        if (self.closed.load(.acquire)) return;
-        self.write_mu.lockUncancelable(self.io);
-        defer self.write_mu.unlock(self.io);
-        if (self.closed.load(.acquire)) return;
-        self.ws.writeMessage(payload, .pong) catch {
-            self.closed.store(true, .release);
-        };
-    }
-
-    /// Notifies an older connection that a newer one took over and closes its socket.
-    pub fn notifyReplacedAndClose(self: *ActiveVoiceConn) void {
-        self.replaced.store(true, .release);
-        self.write_mu.lockUncancelable(self.io);
-        if (!self.closed.swap(true, .acq_rel)) {
-            self.ws.writeMessage(
-                "{\"type\":\"error\",\"code\":\"replaced\",\"message\":\"replaced by a newer voice connection\"}",
-                .text,
-            ) catch |err| {
-                log.debug("voice replace notice write ignored: {t}", .{err});
-            };
-            self.ws.writeMessage(&.{}, .connection_close) catch |err| {
-                log.debug("voice replace close frame ignored: {t}", .{err});
-            };
-        }
-        self.write_mu.unlock(self.io);
-        shutdownSocket(self.client_fd);
-    }
-
-    /// Forces shutdown of the socket during daemon shutdown.
-    pub fn forceClose(self: *ActiveVoiceConn) void {
-        self.closed.store(true, .release);
-        shutdownSocket(self.client_fd);
-    }
-};
-
-/// Registry enforcing at most one active voice WebSocket per session (`#77`).
-pub const VoiceHub = struct {
-    mu: std.Io.Mutex = .init,
-    conns: std.StringHashMapUnmanaged(*ActiveVoiceConn) = .empty,
-
-    /// Registers `conn` for `sid`, notifying and closing any previous connection on `sid`.
-    /// Returns `true` when `sid` newly entered the live voice set (`false` on same-session takeover, `#84`).
-    pub fn register(
-        self: *VoiceHub,
-        gpa: Allocator,
-        io: std.Io,
-        sid: []const u8,
-        conn: *ActiveVoiceConn,
-    ) Allocator.Error!bool {
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        if (self.conns.getEntry(sid)) |entry| {
-            const old = entry.value_ptr.*;
-            entry.value_ptr.* = conn;
-            // Notify and close while `mu` is held so `old`'s `defer unregister()`
-            // cannot unwind its stack frame before `notifyReplacedAndClose` finishes.
-            old.notifyReplacedAndClose();
-            return false;
-        }
-        const key_dup = try gpa.dupe(u8, sid);
-        errdefer gpa.free(key_dup);
-        try self.conns.put(gpa, key_dup, conn);
-        return true;
-    }
-
-    /// Removes `conn` from the hub if it is still the registered connection for `sid`.
-    /// Returns `true` when `sid` left the live voice set (`false` when already replaced, `#84`).
-    pub fn unregister(self: *VoiceHub, gpa: Allocator, io: std.Io, sid: []const u8, conn: *ActiveVoiceConn) bool {
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        if (self.conns.getEntry(sid)) |entry| {
-            if (entry.value_ptr.* == conn) {
-                const key = entry.key_ptr.*;
-                _ = self.conns.remove(sid);
-                gpa.free(key);
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /// Returns a sorted owned list of session IDs with an active voice WebSocket (`#84`).
-    pub fn listActiveAlloc(self: *VoiceHub, gpa: Allocator, io: std.Io) Allocator.Error![][]u8 {
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        var out: std.ArrayList([]u8) = .empty;
-        errdefer {
-            for (out.items) |s| gpa.free(s);
-            out.deinit(gpa);
-        }
-        var it = self.conns.keyIterator();
-        while (it.next()) |k| {
-            try out.append(gpa, try gpa.dupe(u8, k.*));
-        }
-        std.mem.sort([]u8, out.items, {}, struct {
-            fn lessThan(_: void, a: []u8, b: []u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
-            }
-        }.lessThan);
-        return out.toOwnedSlice(gpa);
-    }
-
-    /// Forces all active voice WebSockets closed during daemon shutdown.
-    pub fn closeAll(self: *VoiceHub, io: std.Io) void {
-        self.mu.lockUncancelable(io);
-        var it = self.conns.valueIterator();
-        while (it.next()) |conn_ptr| {
-            conn_ptr.*.forceClose();
-        }
-        self.mu.unlock(io);
-    }
-
-    /// Releases hub map memory (call after all connection workers have exited).
-    pub fn deinit(self: *VoiceHub, gpa: Allocator) void {
-        var it = self.conns.keyIterator();
-        while (it.next()) |k| gpa.free(k.*);
-        self.conns.deinit(gpa);
-    }
-};
-
-fn shutdownSocket(fd: std.posix.fd_t) void {
-    if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
-        _ = std.posix.system.shutdown(fd, std.posix.SHUT.RDWR);
-    }
-}
+/// Active voice WebSocket connection tracked by `VoiceHub` (re-exported from `voice_features.zig`).
+pub const ActiveVoiceConn = voice_features.ActiveVoiceConn;
+/// Registry enforcing at most one active voice WebSocket per session (re-exported from `voice_features.zig`).
+pub const VoiceHub = voice_features.VoiceHub;
 
 /// Handles `GET /sessions/:id/voice` WebSocket upgrade and conversation loop (`#77`).
 pub fn handleVoiceWs(
@@ -230,23 +72,27 @@ pub fn handleVoiceWs(
     try ws.flush();
     req.head.keep_alive = false;
 
+    var announcer: voice_features.TaskAnnouncer = .{
+        .gpa = d.gpa,
+        .io = d.io,
+        .daemon = d,
+        .sid = sid_copy,
+    };
+    announcer.start();
+
     var active_conn: ActiveVoiceConn = .{
         .io = d.io,
         .client_fd = client_fd,
         .ws = &ws,
+        .announcer = &announcer,
     };
     const entered_voice = try d.voice_hub.register(d.gpa, d.io, sid_copy, &active_conn);
     if (entered_voice) d.notify.emitVoiceState(sid_copy, true);
-    defer {
-        active_conn.closed.store(true, .release);
-        if (d.voice_hub.unregister(d.gpa, d.io, sid_copy, &active_conn)) {
-            d.notify.emitVoiceState(sid_copy, false);
-        }
-    }
 
     var backend_ctx: DaemonVoiceBackend = .{
         .daemon = d,
         .sid = sid_copy,
+        .conn = &active_conn,
     };
     defer backend_ctx.deinit();
     var sink_ctx: WsHostSink = .{
@@ -254,10 +100,16 @@ pub fn handleVoiceWs(
         .conn = &active_conn,
         .backend = &backend_ctx,
         .playback = .{ .io = d.io },
+        .announcer = &announcer,
     };
     var sess_opt: ?*voice.VoiceSession = null;
     var start_rejected = false;
     defer {
+        active_conn.closed.store(true, .release);
+        if (d.voice_hub.unregister(d.gpa, d.io, sid_copy, &active_conn)) {
+            d.notify.emitVoiceState(sid_copy, false);
+        }
+        announcer.stopAndDeinit();
         sink_ctx.playback.abort();
         if (sess_opt) |s| {
             // Connection dropped: stop speaking while letting any active run finish as a written turn.
@@ -269,16 +121,21 @@ pub fn handleVoiceWs(
 
     var carry: ?u8 = null;
     var pcm_buf: [2048]i16 = undefined;
+    var ws_msg_buf: std.ArrayList(u8) = .empty;
+    defer ws_msg_buf.deinit(d.gpa);
+    const max_ws_bytes = d.config.voice_max_message_bytes;
 
     while (!active_conn.closed.load(.acquire) and !d.stop_flag.load(.acquire)) {
-        const msg = ws.readSmallMessage() catch |err| switch (err) {
+        const msg = voice_features.readWsMessage(&ws, d.gpa, max_ws_bytes, &ws_msg_buf) catch |err| switch (err) {
             error.ConnectionClose, error.EndOfStream, error.ReadFailed => break,
             error.MessageOversize => {
-                _ = active_conn.sendText("{\"type\":\"error\",\"code\":\"message_too_large\",\"message\":\"WebSocket frame exceeds buffer limit\"}");
+                _ = active_conn.sendText("{\"type\":\"error\",\"code\":\"image_too_large\",\"message\":\"WebSocket message exceeds size limit\"}");
                 continue;
             },
+            error.OutOfMemory => return error.OutOfMemory,
             error.UnexpectedOpCode, error.MissingMaskBit => break,
         };
+        defer if (ws_msg_buf.capacity > 65536) ws_msg_buf.shrinkAndFree(d.gpa, 0);
 
         switch (msg.opcode) {
             .ping => active_conn.sendPong(msg.data),
@@ -289,6 +146,7 @@ pub fn handleVoiceWs(
                         _ = active_conn.sendText("{\"type\":\"error\",\"code\":\"init_failed\",\"message\":\"failed to start voice session\"}");
                         break;
                     };
+                    announcer.setSession(sess_opt);
                 }
                 if (sess_opt) |s| {
                     var off: usize = 0;
@@ -363,11 +221,13 @@ pub fn handleVoiceWs(
                         backend_ctx.replaceTurnSettings(ts);
                     }
                     start_rejected = false;
+                    if (cm.announce) |ann_on| announcer.setEnabled(ann_on);
                     if (sess_opt == null) {
                         sess_opt = startSession(d, &backend_ctx, &sink_ctx, cm) catch {
                             _ = active_conn.sendText("{\"type\":\"error\",\"code\":\"init_failed\",\"message\":\"failed to start voice session\"}");
                             break;
                         };
+                        announcer.setSession(sess_opt);
                     } else if (sess_opt) |s| {
                         applyStartUpdates(s, cm);
                         _ = s.warmSync();
@@ -395,6 +255,7 @@ pub fn handleVoiceWs(
                     if (sess_opt == null) {
                         if (start_rejected) continue;
                         sess_opt = startSession(d, &backend_ctx, &sink_ctx, .{ .hands_free = false }) catch break;
+                        announcer.setSession(sess_opt);
                     }
                     if (sess_opt) |s| s.setPtt(cm.on orelse false);
                 } else if (std.mem.eql(u8, cm.type, "played")) {
@@ -408,6 +269,41 @@ pub fn handleVoiceWs(
                     if (sess_opt) |s| s.stop();
                 } else if (std.mem.eql(u8, cm.type, "mute")) {
                     if (sess_opt) |s| s.setMuted(cm.on orelse true);
+                } else if (std.mem.eql(u8, cm.type, "replay")) {
+                    if (sess_opt == null) {
+                        if (start_rejected) continue;
+                        sess_opt = startSession(d, &backend_ctx, &sink_ctx, .{}) catch break;
+                        announcer.setSession(sess_opt);
+                    }
+                    if (sess_opt) |s| {
+                        s.interruptActiveNoHeard();
+                        var snap_ts = try backend_ctx.snapshotTurnSettings(d.gpa);
+                        defer snap_ts.deinit(d.gpa);
+                        if (try voice_features.loadLastAssistantTextAlloc(d, d.gpa, sid_copy, snap_ts.branch)) |last_txt| {
+                            defer d.gpa.free(last_txt);
+                            sink_ctx.playback.beginTurn();
+                            s.replayText(last_txt);
+                        } else {
+                            _ = active_conn.sendText("{\"type\":\"error\",\"code\":\"nothing_to_replay\",\"message\":\"no assistant answer to replay\"}");
+                        }
+                    }
+                } else if (std.mem.eql(u8, cm.type, "attach")) {
+                    const imgs = voice_features.parseAttachImages(d.gpa, obj, max_ws_bytes) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.ImageTooLarge => {
+                            _ = active_conn.sendText("{\"type\":\"error\",\"code\":\"image_too_large\",\"message\":\"attached image exceeds size limit\"}");
+                            continue;
+                        },
+                        error.BadAttach => {
+                            _ = active_conn.sendText("{\"type\":\"error\",\"code\":\"bad_attach\",\"message\":\"invalid attach images payload\"}");
+                            continue;
+                        },
+                    };
+                    const count = imgs.len;
+                    backend_ctx.replacePendingImages(imgs);
+                    var abuf: [64]u8 = undefined;
+                    const ack = std.mem.print(&abuf, "{{\"type\":\"attached\",\"count\":{d}}}", .{count}) catch "{\"type\":\"attached\",\"count\":0}";
+                    _ = active_conn.sendText(ack);
                 } else {
                     _ = active_conn.sendText("{\"type\":\"error\",\"code\":\"unknown_message\",\"message\":\"unsupported message type\"}");
                 }
@@ -478,6 +374,7 @@ const WsHostSink = struct {
     conn: *ActiveVoiceConn,
     backend: *DaemonVoiceBackend,
     playback: voice_playback.PlaybackTracker,
+    announcer: ?*voice_features.TaskAnnouncer = null,
     voice_mu: std.Io.Mutex = .init,
     last_voice_buf: [64]u8 = @splat(0),
     last_voice_len: usize = 0,
@@ -550,6 +447,9 @@ const WsHostSink = struct {
                 if (st == .transcribing or st == .thinking) self.playback.beginTurn();
                 out.print(a, "{{\"type\":\"state\",\"state\":\"{s}\"}}", .{st.wireName()}) catch return;
                 _ = self.conn.sendText(out.items);
+                if (st == .idle) {
+                    if (self.announcer) |ann| ann.notifyStateChanged();
+                }
             },
             .heard => |h| {
                 out.appendSlice(a, "{\"type\":\"heard\",\"text\":") catch return;
@@ -617,14 +517,39 @@ const UpstreamHealthCheck = struct {
 const DaemonVoiceBackend = struct {
     daemon: *daemon_mod.Daemon,
     sid: []const u8,
+    conn: *ActiveVoiceConn,
     settings_mu: std.Io.Mutex = .init,
     has_turn_settings: bool = false,
     turn_settings: voice_ts.TurnSettings = .{},
+    pending_images: [][]u8 = &.{},
 
     fn deinit(self: *@This()) void {
         self.settings_mu.lockUncancelable(self.daemon.io);
         self.turn_settings.deinit(self.daemon.gpa);
+        freeImagesSlice(self.daemon.gpa, self.pending_images);
+        self.pending_images = &.{};
         self.settings_mu.unlock(self.daemon.io);
+    }
+
+    fn replacePendingImages(self: *@This(), next: [][]u8) void {
+        self.settings_mu.lockUncancelable(self.daemon.io);
+        const old = self.pending_images;
+        self.pending_images = next;
+        self.settings_mu.unlock(self.daemon.io);
+        freeImagesSlice(self.daemon.gpa, old);
+    }
+
+    fn takePendingImages(self: *@This()) [][]u8 {
+        self.settings_mu.lockUncancelable(self.daemon.io);
+        const taken = self.pending_images;
+        self.pending_images = &.{};
+        self.settings_mu.unlock(self.daemon.io);
+        return taken;
+    }
+
+    fn freeImagesSlice(gpa: Allocator, list: [][]u8) void {
+        for (list) |s| gpa.free(s);
+        if (list.len > 0) gpa.free(list);
     }
 
     fn hasTurnSettings(self: *@This()) bool {
@@ -857,12 +782,23 @@ const DaemonVoiceBackend = struct {
         const full_dict = [_]protocol.DictatedSpan{.{ .start = 0, .end = params.content.len }};
         const eff_dict: ?[]const protocol.DictatedSpan = if (!is_task_wakeup and params.content.len > 0) &full_dict else null;
 
+        // Consume one-shot attached pictures only on spoken user turns (never on task announcements, `#90`).
+        const attached: [][]u8 = if (!is_task_wakeup) self.takePendingImages() else &.{};
+        defer freeImagesSlice(self.daemon.gpa, attached);
+        if (attached.len > 0) {
+            _ = self.conn.sendText("{\"type\":\"attached\",\"count\":0}");
+        }
+        var merged_imgs: std.ArrayList([]const u8) = .empty;
+        defer merged_imgs.deinit(gpa);
+        for (params.images) |u| try merged_imgs.append(gpa, u);
+        for (attached) |u| try merged_imgs.append(gpa, u);
+
         const turn_req: protocol.TurnRequest = .{
             .content = params.content,
             .note = eff_note,
             .dictated = eff_dict,
             .branch = ts.branch,
-            .images = params.images,
+            .images = merged_imgs.items,
             .tool_mode = ts.tool_mode,
             .allowed_tools = ts.allowedToolsSlice(),
             .reasoning_effort = eff_reasoning,

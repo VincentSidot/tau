@@ -173,6 +173,7 @@ pub const ControlMsg = struct {
     approvals: ?[]const u8 = null,
     speed: ?f32 = null,
     thinking: ?[]const u8 = null,
+    announce: ?bool = null,
     on: ?bool = null,
     ms: ?u64 = null,
 };
@@ -202,6 +203,9 @@ pub fn extractControlMsg(obj: std.json.ObjectMap) ControlMsg {
     };
     if (obj.get("thinking")) |v| if (v == .string) {
         out.thinking = v.string;
+    };
+    if (obj.get("announce")) |v| if (v == .bool) {
+        out.announce = v.bool;
     };
     if (obj.get("on")) |v| if (v == .bool) {
         out.on = v.bool;
