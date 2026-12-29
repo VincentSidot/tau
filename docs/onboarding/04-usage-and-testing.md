@@ -123,6 +123,7 @@ Covers all 10 core modules (`protocol`, `store`, `llm`, `tools`, `mcp`, `core`, 
 
 ```sh
 zig build test
+zig build bench-talk -- --text "What time is it?" --runs 3   # a spoken turn on the running daemon: heard, first words, first sound
 zig build check-targets    # x86_64-linux-none + aarch64-macos (tau + apps)
 zig build qa               # lint (0 warnings), doc_drift --strict, tests, cross-compile, <=1000L budget
 zig build qa-full          # + stripped ReleaseSafe static binaries (tau + apps)

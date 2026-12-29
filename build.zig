@@ -275,6 +275,21 @@ pub fn build(b: *std.Build) void {
     run_desktop.addPassthruArgs();
     b.step("run-desktop", "Run tau-desktop").dependOn(&run_desktop.step);
 
+    // A tool of the developer: it is built when asked for, and never installed.
+    const bench_mod = b.createModule(.{
+        .root_source_file = b.path("tools/bench_talk.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = if (is_macos) true else null,
+        .imports = &.{
+            .{ .name = "protocol", .module = protocol_mod },
+            .{ .name = "http", .module = http_mod },
+        },
+    });
+    const run_bench = b.addRunArtifact(b.addExecutable(.{ .name = "bench-talk", .root_module = bench_mod }));
+    run_bench.addPassthruArgs();
+    b.step("bench-talk", "Measure a spoken turn on a running daemon (--text or --wav)").dependOn(&run_bench.step);
+
     // ---- Unit tests -----------------------------------------------------------
     const test_step = b.step("test", "Run all unit tests (tau kernel + suite apps)");
     const test_modules = [_]struct { name: []const u8, mod: *std.Build.Module }{
@@ -297,6 +312,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "tau-imagine", .mod = imagine_mod },
         .{ .name = "tau-lang", .mod = lang_mod },
         .{ .name = "tau-desktop", .mod = desktop_mod },
+        .{ .name = "bench-talk", .mod = bench_mod },
     };
     for (test_modules) |tm| {
         const t = b.addTest(.{ .name = tm.name, .root_module = tm.mod });
