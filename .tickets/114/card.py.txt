@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Prototype of the Models space of `tau chat`. It only reads. Keys: up/down, d (demo or real card), q."""
+import collections, http.client, json, os, re, select, shutil, socket, sys, termios, time, tty, unicodedata
+INK, SOFT, MUTED, LINE, EMPTY = "F5F5F2", "B3B3AE", "8A8A85", "505050", "1E1E1E"
+KNOWN = {
+ "llm.moe": ("Behind the chat", "What the model knows", "C4FF1F"), "llm.dense": ("Behind the chat", "The model's core", "8FD400"), "llm.kv_hot": ("Behind the chat", "This conversation", "19E6A2"),
+ "vision.vit": ("Senses", "Eyes", "9384FF"), "audio.stt": ("Senses", "Ears", "35D8FF"), "audio.tts": ("Senses", "Voice", "5A8BFF"), "audio.jev": ("Senses", "Tone", "B8F0FF"),
+ "image.te": ("Pictures", "Reader", "FF9CCB"), "image.dit": ("Pictures", "Painter", "FF4AA0"), "image.vae": ("Pictures", "Print", "FF5F22"),
+ "rag.embed": ("Search", "Search", "FFE812"), "rag.rerank": ("Search", "Sorting", "FFB700")}
+class Unix(http.client.HTTPConnection):
+    def connect(self): self.sock = socket.socket(socket.AF_UNIX); self.sock.settimeout(2); self.sock.connect(os.environ.get("TAU_SOCKET") or f"/run/user/{os.getuid()}/tau/taud.sock")
+def get(path):
+    c = Unix("tau"); c.request("GET", path); return json.loads(c.getresponse().read())
+def res(i, state, gb=0.0, ram=0.0, mode="auto", busy=0, ttl=None): return dict(id=i, registered=True, state=state, vram_mib=gb * 1024, pinned_mib=ram * 1024, mode=mode, active_leases=busy, expires_in_ms=ttl)
+def demo(t):
+    """A made-up minute: someone talks, tau answers aloud, then draws."""
+    s = t % 36; on = "gpu_resident"; mem = "pinned_host"; pic = 22 <= s < 32; ear = 5 <= s < 14; say = 9 <= s < 20
+    other = 1.9; r = [res("llm.dense", on, 3.1), res("llm.kv_hot", on, 1.2 + min(s, 20) * .03), res("vision.vit", mem, 0, .44), res("audio.stt", on if ear else mem, .6 if ear else 0, .26, busy=5 <= s < 9), res("audio.tts", "reclaimable" if 16 <= s < 20 else on if say else mem, .7 if say else 0, .69, busy=9 <= s < 16, ttl=(20 - s) * 1000 if 16 <= s < 20 else None), res("image.dit", on if pic else "cold", 9.4 if pic else 0, 0, "ephemeral", int(pic)), res("rag.embed", "cold")]
+    aux = other + sum(x["vram_mib"] for x in r) / 1024
+    r.insert(0, res("llm.moe", on, max(2, 21.6 - aux)))
+    used = other + sum(x["vram_mib"] for x in r) / 1024
+    return dict(card_used_mib=used * 1024, card_total_mib=24122, other_vram_mib=other * 1024, ram_used_mib=31000, ram_total_mib=64209, vram_ceiling_mib=22528, resources=r)
+MODELS = [("Mistral Large 5 Nano", "95B-A7B", "nemochonk-nano-95b-a7b", ["original", "heretic", "g8i8", "g8i8 heretic"]), ("Qwen4", "35B-A3B", "qwen4-35b-a3b", ["original", "heretic"]), ("Muse Glimmer 1.5", "30B", "muse-glimmer-1.5-30b", ["original", "heretic"])]
+class State:
+    def __init__(s, is_demo): s.demo, s.sel, s.film, s.log, s.was, s.t0, s.d, s.active, s.lost = is_demo, 0, collections.deque(maxlen=60), collections.deque(maxlen=5), {}, time.time(), None, "", ""
+    def look(s, t=None):
+        try:
+            s.d = demo(time.time() - s.t0 if t is None else t) if s.demo else get("/vram/status")
+            s.active = "qwen4-35b-a3b" if s.demo else s.d.get("active_model") or ""; s.lost = ""
+        except Exception as e: s.lost = f"tau does not answer ({e})"; return
+        order = list(KNOWN); s.slots = []
+        for r in sorted(s.d["resources"], key=lambda r: order.index(r["id"]) if r["id"] in KNOWN else 99):
+            if not (r["registered"] or r["vram_mib"] or r["pinned_mib"]): continue
+            g, n, c = KNOWN.get(r["id"], ("Other", r["id"], "7D7C78")); gb = r["vram_mib"] / 1024; st = r["state"]; ttl = r.get("expires_in_ms")
+            at = "Off" if r["mode"] == "off" else "Working" if r["active_leases"] else (f"Leaves in {int(ttl / 1000)} s" if ttl else "May leave") if st == "reclaimable" or (ttl and st == "gpu_resident") else {"gpu_resident": "On the card", "pinned_host": "In memory"}.get(st, "On disk")
+            s.slots.append(dict(id=r["id"], g=g, n=n, c=c, gb=gb, ram=r["pinned_mib"] / 1024, at=at, busy=bool(r["active_leases"]), pin=r["mode"] == "pinned"))
+        for x in s.slots:
+            old = s.was.get(x["id"])
+            if old is None: continue
+            if x["id"] == "llm.moe":
+                if old > .05 and abs(x["gb"] - old) > .75: s.log.appendleft((x["c"], f"The model gives {old - x['gb']:.1f} GB back" if x["gb"] < old else f"The model takes {x['gb'] - old:.1f} GB more"))
+            elif x["gb"] > .05 >= old: s.log.appendleft((x["c"], f"{x['n']} came in"))
+            elif old > .05 >= x["gb"]: s.log.appendleft((x["c"], f"{x['n']} left the card"))
+        s.was = {x["id"]: x["gb"] for x in s.slots}
+        s.film.append([(MUTED, s.d["other_vram_mib"] / 1024)] + [(x["c"], x["gb"]) for x in s.slots if x["gb"] > .05])
+    def rows(s): return [("model", m) for m in MODELS] + [("slot", x) for x in getattr(s, "slots", [])]
+class Grid:
+    def __init__(g, w, h): g.w, g.h, g.c = w, h, [[(" ", INK, None, False)] * w for _ in range(h)]
+    def put(g, x, y, text, fg=INK, bg=None, b=False):
+        for ch in text:
+            if 0 <= y < g.h and 0 <= x < g.w: g.c[y][x] = (ch, fg, bg, b)
+            x += 1
+        return x
+    def ansi(g):
+        rgb = lambda h: ";".join(str(int(h[i:i + 2], 16)) for i in (0, 2, 4)); out = ["\x1b[H"]
+        for y, line in enumerate(g.c):
+            last = None
+            for ch, f, b, bold in line:
+                if (f, b, bold) != last: out.append(f"\x1b[0;{'1;' if bold else ''}38;2;{rgb(f)}{';48;2;' + rgb(b) if b else ''}m"); last = (f, b, bold)
+                out.append(ch)
+            out.append("\x1b[0m" + ("\r\n" if y < g.h - 1 else ""))
+        return "".join(out)
+def mix(c, k): return "".join(f"{int(int(c[i:i + 2], 16) * k + 5 * (1 - k)):02X}" for i in (0, 2, 4))
+def gb(v): return "" if v < .05 else f"{v * 1024:.0f} MB" if v < 1 else f"{v:.1f} GB"
+def card(g, s, x, y, w, over, tick):
+    """The card as 96 squares, filled column by column. Returns the next free row."""
+    d = s.d; total = d["card_total_mib"] / 1024; COLS, ROWS = 24, 4; each = total / (COLS * ROWS); step = 3 if w >= COLS * 3 - 1 else 2
+    cells = []; run = 0
+    def fill(i, c, v, busy=False, soft=False):
+        nonlocal run
+        run += v
+        while len(cells) < min(COLS * ROWS, round(run / each)): cells.append((i, c, busy, soft))
+    fill("desk", MUTED, d["other_vram_mib"] / 1024)
+    for q in s.slots: fill(q["id"], q["c"], q["gb"], q["busy"], q["at"].startswith(("Leaves", "May")))
+    n = g.put(x, y, f"{d['card_used_mib'] / 1024:.1f}", INK, b=True); g.put(n, y, f" of {total:.0f} GB on the card", SOFT); y += 2
+    for k in range(COLS * ROWS):
+        cx, cy = x + k // ROWS * step, y + k % ROWS
+        if k < len(cells):
+            i, c, busy, soft = cells[k]
+            if over and i != over: c = mix(c, .25)
+            elif busy and (k * 5 + tick) % 7 < 2: c = mix(c, .55)
+            g.put(cx, cy, ("▒" if soft else "▇") * (step - 1), c)
+        else: g.put(cx, cy, "▇" * (step - 1), EMPTY)
+    y += ROWS; roof = d["vram_ceiling_mib"] / 1024; rx = x + min(COLS * step - 1, round(roof / total * COLS * step)); lab = f"limit {roof:.1f} GB "
+    it = next((q for q in s.slots if q["id"] == over), None)
+    g.put(x, y, "▇ ", it["c"] if it else MUTED); g.put(x + 2, y, f"{it['n']}, {gb(it['gb']) or 'not on the card'}" if it else f"Other apps {d['other_vram_mib'] / 1024:.1f} GB", SOFT)
+    g.put(rx, y, "▲", INK); g.put(rx - len(lab), y, lab, MUTED)
+    return y + 2
+def memory(g, s, x, y, over):
+    d = s.d; allr = d["ram_total_mib"] / 1024; one = allr / 72; sh = []; run = 0
+    for q in s.slots:
+        if q["ram"] and q["at"] != "On disk":
+            run += q["ram"]
+            while len(sh) < max(1, round(run / one)) : sh.append((q["id"], q["c"]))
+            if not any(i == q["id"] for i, _ in sh): sh.append((q["id"], q["c"]))
+    while len(sh) < round(d["ram_used_mib"] / 1024 / one): sh.append(("", MUTED))
+    n = g.put(x, y, f"{d['ram_used_mib'] / 1024:.0f}", INK, b=True); g.put(n, y, f" of {allr:.0f} GB in memory", SOFT)
+    for k in range(72):
+        c = sh[k][1] if k < len(sh) else EMPTY
+        if k < len(sh) and over and sh[k][0] != over: c = mix(c, .25)
+        g.put(x + k % 36 * 2, y + 1 + k // 36, "▇", c)
+    return y + 4
+def film(g, s, x, y, rows=4):
+    total = s.d["card_total_mib"] / 1024; H = rows * 2; g.put(x, y, "The last minute", SOFT)
+    for i in range(60):
+        k = i - (60 - len(s.film)); col = [None] * H
+        if k >= 0:
+            acc = 0
+            for c, v in s.film[k]:
+                a = round(acc / total * H); acc += v
+                for h in range(a, min(H, max(round(acc / total * H), a))): col[h] = c
+        for r in range(rows):
+            lo, hi = col[(rows - 1 - r) * 2], col[(rows - 1 - r) * 2 + 1]
+            if hi: g.put(x + i, y + 1 + r, "▀", hi, lo or "0C0C0C")
+            else: g.put(x + i, y + 1 + r, "▄", lo or "0C0C0C", "0C0C0C")
+    return y + rows + 2
+def moved(g, s, x, y):
+    g.put(x, y, "What just moved", SOFT); y += 1
+    for k, (c, t) in enumerate(list(s.log) or [(INK, "Everyone is in place")]): g.put(x, y, "▇ ", c); g.put(x + 2, y, t, INK if k == 0 else MUTED); y += 1
+    return y + 1
+def listing(g, s, x, y, w):
+    rows = s.rows(); last = ""
+    for i, (kind, r) in enumerate(rows):
+        head = "Chat model" if kind == "model" else r["g"]
+        if head != last: y += 1 if last else 0; g.put(x, y, head, MUTED); y += 1; last = head
+        on = i == s.sel; bg, fg, dim = (INK, "050505", "43433F") if on else (None, INK, MUTED)
+        if on: g.put(x - 1, y, " " * (w + 1), fg, bg)
+        if kind == "model":
+            here = next((v for k, v in enumerate(r[3]) if s.active == r[2] + ("" if v == "original" else "-" + v.replace(" ", "-"))), None)
+            n = g.put(x, y, "▇ " if here else "· ", ("4F7A00" if on else "C4FF1F") if here else dim, bg); n = g.put(n, y, r[0], fg, bg, True); g.put(n + 1, y, r[1], dim, bg)
+            t = "   ".join(r[3]); n = x + w - len(t) - 1
+            for v in r[3]: n = g.put(n, y, v, "C4FF1F" if v == here and not on else fg if v == here else dim, bg, v == here) + 3
+        else:
+            here = r["gb"] > .05; g.put(x, y, "▇ " if here else "▫ " if r["at"] == "In memory" else "· ", r["c"] if not on or not here else mix(r["c"], .6), bg); g.put(x + 2, y, r["n"], fg, bg, True)
+            g.put(x + w - 26, y, ("pinned, " if r["pin"] else "") + r["at"], fg if r["busy"] else dim, bg); v = gb(r["gb"]) or gb(r["ram"]); g.put(x + w - 1 - len(v), y, v, fg if here else dim, bg)
+        y += 1
+    return y
+def page(s, w, h, tick=0):
+    g = Grid(w, h); wide = w >= 150
+    if not s.d: g.put(2, 1, s.lost or "Asking the card", MUTED); return g
+    rows = s.rows(); s.sel = max(0, min(s.sel, len(rows) - 1)); k, r = rows[s.sel]; over = r["id"] if k == "slot" and (r["gb"] or r["ram"]) else ""
+    g.put(2, 1, "Models", INK, b=True); g.put(w - 22 if not wide else 62, 1, "a made-up minute" if s.demo else "your card, now", MUTED)
+    if wide:
+        listing(g, s, 2, 3, 76); X = 84
+        for y in range(h - 2): g.put(81, y, "│", LINE)
+        y = card(g, s, X, 1, w - X - 2, over, tick); y = memory(g, s, X, y, over); y = film(g, s, X, y); moved(g, s, X, y)
+    else:
+        lw = min(w - 4, 76); y = card(g, s, 2, 3, lw, over, tick); need = len(rows) + 9
+        if y + 4 + need < h: y = memory(g, s, 2, y, over)
+        if y + 6 + need < h: y = film(g, s, 2, y)
+        listing(g, s, 2, y, lw)
+    g.put(0, h - 1, " " * w); g.put(2, h - 1, ("enter loads it   left right picks the version   " if k == "model" else "enter says when it may stay   ") + "+ - limit   d " + ("your card" if s.demo else "demo") + "   q leaves", MUTED)
+    return g
+def main():
+    s = State("--demo" in sys.argv); old = termios.tcgetattr(0); tty.setcbreak(0); sys.stdout.write("\x1b[?1049h\x1b[?25l"); at = 0; tick = 0
+    try:
+        while True:
+            if time.time() - at >= 1: s.look(); at = time.time()
+            w, h = shutil.get_terminal_size(); sys.stdout.write("\x1b[?2026h" + page(s, w, h, tick).ansi() + "\x1b[?2026l"); sys.stdout.flush(); tick += 1
+            if select.select([0], [], [], .15)[0]:
+                k = os.read(0, 16)
+                if k in (b"q", b"\x1b"): break
+                if k in (b"\x1b[A", b"k", b"\x1bOA"): s.sel -= 1
+                if k in (b"\x1b[B", b"j", b"\x1bOB"): s.sel += 1
+                if k == b"d": s.__init__(not s.demo); at = 0
+    except KeyboardInterrupt: pass
+    finally: termios.tcsetattr(0, termios.TCSADRAIN, old); sys.stdout.write("\x1b[?25h\x1b[?1049l")
+if __name__ == "__main__": main()
