@@ -11,6 +11,7 @@ const chat_films = @import("chat_films.zig");
 const chat_folder = @import("chat_folder.zig");
 const chat_imagine = @import("chat_imagine.zig");
 const chat_know = @import("chat_know.zig");
+const chat_lend = @import("chat_lend.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_look = @import("chat_look.zig");
 const chat_pictures = @import("chat_pictures.zig");
@@ -78,6 +79,16 @@ pub fn handleAsyncEvent(
         },
         .know => |told| {
             try chat_know.take(self, told, ctx);
+            ctx.markDirty();
+        },
+        .lent => |told| {
+            var back = told;
+            defer back.deinit(self.gpa);
+            chat_lend.returned(self);
+            switch (back.what) {
+                .line => try chat_lend.takeLine(self, &back),
+                .knowledge => try chat_know.takeBack(self, &back, ctx),
+            }
             ctx.markDirty();
         },
         .conversation => {

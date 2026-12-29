@@ -8,6 +8,7 @@ const chat_agents = @import("chat_agents.zig");
 const chat_dictate = @import("chat_dictate.zig");
 const chat_films = @import("chat_films.zig");
 const chat_know = @import("chat_know.zig");
+const chat_lend = @import("chat_lend.zig");
 const chat_look = @import("chat_look.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_sessions = @import("chat_sessions.zig");
@@ -100,6 +101,7 @@ pub const palette_commands = [_]tui.widgets.command_palette.PaletteItem{
     .{ .id = "send_now", .label = "Say it now", .description = "stops tau and sends what waits", .keybind = "ctrl+x s" },
     .{ .id = "promote_queue", .label = "Say it at the next step", .description = "instead of after the answer", .keybind = "ctrl+x p" },
     .{ .id = "recall_pending", .label = "Edit what waits", .keybind = "ctrl+x e" },
+    .{ .id = "own_editor", .label = "Write in your editor", .description = "the line, in $EDITOR or vim", .keybind = "ctrl+x v" },
     .{ .id = "clear_queue", .label = "Drop what waits", .keybind = "ctrl+x q" },
     .{ .id = "cancel_turn", .label = "Stop tau", .keybind = "esc" },
     .{ .id = "copy_code", .label = "Copy the last code", .keybind = "ctrl+x c" },
@@ -119,6 +121,7 @@ pub const leader_keys = [_][2][]const u8{
     .{ "s", "say it now" },
     .{ "p", "say it at the next step" },
     .{ "e", "edit what waits" },
+    .{ "v", "write in your editor" },
     .{ "q", "drop what waits" },
     .{ "k", "stop tau" },
     .{ "c", "copy the last code" },
@@ -527,6 +530,7 @@ fn handleLeaderSecondKey(
         'c' => try executePaletteCommand(self, "copy_code", ctx),
         's' => try self.sendSteerNow(ctx),
         'p' => try self.promoteQueueToSteer(ctx),
+        'v' => try executePaletteCommand(self, "own_editor", ctx),
         'q' => self.clearQueue(),
         'e' => try self.recallPendingToEditor(),
         'k' => {
@@ -581,6 +585,8 @@ pub fn executePaletteCommand(
         try self.promoteQueueToSteer(ctx);
     } else if (std.mem.eql(u8, cmd_id, "clear_queue")) {
         self.clearQueue();
+    } else if (std.mem.eql(u8, cmd_id, "own_editor")) {
+        if (chat_spaces.isOver(self) or self.talking.isOn() or self.dictate.isOn()) self.setToast(.info, "There is no line to write here") else try chat_lend.editLine(self, ctx);
     } else if (std.mem.eql(u8, cmd_id, "recall_pending")) {
         try self.recallPendingToEditor();
     } else if (std.mem.eql(u8, cmd_id, "cancel_turn")) {

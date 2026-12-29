@@ -499,6 +499,7 @@ pub const ChatTuiModel = struct {
                     }
                     return;
                 }
+                if (m.kind == .press and m.button == .left and try chat_know.press(self, m.col, m.row, ctx)) return;
                 if (m.kind == .press and m.button == .left and try chat_start.press(self, m.col, m.row, ctx)) {
                     ctx.markDirty();
                     return;
@@ -759,6 +760,8 @@ test {
     _ = @import("chat_feed.zig");
     _ = @import("chat_folder.zig");
     _ = @import("chat_know_test.zig");
+    _ = @import("chat_lend.zig");
+    _ = @import("chat_sheet.zig");
     _ = @import("chat_know_view.zig");
     _ = @import("chat_tools.zig");
     _ = @import("chat_spaces.zig");

@@ -6,6 +6,8 @@ const std = @import("std");
 const protocol = @import("protocol");
 const http = @import("http");
 const tui = @import("tui");
+const chat_lend = @import("chat_lend.zig");
+const chat_sheet = @import("chat_sheet.zig");
 const chat_stream = @import("chat_stream.zig");
 const chat_tui = @import("chat_tui.zig");
 
@@ -36,22 +38,13 @@ pub const Listed = struct {
 };
 /// The head and the body of an entry.
 pub const Text = struct {
-    frontmatter: struct {
-        title: []const u8 = "",
-        category: []const u8 = "",
-        description: []const u8 = "",
-        aliases: []const []const u8 = &.{},
-        essential: bool = false,
-        verified_at: ?[]const u8 = null,
-        related: []const []const u8 = &.{},
-        depends_on: []const []const u8 = &.{},
-        supersedes: []const []const u8 = &.{},
-    } = .{},
+    frontmatter: chat_sheet.Head = .{},
     body: []const u8 = "",
     layer: []const u8 = "",
 };
 /// An entry and what it goes with.
 pub const Entry = struct {
+    rev: []const u8 = "",
     entry: Text,
     neighborhood: struct {
         related: []const Listed = &.{},
@@ -102,6 +95,8 @@ pub const Told = struct {
         gone: At,
         /// `why` is empty when it is done.
         decided: struct { id: []const u8, yes: bool, why: []const u8 = "" },
+        /// The person's own words went to kerr. `why` is empty when it took them.
+        written: struct { at: At, entry: []const u8, why: []const u8 = "" },
         lost,
     };
 
@@ -111,7 +106,41 @@ pub const Told = struct {
     }
 };
 
-const Ask = union(enum) { list, search: []const u8, read: At, approve: struct { id: []const u8, sha: []const u8 }, refuse: struct { id: []const u8, reason: []const u8 } };
+const Ask = union(enum) { list, search: []const u8, read: At, approve: struct { id: []const u8, sha: []const u8 }, refuse: struct { id: []const u8, reason: []const u8 }, write: Order };
+
+/// A text for kerr, ready to go.
+const Order = struct { at: At, entry: []const u8, method: []const u8, path: []const u8, body: []const u8 };
+
+/// What the person wrote in place of a text, until kerr has it.
+pub const Draft = struct {
+    kind: Kind,
+    /// The page, and the entry in it.
+    id: []u8,
+    entry: []u8,
+    /// The version it was written over: kerr refuses it when there is another one.
+    base: []u8,
+    layer: []u8,
+    /// The text as it was, and as it is now.
+    was: []u8,
+    text: []u8,
+    /// Why kerr does not have it.
+    why: []u8 = &.{},
+    /// It was said that a yes leaves it out.
+    warned: bool = false,
+
+    fn deinit(self: *const Draft, gpa: Allocator) void {
+        for ([_][]u8{ self.id, self.entry, self.base, self.layer, self.was, self.text, self.why }) |t| gpa.free(t);
+    }
+
+    fn setWhy(self: *Draft, gpa: Allocator, why: []const u8) Allocator.Error!void {
+        const own = try gpa.dupe(u8, why);
+        gpa.free(self.why);
+        self.why = own;
+    }
+};
+
+/// The words one can click under a page.
+pub const Answer = enum { yes, no, edit };
 
 /// The space, open or not.
 pub const Know = struct {
@@ -131,8 +160,13 @@ pub const Know = struct {
     /// One says why not.
     refusing: bool = false,
     reason: drawer.Query = .{},
-    /// A decision is on its way.
+    /// A decision, or a text, is on its way.
     deciding: bool = false,
+    /// The text that is in the editor.
+    editing: ?Draft = null,
+    /// Those kerr did not take: nothing one wrote is lost.
+    drafts: std.ArrayList(Draft) = .empty,
+    places: [3]tui.buffer.Rect = @splat(.empty),
     scroll: tui.widgets.ScrollView = .{},
     /// Goes up with each page: it is laid out again.
     seen: u32 = 0,
@@ -143,6 +177,9 @@ pub const Know = struct {
     pub fn deinit(self: *Know, gpa: Allocator) void {
         self.leavePage(gpa);
         self.trail.deinit(gpa);
+        if (self.editing) |d| d.deinit(gpa);
+        for (self.drafts.items) |d| d.deinit(gpa);
+        self.drafts.deinit(gpa);
         if (self.list) |*t| t.deinit();
         if (self.found) |*t| t.deinit();
         self.scroll.deinit(gpa);
@@ -164,6 +201,13 @@ pub const Know = struct {
     /// What is on the page, once it came.
     pub fn reading(self: *const Know) ?*const Page {
         return if (self.page) |*t| &t.what.page.page else null;
+    }
+
+    /// What one wrote for the page that is read, and kerr does not have.
+    pub fn draft(self: *const Know) ?*Draft {
+        const at = self.trail.getLastOrNull() orelse return null;
+        for (self.drafts.items) |*d| if (d.kind == at.kind and std.mem.eql(u8, d.id, at.id)) return d;
+        return null;
     }
 
     fn waiting(self: *const Know) []const Proposal {
@@ -335,14 +379,21 @@ fn readKey(m: *Model, k: KeyEvent, ctx: *Ctx) Allocator.Error!void {
             const page = ui.reading() orelse return;
             switch (page.*) {
                 .plan => |*p| switch (c) {
-                    'y', 'Y' => if (p.isClean()) decide(m, true, ctx) else m.setToast(.err, "kerr cannot take it as it is"),
+                    'e', 'E' => try edit(m, 0, ctx),
+                    '1'...'9' => if (c - '1' < p.changes.len) try edit(m, c - '1', ctx),
+                    'y', 'Y' => if (ui.draft() != null and !ui.draft().?.warned) {
+                        ui.draft().?.warned = true;
+                        m.setToast(.info, "Your text is not in it: e opens it, y keeps the one shown");
+                    } else if (p.isClean()) decide(m, true, ctx) else m.setToast(.err, "kerr cannot take it as it is"),
                     'n', 'N' => {
                         ui.refusing = true;
                         ui.reason = .{};
                     },
                     else => {},
                 },
-                .entry => |*e| if (c >= '1' and c <= '9') {
+                .entry => |*e| if (c == 'e' or c == 'E') {
+                    try edit(m, 0, ctx);
+                } else if (c >= '1' and c <= '9') {
                     const to = linkAt(e, c - '1') orelse return;
                     try read(m, .{ .kind = .entry, .id = to.id }, ctx);
                 },
@@ -404,6 +455,116 @@ fn decide(m: *Model, yes: bool, ctx: *Ctx) void {
     ask(m, if (yes) .{ .approve = .{ .id = p.id, .sha = p.commit_sha } } else .{ .refuse = .{ .id = p.id, .reason = std.mem.trim(u8, ui.reason.text(), " ") } }, ctx);
 }
 
+/// Does what the word under (`col`, `row`) says.
+pub fn press(m: *Model, col: u16, row: u16, ctx: *Ctx) Allocator.Error!bool {
+    const ui = &m.know;
+    if (!ui.isReading() or ui.refusing) return false;
+    for (ui.places, [_]u21{ 'y', 'n', 'e' }) |r, key| {
+        if (r.isEmpty() or row != r.y or col < r.x or col >= r.x + r.w) continue;
+        try readKey(m, .{ .code = .{ .char = key } }, ctx);
+        ctx.markDirty();
+        return true;
+    }
+    return true;
+}
+
+/// Opens the text of the `n`-th entry of the page in the editor of the person, or what they wrote
+/// for it before.
+fn edit(m: *Model, n: usize, ctx: *Ctx) Allocator.Error!void {
+    const ui = &m.know;
+    const gpa = m.gpa;
+    if (ui.deciding) return;
+    const at = ui.trail.getLastOrNull() orelse return;
+    const text: *const Text, const base: []const u8, const layer: []const u8 = switch (ui.reading().?.*) {
+        .entry => |*e| .{ &e.entry, e.rev, e.entry.layer },
+        .plan => |*p| blk: {
+            if (n >= p.changes.len or p.changes[n].after == null) return m.setToast(.info, "There is no text to edit in it");
+            break :blk .{ &p.changes[n].after.?, p.summary.commit_sha, p.summary.layer };
+        },
+    };
+    const entry = if (text.frontmatter.id.len > 0) text.frontmatter.id else at.id;
+    var arena: Arena = .init(gpa);
+    defer arena.deinit();
+    const was = try chat_sheet.write(arena.allocator(), &text.frontmatter, text.body);
+    const mine: ?*Draft = for (ui.drafts.items) |*d| {
+        if (d.kind == at.kind and std.mem.eql(u8, d.id, at.id) and std.mem.eql(u8, d.entry, entry)) break d;
+    } else null;
+    const now: []const u8 = if (mine) |d| d.text else was;
+
+    var own: [6][]u8 = undefined;
+    var made: usize = 0;
+    errdefer for (own[0..made]) |t| gpa.free(t);
+    for (&own, [_][]const u8{ at.id, entry, base, layer, was, "" }) |*to, from| {
+        to.* = try gpa.dupe(u8, from);
+        made += 1;
+    }
+    try chat_lend.edit(m, .knowledge, now, ctx);
+    if (ui.editing) |d| d.deinit(gpa);
+    ui.editing = .{ .kind = at.kind, .id = own[0], .entry = own[1], .base = own[2], .layer = own[3], .was = own[4], .text = own[5] };
+}
+
+/// The editor is over: what was written goes to kerr. A yes is another gesture.
+pub fn takeBack(m: *Model, told: *chat_lend.Back, ctx: *Ctx) Allocator.Error!void {
+    const ui = &m.know;
+    const gpa = m.gpa;
+    var mine = ui.editing orelse return;
+    ui.editing = null;
+    if (told.how != .written) {
+        mine.deinit(gpa);
+        return m.setToast(if (told.how == .untouched or told.how == .refused) .info else .err, told.how.words());
+    }
+    std.mem.swap([]u8, &mine.text, &told.text);
+    dropDraft(ui, gpa, &mine);
+    if (std.mem.eql(u8, mine.text, mine.was)) {
+        mine.deinit(gpa);
+        return m.setToast(.info, chat_lend.Back.How.untouched.words());
+    }
+    // From here on it is kept until kerr has it.
+    ui.drafts.append(gpa, mine) catch |err| {
+        mine.deinit(gpa);
+        return err;
+    };
+    const d = &ui.drafts.items[ui.drafts.items.len - 1];
+    var arena: Arena = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sheet = switch (try chat_sheet.read(a, d.text)) {
+        .sheet => |s| s,
+        .why => |why| {
+            try d.setWhy(gpa, why);
+            return m.setToast(.err, "Not sent: the head cannot be read");
+        },
+    };
+    const id = try protocol.urlEncode(a, d.id);
+    const order: Order = switch (d.kind) {
+        .plan => .{
+            .at = .{ .kind = d.kind, .id = d.id },
+            .entry = d.entry,
+            .method = "PATCH",
+            .path = try a.print("/api/v1/proposals/{s}", .{id}),
+            .body = try std.json.Stringify.valueAlloc(a, .{ .entry_id = d.entry, .frontmatter = sheet.head, .body = sheet.body, .expected_sha = d.base }, .{}),
+        },
+        .entry => .{
+            .at = .{ .kind = d.kind, .id = d.id },
+            .entry = d.entry,
+            .method = "PUT",
+            .path = try a.print("/api/v1/entries/{s}", .{id}),
+            .body = try std.json.Stringify.valueAlloc(a, .{ .layer = d.layer, .base_rev = d.base, .frontmatter = sheet.head, .body = sheet.body }, .{}),
+        },
+    };
+    ui.deciding = m.enable_network;
+    ask(m, .{ .write = order }, ctx);
+}
+
+fn dropDraft(ui: *Know, gpa: Allocator, like: *const Draft) void {
+    for (ui.drafts.items, 0..) |d, i| {
+        if (d.kind != like.kind or !std.mem.eql(u8, d.id, like.id) or !std.mem.eql(u8, d.entry, like.entry)) continue;
+        d.deinit(gpa);
+        _ = ui.drafts.swapRemove(i);
+        return;
+    }
+}
+
 /// Keeps what came. The answer to a page one left is dropped.
 pub fn take(m: *Model, told: Told, ctx: *Ctx) Allocator.Error!void {
     const ui = &m.know;
@@ -435,15 +596,43 @@ pub fn take(m: *Model, told: Told, ctx: *Ctx) Allocator.Error!void {
                 return;
             }
             m.setToast(.success, if (d.yes) "Kept" else "Refused");
+            // Nothing can be written in it any more.
+            var i = ui.drafts.items.len;
+            while (i > 0) {
+                i -= 1;
+                const old = ui.drafts.items[i];
+                if (old.kind != .plan or !std.mem.eql(u8, old.id, d.id)) continue;
+                old.deinit(m.gpa);
+                _ = ui.drafts.swapRemove(i);
+            }
             if (!isWanted(ui, .{ .kind = .plan, .id = d.id })) return;
             // The next one comes by itself.
             const next = nextOf(ui, d.id);
             ui.leavePage(m.gpa);
             if (next) |id| try read(m, .{ .kind = .plan, .id = id }, ctx);
         },
+        .written => |w| {
+            defer got.deinit();
+            ui.deciding = false;
+            ui.asked_ms = null;
+            for (ui.drafts.items, 0..) |*d, i| {
+                if (d.kind != w.at.kind or !std.mem.eql(u8, d.id, w.at.id) or !std.mem.eql(u8, d.entry, w.entry)) continue;
+                if (w.why.len > 0) {
+                    try d.setWhy(m.gpa, w.why);
+                } else {
+                    d.deinit(m.gpa);
+                    _ = ui.drafts.swapRemove(i);
+                }
+                break;
+            }
+            m.setToast(if (w.why.len > 0) .err else .success, if (w.why.len > 0) "kerr did not take your text" else if (w.at.kind == .plan) "Your text is in it, it still waits for your yes" else "Saved");
+            // With its new differences, or the text that came meanwhile.
+            if (isWanted(ui, w.at)) ask(m, .{ .read = ui.trail.items[ui.trail.items.len - 1] }, ctx);
+        },
         .lost => {
             defer got.deinit();
             ui.deciding = false;
+            for (ui.drafts.items) |*d| if (d.why.len == 0) try d.setWhy(m.gpa, "kerr does not answer");
             if (ui.isReading()) m.setToast(.err, "kerr does not answer");
         },
     }
@@ -485,6 +674,13 @@ fn copy(a: Allocator, what: Ask) Allocator.Error!Ask {
         .read => |at| .{ .read = .{ .kind = at.kind, .id = try a.dupe(u8, at.id) } },
         .approve => |d| .{ .approve = .{ .id = try a.dupe(u8, d.id), .sha = try a.dupe(u8, d.sha) } },
         .refuse => |d| .{ .refuse = .{ .id = try a.dupe(u8, d.id), .reason = try a.dupe(u8, d.reason) } },
+        .write => |o| .{ .write = .{
+            .at = .{ .kind = o.at.kind, .id = try a.dupe(u8, o.at.id) },
+            .entry = try a.dupe(u8, o.entry),
+            .method = try a.dupe(u8, o.method),
+            .path = try a.dupe(u8, o.path),
+            .body = try a.dupe(u8, o.body),
+        } },
     };
 }
 
@@ -529,6 +725,11 @@ fn answer(a: Allocator, io: std.Io, door: protocol.Endpoint, what: Ask) !Told.Wh
             const reason: ?[]const u8 = if (d.reason.len > 0) d.reason else null;
             return .{ .decided = .{ .id = d.id, .yes = false, .why = try post(a, io, door, d.id, "reject", .{ .reason = reason }) } };
         },
+        .write => |o| {
+            const resp = try http.requestJson(a, io, door, o.method, o.path, o.body);
+            const why = whyOf(a, resp.status, resp.body, "It changed meanwhile, this is the new text");
+            return .{ .written = .{ .at = o.at, .entry = o.entry, .why = why } };
+        },
     }
 }
 
@@ -536,11 +737,18 @@ fn answer(a: Allocator, io: std.Io, door: protocol.Endpoint, what: Ask) !Told.Wh
 fn post(a: Allocator, io: std.Io, door: protocol.Endpoint, id: []const u8, verb: []const u8, body: anytype) ![]const u8 {
     const path = try a.print("/api/v1/proposals/{s}/{s}", .{ try protocol.urlEncode(a, id), verb });
     const resp = try http.requestJson(a, io, door, "POST", path, try std.json.Stringify.valueAlloc(a, body, .{}));
-    if (resp.status >= 200 and resp.status < 300) return "";
-    const Said = struct { @"error": struct { code: []const u8 = "", message: []const u8 = "" } = .{} };
-    const said = std.json.parseFromSliceLeaky(Said, a, resp.body, .{ .ignore_unknown_fields = true }) catch return "kerr refused it";
+    return whyOf(a, resp.status, resp.body, "It changed while you were reading, here is the new text");
+}
+
+/// Why kerr refuses, in a sentence; nothing when it does not.
+fn whyOf(a: Allocator, status: u16, body: []const u8, changed: []const u8) []const u8 {
+    if (status >= 200 and status < 300) return "";
+    const Issue = struct { message: []const u8 = "" };
+    const Said = struct { @"error": struct { code: []const u8 = "", message: []const u8 = "" } = .{}, validation: ?struct { errors: []const Issue = &.{} } = null };
+    const said = std.json.parseFromSliceLeaky(Said, a, body, .{ .ignore_unknown_fields = true }) catch return "kerr refused it";
     const code = said.@"error".code;
-    if (std.mem.eql(u8, code, "changed")) return "It changed while you were reading, here is the new text";
+    if (std.mem.eql(u8, code, "changed")) return changed;
+    if (said.validation) |v| if (v.errors.len > 0) return v.errors[0].message;
     if (std.mem.eql(u8, code, "conflict")) return "The entry changed since, tau studio can settle it";
     if (std.mem.eql(u8, code, "layer_busy")) return "A file of this base is being edited, save it first";
     return if (said.@"error".message.len > 0) said.@"error".message else "kerr refused it";

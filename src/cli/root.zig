@@ -895,6 +895,7 @@ fn runChat(
         .choices = choices,
         .endpoint = ep.endpoint,
         .doors = .fromMap(environ_map, &room),
+        .lend = .fromMap(environ_map),
         .session_id = opt.session_id,
         .cwd = cwd,
         .cwd_chosen = opt.cwd != null,

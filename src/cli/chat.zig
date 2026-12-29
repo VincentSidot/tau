@@ -9,6 +9,7 @@ const http = @import("http");
 const tui = @import("tui");
 const render = @import("render.zig");
 const Doors = @import("doors.zig").Doors;
+const chat_lend = @import("chat_lend.zig");
 const Speaking = @import("talk_choices.zig").Asked;
 /// Thin client-side IPC bridge to `tau-desktop` (`#41`).
 pub const chat_desktop = @import("chat_desktop.zig");
@@ -45,6 +46,7 @@ pub const ChatOptions = struct {
     desktop_mode: ?protocol.desktop.DesktopMode = null,
     desktop_socket: ?[]const u8 = null,
     doors: Doors = .{},
+    lend: chat_lend.Env = .{},
     term_env: tui.term.TermEnv = .{},
     /// It starts with a conversation.
     talk: ?Speaking = null,
@@ -108,6 +110,7 @@ pub const ChatState = struct {
     event_cursor: u64 = 0,
     term_env: tui.term.TermEnv = .{},
     doors: Doors = .{},
+    lend: chat_lend.Env = .{},
     talk: ?Speaking = null,
     choices: ?[]const u8 = null,
     /// The session is one of tau-imagine: it gets what is said, and draws.
@@ -344,6 +347,7 @@ fn initState(gpa: Allocator, io: std.Io, opts: ChatOptions) ?ChatState {
         .desktop_mode = opts.desktop_mode,
         .term_env = opts.term_env,
         .doors = opts.doors,
+        .lend = opts.lend,
         .talk = opts.talk,
         .choices = opts.choices,
     };

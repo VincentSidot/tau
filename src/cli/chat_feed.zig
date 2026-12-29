@@ -97,6 +97,8 @@ fn listen(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, left: *const 
     while (!left.load(.acquire)) {
         http.getSseCancelable(gpa, io, endpoint, path, left, .{ .ctx = &ear, .onJsonLineFn = Ear.onLine }) catch |err|
             log.debug("the daemon stopped telling: {t}", .{err});
+        // One leaves: the pause before another try would only hold the window.
+        if (left.load(.acquire)) return;
         io.sleep(.fromMilliseconds(retry_ms), .awake) catch return;
         // Something may have changed while nobody listened.
         queue.putOne(io, .{ .custom = .told_again }) catch return;

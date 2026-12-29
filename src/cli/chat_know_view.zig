@@ -25,19 +25,26 @@ pub fn render(p: *Page) void {
     const k = &p.m.know;
     const t = p.theme;
     const y = p.h - 3;
+    k.places = @splat(.empty);
     const page = k.reading() orelse {
         _ = p.surf.putText(text_x, 2, if (k.lost) "kerr does not answer" else "Asking kerr", t.muted);
         p.keys = "esc goes back";
         return;
     };
     p.keys = switch (page.*) {
-        .entry => "↑ ↓ to read on   a number opens it   esc goes back",
+        .entry => "↑ ↓ to read on   a number goes there   esc goes back",
         .plan => if (k.refusing) "enter refuses it   esc thinks again" else "↑ ↓ to read on   esc decides later",
     };
-    if (page.* == .plan) answers(p, y, page.plan.isClean());
+    answers(p, y, page);
 
     const first: u16 = if (p.airy) 2 else 1;
-    const rows = (y -| @intFromBool(p.airy)) -| first;
+    // What kerr did not take is said over the answers.
+    const why: []const u8 = if (k.draft()) |d| d.why else "";
+    if (why.len > 0) {
+        const x = text_x + p.surf.putText(text_x, y - 1, "Your text is not in: ", t.ink(.bad));
+        _ = p.surf.putText(x, y - 1, tui.unicode.truncateToWidth(why, p.far -| x).slice, t.soft);
+    }
+    const rows = (y -| @intFromBool(p.airy) -| @intFromBool(why.len > 0)) -| first;
     if (rows == 0) return;
     k.scroll.last_viewport_rows = rows;
     const new = k.drawn != k.seen;
@@ -55,8 +62,8 @@ pub fn render(p: *Page) void {
     k.scroll.render(p.surf.sub(.{ .x = 0, .y = first, .w = p.w, .h = rows }), t);
 }
 
-/// The two answers, or the reason one writes, on the row `y`.
-fn answers(p: *Page, y: u16, clean: bool) void {
+/// The answers, or the reason one writes, on the row `y`.
+fn answers(p: *Page, y: u16, page: *const chat_know.Page) void {
     const t = p.theme;
     const k = &p.m.know;
     if (k.refusing) {
@@ -71,12 +78,23 @@ fn answers(p: *Page, y: u16, clean: bool) void {
         return;
     }
     var x = text_x;
-    if (clean) {
-        x += p.surf.putText(x, y, " y ", t.fill(.done)) + 1;
-        x += p.surf.putText(x, y, "keeps it", t.soft) + 3;
+    var many: usize = 0;
+    if (page.* == .plan) {
+        many = page.plan.changes.len;
+        if (page.plan.isClean()) answer(p, &x, y, .yes, " y ", t.fill(.done), "keeps it");
+        answer(p, &x, y, .no, " n ", t.fill(.bad), "refuses it");
     }
-    x += p.surf.putText(x, y, " n ", t.fill(.bad)) + 1;
-    _ = p.surf.putText(x, y, "refuses it", t.soft);
+    const mine = k.draft() != null;
+    answer(p, &x, y, .edit, " e ", t.fill(.edit), if (mine) "opens your text again" else if (many > 1) "edits the first, a number that one" else "edits it");
+}
+
+/// A key on its color and what it does. Both can be clicked.
+fn answer(p: *Page, x: *u16, y: u16, what: chat_know.Answer, key: []const u8, st: Style, words: []const u8) void {
+    const from = x.*;
+    x.* += p.surf.putText(x.*, y, key, st) + 1;
+    x.* += p.surf.putText(x.*, y, words, p.theme.soft);
+    p.m.know.places[@backingInt(what)] = .{ .x = from, .y = y, .w = x.* - from, .h = 1 };
+    x.* += 3;
 }
 
 const Writer = struct {

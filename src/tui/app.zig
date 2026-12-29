@@ -49,6 +49,15 @@ pub const PasteSlice = struct {
     }
 };
 
+/// Something that needs the terminal for itself, such as an editor. `run` may block: the model
+/// hears what happened meanwhile afterwards, then the event `run` gave.
+pub fn Loan(Custom: type) type {
+    return struct {
+        ctx: *anyopaque,
+        run: *const fn (*anyopaque, std.Io) Custom,
+    };
+}
+
 /// Runtime context passed to `Model.update(ev, ctx)` so models can spawn
 /// structured async tasks, push custom events, request redraws, or quit cleanly.
 pub fn Context(Custom: type) type {
@@ -62,6 +71,8 @@ pub fn Context(Custom: type) type {
         caps: term.TermCaps,
         should_quit: bool = false,
         dirty: bool = true,
+        /// Who takes the terminal at the end of the current event batch.
+        loan: ?Loan(Custom) = null,
 
         const Self = @This();
 
@@ -152,14 +163,10 @@ pub fn App(Model: type) type {
 
             var tasks: std.Io.Group = .init;
             defer tasks.cancel(io);
-
-            try tasks.concurrent(io, stdinReaderTask, .{ io, raw_term.stdin_file, &queue });
-            if (raw_term.resize_rd) |rd_file| {
-                try tasks.concurrent(io, resizeWatcherTask, .{ io, rd_file, raw_term.stdout_file, &queue });
-            }
-            if (opts.tick_interval_ms > 0) {
-                try tasks.concurrent(io, tickerTask, .{ io, opts.tick_interval_ms, &queue });
-            }
+            // What holds the terminal, apart from the tasks of the model: it is lent sometimes.
+            var hands: std.Io.Group = .init;
+            defer hands.cancel(io);
+            try hold(io, &hands, &raw_term, &queue, opts);
 
             var ctx: Context(custom_type) = .{
                 .io = io,
@@ -200,6 +207,28 @@ pub fn App(Model: type) type {
 
                 if (ctx.should_quit) break;
 
+                if (ctx.loan) |loan| {
+                    ctx.loan = null;
+                    hands.cancel(io);
+                    var held: std.ArrayList(Ev) = .empty;
+                    defer held.deinit(gpa);
+                    const back = lend(gpa, io, &raw_term, loan, &queue, &held);
+                    raw_term.takeBack(io) catch |err| {
+                        try model.update(.{ .custom = back }, &ctx);
+                        return err;
+                    };
+                    // The other program drew over everything, maybe in a window of another size.
+                    const geom = raw_term.geometry(io);
+                    screen.cell_metrics = geom.cellMetrics();
+                    try screen.resize(geom.cols, geom.rows);
+                    ctx.invalidate();
+                    try hold(io, &hands, &raw_term, &queue, opts);
+                    try model.update(.{ .resize = geom }, &ctx);
+                    for (held.items) |ev| try model.update(ev, &ctx);
+                    try model.update(.{ .custom = back }, &ctx);
+                    if (ctx.should_quit) break;
+                }
+
                 if (ctx.dirty) {
                     const now = std.Io.Timestamp.now(io, .awake);
                     const elapsed = last_paint.durationTo(now).nanoseconds;
@@ -212,6 +241,43 @@ pub fn App(Model: type) type {
                     }
                 }
             }
+        }
+
+        /// Listens to the terminal: keys, size, time.
+        fn hold(io: std.Io, hands: *std.Io.Group, raw_term: *const term.RawTerminal, queue: *std.Io.Queue(Ev), opts: RunOptions) std.Io.ConcurrentError!void {
+            try hands.concurrent(io, stdinReaderTask, .{ io, raw_term.stdin_file, queue });
+            if (raw_term.resize_rd) |rd_file| {
+                try hands.concurrent(io, resizeWatcherTask, .{ io, rd_file, raw_term.stdout_file, queue });
+            }
+            if (opts.tick_interval_ms > 0) {
+                try hands.concurrent(io, tickerTask, .{ io, opts.tick_interval_ms, queue });
+            }
+        }
+
+        /// Gives the terminal back as it was found, and waits for `loan`. What comes meanwhile is
+        /// put in `held`, so that nobody who tells something has to wait.
+        fn lend(gpa: Allocator, io: std.Io, raw_term: *term.RawTerminal, loan: Loan(custom_type), queue: *std.Io.Queue(Ev), held: *std.ArrayList(Ev)) custom_type {
+            raw_term.deinit(io);
+            var over: std.atomic.Value(bool) = .init(false);
+            var fut = io.concurrent(borrow, .{ io, loan, &over, queue }) catch return loan.run(loan.ctx, io);
+            var batch: [64]Ev = undefined;
+            while (!over.load(.acquire)) {
+                const n = queue.get(io, &batch, 1) catch break;
+                for (batch[0..n]) |ev| {
+                    if (ev == .tick) continue;
+                    // Without memory it is lost, as when a reader is too slow.
+                    held.append(gpa, ev) catch break;
+                }
+            }
+            return fut.await(io);
+        }
+
+        fn borrow(io: std.Io, loan: Loan(custom_type), over: *std.atomic.Value(bool), queue: *std.Io.Queue(Ev)) custom_type {
+            const back = loan.run(loan.ctx, io);
+            over.store(true, .release);
+            // Wakes who waits.
+            queue.putOneUncancelable(io, .{ .tick = 0 }) catch return back;
+            return back;
         }
 
         fn stdinReaderTask(io: std.Io, stdin_file: std.Io.File, queue: *std.Io.Queue(Ev)) std.Io.Cancelable!void {
@@ -381,8 +447,16 @@ pub fn TestHarness(Model: type) type {
                 else => {},
             }
             try self.model.update(ev, &ctx);
+            try self.settle(&ctx);
             self.should_quit = ctx.should_quit;
             return self.render();
+        }
+
+        /// Runs who asked for the terminal: there is none to give here.
+        fn settle(self: *Self, ctx: *Context(custom_type)) Allocator.Error!void {
+            const loan = ctx.loan orelse return;
+            ctx.loan = null;
+            try self.model.update(.{ .custom = loan.run(loan.ctx, self.io) }, ctx);
         }
 
         /// Feeds raw terminal bytes (e.g. `"\x1b[A"`, `"hello\r"`) through `input.Parser`
@@ -411,6 +485,7 @@ pub fn TestHarness(Model: type) type {
                     },
                     .kitty_graphics_ok, .kitty_graphics_err, .da1_response, .ground_color => {},
                 }
+                try self.settle(&ctx);
                 if (ctx.should_quit) {
                     self.should_quit = true;
                     break;

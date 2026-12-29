@@ -93,6 +93,8 @@ pub const EnterOptions = struct {
     /// Color of the block cursor over our own background, given back with it.
     cursor_dark: [3]u8 = .{ 0xF5, 0xF5, 0xF0 },
     cursor_light: [3]u8 = .{ 0x05, 0x05, 0x05 },
+    /// What the terminal answered the first time: it is not asked again.
+    known: ?TermCaps = null,
 
     /// Fills the color and distance fields from `env`.
     pub fn withEnv(self: EnterOptions, env: TermEnv) EnterOptions {
@@ -196,7 +198,10 @@ pub const RawTerminal = struct {
             log.warn("failed to write terminal enter sequences: {t}", .{err});
         };
 
-        probeTerminal(io, stdin_f, stdout_f, opts, &caps);
+        if (opts.known) |k| {
+            caps.kitty_graphics = k.kitty_graphics;
+            caps.ground = k.ground;
+        } else probeTerminal(io, stdin_f, stdout_f, opts, &caps);
 
         // Everything this program changed is now known: from here on a kill, a crash or a
         // panic gives the terminal back as well (`guard.zig`).
@@ -235,6 +240,15 @@ pub const RawTerminal = struct {
     /// Queries the current terminal geometry (`cols`, `rows`, `xpixel`, `ypixel`).
     pub fn geometry(self: *const RawTerminal, io: std.Io) TermGeometry {
         return queryGeometry(io, self.stdout_file);
+    }
+
+    /// Enters again after `deinit`, once another program had the terminal. It may have left it in
+    /// any state: ours is found again first.
+    pub fn takeBack(self: *RawTerminal, io: std.Io) EnterError!void {
+        std.posix.tcsetattr(0, .NOW, self.orig) catch |err| log.warn("failed to restore terminal settings: {t}", .{err});
+        var opts = self.opts;
+        opts.known = self.caps;
+        self.* = try enter(io, opts);
     }
 
     /// Restores all terminal modes, deletes Kitty graphics, closes the `SIGWINCH`
