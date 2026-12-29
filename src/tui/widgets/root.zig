@@ -46,6 +46,8 @@ pub const headline = @import("headline.zig");
 pub const films = @import("films.zig");
 /// Telemetry & chrome widgets (`StatusBar`, adaptive `StackedBar`, `VuMeter`, `Spinner`).
 pub const bars = @import("bars.zig");
+/// A memory as small squares, colored by who uses it, and its last minute.
+pub const squares = @import("squares.zig");
 /// Centered `/usage` session metrics & dynamic VRAM/RAM telemetry modal popup.
 pub const usage_modal = @import("usage_modal.zig");
 /// Live agent activity strip (`IDLE`/`THINKING`/`GENERATING`/`TOOL CALL`) and adaptive `AgentInspector` panel.
@@ -184,6 +186,8 @@ test {
         verifyWidget(SelectList);
         verifyWidget(StatusBar);
         verifyWidget(StackedBar);
+        verifyWidget(squares.Squares);
+        verifyWidget(squares.Film);
         verifyWidget(VuMeter);
         verifyWidget(Toast);
         verifyWidget(UsageModal);
@@ -205,6 +209,7 @@ test {
     _ = films;
     _ = headline;
     _ = bars;
+    _ = squares;
     _ = usage_modal;
     _ = agent_inspector;
     _ = attachments;

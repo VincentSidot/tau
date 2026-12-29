@@ -458,6 +458,9 @@ pub const Hue = enum {
     bad,
 };
 
+/// Who can sit on the card. Each has one color, the same as in tau studio.
+pub const Seat = enum { knows, core, thread, eyes, ears, voice, tone, reader, painter, print, search, sorting };
+
 /// Semantic UI theme shared across widgets and frontends (`tau chat`, `tau-lang`).
 ///
 /// The colors are those of tau studio: a near-black ground, an off-white ink in three
@@ -500,6 +503,13 @@ pub const Theme = struct {
     write: Style = block(0xC4FF1F),
     done: Style = block(0x45F56A),
     bad: Style = block(0xFF4458),
+
+    // Those of the card that are not the color of a step too.
+    core: Style = block(0x8FD400),
+    voice: Style = block(0x5A8BFF),
+    tone: Style = block(0xB8F0FF),
+    reader: Style = block(0xFF9CCB),
+    sorting: Style = block(0xFFB700),
 
     fn block(val: u24) Style {
         return .{ .fg = Color.hex(val), .bg = Color.hex(val) };
@@ -546,6 +556,11 @@ pub const Theme = struct {
         .write = blockLight(0x394D03, 0xB4F000),
         .done = blockLight(0x0E4A1B, 0x45F56A),
         .bad = blockLight(0x4D0E14, 0xFF4458),
+        .core = blockLight(0x2B4000, 0x7AB800),
+        .voice = blockLight(0x1B2A4D, 0x5A8BFF),
+        .tone = blockLight(0x23454D, 0x7FC4D6),
+        .reader = blockLight(0x4D2F3D, 0xFF9CCB),
+        .sorting = blockLight(0x4D3700, 0xFFB700),
     };
 
     /// Pure ANSI-16 theme (zero TrueColor escapes). The sixteen colors belong to the user, so
@@ -584,6 +599,11 @@ pub const Theme = struct {
         t.write = .{ .fg = .green, .bg = .bright_green };
         t.done = .{ .fg = .green, .bg = .bright_green };
         t.bad = .{ .fg = .red, .bg = .bright_red };
+        t.core = .{ .fg = .cyan, .bg = .cyan };
+        t.voice = .{ .fg = .blue, .bg = .blue };
+        t.tone = .{ .bg = .white };
+        t.reader = .{ .fg = .magenta, .bg = .magenta };
+        t.sorting = .{ .fg = .red, .bg = .red };
         break :blk t;
     };
 
@@ -621,6 +641,11 @@ pub const Theme = struct {
         .write = mono_block,
         .done = mono_block,
         .bad = mono_block,
+        .core = mono_block,
+        .voice = mono_block,
+        .tone = mono_block,
+        .reader = mono_block,
+        .sorting = mono_block,
     };
 
     const mono_block: Style = .{ .attrs = .{ .bold = true } };
@@ -629,6 +654,20 @@ pub const Theme = struct {
     pub fn hue(self: Theme, h: Hue) Style {
         return switch (h) {
             inline else => |t| @field(self, @tagName(t)),
+        };
+    }
+
+    /// Full style of who sits on the card. Without colors its `bg` is the default one.
+    pub fn seat(self: Theme, s: Seat) Style {
+        return switch (s) {
+            .knows => self.write,
+            .thread => self.agent,
+            .eyes => self.think,
+            .ears => self.read,
+            .painter => self.edit,
+            .print => self.ask,
+            .search => self.run,
+            inline .core, .voice, .tone, .reader, .sorting => |t| @field(self, @tagName(t)),
         };
     }
 
@@ -820,6 +859,10 @@ test "Theme.adapt degrades cleanly across color depths" {
     try std.testing.expectEqual(Color.Tag.ansi16, t16.fill(.think).bg.tag);
     const tnone = Theme.dark.adapt(.none);
     try std.testing.expect(tnone.selection.attrs.reverse);
+    // Who sits on the card has a color of its own, down to sixteen of them.
+    for ([_]Theme{ .dark, .light, t256, t16 }) |t| for (std.enums.values(Seat)) |a| for (std.enums.values(Seat)) |b| {
+        try std.testing.expectEqual(a == b, t.seat(a).bg.eql(t.seat(b).bg));
+    };
 }
 
 test "only what changes is said again" {
