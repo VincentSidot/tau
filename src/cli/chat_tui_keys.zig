@@ -75,12 +75,13 @@ pub fn extractQueueDirective(gpa: Allocator, raw: []const u8, spoken: *Passages)
 
 /// Every command, with its key on the right so that one learns it.
 pub const palette_commands = [_]tui.widgets.command_palette.PaletteItem{
-    .{ .id = "start_thread", .label = "Chat", .description = "back to the thread, or another one", .keybind = "F1" },
+    .{ .id = "start_thread", .label = "Chat", .description = "back to the thread", .keybind = "F1" },
     .{ .id = "start_picture", .label = "Imagine", .description = "say what to draw, watch it appear", .keybind = "F2" },
     .{ .id = "open_sessions", .label = "Sessions", .description = "find an old one, open it", .keybind = "F3" },
     .{ .id = "open_models", .label = "Models", .description = "load one, free the card", .keybind = "F4" },
     .{ .id = "open_usage", .label = "Usage", .description = "tokens, card, memory, speed", .keybind = "F5" },
     .{ .id = "open_knowledge", .label = "Knowledge", .description = "what tau knows, what it proposes", .keybind = "F6" },
+    .{ .id = "start_new", .label = "New", .description = "an empty thread, or picture in Imagine", .keybind = "F7" },
     .{ .id = "talk", .label = "Talk", .description = "tau hears you and answers aloud", .keybind = "ctrl+o" },
     .{ .id = "dictate", .label = "Dictate", .description = "hold space, or this key, and speak", .keybind = "ctrl+n" },
     .{ .id = "toggle_thoughts", .label = "Open the steps", .description = "thoughts, commands, results", .keybind = "ctrl+t" },
@@ -116,6 +117,7 @@ pub const leader_keys = [_][2][]const u8{
     .{ "q", "drop what waits" },
     .{ "k", "stop tau" },
     .{ "c", "copy the last code" },
+    .{ "n", "a new thread" },
     .{ "a", "agents" },
     .{ "o", "sessions" },
     .{ "i", "start a picture" },
@@ -530,6 +532,7 @@ fn handleLeaderSecondKey(
             }
         },
         'a' => self.toggleAgentsPanel(ctx),
+        'n' => try chat_spaces.startNew(self, ctx),
         'o' => try executePaletteCommand(self, "open_sessions", ctx),
         'i' => try executePaletteCommand(self, "start_picture", ctx),
         'l' => try executePaletteCommand(self, "open_models", ctx),
@@ -577,6 +580,8 @@ pub fn executePaletteCommand(
         chat_look.pick(self);
     } else if (std.mem.eql(u8, cmd_id, "toggle_agents")) {
         self.toggleAgentsPanel(ctx);
+    } else if (std.mem.eql(u8, cmd_id, "start_new")) {
+        try chat_spaces.startNew(self, ctx);
     } else if (space_ids.get(cmd_id)) |space| {
         try chat_spaces.open(self, space, ctx);
     } else if (std.mem.eql(u8, cmd_id, "loop_status")) {

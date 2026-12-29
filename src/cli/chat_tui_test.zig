@@ -106,7 +106,7 @@ test "ChatTuiModel handles /slash autocomplete, Markdown tables, thoughts, and t
 
     // 3. Resize to ultra-compact 36x9 terminal: must degrade gracefully without panic!
     _ = try harness.send(.{ .resize = .{ .cols = 36, .rows = 9 } });
-    try expectOnPage(gpa, &harness, &.{ "hello tau", "Say something" });
+    try expectOnPage(gpa, &harness, &.{ " CHAT ", "F7 +", "Say something" });
     _ = try harness.send(.{ .resize = .{ .cols = 20, .rows = 4 } });
     _ = try harness.send(.{ .resize = .{ .cols = 36, .rows = 9 } });
 
@@ -596,7 +596,7 @@ test "old threads are picked up from the start and found by a word" {
     defer harness.deinit();
     harness.start();
     const ribbon = [_]tui.widgets.drawer.Ribbon{ .{ .hue = .read, .cells = 4 }, .{ .hue = .run, .cells = 8 } };
-    const items = [_]chat_sessions.Item{
+    var items = [_]chat_sessions.Item{
         .{ .id = "s-1", .name = "Fans that hunt", .detail = "house", .ts = 1, .ribbon = &ribbon },
         .{ .id = "s-2", .name = "A slow build", .detail = "builder", .ts = 1 },
         .{ .id = "s-3", .name = "Notes on tides", .ts = 1 },

@@ -76,7 +76,8 @@ In `tau chat`:
 | Keys | What they do |
 |---|---|
 | `Ctrl+P` | Everything tau chat can do, by name |
-| `F1` … `F6` | Chat, Imagine, sessions, models, usage, knowledge, from anywhere; the page that is left waits as it was |
+| `F1` … `F6` | Chat, Imagine, sessions, models, usage, knowledge, from anywhere the bar is shown, a conversation included; the page that is left waits as it was |
+| `F7`, `Ctrl+X n`, `/new` | another thread, or another picture in Imagine; the line being written comes along, a turn at work goes on in the daemon |
 | `Tab` / `Shift+Tab`, then `Enter`, `Space` or `↓` | On the start screens: goes round the line and the parts of the sentence, one way or the other; opens the list of what a part can be. In the list: `↑` `↓`, `Enter`, `Esc`; type to search a long one, or a number where there is one |
 | `Tab` in a thread | The same sentence for this thread: its tools, who decides, how much it thinks, its folder. `Esc` puts it back |
 | In the list of the tools: `Enter` or `Space` on a server | Turns that MCP server on or off; the list stays open |

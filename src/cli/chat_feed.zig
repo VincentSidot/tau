@@ -1,5 +1,5 @@
 //! What happens in the daemon while `tau chat` is open, as `GET /events` tells it: a conversation
-//! by voice that begins in any window, and MCP servers that changed.
+//! by voice that begins in any window, MCP servers that changed, and sessions that got a name.
 
 const std = @import("std");
 const protocol = @import("protocol");
@@ -16,6 +16,24 @@ const Queue = std.Io.Queue(tui.app.AppEvent(Event));
 /// what comes next.
 const from_now = std.math.maxInt(u32);
 const retry_ms = 2000;
+
+/// A session has this name now: tau gave it, or someone did, here or elsewhere.
+pub const Renamed = struct {
+    id: []u8,
+    title: []u8,
+
+    fn init(gpa: Allocator, id: []const u8, title: []const u8) Allocator.Error!Renamed {
+        const own = try gpa.dupe(u8, id);
+        errdefer gpa.free(own);
+        return .{ .id = own, .title = try gpa.dupe(u8, title) };
+    }
+
+    /// Releases both texts.
+    pub fn deinit(self: *Renamed, gpa: Allocator) void {
+        gpa.free(self.id);
+        gpa.free(self.title);
+    }
+};
 
 /// The thread that listens.
 pub const Feed = struct {
@@ -55,10 +73,17 @@ const Ear = struct {
 
 /// What a line changes here, if it does.
 fn read(gpa: Allocator, line: []const u8) ?Event {
-    const parsed = std.json.parseFromSlice(struct { type: []const u8 }, gpa, line, .{ .ignore_unknown_fields = true }) catch return null;
+    const Said = struct { type: []const u8, session_id: ?[]const u8 = null, title: ?[]const u8 = null };
+    const parsed = std.json.parseFromSlice(Said, gpa, line, .{ .ignore_unknown_fields = true }) catch return null;
     defer parsed.deinit();
     if (std.mem.eql(u8, parsed.value.type, "voice_started")) return .conversation;
     if (std.mem.eql(u8, parsed.value.type, "mcp_changed")) return .servers_changed;
+    if (std.mem.eql(u8, parsed.value.type, "session_updated")) {
+        // Without a title nothing is known of it: it has none, or the vault is locked.
+        const id = parsed.value.session_id orelse return null;
+        const title = parsed.value.title orelse return null;
+        return .{ .renamed = Renamed.init(gpa, id, title) catch return null };
+    }
     return null;
 }
 
@@ -71,7 +96,7 @@ fn listen(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, left: *const 
             log.debug("the daemon stopped telling: {t}", .{err});
         io.sleep(.fromMilliseconds(retry_ms), .awake) catch return;
         // Something may have changed while nobody listened.
-        queue.putOne(io, .{ .custom = .servers_changed }) catch return;
+        queue.putOne(io, .{ .custom = .told_again }) catch return;
     }
 }
 
@@ -81,6 +106,10 @@ test "only what changes something here is kept of what the daemon tells" {
     try std.testing.expectEqual(Event.servers_changed, read(gpa, "{\"seq\":5,\"type\":\"mcp_changed\",\"status\":\"reload\"}").?);
     try std.testing.expect(read(gpa, "{\"seq\":6,\"type\":\"voice_ended\",\"session_id\":\"s-1\"}") == null);
     try std.testing.expect(read(gpa, "{") == null);
+    var named = read(gpa, "{\"seq\":7,\"type\":\"session_updated\",\"session_id\":\"s-1\",\"title\":\"Tides\"}").?;
+    defer named.deinit(gpa);
+    try std.testing.expectEqualStrings("Tides", named.renamed.title);
+    try std.testing.expect(read(gpa, "{\"seq\":8,\"type\":\"session_updated\",\"session_id\":\"s-1\"}") == null);
 }
 
 test "no sound while someone talks with tau in another window" {

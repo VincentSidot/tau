@@ -31,6 +31,8 @@ const fresh_ms = 20_000;
 pub const Item = struct {
     id: []const u8,
     name: []const u8,
+    /// The name is its own, not words that say it has none.
+    named: bool = true,
     /// Its project, or the words that were found.
     detail: []const u8 = "",
     ts: i64 = 0,
@@ -41,7 +43,7 @@ pub const Item = struct {
 pub const Snapshot = struct {
     arena: std.heap.ArenaAllocator,
     query: []const u8 = "",
-    items: []const Item = &.{},
+    items: []Item = &.{},
 
     /// Releases every text.
     pub fn deinit(self: *Snapshot) void {
@@ -57,6 +59,8 @@ pub const SessionsUi = struct {
     all: ?Snapshot = null,
     found: ?Snapshot = null,
     asked_ms: ?i64 = null,
+    /// Names may have changed unseen: the next list says that of the open thread too.
+    missed: bool = false,
     /// When the words to search last changed.
     typed_ms: ?i64 = null,
     /// Now, in seconds since 1970: set before drawing.
@@ -75,6 +79,17 @@ pub const SessionsUi = struct {
         if (place.*) |*old| old.deinit();
         place.* = snap;
         self.selected = @min(self.selected, self.count() -| 1);
+    }
+
+    /// The session `id` has another name. Returns whether it is in the list.
+    fn rename(self: *SessionsUi, id: []const u8, name: []const u8) Allocator.Error!bool {
+        var known = false;
+        for ([_]*?Snapshot{ &self.all, &self.found }) |place| if (place.*) |*snap| for (snap.items) |*it| {
+            if (!std.mem.eql(u8, it.id, id)) continue;
+            it.name = try snap.arena.allocator().dupe(u8, name);
+            known = known or place == &self.all;
+        };
+        return known;
     }
 
     /// Opens the list with nothing written.
@@ -141,6 +156,31 @@ pub const SessionsUi = struct {
 
 fn matches(it: Item, q: []const u8) bool {
     return q.len == 0 or std.ascii.findIgnoreCase(it.name, q) != null or std.ascii.findIgnoreCase(it.detail, q) != null;
+}
+
+/// A session was named: the page shows it if it is the one here, the list in any case.
+pub fn renamed(m: *Model, id: []const u8, title: []const u8) Allocator.Error!void {
+    const name = firstLine(title);
+    if (name.len == 0) return;
+    if (std.mem.eql(u8, id, m.state.session_id)) m.setTitle(name);
+    if (m.away) |*a| if (std.mem.eql(u8, id, a.session_id)) a.setTitle(name);
+    // A new one is not in the list yet.
+    if (!try m.sessions.rename(id, name)) m.sessions.asked_ms = null;
+}
+
+/// Names may have been given while nobody listened: the list is asked for, and `arrived` reads them.
+pub fn askAgain(m: *Model, ctx: *tui.app.Context(chat_stream.ChatAsyncEvent)) void {
+    m.sessions.missed = true;
+    m.sessions.asked_ms = m.now_ms;
+    ask(m, "", ctx);
+}
+
+/// Keeps a new list, and the name the open thread has in it when it may have been missed.
+pub fn arrived(m: *Model, snap: Snapshot) void {
+    m.sessions.apply(snap);
+    if (snap.query.len > 0 or !m.sessions.missed) return;
+    m.sessions.missed = false;
+    for (snap.items) |it| if (it.named and std.mem.eql(u8, it.id, m.state.session_id)) m.setTitle(it.name);
 }
 
 /// Asks the daemon when the list is on the screen and old, or when the words changed.
@@ -248,7 +288,7 @@ fn fill(snap: *Snapshot, io: std.Io, endpoint: protocol.Endpoint, query: []const
     snap.items = try withRibbons(a, snap.items, steps.sessions);
 }
 
-fn fromSummaries(a: Allocator, all: []const protocol.SessionSummary) Allocator.Error![]const Item {
+fn fromSummaries(a: Allocator, all: []const protocol.SessionSummary) Allocator.Error![]Item {
     var out: std.ArrayList(Item) = .empty;
     errdefer out.deinit(a);
     for (all) |s| {
@@ -257,6 +297,7 @@ fn fromSummaries(a: Allocator, all: []const protocol.SessionSummary) Allocator.E
         try out.append(a, .{
             .id = s.id,
             .name = if (s.title) |t| firstLine(t) else "Without a name",
+            .named = s.title != null,
             .detail = s.project orelse std.Io.Dir.path.basename(s.cwd),
             .ts = if (s.updated_ts > 0) s.updated_ts else s.created_ts,
         });
@@ -264,7 +305,7 @@ fn fromSummaries(a: Allocator, all: []const protocol.SessionSummary) Allocator.E
     return out.toOwnedSlice(a);
 }
 
-fn fromHits(a: Allocator, hits: []const protocol.timeline.SearchHit) Allocator.Error![]const Item {
+fn fromHits(a: Allocator, hits: []const protocol.timeline.SearchHit) Allocator.Error![]Item {
     var out: std.ArrayList(Item) = .empty;
     errdefer out.deinit(a);
     next: for (hits) |h| {
@@ -274,7 +315,7 @@ fn fromHits(a: Allocator, hits: []const protocol.timeline.SearchHit) Allocator.E
     return out.toOwnedSlice(a);
 }
 
-fn withRibbons(a: Allocator, items: []const Item, steps: []const protocol.SessionSummary) Allocator.Error![]const Item {
+fn withRibbons(a: Allocator, items: []const Item, steps: []const protocol.SessionSummary) Allocator.Error![]Item {
     const out = try a.dupe(Item, items);
     for (out) |*it| for (steps) |s| {
         if (!std.mem.eql(u8, s.id, it.id)) continue;
@@ -291,7 +332,8 @@ fn withRibbons(a: Allocator, items: []const Item, steps: []const protocol.Sessio
     return out;
 }
 
-fn firstLine(s: []const u8) []const u8 {
+/// The first line of `s`, without the space around it.
+pub fn firstLine(s: []const u8) []const u8 {
     const t = std.mem.trim(u8, s, " \t\r\n");
     return t[0 .. std.mem.findScalar(u8, t, '\n') orelse t.len];
 }

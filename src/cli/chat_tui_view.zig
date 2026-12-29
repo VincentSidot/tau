@@ -68,20 +68,22 @@ pub fn renderView(self: *const Model, surf: Surface, theme: Theme) void {
     const beside = m.agents.open and !m.agents.zoomed and w >= agents_from and w < tui.layout.side_from;
     const split = m.agents.computeBodyRects(.{ .x = 0, .y = 0, .w = w, .h = h });
     const page = if (beside) surf.sub(split.chat_rect) else surf;
-    if (beside) renderAgents(m, surf.sub(split.panel_rect), theme, true);
+    if (beside) renderAgents(m, surf.sub(.{ .x = split.panel_rect.x, .y = 1, .w = split.panel_rect.w, .h = h - 1 }), theme, true);
 
     m.sessions.now_s = @intCast(@divTrunc(std.Io.Timestamp.now(m.state.io, .real).nanoseconds, std.time.ns_per_s));
     m.places.clear();
     m.scroll.places = &m.places;
-    var p: Page = .init(m, page, theme);
-    const talks = m.talking.isOn();
+    var p: Page = .init(m, page, surf, theme);
+    defer p.toast();
+    // The microphone stays open while one looks at a view over the conversation.
+    const talks = m.talking.isOn() and !chat_spaces.isOver(m);
     const stage = !beside and chat_talk_view.isStage(m, w, h);
     if (m.know.isReading()) {
         p.header();
         chat_know_view.render(&p);
         return p.line();
     }
-    if (!talks and chat_start.isShown(m) and !m.agents.zoomed and chat_start.render(&p)) {
+    if (!m.talking.isOn() and chat_start.isShown(m) and !m.agents.zoomed and chat_start.render(&p)) {
         m.start_row = p.line_row;
         p.line();
         return chat_start.menu(&p);
@@ -136,6 +138,9 @@ pub fn renderAgents(m: *Model, surf: Surface, theme: Theme, side: bool) void {
 pub const Page = struct {
     m: *Model,
     surf: Surface,
+    /// The whole window, for the bar at its top, and the rows of the header.
+    bar: Surface,
+    head: u16,
     theme: Theme,
     /// Columns of the window, and the one where what crosses it all ends.
     w: u16,
@@ -158,11 +163,11 @@ pub const Page = struct {
     keys: []const u8 = "",
     caret: ?u16 = null,
 
-    fn init(m: *Model, surf: Surface, theme: Theme) Page {
+    fn init(m: *Model, surf: Surface, bar: Surface, theme: Theme) Page {
         const w = surf.width();
         const h = surf.height();
         const cols = tui.layout.pageCols(w);
-        return .{ .m = m, .surf = surf, .theme = theme, .w = w, .h = h, .far = w -| 2, .cols = cols, .edge = tui.layout.readingEdge(cols), .airy = h >= 16, .top = h - 2, .floor = h - 2 };
+        return .{ .m = m, .surf = surf, .bar = bar, .head = headRows(m, bar.width(), h), .theme = theme, .w = w, .h = h, .far = w -| 2, .cols = cols, .edge = tui.layout.readingEdge(cols), .airy = h >= 16, .top = h - 2, .floor = h - 2 };
     }
 
     /// There is room for a second panel.
@@ -182,65 +187,93 @@ pub const Page = struct {
 
     // -- top
 
-    /// The names of the spaces or that of the session, and what is out of the ordinary.
+    /// Rows of the header: under the bar, the name of the thread has a row of its own, except in a
+    /// window so wide that it stands in the bar, or so low that it is left out.
+    fn headRows(m: *const Model, w: u16, h: u16) u16 {
+        const named = !m.know.isReading() and (m.talking.isOn() or !chat_start.isShown(m));
+        return if (named and w < tui.layout.side_from and h >= 12) 2 else 1;
+    }
+
+    /// The bar of the views, always there; then the name of the thread and what is out of the ordinary.
     pub fn header(p: *Page) void {
         const m = p.m;
         const t = p.theme;
-        // Where one can go, unless a thread has the page: its name is there then.
-        const named = p.starting or chat_spaces.isOver(m);
-        var states: States = .{};
+        const edge = p.bar.width() -| 2;
+        const named = p.starting or m.know.isReading();
         var bufs: [4][64]u8 = undefined;
+        const now = p.states(&bufs);
+        // Without a row of its own, the first of the states still has a place.
+        const keep: u16 = if (named or p.head > 1 or now.len == 0) 0 else @intCast(width(now.items[0][0]) + 5);
+        const from, const to = chat_spaces.render(m, p.bar, t, edge, keep);
+        if (named) {
+            const words = if (m.telemetry.running_tasks > 0) "alt+a shows the agents" else "ctrl+p everything";
+            if (from + words.len + 1 <= to) p.right(to, 0, words, t.muted);
+            return;
+        }
+        if (p.head == 1) {
+            const x = now.render(p.surf, to, if (p.h < 12) to -| from else (to -| from) * 2 / 3, 0);
+            if (p.h < 12 or x < from + 14) return;
+            _ = p.surf.putText(from + 1, 0, "│", t.border);
+            var name: [640]u8 = undefined;
+            _ = p.surf.putText(from + 4, 0, tui.unicode.shorten(&name, m.title(), x -| (from + 7)), t.soft);
+            return;
+        }
+        const said: u16 = if (m.toast_len > 0) @intCast(width(p.toastText()) + 2) else 0;
+        const x = if (said > 0) p.far -| said else now.render(p.surf, p.far, p.far / 2, 1);
+        // The rows of the title are always the same ones: what is under it does not move.
+        var name: [640]u8 = undefined;
+        _ = p.surf.putText(text_x, 1, tui.unicode.shorten(&name, m.title(), x -| (text_x + 2)), t.soft);
+    }
+
+    fn toastText(p: *const Page) []const u8 {
+        return clip(p.m.toast_buf[0..p.m.toast_len], p.far -| (text_x + 2)).slice;
+    }
+
+    /// What tau chat has to say for a moment, at the right of the row under the bar, over the page.
+    pub fn toast(p: *Page) void {
+        const m = p.m;
+        if (m.toast_len == 0) return;
+        const said = p.toastText();
+        const n: u16 = @intCast(width(said));
+        const block = p.theme.fill(switch (m.toast_level) {
+            .info, .success => .write,
+            .warning => .run,
+            .err => .bad,
+        });
+        const at: tui.buffer.Rect = .{ .x = p.far -| (n + 2), .y = 1, .w = n + 2, .h = 1 };
+        p.surf.fill(at, ' ', block);
+        _ = p.surf.putText(at.x + 1, 1, said, block);
+    }
+
+    /// What is out of the ordinary, then the model.
+    fn states(p: *Page, bufs: *[4][64]u8) States {
+        const m = p.m;
+        const t = p.theme;
+        var out: States = .{};
         const loading = m.model_ui.loadingSlice();
         if (std.mem.eql(u8, loading, "unloading")) {
-            states.add("freeing the card", t.ink(.write));
+            out.add("freeing the card", t.ink(.write));
         } else if (loading.len > 0) {
-            states.add(std.mem.print(&bufs[0], "loading {s}", .{protocol.fmt.shortModelName(loading)}) catch "loading", t.ink(.write));
+            out.add(std.mem.print(&bufs[0], "loading {s}", .{protocol.fmt.shortModelName(loading)}) catch "loading", t.ink(.write));
         }
-        if (m.state.private) states.add("private", t.ink(.ask));
-        if (m.sandbox_badge.afk) states.add("you are away", t.ink(.ask));
+        if (m.state.private) out.add("private", t.ink(.ask));
+        if (m.sandbox_badge.afk) out.add("you are away", t.ink(.ask));
         const guard = m.sandbox_badge.guardSlice();
-        if (std.mem.eql(u8, guard, "auto")) states.add("a judge decides", t.soft);
-        if (std.mem.eql(u8, guard, "strict")) states.add("strict", t.soft);
-        if (std.mem.eql(u8, guard, "disabled")) states.add("no guard", t.ink(.bad));
-        if (m.state.staged_image != null) states.add("1 picture ready", t.soft);
+        if (std.mem.eql(u8, guard, "auto")) out.add("a judge decides", t.soft);
+        if (std.mem.eql(u8, guard, "strict")) out.add("strict", t.soft);
+        if (std.mem.eql(u8, guard, "disabled")) out.add("no guard", t.ink(.bad));
+        if (m.state.staged_image != null) out.add("1 picture ready", t.soft);
         const tel = &m.telemetry;
         if (tel.running_tasks > 0) {
-            states.add(std.mem.print(&bufs[1], "{d} agent{s}", .{ tel.running_tasks, if (tel.running_tasks == 1) "" else "s" }) catch "agents", t.ink(.agent));
+            out.add(std.mem.print(&bufs[1], "{d} agent{s}", .{ tel.running_tasks, if (tel.running_tasks == 1) "" else "s" }) catch "agents", t.ink(.agent));
         }
-        if (tel.loop_max > 0) states.add(std.mem.print(&bufs[2], "loop {d} of {d}", .{ tel.loop_iter, tel.loop_max }) catch "loop", t.soft);
-        if (tel.active_crons > 0) states.add(std.mem.print(&bufs[3], "{d} on a timer", .{tel.active_crons}) catch "timers", t.soft);
-        if (m.state.reasoning) |r| states.add(r, t.soft);
-        if (!std.mem.eql(u8, m.state.branch, "main")) states.add(clip(m.state.branch, 20).slice, t.soft);
+        if (tel.loop_max > 0) out.add(std.mem.print(&bufs[2], "loop {d} of {d}", .{ tel.loop_iter, tel.loop_max }) catch "loop", t.soft);
+        if (tel.active_crons > 0) out.add(std.mem.print(&bufs[3], "{d} on a timer", .{tel.active_crons}) catch "timers", t.soft);
+        if (m.state.reasoning) |r| out.add(r, t.soft);
+        if (!std.mem.eql(u8, m.state.branch, "main")) out.add(clip(m.state.branch, 20).slice, t.soft);
         const model = p.modelName();
-        if (loading.len == 0) states.add(model orelse "no model", if (model == null) t.ink(.run) else t.muted);
-
-        var x = p.far;
-        if (m.toast_len > 0) {
-            const said = clip(m.toast_buf[0..m.toast_len], p.far -| (text_x + 2)).slice;
-            const n: u16 = @intCast(width(said));
-            const block = t.fill(switch (m.toast_level) {
-                .info, .success => .write,
-                .warning => .run,
-                .err => .bad,
-            });
-            x -|= n + 2;
-            p.surf.fill(.{ .x = x, .y = 0, .w = n + 2, .h = 1 }, ' ', block);
-            _ = p.surf.putText(x + 1, 0, said, block);
-            x -|= 3;
-        } else if (named) {
-            const words = if (tel.running_tasks > 0) "alt+a shows the agents" else "ctrl+p everything";
-            // The keys of the names are worth more than this one.
-            const left = p.far -| @as(u16, @intCast(words.len + 2));
-            if (chat_spaces.fitsKeys(m, left) or !chat_spaces.fitsKeys(m, p.far)) {
-                p.right(p.far, 0, words, t.muted);
-                x = left;
-            }
-        } else {
-            x = states.render(p.surf, p.far, p.far / 2);
-        }
-        if (named) return chat_spaces.render(m, p.surf, t, x);
-        var name: [640]u8 = undefined;
-        _ = p.surf.putText(text_x, 0, tui.unicode.shorten(&name, m.title(), x -| (text_x + 2)), t.soft);
+        if (loading.len == 0) out.add(model orelse "no model", if (model == null) t.ink(.run) else t.muted);
+        return out;
     }
 
     /// The model that answers, in short; `null` when none is loaded.
@@ -518,8 +551,9 @@ pub const Page = struct {
     /// tau asks before it runs something: nothing else can be done meanwhile.
     fn question(p: *Page) void {
         const m = p.m;
-        const want = m.approval_modal.measure(.{ .max_w = p.cols, .max_h = p.h - 3 }).preferred.h;
-        const rows = @min(want + @intFromBool(p.airy), p.h - 3);
+        const most = p.h - 2 - p.head;
+        const want = m.approval_modal.measure(.{ .max_w = p.cols, .max_h = most }).preferred.h;
+        const rows = @min(want + @intFromBool(p.airy), most);
         p.top = p.h - 2 - rows;
         m.approval_modal.render(p.row(p.top, @min(want, rows)), p.theme);
     }
@@ -528,7 +562,7 @@ pub const Page = struct {
 
     fn body(p: *Page, with_agents: bool) void {
         const m = p.m;
-        const first: u16 = if (p.airy) 2 else 1;
+        const first = p.head + @intFromBool(p.airy);
         const rows = (p.top -| @intFromBool(p.airy)) -| first;
         if (rows == 0) return;
         var rect: tui.buffer.Rect = .{ .x = 0, .y = first, .w = p.cols, .h = rows };
@@ -668,9 +702,6 @@ pub const Page = struct {
         if (m.scroll.scroll_from_bottom > 0) return "ctrl+end goes back down";
         if (m.streaming or m.shell_running) return "esc stops it";
         if (m.state.show_thoughts) return "ctrl+t closes the steps";
-        // Said after the first answer: the names of the views are not on this page.
-        const views = chat_spaces.keys_hint;
-        if (m.views_new and m.entries.items.len > 0) return if (steps and p.w >= 76) "ctrl+t opens the steps   " ++ views else views;
         if (m.places.len > 0) return "alt+i the pictures   ctrl+o talks";
         return if (steps) "ctrl+t opens the steps   ctrl+o talks" else "ctrl+o talks   ctrl+p everything";
     }
@@ -753,7 +784,7 @@ const States = struct {
     }
 
     /// Draws those that fit in `room` columns and returns where they start.
-    fn render(s: *const States, surf: Surface, edge: u16, room: u16) u16 {
+    fn render(s: *const States, surf: Surface, edge: u16, room: u16, y: u16) u16 {
         var n: usize = 0;
         var total: u16 = 0;
         while (n < s.len) : (n += 1) {
@@ -763,7 +794,7 @@ const States = struct {
         }
         const x0 = edge -| (total -| 3);
         var x = x0;
-        for (s.items[0..n]) |it| x += surf.putText(x, 0, it[0], it[1]) + 3;
+        for (s.items[0..n]) |it| x += surf.putText(x, y, it[0], it[1]) + 3;
         return x0;
     }
 };

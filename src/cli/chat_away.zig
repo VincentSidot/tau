@@ -3,11 +3,13 @@
 
 const std = @import("std");
 const http = @import("http");
+const protocol = @import("protocol");
 const tui = @import("tui");
 const chat_agents = @import("chat_agents.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_start = @import("chat_start.zig");
 const chat_stream = @import("chat_stream.zig");
+const chat_talk = @import("chat_talk.zig");
 const chat_tui = @import("chat_tui.zig");
 
 const Allocator = std.mem.Allocator;
@@ -42,6 +44,13 @@ pub const Away = struct {
     stats: tui.widgets.usage_modal.SessionStats,
     from_bottom: usize,
     lines: usize,
+
+    /// Keeps the title of the session.
+    pub fn setTitle(self: *Away, text: []const u8) void {
+        const cut = protocol.truncateUtf8(text, self.title_buf.len);
+        @memcpy(self.title_buf[0..cut.len], cut);
+        self.title_len = cut.len;
+    }
 
     /// Releases it. The session itself goes too when nothing was said in it, or when it is private.
     pub fn deinit(self: *Away, m: *Model, io: std.Io) void {
@@ -78,6 +87,9 @@ pub fn isPicture(m: *const Model) bool {
 pub fn turnTo(m: *Model, picture: bool, io: std.Io) Allocator.Error!void {
     if (isPicture(m) == picture) return;
     const waits = if (m.away) |a| a.picture == picture else false;
+    const talked = m.talking.isOn();
+    if (talked) chat_talk.end(m);
+    defer if (talked) m.setToast(.info, "The conversation is over");
     if (!waits and chat_start.isShown(m) and !m.state.draws) {
         // Nothing was said: the same line serves for both.
         m.imagine.on = picture;
@@ -178,14 +190,6 @@ fn restore(m: *Model, a: *Away, io: std.Io) Allocator.Error!void {
     const from_bottom = a.from_bottom;
     const lines = a.lines;
     putBack(m, a);
-    // What the daemon calls it now is for the next time it is opened: a name does not change
-    // because one looked away.
-    const title = m.title_buf;
-    const title_len = m.title_len;
-    defer {
-        m.title_buf = title;
-        m.title_len = title_len;
-    }
     if (working) {
         // What happened meanwhile is in the session; the rest of the turn is joined.
         m.settleTurn();

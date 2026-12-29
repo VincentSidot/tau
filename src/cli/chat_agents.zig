@@ -7,6 +7,8 @@ const protocol = @import("protocol");
 const http = @import("http");
 const tui = @import("tui");
 const slash = @import("slash.zig");
+const chat_sessions = @import("chat_sessions.zig");
+const chat_spaces = @import("chat_spaces.zig");
 const chat_stream = @import("chat_stream.zig");
 const chat_tools = @import("chat_tools.zig");
 const chat_perms = @import("chat_perms.zig");
@@ -684,19 +686,19 @@ pub fn handleSlashTui(
                 model.setToast(.info, arg_opt orelse "ask");
             }
         },
-        .tools, .fork, .distill, .compact, .tree, .rollback, .vram, .void_cmd, .tasks, .title, .mode_cmd, .profile_cmd, .search, .new_session => {
+        .new_session => try chat_spaces.startNew(model, ctx),
+        .tools, .fork, .distill, .compact, .tree, .rollback, .vram, .void_cmd, .tasks, .title, .mode_cmd, .profile_cmd, .search => {
             if (model.enable_network) {
                 const out = try chat_stream.execDaemonSlash(model.gpa, ctx.io, model.state, cmd);
-                if (out.reset_entries) {
-                    model.clearThread(ctx.io);
-                    chat_perms.refreshBadge(model.gpa, ctx.io, model.state, &model.sandbox_badge);
-                } else if (cmd == .rollback or cmd == .compact) {
+                if (cmd == .rollback or cmd == .compact) {
                     reloadSessionHistory(model);
                 }
                 if (out.system_body) |body| {
                     defer model.gpa.free(body);
                     try model.pushSystem(body);
                 }
+                // tau tells the others; it says nothing of a private one, nor of a locked one.
+                if (cmd == .title and out.toast_level == .success) model.setTitle(chat_sessions.firstLine(cmd.title orelse ""));
                 if (out.toast) |msg| model.setToast(out.toast_level, msg);
             } else {
                 try model.pushSystem("daemon command queued (mock mode)");

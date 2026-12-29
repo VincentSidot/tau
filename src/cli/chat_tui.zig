@@ -138,16 +138,15 @@ pub const ChatTuiModel = struct {
     picked: chat_start.Picked = .nothing,
     /// The list of the part of the sentence that is picked, and where its parts are.
     menu: tui.widgets.dropdown.Dropdown = .{},
-    /// Where the names of the spaces end, on the first row.
+    /// Where the names of the spaces end, on the first row, and where the key of a new thread starts.
     names_end: u16 = 0,
+    new_from: u16 = std.math.maxInt(u16),
     word_places: [chat_sentence.max_parts]tui.buffer.Rect = @splat(.empty),
     imagine: chat_imagine.ImagineUi = .{},
     toolbox: chat_tools.Toolbox = .{},
     folders: chat_folder.Ui = .{},
     know: chat_know.Know = .{},
     feed: chat_feed.Feed = .{},
-    /// Nobody went from a view to another yet: the first thread says how.
-    views_new: bool = true,
     /// The thread left for a picture, or the picture left for a thread.
     away: ?chat_away.Away = null,
     /// How long the page was when it was left: who read the past finds the same place.
@@ -288,7 +287,7 @@ pub const ChatTuiModel = struct {
         if (self.turn_future != null) {
             self.left_turns += 1;
             self.cancelActiveTurn(io, false);
-        }
+        } else if (self.streaming) self.settleTurn();
         if (self.pictures_future) |*f| f.cancel(io);
         self.pictures_future = null;
         // The figures and the agents of the last session are asked for again with the new one.
@@ -458,6 +457,10 @@ pub const ChatTuiModel = struct {
                 if (chat_look.mouse(self, m, ctx)) return;
                 // Nothing leaves the line while words come into it.
                 if (self.dictate.isOn() and m.kind == .press) return;
+                if (m.kind == .press and m.button == .left and m.row == 0) {
+                    ctx.markDirty();
+                    return chat_spaces.press(self, m.col, ctx);
+                }
                 if (self.approval_modal.open) {
                     if (m.kind == .scroll) {
                         if (m.button == .wheel_up) {
@@ -470,13 +473,8 @@ pub const ChatTuiModel = struct {
                     }
                     return;
                 }
-                if (self.talking.isOn() and m.kind != .scroll) {
+                if (self.talking.isOn() and m.kind != .scroll and !chat_spaces.isOver(self)) {
                     if (m.kind == .press and m.button == .left) try chat_talk.press(self, m.col, m.row, ctx);
-                    return;
-                }
-                if (m.kind == .press and m.row == 0 and (chat_start.isShown(self) or chat_spaces.isOver(self))) {
-                    try chat_spaces.press(self, m.col, ctx);
-                    ctx.markDirty();
                     return;
                 }
                 if (self.model_ui.list.open) return self.model_ui.handleMouse(self, m, ctx);

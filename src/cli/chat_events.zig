@@ -13,6 +13,7 @@ const chat_know = @import("chat_know.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_look = @import("chat_look.zig");
 const chat_pictures = @import("chat_pictures.zig");
+const chat_sessions = @import("chat_sessions.zig");
 const chat_shell = @import("chat_shell.zig");
 const chat_start = @import("chat_start.zig");
 const chat_talk = @import("chat_talk.zig");
@@ -48,7 +49,7 @@ pub fn handleAsyncEvent(
     }
     switch (ev) {
         .sessions => |snap| {
-            self.sessions.apply(snap);
+            chat_sessions.arrived(self, snap);
             ctx.markDirty();
         },
         .toolbox => |snap| {
@@ -69,6 +70,16 @@ pub fn handleAsyncEvent(
             self.speaker.hush(false);
         },
         .servers_changed => self.toolbox.fresh = false,
+        .told_again => {
+            self.toolbox.fresh = false;
+            chat_sessions.askAgain(self, ctx);
+        },
+        .renamed => |told| {
+            var own = told;
+            defer own.deinit(self.gpa);
+            try chat_sessions.renamed(self, own.id, own.title);
+            ctx.markDirty();
+        },
         .listening => chat_dictate.clock(self, ctx),
         .dictated => |heard| try chat_dictate.take(self, heard, ctx),
         .talk => |told| try chat_talk.take(self, told, ctx),

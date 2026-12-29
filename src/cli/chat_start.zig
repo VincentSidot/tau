@@ -28,13 +28,6 @@ pub const Picked = union(enum) { nothing, choice: u8, past: u8 };
 /// Last threads shown under the line.
 const past_rows = 3;
 
-/// Goes to the start of a thread or of a picture, from wherever one is.
-pub fn go(m: *Model, picture: bool, io: std.Io) Allocator.Error!void {
-    if ((!isShown(m) or m.state.draws) and !try renew(m, false, io)) return;
-    m.imagine.on = picture;
-    m.picked = .nothing;
-}
-
 /// Nothing was said yet: the thread starts here.
 pub fn isShown(m: *const Model) bool {
     return m.entries.items.len == 0 and !m.streaming and !m.shell_running and !m.approval_modal.open;

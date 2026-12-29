@@ -3,6 +3,7 @@
 
 const tui = @import("tui");
 const chat_entry = @import("chat_entry.zig");
+const chat_spaces = @import("chat_spaces.zig");
 const chat_start = @import("chat_start.zig");
 const chat_talk = @import("chat_talk.zig");
 const chat_tui = @import("chat_tui.zig");
@@ -21,7 +22,7 @@ const word_rows = 3;
 
 /// Whether the cloud has the page. A small window keeps the thread.
 pub fn isStage(m: *const Model, w: u16, h: u16) bool {
-    return m.talking.isOn() and m.talking.face != null and !m.talking.thread and w >= 44 and w < tui.layout.side_from and h >= 14;
+    return m.talking.isOn() and !chat_spaces.isOver(m) and m.talking.face != null and !m.talking.thread and w >= 44 and w < tui.layout.side_from and h >= 14;
 }
 
 /// Whether the cloud is somewhere on the screen: on the page, or in the panel beside it.
@@ -33,7 +34,7 @@ pub fn hasCloud(m: *const Model, w: u16, h: u16) bool {
 pub fn cloud(p: *Page) void {
     const f = p.m.talking.face orelse return;
     if (p.top < 7) return;
-    f.render(p.surf.sub(.{ .x = 0, .y = 1, .w = p.w, .h = p.top - 2 }), p.theme);
+    f.render(p.surf.sub(.{ .x = 0, .y = p.head, .w = p.w, .h = p.top - 1 - p.head }), p.theme);
 }
 
 /// In the place of the line where one writes: what was heard, then what tau says. The settings
@@ -136,7 +137,7 @@ pub fn state(p: *Page, y: u16, end: u16) void {
         x += p.surf.putText(x, y, tui.unicode.truncateToWidth(why, end -| x).slice, t.ink(.ask)) + 3;
     const picked = m.picked == .choice;
     const busy = scene == .speak or scene == .think;
-    const keys = if (picked) [_][]const u8{
+    const keys = if (chat_spaces.isOver(m)) [_][]const u8{ p.keys, "ctrl+o ends the talk", "", "", "", "" } else if (picked) [_][]const u8{
         if (m.menu.open) "enter takes it" else "enter shows all it can be",
         if (m.menu.open) "esc closes" else "tab goes to the next one",
         "",

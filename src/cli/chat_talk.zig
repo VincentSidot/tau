@@ -5,6 +5,7 @@ const std = @import("std");
 const protocol = @import("protocol");
 const tui = @import("tui");
 const chat_entry = @import("chat_entry.zig");
+const chat_spaces = @import("chat_spaces.zig");
 const chat_start = @import("chat_start.zig");
 const chat_stream = @import("chat_stream.zig");
 const chat_tui = @import("chat_tui.zig");
@@ -465,7 +466,6 @@ fn follow(m: *Model, ctx: *Ctx) Allocator.Error!void {
     m.entries.appendAssumeCapacity(said);
     m.entries.appendAssumeCapacity(.{ .role = .assistant });
     m.agents.beginMainTurn(m.talking.heard.items);
-    m.views_new = false;
     m.turn_ms = m.now_ms;
     m.ended = null;
     m.streaming = true;
@@ -603,6 +603,9 @@ pub fn handleKey(m: *Model, k: KeyEvent, ctx: *Ctx) Allocator.Error!bool {
         }
         return true;
     }
+    // A view over the conversation has the keys, all but the one that ends it.
+    const over = chat_spaces.isOver(m);
+    if (k.code == .f or (over and !(c == 'o' and k.mods.ctrl))) return false;
     if (k.isCtrlC() or (c == 'o' and k.mods.ctrl)) {
         // The finger is still on the key that started it.
         const held = c == 'o' and if (m.dictate.releases and k.is_kitty) t.key_down else m.now_ms - t.key_ms <= key_held_ms;
@@ -612,7 +615,7 @@ pub fn handleKey(m: *Model, k: KeyEvent, ctx: *Ctx) Allocator.Error!bool {
         ctx.markDirty();
         return true;
     }
-    if (m.approval_modal.open) return k.mods.ctrl or k.code == .f;
+    if (m.approval_modal.open) return k.mods.ctrl;
     ctx.markDirty();
     if (try chat_start.sentenceKey(m, k, ctx)) {
         try settle(m);

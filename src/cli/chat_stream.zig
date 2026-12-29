@@ -15,6 +15,7 @@ const chat_autonomy = @import("chat_autonomy.zig");
 const chat_perms = @import("chat_perms.zig");
 const chat_imagine = @import("chat_imagine.zig");
 const chat_pictures = @import("chat_pictures.zig");
+const chat_feed = @import("chat_feed.zig");
 const chat_folder = @import("chat_folder.zig");
 const chat_know = @import("chat_know.zig");
 const chat_sessions = @import("chat_sessions.zig");
@@ -241,6 +242,10 @@ pub const ChatAsyncEvent = union(enum) {
     conversation,
     /// The MCP servers may be others.
     servers_changed,
+    /// It tells again, after a silence: anything may have changed.
+    told_again,
+    /// A session has a name, or another one.
+    renamed: chat_feed.Renamed,
     /// The microphone is open, and gave something.
     listening,
     /// Words that were said, for the line where one writes.
@@ -251,7 +256,7 @@ pub const ChatAsyncEvent = union(enum) {
     /// Comes from the turn that is followed, not from the daemon in general.
     pub fn isOfTurn(self: ChatAsyncEvent) bool {
         return switch (self) {
-            .telemetry, .tasks_snapshot, .models_snapshot, .model_action_done, .shell_done, .picture, .full_picture, .painters, .sessions, .toolbox, .folders, .know, .conversation, .servers_changed, .listening, .dictated, .talk => false,
+            .telemetry, .tasks_snapshot, .models_snapshot, .model_action_done, .shell_done, .picture, .full_picture, .painters, .sessions, .toolbox, .folders, .know, .conversation, .servers_changed, .told_again, .renamed, .listening, .dictated, .talk => false,
             else => true,
         };
     }
@@ -261,7 +266,7 @@ pub const ChatAsyncEvent = union(enum) {
         switch (self.*) {
             inline else => |*v| switch (@TypeOf(v.*)) {
                 []u8 => gpa.free(v.*),
-                chat_entry.ToolCall, ToolEndEvent, chat_perms.ApprovalEvent, chat_perms.ResolvedEvent, chat_shell.ShellResultEvent, chat_pictures.Arrival, chat_pictures.Full, dictation.Heard, talk.Told => v.deinit(gpa),
+                chat_entry.ToolCall, ToolEndEvent, chat_perms.ApprovalEvent, chat_perms.ResolvedEvent, chat_shell.ShellResultEvent, chat_pictures.Arrival, chat_pictures.Full, dictation.Heard, talk.Told, chat_feed.Renamed => v.deinit(gpa),
                 chat_agents.OwnedTasksSnapshot, chat_sessions.Snapshot, chat_tools.Snapshot, chat_folder.Listing, chat_know.Told => v.deinit(),
                 else => {},
             },
@@ -671,10 +676,9 @@ pub const DaemonSlashOutcome = struct {
     toast: ?[]const u8 = null,
     toast_level: tui.widgets.Toast.Level = .info,
     system_body: ?[]u8 = null,
-    reset_entries: bool = false,
 };
 
-/// Executes a daemon-backed slash command (`/new`, `/vram`, `/tasks`, `/tree`)
+/// Executes a daemon-backed slash command (`/vram`, `/tasks`, `/tree`)
 /// without writing raw bytes over the alt-screen.
 pub fn execDaemonSlash(
     gpa: Allocator,
@@ -683,15 +687,6 @@ pub fn execDaemonSlash(
     cmd: slash.SlashCommand,
 ) Allocator.Error!DaemonSlashOutcome {
     switch (cmd) {
-        .new_session => {
-            if (chat.createSession(gpa, io, st.endpoint, st.newFolder(), st.system, st.persona, st.model, st.private, st.plain, st.desktop_mode != null)) |created| {
-                defer created.deinit(gpa);
-                try st.setSession(created.id, created.branch, created.cwd);
-                st.fresh = true;
-                return .{ .toast = "A new thread", .toast_level = .success, .reset_entries = true };
-            }
-            return .{ .toast = "failed to create new session", .toast_level = .err };
-        },
         .title => |arg_opt| {
             const new_title = arg_opt orelse return .{ .toast = "usage: /title <new title>", .toast_level = .warning };
             const path = try gpa.print("/sessions/{s}", .{st.session_id});
