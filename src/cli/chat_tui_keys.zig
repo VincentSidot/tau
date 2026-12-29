@@ -83,6 +83,7 @@ pub const palette_commands = [_]tui.widgets.command_palette.PaletteItem{
     .{ .id = "session_pin", .label = "Pin a session", .description = "keeps it first, or lets it go", .keybind = "F3 ctrl+f" },
     .{ .id = "session_name", .label = "Rename a session", .keybind = "F3 ctrl+r" },
     .{ .id = "session_away", .label = "Archive a session", .description = "ctrl+z brings it back", .keybind = "F3 ctrl+a" },
+    .{ .id = "sessions_old", .label = "Archived sessions", .description = "see them, take one out", .keybind = "F3 tab" },
     .{ .id = "session_delete", .label = "Delete a session", .description = "for good, asks first", .keybind = "F3 ctrl+d" },
     .{ .id = "open_models", .label = "Models", .description = "load one, free the card", .keybind = "F4" },
     .{ .id = "open_usage", .label = "Usage", .description = "tokens, card, memory, speed", .keybind = "F5" },
@@ -601,6 +602,8 @@ pub fn executePaletteCommand(
         self.toggleAgentsPanel(ctx);
     } else if (std.mem.eql(u8, cmd_id, "start_new")) {
         try chat_spaces.startNew(self, ctx);
+    } else if (std.mem.eql(u8, cmd_id, "sessions_old")) {
+        try chat_shelf.openArchive(self, ctx);
     } else if (session_ids.get(cmd_id)) |letter| {
         try chat_shelf.command(self, letter, ctx);
     } else if (space_ids.get(cmd_id)) |space| {

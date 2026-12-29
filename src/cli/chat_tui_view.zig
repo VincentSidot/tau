@@ -453,8 +453,8 @@ pub const Page = struct {
         } else if (m.sessions.open) {
             p.keys = m.sessions.keys(p.w >= 112);
             var list = m.sessions.list();
-            var buf: [32]u8 = undefined;
-            list.aside = std.mem.print(&buf, "{d} of {d}", .{ list.count, @max(list.count, m.sessions.total()) }) catch "";
+            var buf: [48]u8 = undefined;
+            list.aside = m.sessions.aside(&buf);
             list.render(p.take(@min(free, list.height(if (p.h > 40) 16 else 8))), t, &m.sessions);
         } else if (m.know.open) {
             p.keys = "enter reads it   esc goes back";

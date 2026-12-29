@@ -45,9 +45,10 @@ pub const Item = struct {
     archived: bool = false,
 };
 
-/// What the daemon answered: all the sessions, or those that hold `query`.
+/// What the daemon answered: all the sessions, those that were archived, or those that hold `query`.
 pub const Snapshot = struct {
     arena: std.heap.ArenaAllocator,
+    archived: bool = false,
     query: []const u8 = "",
     items: []Item = &.{},
 
@@ -64,6 +65,9 @@ pub const SessionsUi = struct {
     selected: usize = 0,
     all: ?Snapshot = null,
     found: ?Snapshot = null,
+    /// The archived ones, once they were asked for, and whether they are what is shown.
+    old: ?Snapshot = null,
+    archived: bool = false,
     asked_ms: ?i64 = null,
     /// Names may have changed unseen: the next list says that of the open thread too.
     missed: bool = false,
@@ -78,13 +82,14 @@ pub const SessionsUi = struct {
     pub fn deinit(self: *SessionsUi) void {
         if (self.all) |*s| s.deinit();
         if (self.found) |*s| s.deinit();
+        if (self.old) |*s| s.deinit();
         self.* = .{};
     }
 
     /// Keeps a new answer.
     pub fn apply(self: *SessionsUi, snap: Snapshot) void {
         const was = self.chosen();
-        const place = if (snap.query.len == 0) &self.all else &self.found;
+        const place = if (snap.query.len > 0) &self.found else if (snap.archived) &self.old else &self.all;
         if (place.*) |*old| old.deinit();
         place.* = snap;
         self.choose(was);
@@ -108,10 +113,23 @@ pub const SessionsUi = struct {
         self.selected = @min(self.selected, self.count() -| 1);
     }
 
+    /// The list the rows come from.
+    fn shown(self: *const SessionsUi) ?Snapshot {
+        return if (self.archived) self.old else self.all;
+    }
+
+    /// Goes to the archived ones, or back.
+    pub fn turn(self: *SessionsUi, archived: bool) void {
+        self.archived = archived;
+        self.hand.drop();
+        self.selected = 0;
+        self.asked_ms = null;
+    }
+
     /// Pins a session, or not. The chosen one stays the chosen one.
     pub fn pin(self: *SessionsUi, id: []const u8, on: bool) void {
         const was = self.chosen();
-        for ([_]*?Snapshot{ &self.all, &self.found }) |place| if (place.*) |*snap| for (snap.items) |*it| {
+        for ([_]*?Snapshot{ &self.all, &self.old, &self.found }) |place| if (place.*) |*snap| for (snap.items) |*it| {
             if (std.mem.eql(u8, it.id, id)) it.pinned = on;
         };
         var n: usize = 0;
@@ -123,7 +141,7 @@ pub const SessionsUi = struct {
     /// Takes a session out of the list.
     pub fn remove(self: *SessionsUi, id: []const u8) void {
         if (std.mem.eql(u8, self.hand.id.slice(), id)) self.hand.drop();
-        for ([_]*?Snapshot{ &self.all, &self.found }) |place| if (place.*) |*snap| {
+        for ([_]*?Snapshot{ &self.all, &self.old, &self.found }) |place| if (place.*) |*snap| {
             var n: usize = 0;
             for (snap.items) |it| if (!std.mem.eql(u8, it.id, id)) {
                 snap.items[n] = it;
@@ -136,7 +154,7 @@ pub const SessionsUi = struct {
 
     /// Whether the pinned ones stand apart: not while one searches.
     fn apart(self: *const SessionsUi) bool {
-        const all = self.all orelse return false;
+        const all = self.shown() orelse return false;
         if (self.query.text().len > 0) return false;
         return for (all.items) |it| {
             if (it.pinned) break true;
@@ -146,7 +164,7 @@ pub const SessionsUi = struct {
     /// The session `id` has another name. Returns whether it is in the list.
     fn rename(self: *SessionsUi, id: []const u8, name: []const u8) Allocator.Error!bool {
         var known = false;
-        for ([_]*?Snapshot{ &self.all, &self.found }) |place| if (place.*) |*snap| for (snap.items) |*it| {
+        for ([_]*?Snapshot{ &self.all, &self.old, &self.found }) |place| if (place.*) |*snap| for (snap.items) |*it| {
             if (!std.mem.eql(u8, it.id, id)) continue;
             it.name = try snap.arena.allocator().dupe(u8, name);
             known = known or place == &self.all;
@@ -157,6 +175,7 @@ pub const SessionsUi = struct {
     /// Opens the list with nothing written.
     pub fn show(self: *SessionsUi) void {
         self.open = true;
+        self.archived = false;
         self.query = .{};
         self.hand.drop();
         self.selected = 0;
@@ -169,9 +188,16 @@ pub const SessionsUi = struct {
         return if (n < all.items.len) all.items[n] else null;
     }
 
-    /// How many sessions there are.
+    /// How many sessions there are, without the archived ones.
     pub fn total(self: *const SessionsUi) usize {
         return if (self.all) |a| a.items.len else 0;
+    }
+
+    /// Beside the title: how many are shown, and the way to the others.
+    pub fn aside(self: *const SessionsUi, buf: []u8) []const u8 {
+        const n = self.count();
+        const all = if (self.shown()) |s| s.items.len else 0;
+        return std.mem.print(buf, "{s}   {d} of {d}", .{ if (self.archived) "tab: back" else "tab: archived", n, @max(n, all) }) catch "";
     }
 
     /// Rows that match what is written.
@@ -184,7 +210,7 @@ pub const SessionsUi = struct {
     /// The `n`-th row: names first, then what was found in the words of the others.
     pub fn at(self: *const SessionsUi, n: usize) ?Item {
         const q = self.query.text();
-        const all: []const Item = if (self.all) |s| s.items else &.{};
+        const all: []const Item = if (self.shown()) |s| s.items else &.{};
         var left = n;
         for ([_]bool{ true, false }) |first| for (all) |it| {
             if (it.pinned != first or !matches(it, q)) continue;
@@ -197,13 +223,12 @@ pub const SessionsUi = struct {
             const known = for (all) |a| {
                 if (std.mem.eql(u8, a.id, it.id)) break matches(a, q);
             } else false;
-            if (known) continue;
+            // Found by its words, it is only known to be archived when it is in no list.
+            if (known or (self.archived and !has(self.old, it.id))) continue;
             if (left == 0) {
                 // The list holds all of them but those that were put away.
                 var away = it;
-                away.archived = for (all) |a| {
-                    if (std.mem.eql(u8, a.id, it.id)) break false;
-                } else self.all != null;
+                away.archived = self.archived or (self.all != null and !has(self.all, it.id));
                 return away;
             }
             left -= 1;
@@ -221,7 +246,7 @@ pub const SessionsUi = struct {
             .asked, .nothing => {},
         };
         const mark: []const u8 = if (it.pinned) "◆" else "";
-        return .{ .name = it.name, .detail = it.detail, .right = if (it.archived) "Archived" else ago(buf, it.ts, self.now_s), .ribbon = it.ribbon, .mark = mark, .head = self.headOf(it) };
+        return .{ .name = it.name, .detail = it.detail, .right = if (it.archived and !self.archived) "Archived" else ago(buf, it.ts, self.now_s), .ribbon = it.ribbon, .mark = mark, .head = self.headOf(it) };
     }
 
     fn headOf(self: *const SessionsUi, it: Item) []const u8 {
@@ -234,16 +259,23 @@ pub const SessionsUi = struct {
             .naming => "enter keeps it   esc gives up",
             .sure => "enter deletes it   esc keeps it",
             .asked => "",
-            .nothing => if (self.at(self.selected)) |it| chat_shelf.keys[@intFromBool(!wide)][@intFromBool(it.pinned)] else "esc goes back",
+            .nothing => if (self.at(self.selected)) |it| chat_shelf.keysFor(it.archived, it.pinned, wide) else "esc goes back",
         };
     }
 
     /// The list as it is drawn.
     pub fn list(self: *const SessionsUi) drawer.Drawer {
         const n = self.count();
-        return .{ .title = "Sessions", .count = n, .selected = self.selected, .name_cols = 36, .heads = if (self.apart()) 2 else 0, .empty = if (self.all == null) "Asking the daemon" else "Nothing with these words" };
+        return .{ .title = if (self.archived) "Archived sessions" else "Sessions", .count = n, .selected = self.selected, .name_cols = 36, .heads = if (self.apart()) 2 else 0, .empty = if (self.shown() == null) "Asking the daemon" else if (self.archived and self.query.text().len == 0) "Nothing is archived" else "Nothing with these words" };
     }
 };
+
+fn has(list: ?Snapshot, id: []const u8) bool {
+    const l = list orelse return false;
+    return for (l.items) |it| {
+        if (std.mem.eql(u8, it.id, id)) break true;
+    } else false;
+}
 
 fn matches(it: Item, q: []const u8) bool {
     return q.len == 0 or std.ascii.findIgnoreCase(it.name, q) != null or std.ascii.findIgnoreCase(it.detail, q) != null;
@@ -264,13 +296,13 @@ pub fn renamed(m: *Model, id: []const u8, title: []const u8) Allocator.Error!voi
 pub fn askAgain(m: *Model, ctx: *tui.app.Context(chat_stream.ChatAsyncEvent)) void {
     m.sessions.missed = true;
     m.sessions.asked_ms = m.now_ms;
-    ask(m, "", ctx);
+    ask(m, .{}, ctx);
 }
 
 /// Keeps a new list, and the name the open thread has in it when it may have been missed.
 pub fn arrived(m: *Model, snap: Snapshot) void {
     m.sessions.apply(snap);
-    if (snap.query.len > 0 or !m.sessions.missed) return;
+    if (snap.query.len > 0 or snap.archived or !m.sessions.missed) return;
     m.sessions.missed = false;
     for (snap.items) |it| if (it.named and std.mem.eql(u8, it.id, m.state.session_id)) m.setTitle(it.name);
 }
@@ -281,17 +313,20 @@ pub fn refresh(m: *Model, ctx: *tui.app.Context(chat_stream.ChatAsyncEvent)) voi
     if (!m.enable_network) return;
     if (ui.asked_ms == null or m.now_ms - ui.asked_ms.? > fresh_ms) {
         ui.asked_ms = m.now_ms;
-        ask(m, "", ctx);
+        ask(m, .{}, ctx);
+        if (ui.open and ui.archived) ask(m, .{ .archived = true }, ctx);
     }
     const typed = ui.typed_ms orelse return;
     if (!ui.open or m.now_ms - typed < pause_ms) return;
     ui.typed_ms = null;
-    if (ui.query.text().len >= min_query) ask(m, ui.query.text(), ctx);
+    if (ui.query.text().len >= min_query) ask(m, .{ .query = ui.query.text() }, ctx);
 }
 
-fn ask(m: *Model, query: []const u8, ctx: *tui.app.Context(chat_stream.ChatAsyncEvent)) void {
-    const own = m.gpa.dupe(u8, query) catch return;
-    ctx.spawn(fetchWorker, .{ m.gpa, ctx.io, m.state.endpoint, own, ctx.queue }) catch |err| {
+const Wanted = struct { query: []const u8 = "", archived: bool = false };
+
+fn ask(m: *Model, want: Wanted, ctx: *tui.app.Context(chat_stream.ChatAsyncEvent)) void {
+    const own = m.gpa.dupe(u8, want.query) catch return;
+    ctx.spawn(fetchWorker, .{ m.gpa, ctx.io, m.state.endpoint, own, want.archived, ctx.queue }) catch |err| {
         m.gpa.free(own);
         log.debug("sessions not asked for: {t}", .{err});
     };
@@ -305,6 +340,9 @@ pub fn handleKey(m: *Model, k: tui.input.KeyEvent, ctx: *tui.app.Context(chat_st
     if (try chat_shelf.handleKey(m, k, ctx)) return true;
     if (k.isCtrlC() or k.code == .escape) {
         ui.open = false;
+    } else if (k.code == .tab) {
+        ui.turn(!ui.archived);
+        refresh(m, ctx);
     } else if (k.code == .up) {
         ui.selected -|= 1;
     } else if (k.code == .down) {
@@ -353,9 +391,9 @@ pub fn openSession(m: *Model, id: []const u8, io: std.Io) Allocator.Error!void {
     chat_perms.refreshBadge(m.gpa, io, m.state, &m.sandbox_badge);
 }
 
-fn fetchWorker(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, query: []u8, queue: *Queue) void {
+fn fetchWorker(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, query: []u8, archived: bool, queue: *Queue) void {
     defer gpa.free(query);
-    var snap: Snapshot = .{ .arena = .init(gpa) };
+    var snap: Snapshot = .{ .arena = .init(gpa), .archived = archived };
     fill(&snap, io, endpoint, query) catch |err| {
         log.debug("sessions not read: {t}", .{err});
         snap.deinit();
@@ -373,9 +411,10 @@ fn fill(snap: *Snapshot, io: std.Io, endpoint: protocol.Endpoint, query: []const
         snap.items = try fromHits(a, hits.hits);
         return;
     }
-    const all = try http.getLeaky(protocol.SessionsListResponse, a, io, endpoint, "/sessions?archived=false");
+    const base = if (snap.archived) "/sessions?archived=true" else "/sessions?archived=false";
+    const all = try http.getLeaky(protocol.SessionsListResponse, a, io, endpoint, base);
     snap.items = try fromSummaries(a, all.sessions);
-    const path = std.mem.print(try a.alloc(u8, 64), "/sessions?archived=false&timeline=1&limit={d}", .{with_steps}) catch return;
+    const path = std.mem.print(try a.alloc(u8, 64), "{s}&timeline=1&limit={d}", .{ base, with_steps }) catch return;
     // The names are worth showing without their ribbons.
     const steps = http.getLeaky(protocol.SessionsListResponse, a, io, endpoint, path) catch return;
     snap.items = try withRibbons(a, snap.items, steps.sessions);
@@ -393,6 +432,7 @@ fn fromSummaries(a: Allocator, all: []const protocol.SessionSummary) Allocator.E
             .detail = s.project orelse std.Io.Dir.path.basename(s.cwd),
             .ts = if (s.updated_ts > 0) s.updated_ts else s.created_ts,
             .pinned = s.pinned,
+            .archived = s.archived,
         });
     }
     return out.toOwnedSlice(a);

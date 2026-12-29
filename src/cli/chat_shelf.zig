@@ -18,10 +18,20 @@ const Ctx = tui.app.Context(chat_stream.ChatAsyncEvent);
 const Queue = std.Io.Queue(tui.app.AppEvent(chat_stream.ChatAsyncEvent));
 
 /// The keys, on a wide window and on a narrow one, for a session that is pinned or not.
-pub const keys = [2][2][]const u8{
+const keys = [2][2][]const u8{
     .{ "enter opens it   ctrl+f pins   ctrl+r renames   ctrl+a archives   ctrl+d deletes   esc", "enter opens it   ctrl+f unpins   ctrl+r renames   ctrl+a archives   ctrl+d deletes   esc" },
     .{ "enter opens  ctrl+f pins  +r renames  +a archives  +d deletes", "enter opens  ctrl+f unpins  +r renames  +a archives  +d deletes" },
 };
+
+const keys_archived = [2][]const u8{
+    "enter opens it   ctrl+a takes it out of the archive   ctrl+r renames   ctrl+d deletes   esc",
+    "enter opens  ctrl+a takes it out  +r renames  +d deletes",
+};
+
+/// The keys for the chosen session.
+pub fn keysFor(archived: bool, pinned: bool, wide: bool) []const u8 {
+    return if (archived) keys_archived[@intFromBool(!wide)] else keys[@intFromBool(!wide)][@intFromBool(pinned)];
+}
 
 /// What can be done.
 pub const Act = enum { rename, pin, unpin, archive, restore, look, delete };
@@ -158,6 +168,13 @@ pub fn handleKey(m: *Model, k: tui.input.KeyEvent, ctx: *Ctx) Allocator.Error!bo
     return true;
 }
 
+/// Opens the list on the archived ones.
+pub fn openArchive(m: *Model, ctx: *Ctx) Allocator.Error!void {
+    if (!m.sessions.open) try @import("chat_spaces.zig").open(m, .sessions, ctx);
+    m.sessions.turn(true);
+    chat_sessions.refresh(m, ctx);
+}
+
 /// The key a command of ctrl+p stands for.
 pub fn command(m: *Model, letter: u21, ctx: *Ctx) Allocator.Error!void {
     if (m.sessions.open) _ = try handleKey(m, .{ .code = .{ .char = letter }, .mods = .{ .ctrl = true } }, ctx) else {
@@ -239,7 +256,10 @@ pub fn take(m: *Model, told: Done, ctx: *Ctx) Allocator.Error!void {
             ui.remove(done.id);
             m.setToast(.info, "Archived, ctrl+z brings it back");
         },
-        .restore => m.setToast(.info, "Back in the list"),
+        .restore => {
+            if (ui.archived) ui.remove(done.id);
+            m.setToast(.info, "Back in the list");
+        },
         .delete => {
             ui.remove(done.id);
             try gone(m, done.id, ctx.io);
@@ -306,6 +326,21 @@ test "a row is renamed in its place, and deleted only after a yes" {
     _ = try harness.send(.{ .custom = .{ .session_done = try .init(gpa, .delete, "s-2", "") } });
     try chat_test.expectNotOnPage(gpa, &harness, "Rye bread");
     try std.testing.expectEqual(2, model.sessions.count());
+
+    // Tab goes to the archived ones; one that is taken out leaves that list.
+    _ = try harness.feedBytes("\t");
+    try chat_test.expectOnPage(gpa, &harness, &.{ "Archived sessions", "Asking the daemon", "tab: back" });
+    var old = std.heap.ArenaAllocator.init(gpa);
+    const put_away = try old.allocator().dupe(chat_sessions.Item, &.{ .{ .id = "s-7", .name = "Old lamps", .archived = true, .ts = 5 }, .{ .id = "s-8", .name = "Moss", .archived = true, .ts = 4 } });
+    _ = try harness.send(.{ .custom = .{ .sessions = .{ .arena = old, .archived = true, .items = put_away } } });
+    try chat_test.expectOnPage(gpa, &harness, &.{ "Old lamps", "Moss", "2 of 2", "ctrl+a takes it out" });
+    try chat_test.expectNotOnPage(gpa, &harness, "Tides");
+    _ = try harness.send(.{ .custom = .{ .session_done = try .init(gpa, .restore, "s-7", "") } });
+    try chat_test.expectNotOnPage(gpa, &harness, "Old lamps");
+    _ = try harness.send(.{ .custom = .{ .session_done = try .init(gpa, .delete, "s-8", "") } });
+    try chat_test.expectOnPage(gpa, &harness, &.{"Nothing is archived"});
+    _ = try harness.feedBytes("\t");
+    try chat_test.expectOnPage(gpa, &harness, &.{ "Tides", "tab: archived" });
 
     // What tau refuses is said, and changes nothing.
     var no = try Done.init(gpa, .archive, "s-1", "the vault is locked");
