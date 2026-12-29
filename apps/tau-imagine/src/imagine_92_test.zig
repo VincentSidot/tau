@@ -214,7 +214,7 @@ test "#92: director asks 20 steps with 4..8 LoRA -> draws 8 and says so; quality
 
     const src1 = try mock.backend().getArtifact(gpa, "s-92", "iters/iter_01.png");
     defer gpa.free(src1);
-    const prom = try plan_helpers.promoteDraftToTargetSize(gpa, &ctx, "1", src1, null, "qwen-image-2.1", "1:1", 1328, 1328, "accepted");
+    const prom = try plan_helpers.promoteDraftToTargetSize(gpa, &ctx, "1", src1, null, "qwen-image-2.1", "1:1", 1328, 1328, "accepted", null);
     try std.testing.expect(prom == .promoted);
     try std.testing.expect(std.mem.find(u8, mock.last_image_body.?, "\"steps\":4") != null);
     try std.testing.expect(std.mem.find(u8, mock.last_image_body.?, "\"guidance\":0") != null);

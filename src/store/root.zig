@@ -689,6 +689,13 @@ pub const Store = struct {
     /// Sets an auto-generated title ONLY when `title_source != "manual"` unless `force == true`,
     /// without moving `updated_ts` (`#49`, `#57.5`).
     pub fn setAutoTitleIfNotManual(self: *Store, session_id: []const u8, title: []const u8, force: bool) Error!bool {
+        return self.setAutoTitleRefined(session_id, title, force, false);
+    }
+
+    /// Sets or refines an auto-generated title without moving `updated_ts` (`#49`, `#96`).
+    /// When `mark_refined == true`, allows updating an existing `"auto"` title exactly once
+    /// (`title_auto_refined` flips to `true`) and returns `true` only when the title text changed.
+    pub fn setAutoTitleRefined(self: *Store, session_id: []const u8, title: []const u8, force: bool, mark_refined: bool) Error!bool {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         var owned_refs = try self.loadRefsLocked(session_id);
@@ -697,14 +704,18 @@ pub const Store = struct {
             if (owned_refs.refs.title_source) |src| {
                 if (std.mem.eql(u8, src, "manual")) return false;
             }
-            if (owned_refs.refs.title != null) return false;
+            if (owned_refs.refs.title != null) {
+                if (!mark_refined or (owned_refs.refs.title_auto_refined orelse false)) return false;
+            }
         }
+        const changed = if (owned_refs.refs.title) |old| !std.mem.eql(u8, old, title) else true;
         var next_refs = owned_refs.refs;
         next_refs.title = title;
         next_refs.title_source = "auto";
+        if (mark_refined) next_refs.title_auto_refined = true;
         try self.writeRefsLocked(session_id, next_refs);
         self.summary_cache.invalidate();
-        return true;
+        return changed;
     }
 
     /// Moves the active branch's `head` pointer to `target_node_id` without deleting history.

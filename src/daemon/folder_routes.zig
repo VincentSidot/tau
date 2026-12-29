@@ -267,6 +267,7 @@ const FolderEntry = struct {
     path: []const u8,
     name: []const u8,
     git: bool,
+    link: ?[]const u8 = null,
 };
 
 const BrowseFoldersResponse = struct {
@@ -427,12 +428,14 @@ fn listDirectSubfolders(
         if (entry.kind != .directory and entry.kind != .sym_link) continue;
 
         const child_path = try joinChildPath(a, canonical, entry.name);
+        var link_target: ?[]const u8 = null;
+        var probe_path: []const u8 = child_path;
         if (entry.kind == .sym_link) {
             const real = std.Io.Dir.cwd().realPathFileAlloc(io, child_path, a) catch continue;
-            // Refuse symlinks that point outside `canonical` (`#87`).
-            if (!isStrictlyWithinDir(real, canonical)) continue;
             var probe = std.Io.Dir.cwd().openDir(io, real, .{}) catch continue;
             probe.close(io);
+            link_target = real;
+            probe_path = real;
         }
         if (out.items.len >= scan_cap) {
             more.* = true;
@@ -441,7 +444,8 @@ fn listDirectSubfolders(
         try out.append(a, .{
             .path = child_path,
             .name = try a.dupe(u8, entry.name),
-            .git = isGitDir(io, a, child_path),
+            .git = isGitDir(io, a, probe_path),
+            .link = link_target,
         });
     }
 }
@@ -485,16 +489,34 @@ fn searchFoldersRec(
         if (!show_hidden and entry.name.len > 0 and entry.name[0] == '.') continue;
 
         const child_path = try joinChildPath(a, cur_dir, entry.name);
-        const child_real = if (entry.kind == .sym_link) blk: {
+        if (entry.kind == .sym_link) {
             const real = std.Io.Dir.cwd().realPathFileAlloc(io, child_path, a) catch continue;
-            if (!isStrictlyWithinDir(real, root_canon)) continue;
             var probe = std.Io.Dir.cwd().openDir(io, real, .{}) catch continue;
             probe.close(io);
-            break :blk real;
-        } else child_path;
 
-        if (visited.contains(child_real)) continue;
-        try visited.put(a, child_real, {});
+            // Match symlink by name wherever it leads (`#95`), reporting real target in `link`.
+            if (asciiContainsIgnoreCase(entry.name, query)) {
+                if (out.items.len >= max_folder_entries) {
+                    more.* = true;
+                    return;
+                }
+                try out.append(a, .{
+                    .path = child_path,
+                    .name = try a.dupe(u8, entry.name),
+                    .git = isGitDir(io, a, real),
+                    .link = real,
+                });
+            }
+            // Descend into a symlink ONLY when it leads strictly inside `root_canon` and not yet visited (`#95`).
+            if (isStrictlyWithinDir(real, root_canon) and !visited.contains(real)) {
+                try visited.put(a, real, {});
+                try searchFoldersRec(io, a, root_canon, child_path, query, show_hidden, depth + 1, deadline_ns, visited, out, more);
+            }
+            continue;
+        }
+
+        if (visited.contains(child_path)) continue;
+        try visited.put(a, child_path, {});
 
         if (asciiContainsIgnoreCase(entry.name, query)) {
             if (out.items.len >= max_folder_entries) {

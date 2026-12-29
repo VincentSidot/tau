@@ -12,6 +12,7 @@ const v1 = @import("tools_v1.zig");
 const dstore = @import("director_store.zig");
 const iprefs = @import("image_prefs.zig");
 const plan_helpers = @import("tools_director_plan.zig");
+const sfmt = @import("source_format.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -361,13 +362,7 @@ fn execRefineImage(
     const denoise: f32 = std.math.clamp(args.denoise orelse 0.32, 0.05, 0.85);
     const parent_num = std.fmt.parseInt(u32, args.source, 10) catch null;
     const user_img = ctx.tracker.imagePrefs();
-    const eff_aspect: []const u8 = if (iprefs.isExplicit(user_img.aspect))
-        user_img.aspect.?
-    else if (parent_num) |pn|
-        (ctx.tracker.aspectForIter(pn) orelse "1:1")
-    else
-        "1:1";
-    // Preserve ALL user choices (`model`, `loras`, `seed`, `transparent`, `megapixels`/`tier`) in final refine pass (`#63.4`).
+    // Preserve ALL user choices (`model`, `loras`, `seed`, `transparent`, `megapixels`/`tier`) in final refine pass (`#63.4`, `#94`).
     const eff_loras: []const iprefs.LoraRef = user_img.loras orelse &.{};
     const eff_rgba: ?bool = user_img.transparent;
     const eff_seed: ?u64 = user_img.seed;
@@ -380,15 +375,35 @@ fn execRefineImage(
     else
         ctx.caps.default_image_model;
 
-    const target_sz = iprefs.resolveTargetSize(ctx.caps, eff_model, eff_aspect, user_img.tier, user_img.megapixels, false);
-    const out_w: u32 = if (user_img.megapixels != null or iprefs.isExplicit(user_img.aspect))
-        (if (target_sz) |sz| sz.width else (args.width orelse 1328))
-    else
-        (args.width orelse (if (target_sz) |sz| sz.width else 1328));
-    const out_h: u32 = if (user_img.megapixels != null or iprefs.isExplicit(user_img.aspect))
-        (if (target_sz) |sz| sz.height else (args.height orelse 1328))
-    else
-        (args.height orelse (if (target_sz) |sz| sz.height else 1328));
+    var src_sz: sfmt.EditSizeResult = .{ .width = 1328, .height = 1328 };
+    var aspect_from_source = false;
+    var eff_aspect: []const u8 = "1:1";
+    var out_w: u32 = args.width orelse 1328;
+    var out_h: u32 = args.height orelse 1328;
+    var target_sz: ?iprefs.ResolvedSize = null;
+    if (iprefs.isExplicit(user_img.aspect)) {
+        eff_aspect = user_img.aspect.?;
+        target_sz = iprefs.resolveTargetSize(ctx.caps, eff_model, eff_aspect, user_img.tier, user_img.megapixels, false);
+        if (target_sz) |sz| {
+            out_w = sz.width;
+            out_h = sz.height;
+        }
+    } else if (sfmt.readImageDimensions(src_bytes)) |dims| {
+        // `#97`: Keep real visible source proportions (never fall back to 1:1!).
+        src_sz = sfmt.resolveEditSize(ctx.caps, eff_model, dims.width, dims.height, user_img.megapixels, user_img.tier, null, false);
+        out_w = if (args.width != null and user_img.megapixels == null) args.width.? else src_sz.width;
+        out_h = if (args.height != null and user_img.megapixels == null) args.height.? else src_sz.height;
+        eff_aspect = src_sz.aspectLabel();
+        aspect_from_source = true;
+        try dstore.recordPlanAspectFrom(gpa, ctx.backend, ctx.session_id, "source");
+    } else {
+        eff_aspect = if (parent_num) |pn| (ctx.tracker.aspectForIter(pn) orelse "1:1") else "1:1";
+        target_sz = iprefs.resolveTargetSize(ctx.caps, eff_model, eff_aspect, user_img.tier, user_img.megapixels, false);
+        if (target_sz) |sz| {
+            out_w = if (user_img.megapixels != null) sz.width else (args.width orelse sz.width);
+            out_h = if (user_img.megapixels != null) sz.height else (args.height orelse sz.height);
+        }
+    }
 
     const base_desc = if (desc.len > 0) desc else "high-detail photograph preserving all existing details";
     const ref_prompt = try iprefs.injectLoraTriggerWords(gpa, base_desc, ctx.caps, eff_loras);
@@ -499,6 +514,7 @@ fn execRefineImage(
         .prompt = ref_prompt,
         .model = rec_model,
         .aspect = eff_aspect,
+        .aspect_from = if (aspect_from_source) "source" else null,
         .tier = if (iprefs.isExplicit(user_img.tier)) user_img.tier.? else "full",
         .w = rec_w,
         .h = rec_h,
@@ -710,18 +726,12 @@ fn execFinishImagine(
             cur_w = wv.record.w;
             cur_h = wv.record.h;
         }
-        if (art.png.readPngDimensions(bytes)) |dims| {
+        if (sfmt.readImageDimensions(bytes)) |dims| {
             if (cur_w == 0 or cur_h == 0 or dims.width > 16) {
                 cur_w = dims.width;
                 cur_h = dims.height;
             }
         }
-        const eff_aspect: []const u8 = if (iprefs.isExplicit(user_img.aspect))
-            user_img.aspect.?
-        else if (win_ver_opt) |wv|
-            (wv.record.aspect orelse "1:1")
-        else
-            "1:1";
         const eff_model: ?[]const u8 = if (iprefs.isExplicit(user_img.model))
             user_img.model
         else if (win_ver_opt) |wv|
@@ -729,9 +739,36 @@ fn execFinishImagine(
         else
             (iprefs.pickAutoModelForPrefs(ctx.caps, user_img) orelse ctx.caps.default_image_model);
 
-        if (iprefs.resolveTargetSize(ctx.caps, eff_model, eff_aspect, user_img.tier, user_img.megapixels, false)) |target_sz| {
+        var prom_src_sz: sfmt.EditSizeResult = .{ .width = 0, .height = 0 };
+        var prom_w: u32 = 0;
+        var prom_h: u32 = 0;
+        var eff_aspect: []const u8 = "1:1";
+        var aspect_from_source = false;
+        if (iprefs.isExplicit(user_img.aspect)) {
+            eff_aspect = user_img.aspect.?;
+            if (iprefs.resolveTargetSize(ctx.caps, eff_model, eff_aspect, user_img.tier, user_img.megapixels, false)) |sz| {
+                prom_w = sz.width;
+                prom_h = sz.height;
+            }
+        } else if (cur_w > 0 and cur_h > 0) {
+            const prom_tier: []const u8 = if (iprefs.isExplicit(user_img.tier)) user_img.tier.? else "full";
+            prom_src_sz = sfmt.resolveEditSize(ctx.caps, eff_model, cur_w, cur_h, user_img.megapixels, prom_tier, null, false);
+            prom_w = prom_src_sz.width;
+            prom_h = prom_src_sz.height;
+            eff_aspect = prom_src_sz.aspectLabel();
+            aspect_from_source = true;
+            try dstore.recordPlanAspectFrom(gpa, ctx.backend, ctx.session_id, "source");
+        } else {
+            eff_aspect = if (win_ver_opt) |wv| (wv.record.aspect orelse "1:1") else "1:1";
+            if (iprefs.resolveTargetSize(ctx.caps, eff_model, eff_aspect, user_img.tier, user_img.megapixels, false)) |sz| {
+                prom_w = sz.width;
+                prom_h = sz.height;
+            }
+        }
+
+        if (prom_w > 0 and prom_h > 0) {
             const cur_px = @as(u64, cur_w) * cur_h;
-            const tgt_px = @as(u64, target_sz.width) * target_sz.height;
+            const tgt_px = @as(u64, prom_w) * prom_h;
             if (cur_px > 0 and cur_px * 100 < tgt_px * 85) {
                 const prom = try plan_helpers.promoteDraftToTargetSize(
                     gpa,
@@ -741,9 +778,10 @@ fn execFinishImagine(
                     if (win_ver_opt) |wv| wv.record else null,
                     eff_model,
                     eff_aspect,
-                    target_sz.width,
-                    target_sz.height,
+                    prom_w,
+                    prom_h,
                     eff_reason,
+                    if (aspect_from_source) "source" else null,
                 );
                 switch (prom) {
                     .promoted => |p| {
@@ -766,7 +804,7 @@ fn execFinishImagine(
                         return .{
                             .output = try gpa.print(
                                 "finished (kept {d}x{d} draft as final.png — tell the user): could not render chosen size {d}x{d} ({s})\nstop_reason: {s}\nsummary: {s}",
-                                .{ cur_w, cur_h, target_sz.width, target_sz.height, reason_msg, eff_reason, parsed.value.summary },
+                                .{ cur_w, cur_h, prom_w, prom_h, reason_msg, eff_reason, parsed.value.summary },
                             ),
                             .exit_code = 0,
                         };

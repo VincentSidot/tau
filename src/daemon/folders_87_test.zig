@@ -321,7 +321,8 @@ test "#87: cwd validation (missing, file, relative, ~/x, escaping symlink, unrea
     try std.testing.expect(std.mem.find(u8, br_body, "\"name\":\"beta\",\"git\":false") != null);
     try std.testing.expect(std.mem.find(u8, br_body, "readme.md") == null);
     try std.testing.expect(std.mem.find(u8, br_body, ".secret") == null);
-    try std.testing.expect(std.mem.find(u8, br_body, "escape_link") == null);
+    // `#95`: symlinks to openable folders are listed wherever they lead, with `"link":"<real path>"`.
+    try std.testing.expect(std.mem.find(u8, br_body, "escape_link") != null);
     try std.testing.expect(std.mem.find(u8, br_body, "inside_link") != null);
 
     // With `hidden=1`, `.secret` appears.

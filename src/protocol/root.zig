@@ -199,9 +199,11 @@ pub const SessionRefs = struct {
     neutrino_ns: []const u8,
     created_ts: i64,
     client_tools: []const ClientToolDef = &.{},
-    /// Optional UI session metadata persisted inside `<sid>.refs.json(.enc)` (`#49`).
+    /// Optional UI session metadata persisted inside `<sid>.refs.json(.enc)` (`#49`, `#96`).
     title: ?[]const u8 = null,
     title_source: ?[]const u8 = null,
+    /// True once the automatic title has had its one-time post-turn-3 second look (`#96`).
+    title_auto_refined: ?bool = null,
     project: ?[]const u8 = null,
     ui_pinned: ?bool = null,
     archived: ?bool = null,

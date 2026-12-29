@@ -127,30 +127,129 @@ pub fn handleAutoTitle(
     try routes.respondJson(d.gpa, req, .ok, summary);
 }
 
-/// Stateless low-priority auto-title generator (never touches session KV prefix, `#49`).
+const TitleExchange = struct {
+    user: []const u8,
+    assistant: []const u8 = "",
+};
+
+fn isAsyncTaskNode(n: protocol.SessionNode) bool {
+    if (n.source) |src| {
+        if (std.mem.eql(u8, src, "task")) return true;
+    }
+    return false;
+}
+
+fn collectHumanExchanges(a: Allocator, nodes: []const protocol.SessionNode) Allocator.Error![]TitleExchange {
+    var list: std.ArrayList(TitleExchange) = .empty;
+    errdefer list.deinit(a);
+    var in_task_turn = false;
+    for (nodes) |n| {
+        if (n.kind == .user) {
+            if (isAsyncTaskNode(n)) {
+                in_task_turn = true;
+                continue;
+            }
+            in_task_turn = false;
+            const txt = std.mem.trim(u8, n.content orelse "", " \t\r\n");
+            if (txt.len > 0) {
+                try list.append(a, .{ .user = txt });
+            }
+        } else if (n.kind == .assistant and !in_task_turn and list.items.len > 0) {
+            const txt = std.mem.trim(u8, n.content orelse "", " \t\r\n");
+            if (txt.len > 0) {
+                list.items[list.items.len - 1].assistant = txt;
+            }
+        }
+    }
+    return list.toOwnedSlice(a);
+}
+
+fn buildTitlePromptAlloc(
+    gpa: Allocator,
+    exchanges: []const TitleExchange,
+    current_title: ?[]const u8,
+    whole_thread: bool,
+) Allocator.Error![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(gpa);
+
+    if (!whole_thread or exchanges.len <= 1) {
+        const ex = exchanges[0];
+        const u_clip = protocol.truncateUtf8(ex.user, 300);
+        const a_clip = protocol.truncateUtf8(ex.assistant, 300);
+        try buf.print(gpa, "User: {s}\nAssistant: {s}\n", .{ u_clip, a_clip });
+    } else {
+        // First message + last exchanges on the open branch, clipped to ~1500 chars total (`#96`).
+        const max_context_bytes: usize = 1500;
+        var used: usize = 0;
+
+        const first_u = protocol.truncateUtf8(exchanges[0].user, 280);
+        const first_a = protocol.truncateUtf8(exchanges[0].assistant, 180);
+        try buf.print(gpa, "First message — User: {s}\n", .{first_u});
+        used += first_u.len + 24;
+        if (first_a.len > 0) {
+            try buf.print(gpa, "Assistant: {s}\n", .{first_a});
+            used += first_a.len + 12;
+        }
+
+        const tail_start: usize = if (exchanges.len > 5) exchanges.len - 4 else 1;
+        const tail_count: usize = exchanges.len - tail_start;
+        if (tail_count > 0 and used < max_context_bytes) {
+            const rem = max_context_bytes - used;
+            const per_ex = @max(@as(usize, 120), rem / tail_count);
+            const u_cap = (per_ex * 3) / 5;
+            const a_cap = per_ex - u_cap;
+            try buf.appendSlice(gpa, "\nRecent exchanges:\n");
+            for (exchanges[tail_start..]) |ex| {
+                if (buf.items.len >= max_context_bytes) break;
+                const uc = protocol.truncateUtf8(ex.user, u_cap);
+                try buf.print(gpa, "User: {s}\n", .{uc});
+                if (ex.assistant.len > 0 and buf.items.len < max_context_bytes) {
+                    const ac = protocol.truncateUtf8(ex.assistant, a_cap);
+                    try buf.print(gpa, "Assistant: {s}\n", .{ac});
+                }
+            }
+        }
+    }
+
+    if (current_title) |cur| {
+        if (cur.len > 0) {
+            try buf.print(gpa, "\nCurrent title: \"{s}\"\nWrite a better, concise 3-6 word session title reflecting the actual topic of the thread, in the same language. Reply with the title ONLY.", .{cur});
+            return buf.toOwnedSlice(gpa);
+        }
+    }
+    try buf.appendSlice(gpa, "\nWrite a concise 3-6 word session title in the same language. Reply with the title ONLY.");
+    return buf.toOwnedSlice(gpa);
+}
+
+/// Stateless low-priority auto-title generator (never touches session KV prefix, `#49`, `#96`).
+/// - Initial automatic title runs after the 1st human turn when `title == null`.
+/// - Automatic second look runs ONCE after the 3rd human turn when `title_source` is still `"auto"`.
+/// - `force == true` always reads the active branch (first message + last exchanges) and improves on the present title.
 pub fn generateAndSaveAutoTitle(d: *daemon_mod.Daemon, sid: []const u8, force: bool) bool {
     var refs = d.engine.store.loadRefs(sid) catch return false;
     defer refs.deinit();
+
+    const already_refined = refs.refs.title_auto_refined orelse false;
     if (!force) {
         if (refs.refs.title_source) |ts| if (std.mem.eql(u8, ts, "manual")) return false;
-        if (refs.refs.title != null) return false;
+        if (refs.refs.title != null and already_refined) return false;
     }
 
-    var all = d.engine.store.loadAllNodes(sid) catch return false;
-    defer all.deinit();
+    var branch = d.engine.store.linearizeHead(sid) catch return false;
+    defer branch.deinit();
 
-    var user_msg: []const u8 = "";
-    var asst_msg: []const u8 = "";
-    for (all.nodes) |n| {
-        if (n.kind == .user and user_msg.len == 0) user_msg = n.content orelse "";
-        if (n.kind == .assistant and asst_msg.len == 0) asst_msg = n.content orelse "";
-        if (user_msg.len > 0 and asst_msg.len > 0) break;
-    }
-    if (user_msg.len == 0) return false;
+    var arena = std.heap.ArenaAllocator.init(d.gpa);
+    defer arena.deinit();
+    const exchanges = collectHumanExchanges(arena.allocator(), branch.nodes) catch return false;
+    if (exchanges.len == 0) return false;
 
-    const u_clip = protocol.truncateUtf8(user_msg, 300);
-    const a_clip = protocol.truncateUtf8(asst_msg, 300);
-    const prompt = d.gpa.print("User: {s}\nAssistant: {s}\n\nWrite a concise 3-6 word session title in the same language. Reply with the title ONLY.", .{ u_clip, a_clip }) catch return false;
+    const is_second_look = !force and refs.refs.title != null;
+    if (is_second_look and exchanges.len < 3) return false;
+
+    const mark_refined = is_second_look or exchanges.len >= 3;
+    const whole_thread = force or is_second_look;
+    const prompt = buildTitlePromptAlloc(d.gpa, exchanges, if (whole_thread) refs.refs.title else null, whole_thread) catch return false;
     defer d.gpa.free(prompt);
 
     const nodes = [_]protocol.SessionNode{
@@ -171,7 +270,7 @@ pub fn generateAndSaveAutoTitle(d: *daemon_mod.Daemon, sid: []const u8, force: b
 
     const cleaned = (store_mod.meta.sanitizeAutoTitle(d.gpa, res.content) catch return false) orelse return false;
     defer d.gpa.free(cleaned);
-    const saved = d.engine.store.setAutoTitleIfNotManual(sid, cleaned, force) catch false;
+    const saved = d.engine.store.setAutoTitleRefined(sid, cleaned, force, mark_refined) catch false;
     if (saved) d.notify.emitSession("session_updated", sid, cleaned);
     return saved;
 }

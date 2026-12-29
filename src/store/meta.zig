@@ -139,7 +139,10 @@ pub fn applyPatch(refs: protocol.SessionRefs, patch: MetadataPatch) protocol.Ses
     var next = refs;
     switch (patch.title) {
         .keep => {},
-        .clear => next.title = null,
+        .clear => {
+            next.title = null;
+            next.title_auto_refined = null;
+        },
         .set => |v| next.title = v,
     }
     switch (patch.title_source) {

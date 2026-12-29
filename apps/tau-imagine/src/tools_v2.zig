@@ -8,6 +8,8 @@ const dc = @import("daemon_client.zig");
 const art = @import("artifacts.zig");
 const v1 = @import("tools_v1.zig");
 const dstore = @import("director_store.zig");
+const iprefs = @import("image_prefs.zig");
+const sfmt = @import("source_format.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -93,15 +95,26 @@ fn execComposeLayers(
     var owned_harm: ?[]u8 = null;
     defer if (owned_harm) |h| gpa.free(h);
 
+    const user_img = ctx.tracker.imagePrefs();
+    var out_w: u32 = canvas.width;
+    var out_h: u32 = canvas.height;
+    var comp_aspect_buf: [32]u8 = undefined;
+    var comp_aspect: []const u8 = sfmt.formatAspectLabel(&comp_aspect_buf, canvas.width, canvas.height);
+    var comp_aspect_from: ?[]const u8 = "source";
+
     if (args.harmonize_denoise) |hd| {
         const den = std.math.clamp(hd, 0.10, 0.45);
+        const hsz = sfmt.resolveEditSize(ctx.caps, user_img.model, canvas.width, canvas.height, user_img.megapixels, user_img.tier, null, false);
+        out_w = hsz.width;
+        out_h = hsz.height;
+        comp_aspect = sfmt.formatAspectLabel(&comp_aspect_buf, out_w, out_h);
         const uri = try art.encodePngDataUri(gpa, comp_png);
         defer gpa.free(uri);
         var body: std.ArrayList(u8) = .empty;
         defer body.deinit(gpa);
         try body.appendSlice(gpa, "{\"prompt\":");
         try protocol.appendJsonString(gpa, &body, args.prompt orelse "harmonize lighting, shadows, and color grading seamlessly while preserving exact placement and identity of every subject");
-        try body.print(gpa, ",\"denoise\":{d:.3},\"images\":[", .{den});
+        try body.print(gpa, ",\"width\":{d},\"height\":{d},\"denoise\":{d:.3},\"images\":[", .{ out_w, out_h, den });
         try protocol.appendJsonString(gpa, &body, uri);
         try body.appendSlice(gpa, "]}");
         if (ctx.backend.postImage(gpa, true, body.items) catch null) |resp| {
@@ -109,8 +122,11 @@ fn execComposeLayers(
             if (art.extractFirstPngFromResp(gpa, resp)) |h_png| {
                 owned_harm = h_png;
                 final_png = h_png;
+                try dstore.recordPlanAspectFrom(gpa, ctx.backend, ctx.session_id, "source");
             }
         }
+    } else {
+        comp_aspect_from = null;
     }
 
     const next_n = try art.nextArtifactIndex(gpa, ctx.backend, ctx.session_id, "iters");
@@ -125,8 +141,10 @@ fn execComposeLayers(
         .parents = parents_list.items,
         .prompt = args.prompt orelse "",
         .model = if (owned_harm != null) "qwen-image-2.1-turbo" else "cpu-composite",
-        .w = canvas.width,
-        .h = canvas.height,
+        .aspect = comp_aspect,
+        .aspect_from = comp_aspect_from,
+        .w = out_w,
+        .h = out_h,
         .depth = 0,
         .status = "candidate",
     }, .{ .emit_null_optional_fields = false });
@@ -134,7 +152,7 @@ fn execComposeLayers(
     const iter_n = art.saveIteration(gpa, ctx.backend, ctx.session_id, next_n, final_png, comp_meta) catch |err| {
         return .{ .output = try gpa.print("error: failed to save composite iteration: {t}", .{err}), .exit_code = 1 };
     };
-    try ctx.tracker.record(gpa, iter_n, args.prompt orelse "", 0, canvas.width, canvas.height, null);
+    try ctx.tracker.record(gpa, iter_n, args.prompt orelse "", 0, out_w, out_h, null);
 
     const imgs = try gpa.alloc([]u8, 1);
     errdefer gpa.free(imgs);
@@ -232,14 +250,37 @@ fn execMergeCandidates(
     const ub = try art.encodePngDataUri(gpa, rb);
     defer gpa.free(ub);
 
+    const user_img = ctx.tracker.imagePrefs();
+    const eff_model: ?[]const u8 = if (iprefs.isExplicit(user_img.model)) user_img.model else args.model;
+    var merge_w: u32 = 1024;
+    var merge_h: u32 = 1024;
+    var merge_aspect: ?[]const u8 = null;
+    var merge_src_sz: sfmt.EditSizeResult = .{ .width = 1024, .height = 1024 };
+    var merge_aspect_from: ?[]const u8 = null;
+    if (iprefs.isExplicit(user_img.aspect)) {
+        merge_aspect = user_img.aspect.?;
+        if (iprefs.resolveTargetSize(ctx.caps, eff_model, merge_aspect.?, user_img.tier, user_img.megapixels, false)) |sz| {
+            merge_w = sz.width;
+            merge_h = sz.height;
+        }
+    } else if (sfmt.readImageDimensions(ra)) |dims| {
+        merge_src_sz = sfmt.resolveEditSize(ctx.caps, eff_model, dims.width, dims.height, user_img.megapixels, user_img.tier, null, false);
+        merge_w = merge_src_sz.width;
+        merge_h = merge_src_sz.height;
+        merge_aspect = merge_src_sz.aspectLabel();
+        merge_aspect_from = "source";
+        try dstore.recordPlanAspectFrom(gpa, ctx.backend, ctx.session_id, "source");
+    }
+
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(gpa);
     try body.appendSlice(gpa, "{\"prompt\":");
     try protocol.appendJsonString(gpa, &body, args.instructions);
-    if (args.model) |m| {
+    if (eff_model) |m| {
         try body.appendSlice(gpa, ",\"model\":");
         try protocol.appendJsonString(gpa, &body, m);
     }
+    try body.print(gpa, ",\"width\":{d},\"height\":{d}", .{ merge_w, merge_h });
     if (args.seed) |sd| try body.print(gpa, ",\"seed\":{d}", .{sd});
     try body.appendSlice(gpa, ",\"images\":[");
     try protocol.appendJsonString(gpa, &body, ua);
@@ -264,9 +305,11 @@ fn execMergeCandidates(
         .op = "merge",
         .parents = &args.sources,
         .prompt = args.instructions,
-        .model = args.model orelse "qwen-image-2.1-turbo",
-        .w = 1024,
-        .h = 1024,
+        .model = eff_model orelse "qwen-image-2.1-turbo",
+        .aspect = merge_aspect,
+        .aspect_from = merge_aspect_from,
+        .w = merge_w,
+        .h = merge_h,
         .seed = if (args.seed) |sd| @intCast(sd) else 0,
         .depth = 1,
         .status = "candidate",
@@ -275,7 +318,7 @@ fn execMergeCandidates(
     const iter_n = art.saveIteration(gpa, ctx.backend, ctx.session_id, next_n, out_png, merge_meta) catch |err| {
         return .{ .output = try gpa.print("error: failed to save merged iteration: {t}", .{err}), .exit_code = 1 };
     };
-    try ctx.tracker.record(gpa, iter_n, args.instructions, args.seed orelse 0, 1024, 1024, null);
+    try ctx.tracker.record(gpa, iter_n, args.instructions, args.seed orelse 0, merge_w, merge_h, null);
     const imgs = try gpa.alloc([]u8, 1);
     errdefer gpa.free(imgs);
     imgs[0] = try art.encodePngDataUri(gpa, out_png);

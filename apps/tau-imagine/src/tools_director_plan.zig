@@ -181,6 +181,7 @@ pub fn promoteDraftToTargetSize(
     target_w: u32,
     target_h: u32,
     eff_reason: []const u8,
+    aspect_from: ?[]const u8,
 ) Allocator.Error!PromoteOutcome {
     const src_uri = try art.encodePngDataUri(gpa, src_bytes);
     defer gpa.free(src_uri);
@@ -283,6 +284,7 @@ pub fn promoteDraftToTargetSize(
         .prompt = ref_prompt,
         .model = eff_model orelse (ctx.caps.default_image_model orelse "unknown"),
         .aspect = eff_aspect,
+        .aspect_from = aspect_from,
         .tier = "full",
         .w = out_w,
         .h = out_h,

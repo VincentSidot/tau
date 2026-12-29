@@ -12,6 +12,7 @@ const iprefs = @import("image_prefs.zig");
 const pwriter = @import("prompt_writer.zig");
 const ierr = @import("image_errors.zig");
 const plan_helpers = @import("tools_director_plan.zig");
+const sfmt = @import("source_format.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -352,6 +353,7 @@ fn execGenerateOrEdit(
         region: ?[4]u32 = null,
         aspect: ?[]const u8 = null,
         tier: ?[]const u8 = null,
+        megapixels: ?f64 = null,
         width: ?u32 = null,
         height: ?u32 = null,
         seed: ?u64 = null,
@@ -478,57 +480,6 @@ fn execGenerateOrEdit(
     else
         "full";
 
-    var eff_parent_iter = primary_parent_iter;
-    const parent_aspect: ?[]const u8 = if (is_edit) blk: {
-        if (eff_parent_iter) |pid| break :blk ctx.tracker.aspectForIter(pid);
-        break :blk null;
-    } else null;
-
-    var eff_aspect: ?[]const u8 = null;
-    if (iprefs.isExplicit(user_img.aspect)) {
-        eff_aspect = user_img.aspect.?;
-        if (args.region == null) {
-            if (args.aspect) |aa| {
-                if (!std.mem.eql(u8, aa, eff_aspect.?)) {
-                    try user_notes.print(gpa, " (format {s} chosen by the user)", .{eff_aspect.?});
-                }
-            } else if (args.width != null or args.height != null) {
-                try user_notes.print(gpa, " (format {s} chosen by the user)", .{eff_aspect.?});
-            }
-        }
-    } else if (iprefs.isExplicit(args.aspect)) {
-        eff_aspect = args.aspect.?;
-    } else if (parent_aspect) |pa| {
-        eff_aspect = pa;
-    } else if (args.width == null and args.height == null) {
-        eff_aspect = "1:1";
-    }
-
-    var req_w: u32 = args.width orelse 1024;
-    var req_h: u32 = args.height orelse 1024;
-    var preset_steps: ?u32 = null;
-    if (eff_aspect) |asp| {
-        if (iprefs.resolveTargetSize(ctx.caps, eff_model, asp, eff_tier, user_img.megapixels, is_draft_call)) |sz| {
-            req_w = sz.width;
-            req_h = sz.height;
-            preset_steps = sz.steps;
-        }
-    }
-    // Resolve effective `steps` & `guidance` enforcing combined LoRA ranges and `quality` (`#92`).
-    const draw_p = try iprefs.lora_ranges.resolveForDraw(
-        gpa,
-        ctx.caps,
-        eff_loras,
-        eff_model,
-        preset_steps,
-        eff_accel,
-        user_img.steps,
-        user_img.guidance,
-        args.steps,
-        args.guidance,
-        &user_notes,
-    );
-
     var ref_uris: std.ArrayList([]u8) = .empty;
     defer {
         for (ref_uris.items) |u| gpa.free(u);
@@ -556,6 +507,77 @@ fn execGenerateOrEdit(
         }
     }
 
+    var eff_parent_iter = primary_parent_iter;
+    var req_w: u32 = args.width orelse 1024;
+    var req_h: u32 = args.height orelse 1024;
+    var preset_steps: ?u32 = null;
+    var eff_aspect: ?[]const u8 = null;
+    var src_edit_size: sfmt.EditSizeResult = .{ .width = 1024, .height = 1024 };
+    var aspect_from_source = false;
+
+    if (iprefs.isExplicit(user_img.aspect)) {
+        eff_aspect = user_img.aspect.?;
+        if (args.region == null) {
+            if (args.aspect) |aa| {
+                if (!std.mem.eql(u8, aa, eff_aspect.?)) try user_notes.print(gpa, " (format {s} chosen by the user)", .{eff_aspect.?});
+            } else if (args.width != null or args.height != null) {
+                try user_notes.print(gpa, " (format {s} chosen by the user)", .{eff_aspect.?});
+            }
+        }
+    } else if (iprefs.isExplicit(args.aspect)) {
+        eff_aspect = args.aspect.?;
+    } else if (is_edit) {
+        // `#97`: Edit keeps real visible proportions of the first source (PNG/JPEG+EXIF/WebP), never 1:1!
+        const src_dims: ?sfmt.ImageDims = if (primary_src_bytes) |pb|
+            sfmt.readImageDimensions(pb)
+        else if (eff_parent_iter) |pid|
+            (if (ctx.tracker.iterDims(pid)) |d| .{ .width = d.w, .height = d.h } else null)
+        else
+            null;
+        if (src_dims) |dims| {
+            const dir_mp: ?f64 = if (args.megapixels) |mp| (if (std.math.isFinite(mp) and mp >= 0.25) mp else null) else null;
+            src_edit_size = sfmt.resolveEditSize(ctx.caps, eff_model, dims.width, dims.height, user_img.megapixels, user_img.tier, dir_mp, is_draft_call);
+            req_w = src_edit_size.width;
+            req_h = src_edit_size.height;
+            eff_aspect = src_edit_size.aspectLabel();
+            aspect_from_source = true;
+            if (src_edit_size.ratio_clamped) {
+                try user_notes.print(gpa, " (source narrower/wider than model max_ratio; nearest allowed format {s}, aspect_from=source)", .{eff_aspect.?});
+            } else {
+                try user_notes.print(gpa, " (kept source proportions {s}, aspect_from=source)", .{eff_aspect.?});
+            }
+            try dstore.recordPlanAspectFrom(gpa, ctx.backend, ctx.session_id, "source");
+        } else if (eff_parent_iter) |pid| {
+            eff_aspect = ctx.tracker.aspectForIter(pid);
+        }
+    } else if (args.width == null and args.height == null) {
+        eff_aspect = "1:1";
+    }
+
+    if (!aspect_from_source) {
+        if (eff_aspect) |asp| {
+            if (iprefs.resolveTargetSize(ctx.caps, eff_model, asp, eff_tier, user_img.megapixels, is_draft_call)) |sz| {
+                req_w = sz.width;
+                req_h = sz.height;
+                preset_steps = sz.steps;
+            }
+        }
+    }
+    // Resolve effective `steps` & `guidance` enforcing combined LoRA ranges and `quality` (`#92`).
+    const draw_p = try iprefs.lora_ranges.resolveForDraw(
+        gpa,
+        ctx.caps,
+        eff_loras,
+        eff_model,
+        preset_steps,
+        eff_accel,
+        user_img.steps,
+        user_img.guidance,
+        args.steps,
+        args.guidance,
+        &user_notes,
+    );
+
     // `#74.1` & `#74.2`: Region edit MUST match the exact source pixel dimensions (fitting non-16-multiple sources first).
     // `aspect`, `tier`, and `megapixels` do NOT apply to region edits; final upscaling happens at `finish_imagine`.
     var region_matched_source = false;
@@ -564,7 +586,7 @@ fn execGenerateOrEdit(
     if (is_edit and args.region != null and primary_src_bytes != null) {
         var src_w: u32 = 0;
         var src_h: u32 = 0;
-        if (art.png.readPngDimensions(primary_src_bytes.?)) |dims| {
+        if (sfmt.readImageDimensions(primary_src_bytes.?)) |dims| {
             src_w = dims.width;
             src_h = dims.height;
         } else if (eff_parent_iter) |pid| {
@@ -634,8 +656,8 @@ fn execGenerateOrEdit(
                 }
             }
         }
-        // User aspect always wins; writer's suggested aspect applies only if user & model left it auto (never overrides region size).
-        if (!region_matched_source and !iprefs.isExplicit(user_img.aspect) and !iprefs.isExplicit(args.aspect) and parent_aspect == null) {
+        // User aspect always wins; for edits the prompt writer has NO say in format (`#97`).
+        if (!is_edit and !region_matched_source and !iprefs.isExplicit(user_img.aspect) and !iprefs.isExplicit(args.aspect)) {
             if (written_opt.?.aspect) |wa| {
                 if (iprefs.resolveTargetSize(ctx.caps, eff_model, wa, eff_tier, user_img.megapixels, is_draft_call)) |sz| {
                     eff_aspect = wa;
@@ -853,6 +875,7 @@ fn execGenerateOrEdit(
             .guide = used_guide,
             .model = model_used,
             .aspect = eff_aspect,
+            .aspect_from = if (aspect_from_source) "source" else null,
             .tier = eff_tier,
             .w = if (out_w > 0) @intCast(out_w) else req_w,
             .h = if (out_h > 0) @intCast(out_h) else req_h,

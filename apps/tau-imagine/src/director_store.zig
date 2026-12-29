@@ -166,6 +166,8 @@ pub const PlanRecord = struct {
     guidance_reason: ?[]const u8 = null,
     /// Optional prompt-guide provenance recorded when fallback `"generic"` is used (`#65`).
     guide: ?[]const u8 = null,
+    /// Set to `"source"` when an edit/refine kept the source picture's framing (`#97`).
+    aspect_from: ?[]const u8 = null,
 };
 
 /// Guide provenance recorded on `VersionRecord` when the prompt writer ran (`#61`, `#65`).
@@ -243,6 +245,8 @@ pub const VersionRecord = struct {
     guide: ?GuideRef = null,
     model: []const u8 = "unknown",
     aspect: ?[]const u8 = null,
+    /// Set to `"source"` when this edit kept the source picture's proportions (`#97`).
+    aspect_from: ?[]const u8 = null,
     tier: ?[]const u8 = null,
     w: u32 = 1024,
     h: u32 = 1024,
@@ -410,6 +414,38 @@ pub fn resolvePlanDrawParams(
         null,
         null,
     );
+}
+
+/// Records `aspect_from` (e.g. `"source"`) on `plan.json` so `GET /sessions/:id/plan` reflects
+/// when an edit kept the source picture's proportions (`#97`).
+pub fn recordPlanAspectFrom(
+    gpa: Allocator,
+    backend: dc.Backend,
+    sid: []const u8,
+    aspect_from: ?[]const u8,
+) Allocator.Error!void {
+    if (try loadPlan(gpa, backend, sid)) |plan_val| {
+        var plan = plan_val;
+        defer plan.deinit();
+        const same = if (plan.record.aspect_from) |old|
+            (if (aspect_from) |nf| std.mem.eql(u8, old, nf) else false)
+        else
+            aspect_from == null;
+        if (same) return;
+        var updated = plan.record;
+        updated.aspect_from = aspect_from;
+        savePlan(gpa, backend, sid, updated) catch |err| {
+            std.log.scoped(.imagine).debug("recordPlanAspectFrom savePlan failed: {t}", .{err});
+        };
+    } else if (aspect_from != null) {
+        savePlan(gpa, backend, sid, .{
+            .v = 1,
+            .request = "",
+            .aspect_from = aspect_from,
+        }) catch |err| {
+            std.log.scoped(.imagine).debug("recordPlanAspectFrom initial plan save failed: {t}", .{err});
+        };
+    }
 }
 
 /// Replaces `image` preferences in `plan.json` (preserving `limits` and `checklist`)
@@ -835,6 +871,7 @@ fn parseVersionFlexible(a: Allocator, fallback_n: u32, raw_json: []const u8) ?Ve
         guide: ?GuideRef = null,
         model: []const u8 = "unknown",
         aspect: ?[]const u8 = null,
+        aspect_from: ?[]const u8 = null,
         tier: ?[]const u8 = null,
         w: ?u32 = null,
         h: ?u32 = null,
@@ -870,6 +907,7 @@ fn parseVersionFlexible(a: Allocator, fallback_n: u32, raw_json: []const u8) ?Ve
         .guide = f.guide,
         .model = f.model,
         .aspect = f.aspect,
+        .aspect_from = f.aspect_from,
         .tier = f.tier,
         .w = f.w orelse f.width orelse 1024,
         .h = f.h orelse f.height orelse 1024,

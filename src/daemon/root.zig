@@ -763,6 +763,7 @@ test {
     _ = @import("mcp_86_test.zig");
     _ = @import("dictated_85_test.zig");
     _ = @import("folders_87_test.zig");
+    _ = @import("folders_titles_95_96_test.zig");
     _ = @import("private_91_test.zig");
     _ = @import("media_routes.zig");
     _ = @import("vault_routes.zig");
