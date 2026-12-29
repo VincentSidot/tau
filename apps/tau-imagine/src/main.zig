@@ -639,6 +639,18 @@ fn runCliTurn(
             note_buf.appendSlice(gpa, tr) catch return 1;
         }
     }
+    const has_base_photo: bool = if (opt.edit_image != null) true else blk: {
+        const b = http_be.backend().getArtifact(gpa, sid, "base.png") catch break :blk false;
+        gpa.free(b);
+        break :blk true;
+    };
+    if (dstore.formatStartingSourceDirective(gpa, &tool_ctx.tracker, has_base_photo) catch null) |sdir| {
+        defer gpa.free(sdir);
+        if (sdir.len > 0) {
+            if (note_buf.items.len > 0) note_buf.append(gpa, '\n') catch return 1;
+            note_buf.appendSlice(gpa, sdir) catch return 1;
+        }
+    }
 
     const eff_max_steps: ?u32 = opt.max_steps orelse dstore.stepBudgetForLimits(tool_ctx.tracker.user_limits);
     const eff_note: ?[]const u8 = if (note_buf.items.len > 0) note_buf.items else null;
@@ -911,4 +923,5 @@ test {
     _ = @import("imagine_112_test.zig");
     _ = @import("imagine_113_test.zig");
     _ = @import("imagine_115_116_test.zig");
+    _ = @import("imagine_117_118_119_test.zig");
 }

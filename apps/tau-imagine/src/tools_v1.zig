@@ -197,6 +197,27 @@ fn execGenerateOrEdit(
                         .exit_code = 2,
                     };
                 }
+                // `#119`: If a previous request finished/kept a picture and this edit starts from
+                // an older source (e.g. "0"), allow it (user may want the original) but say so plainly.
+                if (ctx.tracker.prior_kept_source) |kept_n| {
+                    if (primary_parent_iter) |pid| {
+                        if (pid < kept_n) {
+                            if (pid == 0) {
+                                try user_notes.print(
+                                    gpa,
+                                    " (note: this edit started from the original photo, not from the picture kept in the previous request (source {d}))",
+                                    .{kept_n},
+                                );
+                            } else {
+                                try user_notes.print(
+                                    gpa,
+                                    " (note: this edit started from an older iteration (source {d}), not from the picture kept in the previous request (source {d}))",
+                                    .{ pid, kept_n },
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -285,52 +306,98 @@ fn execGenerateOrEdit(
         null;
     var preset_steps: ?u32 = null;
     var eff_aspect: ?[]const u8 = null;
+    var layer_aspect_buf: [32]u8 = undefined;
     var src_edit_size: sfmt.EditSizeResult = .{ .width = 1024, .height = 1024 };
     var aspect_from_source = false;
 
-    if (iprefs.isExplicit(user_img.aspect)) {
-        eff_aspect = user_img.aspect.?;
-        if (args.region == null) {
-            if (args.aspect) |aa| {
-                if (!std.mem.eql(u8, aa, eff_aspect.?)) try user_notes.print(gpa, " (format {s} chosen by the user)", .{eff_aspect.?});
-            } else if (args.width != null or args.height != null) {
-                try user_notes.print(gpa, " (format {s} chosen by the user)", .{eff_aspect.?});
+    // `#118`: A transparent overlay layer drawn for an existing picture defaults to that picture's
+    // exact size (unless user or director explicitly specified pixel size / megapixels / user aspect).
+    if (!is_edit and (eff_rgba orelse false) and
+        user_img.megapixels == null and !iprefs.isExplicit(user_img.aspect) and
+        args.megapixels == null and args.width == null and args.height == null)
+    {
+        var tgt_w: u32 = 0;
+        var tgt_h: u32 = 0;
+        if (ctx.tracker.requestStartingSource()) |src_n| {
+            if (src_n > 0) {
+                if (ctx.tracker.iterDims(src_n)) |d| {
+                    tgt_w = d.w;
+                    tgt_h = d.h;
+                }
             }
         }
-    } else if (iprefs.isExplicit(args.aspect)) {
-        eff_aspect = args.aspect.?;
-    } else if (is_edit) {
-        // `#97`, `#101`: Edit keeps real visible proportions of the first source under `max_pixels_now_edit`.
-        const src_dims: ?sfmt.ImageDims = if (primary_src_bytes) |pb|
-            sfmt.readImageDimensions(pb)
-        else if (eff_parent_iter) |pid|
-            (if (ctx.tracker.iterDims(pid)) |d| .{ .width = d.w, .height = d.h } else null)
-        else
-            null;
-        if (src_dims) |dims| {
-            const dir_mp: ?f64 = if (args.megapixels) |mp| (if (std.math.isFinite(mp) and mp >= 0.25) mp else null) else null;
-            src_edit_size = sfmt.resolveEditSize(ctx.caps, eff_model, dims.width, dims.height, user_img.megapixels, user_img.tier, dir_mp, is_draft_call);
-            req_w = src_edit_size.width;
-            req_h = src_edit_size.height;
-            eff_aspect = src_edit_size.aspectLabel();
+        if (tgt_w == 0 or tgt_h == 0) {
+            if (ctx.tracker.latestIterDims()) |d| {
+                tgt_w = d.w;
+                tgt_h = d.h;
+            }
+        }
+        if (tgt_w == 0 or tgt_h == 0) {
+            if (art.readSourceBytes(gpa, ctx.io, ctx.backend, ctx.session_id, "0") catch null) |base_raw| {
+                defer gpa.free(base_raw);
+                if (sfmt.readImageDimensions(base_raw)) |d| {
+                    tgt_w = d.width;
+                    tgt_h = d.height;
+                }
+            }
+        }
+        if (tgt_w > 0 and tgt_h > 0) {
+            const aligned_w: u32 = @max(@as(u32, 16), ((tgt_w + 8) / 16) * 16);
+            const aligned_h: u32 = @max(@as(u32, 16), ((tgt_h + 8) / 16) * 16);
+            req_w = aligned_w;
+            req_h = aligned_h;
+            eff_aspect = sfmt.formatAspectLabel(&layer_aspect_buf, aligned_w, aligned_h);
             aspect_from_source = true;
-            if (src_edit_size.brought_down) {
-                asked_w = src_edit_size.asked_width;
-                asked_h = src_edit_size.asked_height;
-                size_why = "fits";
-                try user_notes.print(gpa, " (brought down from {d}x{d} to {d}x{d} to fit edit limit)", .{ asked_w, asked_h, req_w, req_h });
-            }
-            if (src_edit_size.ratio_clamped) {
-                try user_notes.print(gpa, " (source narrower/wider than model max_ratio; nearest allowed format {s}, aspect_from=source)", .{eff_aspect.?});
-            } else {
-                try user_notes.print(gpa, " (kept source proportions {s}, aspect_from=source)", .{eff_aspect.?});
-            }
-            try dstore.recordPlanAspectFrom(gpa, ctx.backend, ctx.session_id, "source");
-        } else if (eff_parent_iter) |pid| {
-            eff_aspect = ctx.tracker.aspectForIter(pid);
+            size_why = "source";
+            try user_notes.print(gpa, " (matched session picture size {d}x{d} for transparent layer)", .{ req_w, req_h });
         }
-    } else if (args.width == null and args.height == null) {
-        eff_aspect = "1:1";
+    }
+
+    if (!aspect_from_source) {
+        if (iprefs.isExplicit(user_img.aspect)) {
+            eff_aspect = user_img.aspect.?;
+            if (args.region == null) {
+                if (args.aspect) |aa| {
+                    if (!std.mem.eql(u8, aa, eff_aspect.?)) try user_notes.print(gpa, " (format {s} chosen by the user)", .{eff_aspect.?});
+                } else if (args.width != null or args.height != null) {
+                    try user_notes.print(gpa, " (format {s} chosen by the user)", .{eff_aspect.?});
+                }
+            }
+        } else if (iprefs.isExplicit(args.aspect)) {
+            eff_aspect = args.aspect.?;
+        } else if (is_edit) {
+            // `#97`, `#101`: Edit keeps real visible proportions of the first source under `max_pixels_now_edit`.
+            const src_dims: ?sfmt.ImageDims = if (primary_src_bytes) |pb|
+                sfmt.readImageDimensions(pb)
+            else if (eff_parent_iter) |pid|
+                (if (ctx.tracker.iterDims(pid)) |d| .{ .width = d.w, .height = d.h } else null)
+            else
+                null;
+            if (src_dims) |dims| {
+                const dir_mp: ?f64 = if (args.megapixels) |mp| (if (std.math.isFinite(mp) and mp >= 0.25) mp else null) else null;
+                src_edit_size = sfmt.resolveEditSize(ctx.caps, eff_model, dims.width, dims.height, user_img.megapixels, user_img.tier, dir_mp, is_draft_call);
+                req_w = src_edit_size.width;
+                req_h = src_edit_size.height;
+                eff_aspect = src_edit_size.aspectLabel();
+                aspect_from_source = true;
+                if (src_edit_size.brought_down) {
+                    asked_w = src_edit_size.asked_width;
+                    asked_h = src_edit_size.asked_height;
+                    size_why = "fits";
+                    try user_notes.print(gpa, " (brought down from {d}x{d} to {d}x{d} to fit edit limit)", .{ asked_w, asked_h, req_w, req_h });
+                }
+                if (src_edit_size.ratio_clamped) {
+                    try user_notes.print(gpa, " (source narrower/wider than model max_ratio; nearest allowed format {s}, aspect_from=source)", .{eff_aspect.?});
+                } else {
+                    try user_notes.print(gpa, " (kept source proportions {s}, aspect_from=source)", .{eff_aspect.?});
+                }
+                try dstore.recordPlanAspectFrom(gpa, ctx.backend, ctx.session_id, "source");
+            } else if (eff_parent_iter) |pid| {
+                eff_aspect = ctx.tracker.aspectForIter(pid);
+            }
+        } else if (args.width == null and args.height == null) {
+            eff_aspect = "1:1";
+        }
     }
 
     if (!aspect_from_source) {
@@ -433,7 +500,7 @@ fn execGenerateOrEdit(
             .primary_source_iter = primary_parent_iter,
             .transparent = eff_rgba orelse false,
             .loras = eff_loras,
-            .checklist = if (plan_opt) |p| p.record.checklist else &.{},
+            .checklist = if (eff_rgba orelse false) &.{} else (if (plan_opt) |p| p.record.checklist else &.{}),
             .edit_images = if (is_edit) edit_imgs_const else &.{},
         });
         if (written_opt.?.failure_reason) |reason| {
@@ -753,6 +820,18 @@ fn execGenerateOrEdit(
         try summary.print(gpa, "saved iteration {d} (iters/iter_{d:0>2}.png, model={s}, {d}x{d}, tier={s}, seed={d}){s} — image attached for visual inspection", .{
             iter_n, iter_n, model_used, rec.w, rec.h, eff_tier, item_seed, user_notes.items,
         });
+        // `#118`: Verify alpha channel after drawing with `rgba: true` so opaque layers are flagged immediately.
+        if (eff_rgba orelse false) {
+            if (try art.png.measurePngAlpha(gpa, final_png)) |alpha_stats| {
+                if (alpha_stats.isEffectivelyOpaque()) {
+                    try summary.print(
+                        gpa,
+                        " [WARNING: the layer is opaque, {d}% clear (min_alpha={d}) — redraw with rgba: true describing only the isolated foreground elements with no scene or background]",
+                        .{ alpha_stats.clearPercent(), alpha_stats.min_alpha },
+                    );
+                }
+            }
+        }
     }
 
     if (out_imgs.items.len == 0) {

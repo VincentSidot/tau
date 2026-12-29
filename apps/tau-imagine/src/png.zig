@@ -124,6 +124,81 @@ fn blitScaled(dst: []u8, dst_w: u32, x_off: u32, out_w: u32, out_h: u32, src: Rg
     }
 }
 
+/// Summary of an RGBA image's alpha channel (`#118`).
+pub const AlphaStats = struct {
+    total_pixels: usize,
+    /// Pixels with alpha <= 16 (essentially transparent).
+    clear_pixels: usize,
+    /// Pixels with alpha >= 240 (essentially opaque).
+    opaque_pixels: usize,
+    min_alpha: u8,
+
+    /// Percentage (0..100) of essentially transparent pixels (`alpha <= 16`).
+    pub fn clearPercent(self: AlphaStats) u32 {
+        if (self.total_pixels == 0) return 0;
+        return @intCast((self.clear_pixels * 100) / self.total_pixels);
+    }
+
+    /// Percentage (0..100) of essentially opaque pixels (`alpha >= 240`).
+    pub fn opaquePercent(self: AlphaStats) u32 {
+        if (self.total_pixels == 0) return 0;
+        return @intCast((self.opaque_pixels * 100) / self.total_pixels);
+    }
+
+    /// True when fewer than 5% of pixels are transparent (layer is effectively opaque).
+    pub fn isEffectivelyOpaque(self: AlphaStats) bool {
+        return self.total_pixels > 0 and self.clear_pixels * 100 < self.total_pixels * 5;
+    }
+};
+
+/// Measures alpha-channel transparency statistics on a decoded `RgbaImage` (`#118`).
+pub fn measureAlpha(img: RgbaImage) AlphaStats {
+    const total: usize = @as(usize, img.width) * @as(usize, img.height);
+    if (total == 0 or img.pixels.len < total * 4) {
+        return .{ .total_pixels = 0, .clear_pixels = 0, .opaque_pixels = 0, .min_alpha = 255 };
+    }
+    var clear_px: usize = 0;
+    var opaque_px: usize = 0;
+    var min_a: u8 = 255;
+    for (0..total) |i| {
+        const a = img.pixels[i * 4 + 3];
+        if (a < min_a) min_a = a;
+        if (a <= 16) clear_px += 1;
+        if (a >= 240) opaque_px += 1;
+    }
+    return .{
+        .total_pixels = total,
+        .clear_pixels = clear_px,
+        .opaque_pixels = opaque_px,
+        .min_alpha = min_a,
+    };
+}
+
+/// Decodes `png_bytes` as RGBA and measures its alpha channel (`#118`). Returns `null` on decode error.
+pub fn measurePngAlpha(gpa: Allocator, png_bytes: []const u8) Allocator.Error!?AlphaStats {
+    var img = decodePngRgba(gpa, png_bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer img.deinit(gpa);
+    return measureAlpha(img);
+}
+
+/// Returns the percentage (0..100) of `dst` area covered by placing `fg` at normalized
+/// `(x_norm, y_norm)` scaled by `scale` (`#118`).
+pub fn layerCoveragePercent(dst_w: u32, dst_h: u32, fg_w: u32, fg_h: u32, x_norm: u32, y_norm: u32, scale: f32) u32 {
+    if (dst_w == 0 or dst_h == 0 or fg_w == 0 or fg_h == 0) return 0;
+    const s = std.math.clamp(scale, 0.05, 2.0);
+    const out_w: u32 = @max(1, @as(u32, @intFromFloat(@round(@as(f32, @floatFromInt(fg_w)) * s))));
+    const out_h: u32 = @max(1, @as(u32, @intFromFloat(@round(@as(f32, @floatFromInt(fg_h)) * s))));
+    const x0: u32 = @as(u32, @intCast((@as(u64, @min(x_norm, 1000)) * dst_w) / 1000));
+    const y0: u32 = @as(u32, @intCast((@as(u64, @min(y_norm, 1000)) * dst_h) / 1000));
+    const vis_w: u64 = if (x0 >= dst_w) 0 else @min(@as(u64, out_w), @as(u64, dst_w - x0));
+    const vis_h: u64 = if (y0 >= dst_h) 0 else @min(@as(u64, out_h), @as(u64, dst_h - y0));
+    const canvas_area: u64 = @as(u64, dst_w) * @as(u64, dst_h);
+    return @intCast((vis_w * vis_h * 100) / canvas_area);
+}
+
 /// Alpha-over composites an `RgbaImage` foreground onto `dst` (`RgbImage`) at normalized
 /// `0..1000` top-left position `(x_norm, y_norm)` scaled by `scale` (`0.05..2.0`, `tau#16`).
 pub fn compositeRgbaOver(dst: *RgbImage, fg: RgbaImage, x_norm: u32, y_norm: u32, scale: f32) void {

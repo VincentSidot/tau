@@ -84,6 +84,21 @@ fn execComposeLayers(
             return .{ .output = try gpa.print("error: layer '{s}' PNG decode failed: {t}", .{ layer.source, err }), .exit_code = 2 };
         };
         defer fg.deinit(gpa);
+
+        // `#118`: Refuse an opaque layer that covers the whole background (would hide the underlying
+        // picture completely). Small opaque overlays (e.g. a corner photo) and clear RGBA layers stay allowed.
+        const alpha = art.png.measureAlpha(fg);
+        const cov_pct = art.png.layerCoveragePercent(canvas.width, canvas.height, fg.width, fg.height, layer.x, layer.y, layer.scale);
+        if (alpha.isEffectivelyOpaque() and cov_pct >= 95) {
+            return .{
+                .output = try gpa.print(
+                    "error: refused to compose layer '{s}': the layer is opaque ({d}% clear, min_alpha={d}) and covers {d}% of background '{s}' ({d}x{d}), which would hide the underlying picture. Redraw the layer with rgba=true describing ONLY the foreground elements (no background or scene), or place/scale it over a sub-region.",
+                    .{ layer.source, alpha.clearPercent(), alpha.min_alpha, cov_pct, args.background, canvas.width, canvas.height },
+                ),
+                .exit_code = 2,
+            };
+        }
+
         art.png.compositeRgbaOver(&canvas, fg, layer.x, layer.y, layer.scale);
     }
 

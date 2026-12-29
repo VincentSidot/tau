@@ -140,6 +140,7 @@ pub fn writePrompt(
         guide.doc.id,
         guide.doc.version,
         req.is_edit,
+        req.transparent,
         prev_json orelse "",
     );
 
@@ -157,8 +158,12 @@ pub fn writePrompt(
     var required_quotes: std.ArrayList([]const u8) = .empty;
     defer required_quotes.deinit(gpa);
     try extractQuotedTexts(gpa, req.brief, &required_quotes);
-    for (req.checklist) |item| {
-        try extractQuotedTexts(gpa, item.text, &required_quotes);
+    // `#118`: Transparent overlay layers describe ONLY the layer — never inject the plan's
+    // scene checklist (which describes the underlying picture and causes opaque backgrounds).
+    if (!req.transparent) {
+        for (req.checklist) |item| {
+            try extractQuotedTexts(gpa, item.text, &required_quotes);
+        }
     }
 
     const base_user_msg = try buildWriterUserPrompt(gpa, caps, req, is_json_bbox, prev_json, required_quotes.items);
@@ -421,9 +426,16 @@ fn buildWriterUserPrompt(
         if (iprefs.isExplicit(asp)) try out.print(gpa, "\nRequested aspect: {s}\n", .{asp});
     }
     if (req.transparent) {
-        try out.appendSlice(gpa, "\nTransparency: RGBA transparent background required.\n");
+        try out.appendSlice(gpa,
+            \\
+            \\Transparency: RGBA transparent overlay layer ONLY.
+            \\- Describe ONLY the isolated foreground elements to draw on a fully transparent (empty alpha=0) background.
+            \\- NEVER mention, describe, or reference any underlying picture, background scene, buildings, sky, lighting, or camera — not even to say they stay unchanged or are omitted (image models render what they read and turn the layer opaque).
+            \\- Avoid negative phrasing that names background objects; describe only the foreground graphics/subject floating on an empty transparent canvas.
+            \\
+        );
     }
-    if (req.checklist.len > 0) {
+    if (!req.transparent and req.checklist.len > 0) {
         try out.appendSlice(gpa, "\nChecklist:\n");
         for (req.checklist) |item| try out.print(gpa, "- [{s}] {s}\n", .{ item.id, item.text });
     }
@@ -520,6 +532,7 @@ fn computeCacheKey(
     guide_id: []const u8,
     guide_ver: []const u8,
     is_edit: bool,
+    transparent: bool,
     prev_json: []const u8,
 ) u64 {
     var h = std.hash.Wyhash.init(0x61_61_0001);
@@ -531,6 +544,7 @@ fn computeCacheKey(
     h.update("\x00");
     h.update(guide_ver);
     h.update(if (is_edit) "\x01" else "\x00");
+    h.update(if (transparent) "\x01" else "\x00");
     h.update(prev_json);
     return h.final();
 }
