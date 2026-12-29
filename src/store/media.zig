@@ -242,6 +242,67 @@ pub fn mediaDirPathAlloc(gpa: Allocator, dir_path: []const u8, sid: []const u8) 
     return mediaDirPath(gpa, dir_path, sid) catch return error.OutOfMemory;
 }
 
+/// Collects 64-char hex SHA-256 digests of `sid`'s media that are NOT shared by any
+/// other active private session (or disk session `<other>.media/<sha>.*`), so `DELETE`
+/// can ask Neutrino to drop them (`DELETE /v1/media/:sha256`, `#91`).
+pub fn collectExclusiveMediaSha256sAlloc(
+    st: *store.Store,
+    gpa: Allocator,
+    sid: []const u8,
+) Allocator.Error![][]u8 {
+    st.mu.lockUncancelable(st.io);
+    defer st.mu.unlock(st.io);
+    if (!protocol.isPrivateSessionId(sid)) return &.{};
+    const candidates = try st.mem.collectExclusiveMediaSha256sAlloc(gpa, sid);
+    if (candidates.len == 0) return candidates;
+
+    // Exclude any SHA-256 also referenced on disk by a non-private session.
+    var kept: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (kept.items) |s| gpa.free(s);
+        kept.deinit(gpa);
+    }
+    var disk_hashes: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var kit = disk_hashes.keyIterator();
+        while (kit.next()) |k| gpa.free(k.*);
+        disk_hashes.deinit(gpa);
+    }
+    if (std.Io.Dir.cwd().openDir(st.io, st.dir_path, .{ .iterate = true })) |dir_val| {
+        var dir = dir_val;
+        defer dir.close(st.io);
+        var it = dir.iterate();
+        while (it.next(st.io) catch null) |entry| {
+            if (entry.kind != .directory or !std.mem.endsWith(u8, entry.name, ".media")) continue;
+            const mpath = gpa.print("{s}/{s}", .{ st.dir_path, entry.name }) catch continue;
+            defer gpa.free(mpath);
+            var mdir = std.Io.Dir.cwd().openDir(st.io, mpath, .{ .iterate = true }) catch continue;
+            defer mdir.close(st.io);
+            var mit = mdir.iterate();
+            while (mit.next(st.io) catch null) |me| {
+                if (mediaSha256Hex(me.name)) |hex| {
+                    if (!disk_hashes.contains(hex)) {
+                        const hdup = gpa.dupe(u8, hex) catch continue;
+                        disk_hashes.put(gpa, hdup, {}) catch gpa.free(hdup);
+                    }
+                }
+            }
+        }
+    } else |err| {
+        log.debug("disk media scan skipped for {s}: {t}", .{ sid, err });
+    }
+
+    for (candidates) |hex| {
+        if (disk_hashes.contains(hex)) {
+            gpa.free(hex);
+        } else {
+            try kept.append(gpa, hex);
+        }
+    }
+    gpa.free(candidates);
+    return kept.toOwnedSlice(gpa);
+}
+
 /// Extracts the 64-char hex SHA-256 prefix from a sidecar `<sha256>.<ext>` filename.
 pub fn mediaSha256Hex(filename: []const u8) ?[]const u8 {
     if (filename.len < 65 or filename[64] != '.') return null;

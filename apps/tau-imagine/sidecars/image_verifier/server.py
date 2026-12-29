@@ -621,6 +621,7 @@ def tool_detect_regions(
     auto_crop: bool = False,
     crop_dir: str | None = None,
     models_dir: str | None = None,
+    private: bool = False,
 ) -> dict[str, Any]:
     """MCP tool implementation for `detect_regions`."""
     t0 = time.perf_counter()
@@ -679,7 +680,7 @@ def tool_detect_regions(
         lbl = det["label"]
         counts[lbl] = counts.get(lbl, 0) + 1
 
-    if auto_crop and detections:
+    if auto_crop and detections and not private and os.environ.get("TAU_PRIVATE_SESSION") != "1":
         target_dir = crop_dir or os.path.join(tempfile.gettempdir(), "tau_image_verifier_crops")
         for idx, det in enumerate(detections):
             crop_path = _save_auto_crop(
@@ -1260,6 +1261,7 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             max_results=int(arguments.get("max_results", 6)),
             auto_crop=bool(arguments.get("auto_crop", False)),
             crop_dir=arguments.get("crop_dir"),
+            private=bool(arguments.get("private", False)),
         )
     if name == "score_candidates":
         return tool_score_candidates(

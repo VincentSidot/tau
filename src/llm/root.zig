@@ -144,6 +144,7 @@ pub const Client = struct {
     loadModelFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, model_id: []const u8) Error!void = null,
     unloadModelFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, model_opt: ?[]const u8, force: bool) Error!void = null,
     ensureMediaFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, sha256_hex: []const u8, raw_bytes: []const u8) bool = null,
+    deleteMediaFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, sha256_hex: []const u8) bool = null,
     pushKvKeyFn: ?*const fn (ctx: *anyopaque, key_b64: []const u8, key_id: []const u8) bool = null,
     deleteKvKeyFn: ?*const fn (ctx: *anyopaque, gpa: Allocator, key_id_opt: ?[]const u8) bool = null,
 
@@ -161,6 +162,12 @@ pub const Client = struct {
     /// Best-effort cache namespace purge (`DELETE /v1/cache/namespace/:ns`).
     pub fn evictNamespace(self: Client, gpa: Allocator, namespace: []const u8) bool {
         if (self.evictNamespaceFn) |f| return f(self.ctx, gpa, namespace);
+        return false;
+    }
+
+    /// Best-effort Neutrino media purge (`DELETE /v1/media/:sha256`, `#91`).
+    pub fn deleteMedia(self: Client, gpa: Allocator, sha256_hex: []const u8) bool {
+        if (self.deleteMediaFn) |f| return f(self.ctx, gpa, sha256_hex);
         return false;
     }
 
@@ -302,6 +309,7 @@ pub const HttpClient = struct {
             .loadModelFn = loadModelErased,
             .unloadModelFn = unloadModelErased,
             .ensureMediaFn = ensureMediaErased,
+            .deleteMediaFn = deleteMediaErased,
             .pushKvKeyFn = pushKvKeyErased,
             .deleteKvKeyFn = deleteKvKeyErased,
         };
@@ -320,6 +328,11 @@ pub const HttpClient = struct {
     fn ensureMediaErased(ctx: *anyopaque, gpa: Allocator, sha256_hex: []const u8, raw_bytes: []const u8) bool {
         const self: *HttpClient = @ptrCast(@alignCast(ctx));
         return image_api.ensureMediaUploaded(self.io, self.base_url, gpa, sha256_hex, raw_bytes);
+    }
+
+    fn deleteMediaErased(ctx: *anyopaque, _: Allocator, sha256_hex: []const u8) bool {
+        const self: *HttpClient = @ptrCast(@alignCast(ctx));
+        return image_api.deleteMedia(self.io, self.base_url, sha256_hex);
     }
 
     fn cancelUpstreamErased(ctx: *anyopaque) bool {

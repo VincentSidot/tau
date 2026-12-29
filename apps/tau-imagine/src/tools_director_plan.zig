@@ -134,6 +134,8 @@ pub fn execSetPlan(
     defer resolved_guide.deinit();
     const plan_guide: ?[]const u8 = if (resolved_guide.doc.fallback) "generic" else null;
 
+    const plan_draw = try dstore.resolvePlanDrawParams(gpa, ctx.caps, user_img);
+
     dstore.savePlan(gpa, ctx.backend, ctx.session_id, .{
         .v = 1,
         .request = req_val.string,
@@ -141,6 +143,10 @@ pub fn execSetPlan(
         .limits = limits,
         .user_limits = ctx.tracker.user_limits,
         .image = user_img,
+        .steps = plan_draw.steps,
+        .guidance = plan_draw.guidance,
+        .steps_reason = plan_draw.steps_reason,
+        .guidance_reason = plan_draw.guidance_reason,
         .guide = plan_guide,
     }) catch |err| {
         return .{ .output = try gpa.print("error: failed to save plan.json: {t}", .{err}), .exit_code = 1 };
@@ -196,6 +202,20 @@ pub fn promoteDraftToTargetSize(
     else
         null;
 
+    const draw_p = try iprefs.lora_ranges.resolveForDraw(
+        gpa,
+        ctx.caps,
+        eff_loras,
+        eff_model,
+        null,
+        user_img.quality,
+        user_img.steps,
+        user_img.guidance,
+        null,
+        null,
+        null,
+    );
+
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(gpa);
     try body.appendSlice(gpa, "{\"prompt\":");
@@ -208,6 +228,8 @@ pub fn promoteDraftToTargetSize(
     }
     try body.print(gpa, ",\"width\":{d},\"height\":{d}", .{ target_w, target_h });
     if (win_seed) |sd| try body.print(gpa, ",\"seed\":{d}", .{sd});
+    if (draw_p.steps) |st| try body.print(gpa, ",\"steps\":{d}", .{st});
+    if (draw_p.guidance) |gd| try body.print(gpa, ",\"guidance\":{d}", .{gd});
     if (eff_rgba) |rg| try body.print(gpa, ",\"rgba\":{}", .{rg});
     if (eff_loras.len > 0) {
         try body.appendSlice(gpa, ",\"loras\":[");
@@ -265,6 +287,10 @@ pub fn promoteDraftToTargetSize(
         .w = out_w,
         .h = out_h,
         .seed = win_seed orelse 0,
+        .steps = draw_p.steps,
+        .guidance = draw_p.guidance,
+        .steps_reason = draw_p.steps_reason,
+        .guidance_reason = draw_p.guidance_reason,
         .rgba = eff_rgba,
         .loras = ver_loras.items,
         .triggers = ver_triggers,
@@ -355,5 +381,64 @@ pub fn fitSourceToMultiple16(
         .data_uri = uri,
         .saved_iter = saved_n_opt,
         .parent_label = parent_lbl,
+    };
+}
+
+/// Executes `compare_images`: renders a side-by-side comparison PNG of two source artifacts.
+pub fn execCompareImages(
+    gpa: Allocator,
+    ctx: *v1.ToolContext,
+    arguments_json: []const u8,
+) Allocator.Error!art.ToolOutput {
+    const Args = struct {
+        sources: [2][]const u8,
+        note: ?[]const u8 = null,
+    };
+    const parsed = std.json.parseFromSlice(Args, gpa, arguments_json, .{ .ignore_unknown_fields = true }) catch {
+        return .{ .output = try gpa.dupe(u8, "error: compare_images expects {\"sources\":[\"A\",\"B\"]}"), .exit_code = 2 };
+    };
+    defer parsed.deinit();
+    const srcs = parsed.value.sources;
+
+    const ra = art.readSourceBytes(gpa, ctx.io, ctx.backend, ctx.session_id, srcs[0]) catch |err| {
+        return .{ .output = try gpa.print("error: cannot read source A '{s}': {t}", .{ srcs[0], err }), .exit_code = 2 };
+    };
+    defer gpa.free(ra);
+    const rb = art.readSourceBytes(gpa, ctx.io, ctx.backend, ctx.session_id, srcs[1]) catch |err| {
+        return .{ .output = try gpa.print("error: cannot read source B '{s}': {t}", .{ srcs[1], err }), .exit_code = 2 };
+    };
+    defer gpa.free(rb);
+
+    var da = art.png.decodePngRgb(gpa, ra) catch |err| {
+        return .{ .output = try gpa.print("error: PNG decode failed for A '{s}': {t}", .{ srcs[0], err }), .exit_code = 2 };
+    };
+    defer da.deinit(gpa);
+    var db = art.png.decodePngRgb(gpa, rb) catch |err| {
+        return .{ .output = try gpa.print("error: PNG decode failed for B '{s}': {t}", .{ srcs[1], err }), .exit_code = 2 };
+    };
+    defer db.deinit(gpa);
+
+    var side = art.png.composeSideBySide(gpa, da, db, 768) catch |err| {
+        return .{ .output = try gpa.print("error: compare compose failed: {t}", .{err}), .exit_code = 1 };
+    };
+    defer side.deinit(gpa);
+
+    const out_png = art.png.encodePngRgb(gpa, side) catch |err| {
+        return .{ .output = try gpa.print("error: PNG encode failed: {t}", .{err}), .exit_code = 1 };
+    };
+    defer gpa.free(out_png);
+
+    const cmp_rel = art.saveDerived(gpa, ctx.backend, ctx.session_id, "compare", out_png) catch null;
+    defer if (cmp_rel) |p| gpa.free(p);
+
+    const imgs = try gpa.alloc([]u8, 1);
+    errdefer gpa.free(imgs);
+    imgs[0] = try art.encodePngDataUri(gpa, out_png);
+    return .{
+        .output = try gpa.print("side-by-side comparison attached: A (left) = '{s}', B (right) = '{s}' ({d}x{d})", .{
+            srcs[0], srcs[1], side.width, side.height,
+        }),
+        .images = imgs,
+        .exit_code = 0,
     };
 }

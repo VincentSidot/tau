@@ -257,7 +257,20 @@ pub fn dispatchTool(
     return .{ .output = try gpa.print("error: unknown tau-imagine tool '{s}'", .{name}), .exit_code = 1 };
 }
 
-/// Builds a `POST /sessions` JSON payload registering all 13 `tau-imagine` `client_tools`
+/// Options forwarded by `tau-imagine` when creating a daemon session (`POST /sessions`, `#91`).
+pub const CreateSessionOpts = struct {
+    cwd: ?[]const u8 = ".",
+    system_prompt: []const u8,
+    model: ?[]const u8 = null,
+    private: bool = false,
+    plain: bool = false,
+    persona: ?[]const u8 = null,
+    profile: ?[]const u8 = null,
+    profile_specified: bool = false,
+    skills: []const []const u8 = &.{},
+};
+
+/// Builds a `POST /sessions` JSON payload registering all 15 `tau-imagine` `client_tools`
 /// on `tau daemon` (with `timeout_ms: 0` so long multi-seed generations never expire).
 pub fn buildCreateSessionBody(
     gpa: Allocator,
@@ -265,18 +278,55 @@ pub fn buildCreateSessionBody(
     system_prompt: []const u8,
     model: ?[]const u8,
 ) Allocator.Error![]u8 {
+    return buildCreateSessionBodyOpts(gpa, .{
+        .cwd = cwd,
+        .system_prompt = system_prompt,
+        .model = model,
+    });
+}
+
+/// Builds a `POST /sessions` JSON payload preserving privacy/profile/persona fields (`#91`).
+pub fn buildCreateSessionBodyOpts(gpa: Allocator, opts: CreateSessionOpts) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
 
-    try out.appendSlice(gpa, "{\"cwd\":");
-    try protocol.appendJsonString(gpa, &out, cwd);
-    try out.appendSlice(gpa, ",\"system\":");
-    try protocol.appendJsonString(gpa, &out, system_prompt);
-    if (model) |m| {
+    try out.appendSlice(gpa, "{\"system\":");
+    try protocol.appendJsonString(gpa, &out, opts.system_prompt);
+    if (opts.cwd) |c| {
+        if (c.len > 0) {
+            try out.appendSlice(gpa, ",\"cwd\":");
+            try protocol.appendJsonString(gpa, &out, c);
+        }
+    }
+    if (opts.model) |m| {
         if (m.len > 0) {
             try out.appendSlice(gpa, ",\"model\":");
             try protocol.appendJsonString(gpa, &out, m);
         }
+    }
+    if (opts.private) try out.appendSlice(gpa, ",\"private\":true");
+    if (opts.plain) try out.appendSlice(gpa, ",\"plain\":true");
+    if (opts.persona) |p| {
+        if (p.len > 0) {
+            try out.appendSlice(gpa, ",\"persona\":");
+            try protocol.appendJsonString(gpa, &out, p);
+        }
+    }
+    if (opts.profile_specified) {
+        try out.appendSlice(gpa, ",\"profile\":");
+        if (opts.profile) |pr| {
+            try protocol.appendJsonString(gpa, &out, pr);
+        } else {
+            try out.appendSlice(gpa, "null");
+        }
+    }
+    if (opts.skills.len > 0) {
+        try out.appendSlice(gpa, ",\"skills\":[");
+        for (opts.skills, 0..) |sk, si| {
+            if (si > 0) try out.append(gpa, ',');
+            try protocol.appendJsonString(gpa, &out, sk);
+        }
+        try out.append(gpa, ']');
     }
     try out.appendSlice(gpa, ",\"client_tools\":[");
     for (art.client_tool_defs, 0..) |ct, i| {
@@ -326,4 +376,18 @@ test "buildCreateSessionBody produces valid JSON with all 15 client_tools and no
         const wire_step = ct.array.items[idx].object.get("step") orelse return error.TestUnexpectedResult;
         try std.testing.expectEqualStrings(step_name, wire_step.string);
     }
+
+    // `#91`: buildCreateSessionBodyOpts preserves private/persona/profile fields cleanly.
+    const pbody = try buildCreateSessionBodyOpts(gpa, .{
+        .cwd = "/tmp",
+        .system_prompt = "sys",
+        .private = true,
+        .persona = "noir",
+        .profile = "fast",
+        .profile_specified = true,
+    });
+    defer gpa.free(pbody);
+    try std.testing.expect(std.mem.find(u8, pbody, "\"private\":true") != null);
+    try std.testing.expect(std.mem.find(u8, pbody, "\"persona\":\"noir\"") != null);
+    try std.testing.expect(std.mem.find(u8, pbody, "\"profile\":\"fast\"") != null);
 }

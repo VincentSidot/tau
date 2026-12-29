@@ -12,6 +12,7 @@ const protocol = @import("protocol");
 const llm = @import("llm");
 const daemon_mod = @import("root.zig");
 const routes = @import("routes.zig");
+const ranges = @import("image_loras_ranges.zig");
 
 const log = std.log.scoped(.routes);
 const Allocator = std.mem.Allocator;
@@ -23,7 +24,21 @@ const zon_header_comment =
     \\
 ;
 
-/// One user-curated LoRA entry stored in `~/.config/tau/image-loras.zon` (`#69`).
+/// Optional denoising steps range required by a LoRA (`min == max` for a fixed value, `#92`).
+pub const StepsRange = struct {
+    min: u32,
+    max: u32,
+    usual: ?u32 = null,
+};
+
+/// Optional CFG / guidance range required by a LoRA (`min == max` for a fixed value, `#92`).
+pub const GuidanceRange = struct {
+    min: f32,
+    max: f32,
+    usual: ?f32 = null,
+};
+
+/// One user-curated LoRA entry stored in `~/.config/tau/image-loras.zon` (`#69`, `#92`).
 pub const UserLoraEntry = struct {
     id: []const u8,
     offered: bool = false,
@@ -33,10 +48,37 @@ pub const UserLoraEntry = struct {
     strength: ?f32 = null,
     about: ?[]const u8 = null,
     by_itself: bool = false,
+    steps: ?StepsRange = null,
+    guidance: ?GuidanceRange = null,
+};
+
+const RawStepsRange = struct {
+    min: i64 = 0,
+    max: i64 = 0,
+    usual: ?i64 = null,
+};
+
+const RawGuidanceRange = struct {
+    min: f64 = 0.0,
+    max: f64 = 0.0,
+    usual: ?f64 = null,
+};
+
+const RawUserLoraEntry = struct {
+    id: []const u8,
+    offered: bool = false,
+    title: ?[]const u8 = null,
+    models: ?[]const []const u8 = null,
+    triggers: ?[]const []const u8 = null,
+    strength: ?f32 = null,
+    about: ?[]const u8 = null,
+    by_itself: bool = false,
+    steps: ?RawStepsRange = null,
+    guidance: ?RawGuidanceRange = null,
 };
 
 const ImageLorasZonFile = struct {
-    loras: []const UserLoraEntry = &.{},
+    loras: []const RawUserLoraEntry = &.{},
 };
 
 /// Neutrino-supplied facts for one LoRA file (`GET /v1/images/loras`).
@@ -52,6 +94,8 @@ pub const NeutrinoLora = struct {
     strength_default: f32 = 1.0,
     strength_min: f32 = 0.0,
     strength_max: f32 = 1.5,
+    /// Optional raw JSON object from Neutrino `"suggests"` (`#92`, shown only, never auto-applied).
+    suggests_json: ?[]const u8 = null,
 };
 
 /// Strength bounds returned on `/image-loras` JSON entries.
@@ -190,6 +234,10 @@ pub fn parseNeutrinoLoras(a: Allocator, raw_json: []const u8) Allocator.Error![]
             (if (tv == .array) try dupJsonStrings(a, tv.array.items) else &.{})
         else
             &.{};
+        const suggests_json: ?[]const u8 = if (o.get("suggests")) |sv|
+            (if (sv == .object) try std.json.Stringify.valueAlloc(a, sv, .{}) else null)
+        else
+            null;
 
         try out.append(a, .{
             .id = try a.dupe(u8, id_s),
@@ -203,6 +251,7 @@ pub fn parseNeutrinoLoras(a: Allocator, raw_json: []const u8) Allocator.Error![]
             .strength_default = s_def,
             .strength_min = s_min,
             .strength_max = s_max,
+            .suggests_json = suggests_json,
         });
     }
     return out.toOwnedSlice(a);
@@ -250,7 +299,54 @@ fn loadUserEntries(a: Allocator, io: std.Io, path_opt: ?[]const u8) Allocator.Er
         log.warn("invalid ZON in {s}: {t}", .{ path, err });
         return &.{};
     };
-    return try a.dupe(UserLoraEntry, parsed.loras);
+    var out = try a.alloc(UserLoraEntry, parsed.loras.len);
+    for (parsed.loras, 0..) |raw, idx| {
+        var valid_steps: ?StepsRange = null;
+        if (raw.steps) |rs| {
+            if (rs.min >= 1 and rs.max >= rs.min and rs.max <= 1000 and
+                (rs.usual == null or (rs.usual.? >= rs.min and rs.usual.? <= rs.max)))
+            {
+                valid_steps = .{
+                    .min = @intCast(rs.min),
+                    .max = @intCast(rs.max),
+                    .usual = if (rs.usual) |u| @intCast(u) else null,
+                };
+            } else {
+                log.warn("ignoring invalid steps range for LoRA '{s}' in {s}", .{ raw.id, path });
+            }
+        }
+        var valid_guidance: ?GuidanceRange = null;
+        if (raw.guidance) |rg| {
+            const ok_bounds = std.math.isFinite(rg.min) and std.math.isFinite(rg.max) and
+                rg.min >= 0.0 and rg.max >= rg.min and rg.max <= 100.0;
+            const ok_usual = if (rg.usual) |u|
+                (std.math.isFinite(u) and u >= rg.min and u <= rg.max)
+            else
+                true;
+            if (ok_bounds and ok_usual) {
+                valid_guidance = .{
+                    .min = @floatCast(rg.min),
+                    .max = @floatCast(rg.max),
+                    .usual = if (rg.usual) |u| @floatCast(u) else null,
+                };
+            } else {
+                log.warn("ignoring invalid guidance range for LoRA '{s}' in {s}", .{ raw.id, path });
+            }
+        }
+        out[idx] = .{
+            .id = raw.id,
+            .offered = raw.offered,
+            .title = raw.title,
+            .models = raw.models,
+            .triggers = raw.triggers,
+            .strength = raw.strength,
+            .about = raw.about,
+            .by_itself = raw.by_itself,
+            .steps = valid_steps,
+            .guidance = valid_guidance,
+        };
+    }
+    return out;
 }
 
 fn saveUserEntriesAtomic(a: Allocator, io: std.Io, gdir: []const u8, path: []const u8, entries: []const UserLoraEntry) (Allocator.Error || error{IoFailed})!void {
@@ -296,6 +392,16 @@ fn saveUserEntriesAtomic(a: Allocator, io: std.Io, gdir: []const u8, path: []con
             try buf.appendSlice(a, ",\n");
         }
         try buf.print(a, "            .by_itself = {},\n", .{e.by_itself});
+        if (e.steps) |sr| {
+            try buf.print(a, "            .steps = .{{ .min = {d}, .max = {d}", .{ sr.min, sr.max });
+            if (sr.usual) |u| try buf.print(a, ", .usual = {d}", .{u});
+            try buf.appendSlice(a, " },\n");
+        }
+        if (e.guidance) |gr| {
+            try buf.print(a, "            .guidance = .{{ .min = {d}, .max = {d}", .{ gr.min, gr.max });
+            if (gr.usual) |u| try buf.print(a, ", .usual = {d}", .{u});
+            try buf.appendSlice(a, " },\n");
+        }
         try buf.appendSlice(a, "        },\n");
     }
     try buf.appendSlice(a, "    },\n}\n");
@@ -396,6 +502,24 @@ fn appendMergedLoraJson(
         try out.appendSlice(a, "null");
     }
     try out.print(a, ",\"by_itself\":{},\"offered\":{},\"missing\":{}", .{ by_itself, offered, missing });
+    if (ue_opt) |ue| {
+        if (ue.steps) |sr| {
+            try out.print(a, ",\"steps\":{{\"min\":{d},\"max\":{d}", .{ sr.min, sr.max });
+            if (sr.usual) |u| try out.print(a, ",\"usual\":{d}", .{u});
+            try out.append(a, '}');
+        }
+        if (ue.guidance) |gr| {
+            try out.print(a, ",\"guidance\":{{\"min\":{d},\"max\":{d}", .{ gr.min, gr.max });
+            if (gr.usual) |u| try out.print(a, ",\"usual\":{d}", .{u});
+            try out.append(a, '}');
+        }
+    }
+    if (nf_opt) |nf| {
+        if (nf.suggests_json) |sj| {
+            try out.appendSlice(a, ",\"suggests\":");
+            try out.appendSlice(a, sj);
+        }
+    }
 
     if (include_catalogue_fields) {
         try out.appendSlice(a, ",\"fits\":[");
@@ -519,7 +643,7 @@ fn handlePut(
     const obj = parsed.value.object;
 
     // Reject unknown fields loudly so typos never disappear silently.
-    const allowed_keys = [_][]const u8{ "offered", "title", "models", "triggers", "strength", "about", "by_itself" };
+    const allowed_keys = [_][]const u8{ "offered", "title", "models", "triggers", "strength", "about", "by_itself", "steps", "guidance" };
     var kit = obj.iterator();
     while (kit.next()) |kv| {
         if (!isInStrings(&allowed_keys, kv.key_ptr.*)) {
@@ -653,6 +777,42 @@ fn handlePut(
             return;
         },
     };
+    if (obj.get("steps")) |v| {
+        const parsed_steps = ranges.parseStepsJson(v) catch |err| {
+            const msg = switch (err) {
+                error.BadType => "steps must be an object {min, max, usual?} or null",
+                error.UnknownKey => "unknown field in steps object (expected min, max, usual)",
+                error.OutOfRange => "steps must have 1 <= min <= max and usual within [min, max]",
+            };
+            try routes.respondError(d.gpa, req, .bad_request, msg);
+            return;
+        };
+        next_entry.steps = parsed_steps;
+    }
+    if (obj.get("guidance")) |v| {
+        const parsed_guidance = ranges.parseGuidanceJson(v) catch |err| {
+            const msg = switch (err) {
+                error.BadType => "guidance must be an object {min, max, usual?} or null",
+                error.UnknownKey => "unknown field in guidance object (expected min, max, usual)",
+                error.OutOfRange => "guidance must have finite 0 <= min <= max and usual within [min, max]",
+            };
+            try routes.respondError(d.gpa, req, .bad_request, msg);
+            return;
+        };
+        next_entry.guidance = parsed_guidance;
+    }
+
+    // Validate `steps` / `guidance` against the target model limits from Neutrino capabilities (`#92`).
+    if (next_entry.steps != null or next_entry.guidance != null) {
+        const eff_models: []const []const u8 = next_entry.models orelse (if (nf_opt) |nf| nf.fits else &.{});
+        if (eff_models.len > 0) {
+            const mlimits = try ranges.fetchModelParamLimits(a, d);
+            if (try ranges.validateRangesAgainstModels(a, next_entry.steps, next_entry.guidance, eff_models, mlimits)) |err_msg| {
+                try routes.respondError(d.gpa, req, .bad_request, err_msg);
+                return;
+            }
+        }
+    }
 
     var updated: std.ArrayList(UserLoraEntry) = .empty;
     defer updated.deinit(a);

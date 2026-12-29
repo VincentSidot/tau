@@ -343,50 +343,72 @@ pub fn handleGetSession(
 }
 
 /// Handles `DELETE /sessions/:id`.
-/// Cancels any active drawing/turn on `sid` before deleting so late writes fail with 404 (`#67`).
+/// Cancels any active drawing/turn on `sid` before deleting so late writes fail with 404 (`#67`),
+/// and forgets Neutrino cache + exclusive media for private sessions (`#91`).
 pub fn handleDeleteSession(
     d: *daemon_mod.Daemon,
     req: *std.http.Server.Request,
     sid: []const u8,
 ) (Allocator.Error || std.http.Server.Request.ExpectContinueError)!void {
+    deleteSessionInternal(d, sid) catch |err| switch (err) {
+        error.SessionBusy => {
+            try routes.respondError(d.gpa, req, .conflict, "session is busy");
+            return;
+        },
+        else => |serr| {
+            try routes.respondStoreError(d.gpa, req, serr);
+            return;
+        },
+    };
+    try routes.respondJson(d.gpa, req, .ok, protocol.OkResponse{});
+}
+
+/// Deletes `sid` completely (stopping any active turn/drawing, clearing RAM state & runs,
+/// evicting Neutrino cache, and best-effort `DELETE /v1/media/:sha256` for exclusive media, `#91`).
+pub fn deleteSessionInternal(
+    d: *daemon_mod.Daemon,
+    sid: []const u8,
+) (store_mod.Error || error{SessionBusy})!void {
     d.cancelSession(sid);
     if (d.isSessionBusy(sid)) {
-        d.mu.lockUncancelable(d.io);
         const start_ns = std.Io.Clock.awake.now(d.io).nanoseconds;
-        while (d.active_cancels.contains(sid)) {
-            if (std.Io.Clock.awake.now(d.io).nanoseconds - start_ns >= 1_000 * std.time.ns_per_ms) break;
+        while (d.isSessionBusy(sid)) {
+            if (std.Io.Clock.awake.now(d.io).nanoseconds - start_ns >= 1_500 * std.time.ns_per_ms) break;
+            d.mu.lockUncancelable(d.io);
             d.turn_cond.waitTimeout(d.io, &d.mu, .{
-                .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake },
+                .duration = .{ .raw = .fromMilliseconds(25), .clock = .awake },
             }) catch |err| switch (err) {
                 error.Timeout, error.Canceled => {},
             };
+            d.mu.unlock(d.io);
         }
-        d.mu.unlock(d.io);
-        if (d.isSessionBusy(sid)) {
-            try routes.respondError(d.gpa, req, .conflict, "session is busy");
-            return;
-        }
+        if (d.isSessionBusy(sid)) return error.SessionBusy;
     }
-    var refs = d.engine.store.loadRefs(sid) catch |err| {
-        try routes.respondStoreError(d.gpa, req, err);
-        return;
-    };
+    var refs = try d.engine.store.loadRefs(sid);
     defer refs.deinit();
-    const old_ns = try d.gpa.dupe(u8, refs.refs.neutrino_ns);
+    const old_ns = d.gpa.dupe(u8, refs.refs.neutrino_ns) catch return error.OutOfMemory;
     defer d.gpa.free(old_ns);
 
-    d.engine.store.deleteSession(sid) catch |err| {
-        try routes.respondStoreError(d.gpa, req, err);
-        return;
-    };
+    const exclusive_shas = store_mod.media.collectExclusiveMediaSha256sAlloc(&d.engine.store, d.gpa, sid) catch &.{};
+    defer {
+        for (exclusive_shas) |h| d.gpa.free(h);
+        if (exclusive_shas.len > 0) d.gpa.free(exclusive_shas);
+    }
+
+    try d.engine.store.deleteSession(sid);
+    d.runs.removeSession(sid);
     d.engine.workspaces.remove(sid);
     d.engine.perms.remove(sid);
     d.engine.loops.removeSession(sid);
     d.engine.crons.deleteSession(sid);
     d.engine.ctx_tracker.remove(sid);
     _ = d.activeLlmClient().evictNamespace(d.gpa, old_ns);
+    for (exclusive_shas) |sha| {
+        if (!d.activeLlmClient().deleteMedia(d.gpa, sha)) {
+            _ = d.http_llm.client().deleteMedia(d.gpa, sha);
+        }
+    }
     d.notify.emitSession("session_deleted", sid, null);
-    try routes.respondJson(d.gpa, req, .ok, protocol.OkResponse{});
 }
 
 /// Handles `POST /sessions/:id/rollback`.

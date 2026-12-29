@@ -29,7 +29,21 @@ pub const SizePreset = struct {
     }
 };
 
-/// Metadata for one image LoRA advertised by `GET /image-loras` or `GET /v1/images/loras` (`#60`, `#69`).
+/// Optional denoising steps range required by a LoRA (`min == max` for a fixed value, `#92`).
+pub const StepsRange = struct {
+    min: u32,
+    max: u32,
+    usual: ?u32 = null,
+};
+
+/// Optional CFG / guidance range required by a LoRA (`min == max` for a fixed value, `#92`).
+pub const GuidanceRange = struct {
+    min: f32,
+    max: f32,
+    usual: ?f32 = null,
+};
+
+/// Metadata for one image LoRA advertised by `GET /image-loras` or `GET /v1/images/loras` (`#60`, `#69`, `#92`).
 pub const LoraInfo = struct {
     id: []u8,
     title: []u8,
@@ -46,6 +60,10 @@ pub const LoraInfo = struct {
     by_itself: bool = false,
     offered: bool = true,
     missing: bool = false,
+    /// Optional user-accepted steps range from `GET /image-loras` (`#92`, never auto-filled from `suggests`).
+    steps: ?StepsRange = null,
+    /// Optional user-accepted guidance range from `GET /image-loras` (`#92`, never auto-filled from `suggests`).
+    guidance: ?GuidanceRange = null,
 
     /// Releases all owned strings and slices.
     pub fn deinit(self: *LoraInfo, gpa: Allocator) void {
@@ -83,6 +101,11 @@ pub const ImageModelInfo = struct {
     supports_region: bool = false,
     supports_lora: bool = false,
     default_steps: u32 = 6,
+    steps_min: ?u32 = null,
+    steps_max: ?u32 = null,
+    default_guidance: ?f32 = null,
+    guidance_min: ?f32 = null,
+    guidance_max: ?f32 = null,
     has_sizes: bool = false,
     constraints: SizeConstraints = .{},
     sizes: []SizePreset = &.{},
@@ -253,10 +276,31 @@ pub fn parseCapabilities(gpa: Allocator, raw_json: []const u8) Allocator.Error!C
                         const denoise = if (eo.get("supports_denoise")) |v| (if (v == .bool) v.bool else false) else false;
                         const region = if (eo.get("supports_region")) |v| (if (v == .bool) v.bool else false) else false;
                         const sup_lora = if (eo.get("supports_lora")) |v| (if (v == .bool) v.bool else false) else false;
-                        const steps: u32 = if (eo.get("default_steps")) |v|
+                        var steps: u32 = if (eo.get("default_steps")) |v|
                             (if (v == .integer and v.integer > 0) @intCast(v.integer) else 6)
                         else
                             6;
+                        var steps_min: ?u32 = if (eo.get("min_steps")) |v| (if (v == .integer and v.integer > 0) @intCast(v.integer) else null) else null;
+                        var steps_max: ?u32 = if (eo.get("max_steps")) |v| (if (v == .integer and v.integer > 0) @intCast(v.integer) else null) else null;
+                        if (eo.get("steps")) |sv| if (sv == .object) {
+                            if (sv.object.get("default")) |v| if (v == .integer and v.integer > 0) {
+                                steps = @intCast(v.integer);
+                            };
+                            if (sv.object.get("min")) |v| if (v == .integer and v.integer > 0) {
+                                steps_min = @intCast(v.integer);
+                            };
+                            if (sv.object.get("max")) |v| if (v == .integer and v.integer > 0) {
+                                steps_max = @intCast(v.integer);
+                            };
+                        };
+                        var def_guid: ?f32 = jsonOptF32(eo.get("default_guidance"));
+                        var guid_min: ?f32 = jsonOptF32(eo.get("min_guidance"));
+                        var guid_max: ?f32 = jsonOptF32(eo.get("max_guidance"));
+                        if (eo.get("guidance")) |gv| if (gv == .object) {
+                            if (jsonOptF32(gv.object.get("default"))) |f| def_guid = f;
+                            if (jsonOptF32(gv.object.get("min"))) |f| guid_min = f;
+                            if (jsonOptF32(gv.object.get("max"))) |f| guid_max = f;
+                        };
                         const id_dup = try gpa.dupe(u8, id_s);
                         errdefer gpa.free(id_dup);
                         const fam_dup = try gpa.dupe(u8, fam_s);
@@ -293,6 +337,11 @@ pub fn parseCapabilities(gpa: Allocator, raw_json: []const u8) Allocator.Error!C
                             .supports_region = region,
                             .supports_lora = sup_lora,
                             .default_steps = steps,
+                            .steps_min = steps_min,
+                            .steps_max = steps_max,
+                            .default_guidance = def_guid,
+                            .guidance_min = guid_min,
+                            .guidance_max = guid_max,
                             .has_sizes = has_sizes,
                             .constraints = constraints,
                             .sizes = sizes,
@@ -419,6 +468,8 @@ fn parseLoraArray(gpa: Allocator, items: []const std.json.Value) Allocator.Error
                 .by_itself = by_itself,
                 .offered = offered,
                 .missing = missing,
+                .steps = parseLoraStepsRange(eo.get("steps")),
+                .guidance = parseLoraGuidanceRange(eo.get("guidance")),
             };
             errdefer info.deinit(gpa);
             if (fam_s.len > 0) info.family = try gpa.dupe(u8, fam_s);
@@ -437,6 +488,42 @@ fn parseLoraArray(gpa: Allocator, items: []const std.json.Value) Allocator.Error
         }
     }
     return list.toOwnedSlice(gpa);
+}
+
+fn jsonOptF32(v_opt: ?std.json.Value) ?f32 {
+    const v = v_opt orelse return null;
+    return switch (v) {
+        .float => |f| if (std.math.isFinite(f)) @floatCast(f) else null,
+        .integer => |n| @floatFromInt(n),
+        else => null,
+    };
+}
+
+fn parseLoraStepsRange(v_opt: ?std.json.Value) ?StepsRange {
+    const v = v_opt orelse return null;
+    if (v != .object) return null;
+    const min_v = v.object.get("min") orelse return null;
+    const max_v = v.object.get("max") orelse return null;
+    if (min_v != .integer or max_v != .integer) return null;
+    if (min_v.integer < 1 or max_v.integer < min_v.integer) return null;
+    const usual_opt: ?u32 = if (v.object.get("usual")) |uv|
+        (if (uv == .integer and uv.integer >= min_v.integer and uv.integer <= max_v.integer) @intCast(uv.integer) else null)
+    else
+        null;
+    return .{ .min = @intCast(min_v.integer), .max = @intCast(max_v.integer), .usual = usual_opt };
+}
+
+fn parseLoraGuidanceRange(v_opt: ?std.json.Value) ?GuidanceRange {
+    const v = v_opt orelse return null;
+    if (v != .object) return null;
+    const min_f = jsonOptF32(v.object.get("min")) orelse return null;
+    const max_f = jsonOptF32(v.object.get("max")) orelse return null;
+    if (min_f < 0.0 or max_f < min_f) return null;
+    const usual_opt: ?f32 = if (jsonOptF32(v.object.get("usual"))) |uf|
+        (if (uf >= min_f and uf <= max_f) uf else null)
+    else
+        null;
+    return .{ .min = min_f, .max = max_f, .usual = usual_opt };
 }
 
 fn parseSizeConstraints(so: std.json.ObjectMap) SizeConstraints {

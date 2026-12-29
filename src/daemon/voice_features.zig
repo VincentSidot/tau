@@ -527,6 +527,13 @@ pub const VoiceHub = struct {
         return out.toOwnedSlice(gpa);
     }
 
+    /// Returns `true` when `sid` currently has an active voice WebSocket connection (`#91`).
+    pub fn hasSession(self: *VoiceHub, io: std.Io, sid: []const u8) bool {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        return self.conns.contains(sid);
+    }
+
     /// Routes a finished background task to the single open voice line for `sid` (if any, `#90`).
     pub fn notifyTaskDone(
         self: *VoiceHub,

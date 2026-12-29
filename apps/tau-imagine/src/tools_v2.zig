@@ -352,9 +352,6 @@ fn execTasteMemory(
     };
     defer parsed.deinit();
 
-    std.Io.Dir.cwd().createDirPath(ctx.io, ctx.taste_dir) catch |err| {
-        std.log.scoped(.imagine).debug("taste_dir createDirPath skipped: {t}", .{err});
-    };
     const path = try gpa.print("{s}/taste_memory.jsonl", .{ctx.taste_dir});
     defer gpa.free(path);
 
@@ -364,6 +361,18 @@ fn execTasteMemory(
         };
         return .{ .output = existing, .exit_code = 0 };
     }
+
+    // In a `--private` (`p-*`) session, taste memory is read-only and leaves nothing on disk (`#91`).
+    if (protocol.isPrivateSessionId(ctx.session_id)) {
+        return .{
+            .output = try gpa.dupe(u8, "private session: taste memory is read-only and nothing is saved on disk"),
+            .exit_code = 0,
+        };
+    }
+
+    std.Io.Dir.cwd().createDirPath(ctx.io, ctx.taste_dir) catch |err| {
+        std.log.scoped(.imagine).debug("taste_dir createDirPath skipped: {t}", .{err});
+    };
 
     const note = std.mem.trim(u8, parsed.value.note orelse "", " \t\r\n");
     if (note.len == 0) {
@@ -444,4 +453,18 @@ test "tools_v2 compose_layers, lock_asset, and taste_memory work cleanly over da
     );
     defer r_tm2.deinit(gpa);
     try std.testing.expect(std.mem.find(u8, r_tm2.output, "no oversaturated HDR") != null);
+
+    // `#91`: private session (`p-*`) reads taste_memory without creating dirs, and refuses writes.
+    const priv_taste = try gpa.print("{s}/priv_never_created", .{taste_path});
+    defer gpa.free(priv_taste);
+    var pctx: v1.ToolContext = .{ .io = io, .session_id = "p-91-priv", .taste_dir = priv_taste, .caps = &caps, .backend = mock.backend() };
+    defer pctx.deinit(gpa);
+    var pr_read = try execute(gpa, &pctx, "taste_memory", "{\"action\":\"read\"}");
+    defer pr_read.deinit(gpa);
+    try std.testing.expectEqual(@as(i32, 0), pr_read.exit_code);
+    var pr_write = try execute(gpa, &pctx, "taste_memory", "{\"action\":\"like\",\"note\":\"secret preference\"}");
+    defer pr_write.deinit(gpa);
+    try std.testing.expectEqual(@as(i32, 0), pr_write.exit_code);
+    try std.testing.expect(std.mem.find(u8, pr_write.output, "private session") != null);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().openDir(io, priv_taste, .{}));
 }

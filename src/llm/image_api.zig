@@ -490,6 +490,18 @@ pub fn ensureMediaUploaded(
     return false;
 }
 
+/// Best-effort `DELETE /v1/media/<sha256>` asking Neutrino to forget media owned solely
+/// by a deleted private session (`#91`). Returns `true` on 2xx/404, `false` if unreachable.
+pub fn deleteMedia(io: std.Io, base_url: []const u8, sha256_hex: []const u8) bool {
+    if (sha256_hex.len != 64) return false;
+    var path_buf: [80]u8 = undefined;
+    const del_path = std.mem.print(&path_buf, "/v1/media/{s}", .{sha256_hex}) catch return false;
+    if (httpStatusOnly(io, base_url, "DELETE", del_path, null, null)) |st| {
+        return (st >= 200 and st < 300) or st == 404;
+    }
+    return false;
+}
+
 fn httpStatusOnly(
     io: std.Io,
     base_url: []const u8,

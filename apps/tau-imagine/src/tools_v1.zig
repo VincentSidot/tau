@@ -333,7 +333,7 @@ pub fn execute(
         return execInspectRegion(gpa, ctx, arguments_json);
     }
     if (std.mem.eql(u8, name, "compare_images")) {
-        return execCompareImages(gpa, ctx, arguments_json);
+        return plan_helpers.execCompareImages(gpa, ctx, arguments_json);
     }
     return .{ .output = try gpa.print("error: unknown v1 image tool '{s}'", .{name}), .exit_code = 1 };
 }
@@ -357,6 +357,7 @@ fn execGenerateOrEdit(
         seed: ?u64 = null,
         n: ?u32 = null,
         steps: ?u32 = null,
+        guidance: ?f32 = null,
         denoise: ?f32 = null,
         acceleration: ?[]const u8 = null,
         rgba: ?bool = null,
@@ -504,7 +505,20 @@ fn execGenerateOrEdit(
             preset_steps = sz.steps;
         }
     }
-    const eff_steps: ?u32 = args.steps orelse preset_steps;
+    // Resolve effective `steps` & `guidance` enforcing combined LoRA ranges and `quality` (`#92`).
+    const draw_p = try iprefs.lora_ranges.resolveForDraw(
+        gpa,
+        ctx.caps,
+        eff_loras,
+        eff_model,
+        preset_steps,
+        eff_accel,
+        user_img.steps,
+        user_img.guidance,
+        args.steps,
+        args.guidance,
+        &user_notes,
+    );
 
     var ref_uris: std.ArrayList([]u8) = .empty;
     defer {
@@ -684,7 +698,8 @@ fn execGenerateOrEdit(
     try body.print(gpa, ",\"width\":{d},\"height\":{d}", .{ req_w, req_h });
     if (eff_seed) |sd| try body.print(gpa, ",\"seed\":{d}", .{sd});
     if (eff_n > 1) try body.print(gpa, ",\"n\":{d}", .{eff_n});
-    if (eff_steps) |st| try body.print(gpa, ",\"steps\":{d}", .{st});
+    if (draw_p.steps) |st| try body.print(gpa, ",\"steps\":{d}", .{st});
+    if (draw_p.guidance) |gd| try body.print(gpa, ",\"guidance\":{d}", .{gd});
     if (args.denoise) |dn| try body.print(gpa, ",\"denoise\":{d:.3}", .{dn});
     if (eff_rgba) |rg| try body.print(gpa, ",\"rgba\":{}", .{rg});
     if (eff_loras.len > 0) {
@@ -833,7 +848,10 @@ fn execGenerateOrEdit(
             .w = if (out_w > 0) @intCast(out_w) else req_w,
             .h = if (out_h > 0) @intCast(out_h) else req_h,
             .seed = item_seed,
-            .steps = eff_steps,
+            .steps = draw_p.steps,
+            .guidance = draw_p.guidance,
+            .steps_reason = draw_p.steps_reason,
+            .guidance_reason = draw_p.guidance_reason,
             .rgba = eff_rgba,
             .loras = ver_loras.items,
             .triggers = ver_triggers,
@@ -927,64 +945,6 @@ fn execInspectRegion(
     return .{
         .output = try gpa.print("zoomed crop of source '{s}' bbox [{d},{d},{d},{d}] ({d}x{d}) attached", .{
             args.source, args.bbox[0], args.bbox[1], args.bbox[2], args.bbox[3], zoomed.width, zoomed.height,
-        }),
-        .images = imgs,
-        .exit_code = 0,
-    };
-}
-
-fn execCompareImages(
-    gpa: Allocator,
-    ctx: *ToolContext,
-    arguments_json: []const u8,
-) Allocator.Error!art.ToolOutput {
-    const Args = struct {
-        sources: [2][]const u8,
-        note: ?[]const u8 = null,
-    };
-    const parsed = std.json.parseFromSlice(Args, gpa, arguments_json, .{ .ignore_unknown_fields = true }) catch {
-        return .{ .output = try gpa.dupe(u8, "error: compare_images expects {\"sources\":[\"A\",\"B\"]}"), .exit_code = 2 };
-    };
-    defer parsed.deinit();
-    const srcs = parsed.value.sources;
-
-    const ra = art.readSourceBytes(gpa, ctx.io, ctx.backend, ctx.session_id, srcs[0]) catch |err| {
-        return .{ .output = try gpa.print("error: cannot read source A '{s}': {t}", .{ srcs[0], err }), .exit_code = 2 };
-    };
-    defer gpa.free(ra);
-    const rb = art.readSourceBytes(gpa, ctx.io, ctx.backend, ctx.session_id, srcs[1]) catch |err| {
-        return .{ .output = try gpa.print("error: cannot read source B '{s}': {t}", .{ srcs[1], err }), .exit_code = 2 };
-    };
-    defer gpa.free(rb);
-
-    var da = art.png.decodePngRgb(gpa, ra) catch |err| {
-        return .{ .output = try gpa.print("error: PNG decode failed for A '{s}': {t}", .{ srcs[0], err }), .exit_code = 2 };
-    };
-    defer da.deinit(gpa);
-    var db = art.png.decodePngRgb(gpa, rb) catch |err| {
-        return .{ .output = try gpa.print("error: PNG decode failed for B '{s}': {t}", .{ srcs[1], err }), .exit_code = 2 };
-    };
-    defer db.deinit(gpa);
-
-    var side = art.png.composeSideBySide(gpa, da, db, 768) catch |err| {
-        return .{ .output = try gpa.print("error: compare compose failed: {t}", .{err}), .exit_code = 1 };
-    };
-    defer side.deinit(gpa);
-
-    const out_png = art.png.encodePngRgb(gpa, side) catch |err| {
-        return .{ .output = try gpa.print("error: PNG encode failed: {t}", .{err}), .exit_code = 1 };
-    };
-    defer gpa.free(out_png);
-
-    const cmp_rel = art.saveDerived(gpa, ctx.backend, ctx.session_id, "compare", out_png) catch null;
-    defer if (cmp_rel) |p| gpa.free(p);
-
-    const imgs = try gpa.alloc([]u8, 1);
-    errdefer gpa.free(imgs);
-    imgs[0] = try art.encodePngDataUri(gpa, out_png);
-    return .{
-        .output = try gpa.print("side-by-side comparison attached: A (left) = '{s}', B (right) = '{s}' ({d}x{d})", .{
-            srcs[0], srcs[1], side.width, side.height,
         }),
         .images = imgs,
         .exit_code = 0,

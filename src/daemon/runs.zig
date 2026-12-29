@@ -785,6 +785,39 @@ pub const RunRegistry = struct {
         return false;
     }
 
+    /// Returns `true` if any run for `session_id` currently has an attached SSE subscriber (`#91`).
+    pub fn hasSubscribersForSession(self: *RunRegistry, session_id: []const u8) bool {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        for (self.runs.items) |r| {
+            if (std.mem.eql(u8, r.session_id, session_id) and r.subscribers.load(.acquire) > 0) return true;
+        }
+        return false;
+    }
+
+    /// Scrubs and removes all runs belonging to `session_id` from RAM (on session delete, `#91`).
+    pub fn removeSession(self: *RunRegistry, session_id: []const u8) void {
+        var to_release: std.ArrayList(*SessionRun) = .empty;
+        defer to_release.deinit(self.gpa);
+
+        self.mu.lockUncancelable(self.io);
+        var i: usize = 0;
+        while (i < self.runs.items.len) {
+            const r = self.runs.items[i];
+            if (std.mem.eql(u8, r.session_id, session_id)) {
+                r.scrubRingForVaultLock();
+                _ = self.runs.orderedRemove(i);
+                to_release.append(self.gpa, r) catch r.release();
+            } else {
+                i += 1;
+            }
+        }
+        self.cond.broadcast(self.io);
+        self.mu.unlock(self.io);
+
+        for (to_release.items) |r| r.release();
+    }
+
     /// Cancels all active runs and drops all buffered rings from RAM on vault lock (`#47`).
     pub fn dropAllOnVaultLock(self: *RunRegistry) void {
         self.mu.lockUncancelable(self.io);

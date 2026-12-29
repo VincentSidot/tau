@@ -208,6 +208,11 @@ fn runDaemon(
     const cfg_dir = protocol.defaultConfigDir(gpa, environ_map) catch return 1;
     defer gpa.free(cfg_dir);
 
+    const private_ttl_s: i64 = if (environ_map.get("TAU_PRIVATE_TTL_S")) |raw_ttl|
+        std.fmt.parseInt(i64, raw_ttl, 10) catch (12 * 3600)
+    else
+        12 * 3600;
+
     var d = daemon.Daemon.bind(gpa, io, .{
         .endpoint = endpoint,
         .sessions_dir = sessions_dir,
@@ -215,6 +220,7 @@ fn runDaemon(
         .home_dir = environ_map.get("HOME"),
         .neutrino_url = neutrino_url,
         .default_model = default_model,
+        .private_idle_ttl_s = private_ttl_s,
     }) catch |err| {
         render.writeStderr(io, switch (err) {
             error.AlreadyRunning => "tau: daemon is already running on this socket\n",

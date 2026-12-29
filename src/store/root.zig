@@ -4,7 +4,9 @@
 const std = @import("std");
 const protocol = @import("protocol");
 const cache_mod = @import("cache.zig");
-const mem_mod = @import("mem.zig");
+/// In-memory store for `--private` (`p-*`) sessions, media, and artifacts (`#91`).
+pub const mem = @import("mem.zig");
+const mem_mod = mem;
 const store_io = @import("io.zig");
 /// Sidecar content-addressed media storage for session images (`#31`).
 pub const media = @import("media.zig");
@@ -110,7 +112,7 @@ pub const Store = struct {
         errdefer gpa.free(owned);
         std.Io.Dir.cwd().createDirPath(io, owned) catch return error.IoFailed;
         const v = try vault.Vault.probe(gpa, io, owned);
-        return .{ .gpa = gpa, .io = io, .dir_path = owned, .vault = v };
+        return .{ .gpa = gpa, .io = io, .dir_path = owned, .vault = v, .mem = .{ .io = io } };
     }
 
     /// Releases store path memory, cached sessions, and securely zeroizes all vault keys.

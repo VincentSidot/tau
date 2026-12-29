@@ -3,6 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const protocol = @import("protocol");
+const store = @import("store");
 const llm = @import("llm");
 const core = @import("core");
 const routes = @import("routes.zig");
@@ -72,10 +73,18 @@ pub const Config = struct {
     llm_override: ?llm.Client = null,
     /// Optional fixture JSON replacing upstream `GET /v1/images/loras` in unit tests (`#69`).
     image_loras_json_override: ?[]const u8 = null,
+    /// Optional fixture JSON replacing upstream `GET /v1/capabilities` in unit tests (`#92`).
+    image_caps_json_override: ?[]const u8 = null,
     /// Enables stateless auto-title after the first complete turn (`null` = enabled unless `llm_override != null`, `#49`).
     auto_title: ?bool = null,
     /// Maximum incoming WebSocket message size on `GET /sessions/:id/voice` (matches written turns, `#90`).
     voice_max_message_bytes: usize = 32 << 20,
+    /// Idle expiration delay (seconds) for RAM-only `--private` sessions (`0` disables, default 12 h, `#91`).
+    private_idle_ttl_s: i64 = 12 * 3600,
+    /// Maximum combined media + artifact RAM bytes per `--private` session (default 512 MiB, `#91`).
+    private_max_session_bytes: usize = store.mem.default_private_session_bytes,
+    /// Maximum combined RAM bytes across ALL `--private` sessions together (default 1 GiB, `#91`).
+    private_max_total_bytes: usize = store.mem.default_private_total_bytes,
 };
 
 /// Errors returned while starting or serving the daemon listener.
@@ -121,6 +130,7 @@ pub const Daemon = struct {
     mcp_cfg_hashes: std.StringHashMapUnmanaged(u64) = .empty,
     default_folder: ?[]u8 = null,
     vram_relay: ?*vram_relay_mod.VramRelay = null,
+    reaper_thread: ?std.Thread = null,
     hooks_installed: std.atomic.Value(bool) = .init(false),
     stop_flag: std.atomic.Value(bool) = .init(false),
     active_workers: std.atomic.Value(u32) = .init(0),
@@ -129,6 +139,8 @@ pub const Daemon = struct {
     pub fn bind(gpa: Allocator, io: std.Io, config: Config) Error!Daemon {
         var eng = core.Engine.init(gpa, io, config.sessions_dir, config.global_config_dir) catch return error.StoreInitFailed;
         errdefer eng.deinit();
+        eng.store.mem.max_bytes_per_session = config.private_max_session_bytes;
+        eng.store.mem.max_total_bytes = config.private_max_total_bytes;
 
         var unix_path: ?[]u8 = null;
         errdefer if (unix_path) |p| gpa.free(p);
@@ -176,6 +188,13 @@ pub const Daemon = struct {
     /// Closes the listener socket, cancels active turns, drains worker threads,
     /// removes the Unix socket file if owned, and frees resources.
     pub fn deinit(self: *Daemon) void {
+        self.stop_flag.store(true, .release);
+        self.mu.lockUncancelable(self.io);
+        self.turn_cond.broadcast(self.io);
+        const rth = self.reaper_thread;
+        self.reaper_thread = null;
+        self.mu.unlock(self.io);
+        if (rth) |t| t.join();
         if (self.vram_relay) |vr| {
             vr.stop();
             self.gpa.destroy(vr);
@@ -468,6 +487,61 @@ pub const Daemon = struct {
         }
     }
 
+    /// Deletes any `--private` session idle for at least `config.private_idle_ttl_s` with
+    /// no active turn, no SSE subscriber, and no open voice WebSocket (`#91`).
+    pub fn reapIdlePrivateSessions(self: *Daemon) usize {
+        if (self.config.private_idle_ttl_s <= 0) return 0;
+        const now_s: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(self.io, .real).toNanoseconds(), std.time.ns_per_s));
+        self.engine.store.mu.lockUncancelable(self.io);
+        const idle_ids = self.engine.store.mem.listIdleSessionsAlloc(self.gpa, now_s, self.config.private_idle_ttl_s) catch {
+            self.engine.store.mu.unlock(self.io);
+            return 0;
+        };
+        self.engine.store.mu.unlock(self.io);
+        defer {
+            for (idle_ids) |id| self.gpa.free(id);
+            if (idle_ids.len > 0) self.gpa.free(idle_ids);
+        }
+
+        var reaped: usize = 0;
+        for (idle_ids) |sid| {
+            if (self.isSessionBusy(sid)) continue;
+            if (self.runs.hasSubscribersForSession(sid)) continue;
+            if (self.voice_hub.hasSession(self.io, sid)) continue;
+            @import("session_routes.zig").deleteSessionInternal(self, sid) catch |err| {
+                log.debug("idle private session reap skipped for {s}: {t}", .{ sid, err });
+                continue;
+            };
+            reaped += 1;
+        }
+        return reaped;
+    }
+
+    fn startPrivateReaper(self: *Daemon) void {
+        if (self.config.private_idle_ttl_s <= 0) return;
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.reaper_thread != null) return;
+        self.reaper_thread = std.Thread.spawn(.{}, privateReaperWorker, .{self}) catch null;
+    }
+
+    fn privateReaperWorker(self: *Daemon) void {
+        const step_ms: i64 = @min(@as(i64, 60_000), @max(@as(i64, 500), self.config.private_idle_ttl_s * 1000));
+        while (!self.stop_flag.load(.acquire)) {
+            self.mu.lockUncancelable(self.io);
+            if (!self.stop_flag.load(.acquire)) {
+                self.turn_cond.waitTimeout(self.io, &self.mu, .{
+                    .duration = .{ .raw = .fromMilliseconds(step_ms), .clock = .awake },
+                }) catch |err| switch (err) {
+                    error.Timeout, error.Canceled => {},
+                };
+            }
+            self.mu.unlock(self.io);
+            if (self.stop_flag.load(.acquire)) break;
+            _ = self.reapIdlePrivateSessions();
+        }
+    }
+
     fn startVramRelay(self: *Daemon) void {
         if (self.vram_relay != null or self.config.llm_override != null) return;
         const vr = self.gpa.create(vram_relay_mod.VramRelay) catch return;
@@ -496,6 +570,7 @@ pub const Daemon = struct {
     pub fn serveForever(self: *Daemon) void {
         self.ensureRuntimeHooks();
         self.startVramRelay();
+        self.startPrivateReaper();
         autonomy_routes.startScheduler(self);
         signal_stop.install(self.server.socket.handle);
         defer signal_stop.clear();
@@ -518,6 +593,7 @@ pub const Daemon = struct {
     pub fn serveUntilStopped(self: *Daemon) void {
         self.ensureRuntimeHooks();
         self.startVramRelay();
+        self.startPrivateReaper();
         autonomy_routes.startScheduler(self);
         while (!self.stop_flag.load(.acquire)) {
             const stream = self.server.accept(self.io) catch |err| {
@@ -536,6 +612,9 @@ pub const Daemon = struct {
     /// Signals `serveUntilStopped` / `serveForever` to stop and wakes a blocked `accept()`.
     pub fn requestStop(self: *Daemon) void {
         if (self.stop_flag.swap(true, .acq_rel)) return;
+        self.mu.lockUncancelable(self.io);
+        self.turn_cond.broadcast(self.io);
+        self.mu.unlock(self.io);
         // Portable wakeup across Linux and macOS: self-connect unblocks `accept()`
         // even on BSD/Darwin where `shutdown()` on a listening socket may return ENOTCONN.
         if (self.unix_path) |p| {
@@ -683,6 +762,7 @@ test {
     _ = @import("mcp_86_test.zig");
     _ = @import("dictated_85_test.zig");
     _ = @import("folders_87_test.zig");
+    _ = @import("private_91_test.zig");
     _ = @import("media_routes.zig");
     _ = @import("vault_routes.zig");
     _ = grants_mod;

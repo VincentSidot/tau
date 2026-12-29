@@ -5,6 +5,8 @@
 const std = @import("std");
 const protocol = @import("protocol");
 const dc = @import("daemon_client.zig");
+/// Image LoRA `steps` / `guidance` range intersection and draw-parameter resolution (`#92`).
+pub const lora_ranges = @import("lora_ranges.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -29,7 +31,7 @@ pub const VersionLora = struct {
     strength: f32 = 1.0,
 };
 
-/// User-chosen image orders persisted in `plan.json` (`#60`, `#63`).
+/// User-chosen image orders persisted in `plan.json` (`#60`, `#63`, `#92`).
 /// Absent or `"auto"` fields let the director choose; explicit values are hard orders.
 pub const ImagePrefs = struct {
     model: ?[]const u8 = null,
@@ -39,6 +41,8 @@ pub const ImagePrefs = struct {
     quality: ?[]const u8 = null,
     transparent: ?bool = null,
     seed: ?u64 = null,
+    steps: ?u32 = null,
+    guidance: ?f32 = null,
     loras: ?[]const LoraRef = null,
 
     /// True if every field is absent / `"auto"`.
@@ -50,6 +54,8 @@ pub const ImagePrefs = struct {
             !isExplicit(self.quality) and
             self.transparent == null and
             self.seed == null and
+            self.steps == null and
+            self.guidance == null and
             self.loras == null;
     }
 };
@@ -266,7 +272,7 @@ pub fn validateImageJsonKeys(gpa: Allocator, raw_image_val: std.json.Value) Allo
         return try gpa.dupe(u8, "invalid 'image' field: expected JSON object");
     }
     const allowed = [_][]const u8{
-        "model", "aspect", "tier", "megapixels", "quality", "transparent", "seed", "loras",
+        "model", "aspect", "tier", "megapixels", "quality", "transparent", "seed", "steps", "guidance", "loras",
     };
     var it = raw_image_val.object.iterator();
     while (it.next()) |kv| {
@@ -281,6 +287,23 @@ pub fn validateImageJsonKeys(gpa: Allocator, raw_image_val: std.json.Value) Allo
             return try gpa.print("unknown field '{s}' in image object", .{kv.key_ptr.*});
         }
     }
+    if (raw_image_val.object.get("steps")) |sv| switch (sv) {
+        .null => {},
+        .integer => |n| {
+            if (n < 1 or n > 1000) return try gpa.dupe(u8, "invalid image.steps (expected integer between 1 and 1000 or null)");
+        },
+        else => return try gpa.dupe(u8, "invalid image.steps (expected integer or null)"),
+    };
+    if (raw_image_val.object.get("guidance")) |gv| switch (gv) {
+        .null => {},
+        .integer => |n| {
+            if (n < 0 or n > 100) return try gpa.dupe(u8, "invalid image.guidance (expected number >= 0 or null)");
+        },
+        .float => |f| {
+            if (!std.math.isFinite(f) or f < 0.0 or f > 100.0) return try gpa.dupe(u8, "invalid image.guidance (expected finite number >= 0 or null)");
+        },
+        else => return try gpa.dupe(u8, "invalid image.guidance (expected number or null)"),
+    };
     return null;
 }
 
@@ -330,33 +353,74 @@ fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
-/// Validates user `ImagePrefs` against `caps` BEFORE any LLM call (`#60`).
+/// Detailed validation error returned by `validateImagePrefsDetailed` (`#92`).
+/// When `conflict_on != null`, HTTP 400 callers emit `{"error":..., "conflict":{"on":...,"loras":[a,b]}}`.
+pub const ValidationFailure = struct {
+    message: []u8,
+    conflict_on: ?[]const u8 = null,
+    conflict_loras: ?[2][]u8 = null,
+
+    /// Releases all owned strings.
+    pub fn deinit(self: *ValidationFailure, gpa: Allocator) void {
+        gpa.free(self.message);
+        if (self.conflict_loras) |ls| {
+            gpa.free(ls[0]);
+            gpa.free(ls[1]);
+        }
+    }
+
+    /// Formats the HTTP 400 JSON body (`{"error":"..."}` or `{"error":"...","conflict":{"on":...,"loras":[a,b]}}`).
+    pub fn toErrorJsonAlloc(self: ValidationFailure, gpa: Allocator) Allocator.Error![]u8 {
+        if (self.conflict_on) |on| {
+            if (self.conflict_loras) |ls| {
+                return std.json.Stringify.valueAlloc(gpa, .{
+                    .@"error" = self.message,
+                    .conflict = .{ .on = on, .loras = ls },
+                }, .{});
+            }
+        }
+        return std.json.Stringify.valueAlloc(gpa, .{ .@"error" = self.message }, .{});
+    }
+};
+
+/// Validates user `ImagePrefs` against `caps` BEFORE any LLM call (`#60`, `#92`).
 /// Returns `null` when valid, or an owned clear human error message (`400 Bad Request`).
 pub fn validateImagePrefs(gpa: Allocator, caps: *const dc.CapabilitiesInfo, prefs: ImagePrefs) Allocator.Error!?[]u8 {
+    const fail = (try validateImagePrefsDetailed(gpa, caps, prefs)) orelse return null;
+    const msg = fail.message;
+    if (fail.conflict_loras) |ls| {
+        gpa.free(ls[0]);
+        gpa.free(ls[1]);
+    }
+    return msg;
+}
+
+/// Validates user `ImagePrefs` against `caps`, returning structured LoRA conflict details when ranges are disjoint (`#92`).
+pub fn validateImagePrefsDetailed(gpa: Allocator, caps: *const dc.CapabilitiesInfo, prefs: ImagePrefs) Allocator.Error!?ValidationFailure {
     if (prefs.aspect) |asp| {
         if (isExplicit(asp) and resolveSize(caps, prefs.model, asp, "full") == null) {
-            return try gpa.print("unknown image aspect ratio '{s}' (supported: 1:1, 16:9, 9:16, 4:3, 3:4, 3:2, 2:3, 21:9)", .{asp});
+            return .{ .message = try gpa.print("unknown image aspect ratio '{s}' (supported: 1:1, 16:9, 9:16, 4:3, 3:4, 3:2, 2:3, 21:9)", .{asp}) };
         }
     }
     if (prefs.tier) |t| {
         if (isExplicit(t) and !std.ascii.eqlIgnoreCase(t, "draft") and !std.ascii.eqlIgnoreCase(t, "full")) {
-            return try gpa.print("invalid image tier '{s}' (expected auto|draft|full)", .{t});
+            return .{ .message = try gpa.print("invalid image tier '{s}' (expected auto|draft|full)", .{t}) };
         }
     }
     if (prefs.megapixels) |mp| {
         if (!std.math.isFinite(mp) or mp < 0.25 or mp > 4.3) {
-            return try gpa.print("invalid image.megapixels {d:.2} (expected between 0.25 and 4.3)", .{mp});
+            return .{ .message = try gpa.print("invalid image.megapixels {d:.2} (expected between 0.25 and 4.3)", .{mp}) };
         }
     }
     if (prefs.quality) |q| {
         if (isExplicit(q) and !std.ascii.eqlIgnoreCase(q, "draft") and !std.ascii.eqlIgnoreCase(q, "quality")) {
-            return try gpa.print("invalid image quality '{s}' (expected auto|draft|quality)", .{q});
+            return .{ .message = try gpa.print("invalid image quality '{s}' (expected auto|draft|quality)", .{q}) };
         }
     }
 
     const explicit_model: ?dc.ImageModelInfo = if (isExplicit(prefs.model)) blk: {
         const m = caps.findModel(prefs.model) orelse {
-            return try gpa.print("unknown image model '{s}'", .{prefs.model.?});
+            return .{ .message = try gpa.print("unknown image model '{s}'", .{prefs.model.?}) };
         };
         break :blk m;
     } else null;
@@ -364,7 +428,7 @@ pub fn validateImagePrefs(gpa: Allocator, caps: *const dc.CapabilitiesInfo, pref
     if (prefs.transparent orelse false) {
         if (explicit_model) |m| {
             if (!m.supports_rgba) {
-                return try gpa.print("transparent RGBA output is not supported by model '{s}'", .{m.id});
+                return .{ .message = try gpa.print("transparent RGBA output is not supported by model '{s}'", .{m.id}) };
             }
         } else if (caps.image_models.len > 0) {
             var any_rgba = false;
@@ -372,26 +436,27 @@ pub fn validateImagePrefs(gpa: Allocator, caps: *const dc.CapabilitiesInfo, pref
                 if (m.supports_rgba) any_rgba = true;
             }
             if (!any_rgba) {
-                return try gpa.dupe(u8, "transparent RGBA output is not supported by any configured image model");
+                return .{ .message = try gpa.dupe(u8, "transparent RGBA output is not supported by any configured image model") };
             }
         }
     }
 
+    var combined: lora_ranges.CombinedRanges = .{};
     if (prefs.loras) |loras| {
         if (loras.len > 0) {
             if (!caps.anyLoraModel() and !caps.loras_configured) {
-                return try gpa.dupe(u8, "LoRAs are not supported by the active image backend (upgrade neutrino for #176)");
+                return .{ .message = try gpa.dupe(u8, "LoRAs are not supported by the active image backend (upgrade neutrino for #176)") };
             }
             for (loras) |lr| {
                 const info = caps.findLora(lr.id) orelse blk: {
                     if (caps.offered_loras_enforced or caps.loras.len > 0 or caps.loras_configured) {
-                        return try gpa.print("LoRA '{s}' is not offered", .{lr.id});
+                        return .{ .message = try gpa.print("LoRA '{s}' is not offered", .{lr.id}) };
                     }
                     break :blk dc.LoraInfo{ .id = @constCast(lr.id), .title = @constCast(lr.id) };
                 };
                 if (explicit_model) |m| {
                     if (!isLoraCompatibleWithModel(info, m)) {
-                        return try gpa.print("LoRA '{s}' is not compatible with model '{s}'", .{ lr.id, m.id });
+                        return .{ .message = try gpa.print("LoRA '{s}' is not compatible with model '{s}'", .{ lr.id, m.id }) };
                     }
                 } else if (caps.image_models.len > 0) {
                     var ok_any = false;
@@ -403,17 +468,34 @@ pub fn validateImagePrefs(gpa: Allocator, caps: *const dc.CapabilitiesInfo, pref
                         }
                     }
                     if (!ok_any) {
-                        return try gpa.print("LoRA '{s}' is not compatible with any available image model", .{lr.id});
+                        return .{ .message = try gpa.print("LoRA '{s}' is not compatible with any available image model", .{lr.id}) };
                     }
                 }
             }
-            // Under model="auto", verify at least ONE single model supports ALL requested LoRAs together.
             if (explicit_model == null and caps.image_models.len > 0) {
                 if (pickAutoModelForPrefs(caps, prefs) == null) {
-                    return try gpa.dupe(u8, "no single image model supports all requested LoRAs and options together");
+                    return .{ .message = try gpa.dupe(u8, "no single image model supports all requested LoRAs and options together") };
                 }
             }
+            // Intersect steps & guidance ranges across all active LoRAs (`#92`).
+            const comb = try lora_ranges.combineLoraRanges(gpa, caps, loras);
+            switch (comb) {
+                .ok => |r| combined = r,
+                .conflict => |c| return .{
+                    .message = c.message,
+                    .conflict_on = c.on,
+                    .conflict_loras = c.loras,
+                },
+            }
         }
+    }
+
+    const eff_model_info: ?dc.ImageModelInfo = explicit_model orelse blk: {
+        const auto_id = pickAutoModelForPrefs(caps, prefs);
+        break :blk caps.findModel(auto_id);
+    };
+    if (try lora_ranges.validateUserStepsAndGuidance(gpa, combined, eff_model_info, prefs.steps, prefs.guidance)) |err_msg| {
+        return .{ .message = err_msg };
     }
     return null;
 }
@@ -499,6 +581,17 @@ pub fn mergeImagePrefsFromJson(
         .integer => |n| if (n >= 0) @intCast(n) else null,
         else => next.seed,
     };
+    if (obj.get("steps")) |v| next.steps = switch (v) {
+        .null => null,
+        .integer => |n| if (n >= 1) @intCast(n) else null,
+        else => next.steps,
+    };
+    if (obj.get("guidance")) |v| next.guidance = switch (v) {
+        .null => null,
+        .float => |f| if (std.math.isFinite(f) and f >= 0.0) @floatCast(f) else null,
+        .integer => |n| if (n >= 0) @floatFromInt(n) else null,
+        else => next.guidance,
+    };
     if (obj.get("loras")) |v| {
         switch (v) {
             .null => next.loras = null,
@@ -558,6 +651,8 @@ pub fn clonePrefs(a: Allocator, src: ImagePrefs) Allocator.Error!ImagePrefs {
         .quality = if (src.quality) |s| try a.dupe(u8, s) else null,
         .transparent = src.transparent,
         .seed = src.seed,
+        .steps = src.steps,
+        .guidance = src.guidance,
         .loras = loras_copy,
     };
 }
@@ -640,6 +735,8 @@ pub fn formatImageDirective(
         if (isExplicit(prefs.quality)) try out.print(gpa, " quality={s}", .{prefs.quality.?});
         if (prefs.transparent) |tr| try out.print(gpa, " transparent={}", .{tr});
         if (prefs.seed) |sd| try out.print(gpa, " seed={d}", .{sd});
+        if (prefs.steps) |st| try out.print(gpa, " steps={d}", .{st});
+        if (prefs.guidance) |gd| try out.print(gpa, " guidance={d}", .{gd});
         if (prefs.loras) |ls| {
             if (ls.len > 0) {
                 try out.appendSlice(gpa, " loras=");
@@ -650,6 +747,19 @@ pub fn formatImageDirective(
             }
         }
         try out.append(gpa, ']');
+    }
+
+    // Tell the director the active combined LoRA range in ONE short line, ONLY when a range exists (`#92`).
+    if (prefs.loras) |ls| {
+        if (ls.len > 0) {
+            var comb = try lora_ranges.combineLoraRanges(gpa, caps, ls);
+            defer comb.deinit(gpa);
+            if (comb == .ok and comb.ok.hasAny()) {
+                const line = try lora_ranges.formatDirectorRangeLine(gpa, comb.ok);
+                defer gpa.free(line);
+                try out.appendSlice(gpa, line);
+            }
+        }
     }
 
     // List ONLY offered, non-missing LoRAs marked `by_itself == true` (with `about`), `#69.6`.

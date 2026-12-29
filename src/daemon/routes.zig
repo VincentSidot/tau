@@ -589,7 +589,7 @@ pub fn respondStoreError(
         error.InvalidPassphrase => try respondError(gpa, req, .unauthorized, "invalid vault passphrase or key"),
         error.SlotNotFound => try respondError(gpa, req, .not_found, "vault key slot not found"),
         error.LastSlotCannotDelete => try respondError(gpa, req, .conflict, "cannot delete the last vault key slot"),
-        error.ArtifactQuotaExceeded => try respondError(gpa, req, .payload_too_large, "private session artifact RAM limit exceeded"),
+        error.ArtifactQuotaExceeded => try respondError(gpa, req, .payload_too_large, "private session RAM limit exceeded"),
         error.OutOfMemory => return error.OutOfMemory,
     }
 }

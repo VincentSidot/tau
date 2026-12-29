@@ -46,7 +46,7 @@ pub fn parseAuditResponse(
     raw_reply: []const u8,
     left_ids: []const []const u8,
 ) (Allocator.Error || error{MalformedAudit})!dstore.OwnedAudit {
-    log.debug("raw auditor reply ({d} bytes): {s}", .{ raw_reply.len, raw_reply });
+    log.debug("raw auditor reply ({d} bytes)", .{raw_reply.len});
     const trimmed = stripCodeFences(raw_reply);
     if (trimmed.len == 0 or trimmed[0] != '{') return error.MalformedAudit;
 
@@ -82,7 +82,7 @@ pub fn parsePairwiseAuditResponse(
     raw_reply: []const u8,
     left_ids: []const []const u8,
 ) (Allocator.Error || error{MalformedAudit})!dstore.OwnedPairwiseAudit {
-    log.debug("raw pairwise auditor reply ({d} bytes): {s}", .{ raw_reply.len, raw_reply });
+    log.debug("raw pairwise auditor reply ({d} bytes)", .{raw_reply.len});
     const trimmed = stripCodeFences(raw_reply);
     if (trimmed.len == 0 or trimmed[0] != '{') return error.MalformedAudit;
 

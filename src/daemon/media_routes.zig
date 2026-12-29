@@ -693,9 +693,15 @@ pub fn handleSessionMedia(
     defer d.gpa.free(bytes);
 
     const ct = @import("store").media.mimeFromFilename(filename);
+    const cc: []const u8 = if (protocol.isPrivateSessionId(sid))
+        "no-store"
+    else if (d.engine.store.isSessionEncrypted(sid))
+        "private, max-age=31536000, immutable"
+    else
+        "public, max-age=31536000, immutable";
     const headers = [_]std.http.Header{
         .{ .name = "content-type", .value = ct },
-        .{ .name = "cache-control", .value = "public, max-age=31536000, immutable" },
+        .{ .name = "cache-control", .value = cc },
     };
     try req.respond(bytes, .{ .status = .ok, .extra_headers = &headers });
 }
@@ -745,6 +751,14 @@ fn handleListArtifacts(
         return;
     };
     defer d.gpa.free(manifest);
+    if (artifactCacheControl(d, sid)) |cc| {
+        const hdrs = [_]std.http.Header{
+            .{ .name = "content-type", .value = "application/json" },
+            .{ .name = "cache-control", .value = cc },
+        };
+        try req.respond(manifest, .{ .status = .ok, .extra_headers = &hdrs });
+        return;
+    }
     try req.respond(manifest, .{ .status = .ok, .extra_headers = &json_headers });
 }
 
@@ -840,8 +854,23 @@ fn handleServeArtifactFile(
     };
     defer d.gpa.free(bytes);
 
+    const ct: []const u8 = if (std.mem.endsWith(u8, rel, ".json")) "application/json" else "image/png";
+    if (artifactCacheControl(d, sid)) |cc| {
+        const hdrs = [_]std.http.Header{
+            .{ .name = "content-type", .value = ct },
+            .{ .name = "cache-control", .value = cc },
+        };
+        try req.respond(bytes, .{ .status = .ok, .extra_headers = &hdrs });
+        return;
+    }
     const hdrs: []const std.http.Header = if (std.mem.endsWith(u8, rel, ".json")) &json_headers else &png_headers;
     try req.respond(bytes, .{ .status = .ok, .extra_headers = hdrs });
+}
+
+fn artifactCacheControl(d: *daemon_mod.Daemon, sid: []const u8) ?[]const u8 {
+    if (protocol.isPrivateSessionId(sid)) return "no-store";
+    if (d.engine.store.isSessionEncrypted(sid)) return "private, no-cache";
+    return null;
 }
 
 fn respondUpstreamError(

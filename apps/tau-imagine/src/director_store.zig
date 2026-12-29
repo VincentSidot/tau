@@ -159,6 +159,11 @@ pub const PlanRecord = struct {
     /// Separate hard ceiling chosen by the user (`#63.7`: never shrunk by model `set_plan`).
     user_limits: ?PlanLimits = null,
     image: iprefs.ImagePrefs = .{},
+    /// Resolved effective steps & guidance for the plan and why (`#92`).
+    steps: ?u32 = null,
+    guidance: ?f32 = null,
+    steps_reason: ?[]const u8 = null,
+    guidance_reason: ?[]const u8 = null,
     /// Optional prompt-guide provenance recorded when fallback `"generic"` is used (`#65`).
     guide: ?[]const u8 = null,
 };
@@ -243,6 +248,9 @@ pub const VersionRecord = struct {
     h: u32 = 1024,
     seed: i64 = 0,
     steps: ?u32 = null,
+    guidance: ?f32 = null,
+    steps_reason: ?[]const u8 = null,
+    guidance_reason: ?[]const u8 = null,
     rgba: ?bool = null,
     loras: []const iprefs.VersionLora = &.{},
     /// Trigger words injected for active LoRAs (`#63.5`).
@@ -377,8 +385,35 @@ pub const parseAuditResponse = aparse.parseAuditResponse;
 /// Parses a pairwise comparison auditor reply into canonical `AuditRecord`s (`#57.3`, `#72.1`).
 pub const parsePairwiseAuditResponse = aparse.parsePairwiseAuditResponse;
 
+/// Resolves effective `steps`/`guidance` for `plan` from `caps` and `merged_prefs` (`#92`).
+pub fn resolvePlanDrawParams(
+    gpa: Allocator,
+    caps: *const dc.CapabilitiesInfo,
+    prefs: iprefs.ImagePrefs,
+) Allocator.Error!iprefs.lora_ranges.ResolvedDrawParams {
+    var combined: iprefs.lora_ranges.CombinedRanges = .{};
+    if (prefs.loras) |ls| {
+        if (ls.len > 0) {
+            var comb = try iprefs.lora_ranges.combineLoraRanges(gpa, caps, ls);
+            defer comb.deinit(gpa);
+            if (comb == .ok) combined = comb.ok;
+        }
+    }
+    const eff_model = iprefs.pickAutoModelForPrefs(caps, prefs) orelse prefs.model;
+    return iprefs.lora_ranges.resolveDrawParams(
+        combined,
+        caps.findModel(eff_model),
+        null,
+        prefs.quality,
+        prefs.steps,
+        prefs.guidance,
+        null,
+        null,
+    );
+}
+
 /// Replaces `image` preferences in `plan.json` (preserving `limits` and `checklist`)
-/// and updates `tracker` BEFORE the first tool runs (`#60`).
+/// and updates `tracker` BEFORE the first tool runs (`#60`, `#92`).
 pub fn applyTurnImagePrefs(
     gpa: Allocator,
     backend: dc.Backend,
@@ -387,13 +422,35 @@ pub fn applyTurnImagePrefs(
     merged_prefs: iprefs.ImagePrefs,
     fallback_request: []const u8,
 ) Allocator.Error!void {
+    return applyTurnImagePrefsWithCaps(gpa, backend, sid, tracker, merged_prefs, fallback_request, null);
+}
+
+/// Same as `applyTurnImagePrefs`, also populating resolved `steps`/`guidance` on `plan.json` when `caps_opt != null` (`#92`).
+pub fn applyTurnImagePrefsWithCaps(
+    gpa: Allocator,
+    backend: dc.Backend,
+    sid: []const u8,
+    tracker: *v1.DirectorTracker,
+    merged_prefs: iprefs.ImagePrefs,
+    fallback_request: []const u8,
+    caps_opt: ?*const dc.CapabilitiesInfo,
+) Allocator.Error!void {
     try tracker.setImagePrefs(gpa, merged_prefs);
+
+    const resolved: iprefs.lora_ranges.ResolvedDrawParams = if (caps_opt) |caps|
+        try resolvePlanDrawParams(gpa, caps, merged_prefs)
+    else
+        .{ .steps = merged_prefs.steps, .guidance = merged_prefs.guidance };
 
     if (try loadPlan(gpa, backend, sid)) |plan_val| {
         var plan = plan_val;
         defer plan.deinit();
         var updated = plan.record;
         updated.image = merged_prefs;
+        updated.steps = resolved.steps;
+        updated.guidance = resolved.guidance;
+        updated.steps_reason = resolved.steps_reason;
+        updated.guidance_reason = resolved.guidance_reason;
         savePlan(gpa, backend, sid, updated) catch |err| {
             std.log.scoped(.imagine).debug("applyTurnImagePrefs savePlan failed: {t}", .{err});
         };
@@ -405,6 +462,10 @@ pub fn applyTurnImagePrefs(
             .limits = tracker.limits,
             .user_limits = tracker.user_limits,
             .image = merged_prefs,
+            .steps = resolved.steps,
+            .guidance = resolved.guidance,
+            .steps_reason = resolved.steps_reason,
+            .guidance_reason = resolved.guidance_reason,
         }) catch |err| {
             std.log.scoped(.imagine).debug("applyTurnImagePrefs initial plan save failed: {t}", .{err});
         };
@@ -781,6 +842,9 @@ fn parseVersionFlexible(a: Allocator, fallback_n: u32, raw_json: []const u8) ?Ve
         height: ?u32 = null,
         seed: i64 = 0,
         steps: ?u32 = null,
+        guidance: ?f32 = null,
+        steps_reason: ?[]const u8 = null,
+        guidance_reason: ?[]const u8 = null,
         rgba: ?bool = null,
         loras: []const iprefs.VersionLora = &.{},
         triggers: []const []const u8 = &.{},
@@ -811,6 +875,9 @@ fn parseVersionFlexible(a: Allocator, fallback_n: u32, raw_json: []const u8) ?Ve
         .h = f.h orelse f.height orelse 1024,
         .seed = f.seed,
         .steps = f.steps,
+        .guidance = f.guidance,
+        .steps_reason = f.steps_reason,
+        .guidance_reason = f.guidance_reason,
         .rgba = f.rgba,
         .loras = f.loras,
         .triggers = f.triggers,

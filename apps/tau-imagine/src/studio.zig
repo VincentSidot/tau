@@ -30,9 +30,6 @@ const html_headers = [_]std.http.Header{
 const json_headers = [_]std.http.Header{
     .{ .name = "content-type", .value = "application/json" },
 };
-const png_headers = [_]std.http.Header{
-    .{ .name = "content-type", .value = "image/png" },
-};
 const sse_headers = [_]std.http.Header{
     .{ .name = "content-type", .value = "text/event-stream" },
     .{ .name = "cache-control", .value = "no-cache" },
@@ -173,28 +170,129 @@ fn handleCreateSession(
     };
     defer gpa.free(body);
 
-    const InReq = struct {
-        cwd: []const u8 = ".",
-        mode: []const u8 = "generate",
-        model: ?[]const u8 = null,
-    };
-    var parsed_opt: ?std.json.Parsed(InReq) = null;
-    defer if (parsed_opt) |p| p.deinit();
-    var cwd: []const u8 = ".";
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var cwd: ?[]const u8 = ".";
     var mode: []const u8 = "generate";
-    var model_opt: ?[]const u8 = null;
-    if (std.json.parseFromSlice(InReq, gpa, body, .{ .ignore_unknown_fields = true }) catch null) |p| {
-        parsed_opt = p;
-        cwd = p.value.cwd;
-        mode = p.value.mode;
-        model_opt = p.value.model;
+    var opts: executor.CreateSessionOpts = .{ .system_prompt = "" };
+
+    const trimmed = std.mem.trim(u8, body, " \t\r\n");
+    if (trimmed.len > 0) {
+        var parsed = std.json.parseFromSlice(std.json.Value, a, trimmed, .{}) catch {
+            try req.respond("{\"error\":\"invalid JSON payload\"}", .{ .status = .bad_request, .extra_headers = &json_headers });
+            return;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            try req.respond("{\"error\":\"POST /sessions body must be a JSON object\"}", .{ .status = .bad_request, .extra_headers = &json_headers });
+            return;
+        }
+        const obj = parsed.value.object;
+        const allowed = [_][]const u8{ "cwd", "mode", "model", "private", "plain", "persona", "profile", "skills", "system" };
+        var kit = obj.iterator();
+        while (kit.next()) |kv| {
+            var known = false;
+            for (allowed) |k| {
+                if (std.mem.eql(u8, kv.key_ptr.*, k)) {
+                    known = true;
+                    break;
+                }
+            }
+            if (!known) {
+                const msg = try a.print("unknown field '{s}' in POST /sessions", .{kv.key_ptr.*});
+                const err_json = try std.json.Stringify.valueAlloc(a, .{ .@"error" = msg }, .{});
+                try req.respond(err_json, .{ .status = .bad_request, .extra_headers = &json_headers });
+                return;
+            }
+        }
+        if (obj.get("cwd")) |v| switch (v) {
+            .string => |s| cwd = if (s.len > 0) s else null,
+            .null => cwd = null,
+            else => {
+                try req.respond("{\"error\":\"cwd must be a string or null\"}", .{ .status = .bad_request, .extra_headers = &json_headers });
+                return;
+            },
+        };
+        if (obj.get("mode")) |v| switch (v) {
+            .string => |s| mode = s,
+            .null => {},
+            else => {
+                try req.respond("{\"error\":\"mode must be a string\"}", .{ .status = .bad_request, .extra_headers = &json_headers });
+                return;
+            },
+        };
+        if (obj.get("model")) |v| switch (v) {
+            .string => |s| opts.model = if (s.len > 0) s else null,
+            .null => {},
+            else => {
+                try req.respond("{\"error\":\"model must be a string or null\"}", .{ .status = .bad_request, .extra_headers = &json_headers });
+                return;
+            },
+        };
+        if (obj.get("private")) |v| switch (v) {
+            .bool => |b| opts.private = b,
+            .null => {},
+            else => {
+                try req.respond("{\"error\":\"private must be a boolean\"}", .{ .status = .bad_request, .extra_headers = &json_headers });
+                return;
+            },
+        };
+        if (obj.get("plain")) |v| switch (v) {
+            .bool => |b| opts.plain = b,
+            .null => {},
+            else => {
+                try req.respond("{\"error\":\"plain must be a boolean\"}", .{ .status = .bad_request, .extra_headers = &json_headers });
+                return;
+            },
+        };
+        if (obj.get("persona")) |v| switch (v) {
+            .string => |s| opts.persona = if (s.len > 0) s else null,
+            .null => {},
+            else => {
+                try req.respond("{\"error\":\"persona must be a string or null\"}", .{ .status = .bad_request, .extra_headers = &json_headers });
+                return;
+            },
+        };
+        if (obj.get("profile")) |v| {
+            opts.profile_specified = true;
+            switch (v) {
+                .string => |s| opts.profile = if (s.len > 0) s else null,
+                .null => opts.profile = null,
+                else => {
+                    try req.respond("{\"error\":\"profile must be a string or null\"}", .{ .status = .bad_request, .extra_headers = &json_headers });
+                    return;
+                },
+            }
+        }
+        if (obj.get("skills")) |v| switch (v) {
+            .array => |arr| {
+                const list = try a.alloc([]const u8, arr.items.len);
+                for (arr.items, 0..) |it, idx| {
+                    if (it != .string) {
+                        try req.respond("{\"error\":\"skills must be an array of strings\"}", .{ .status = .bad_request, .extra_headers = &json_headers });
+                        return;
+                    }
+                    list[idx] = it.string;
+                }
+                opts.skills = list;
+            },
+            .null => {},
+            else => {
+                try req.respond("{\"error\":\"skills must be an array of strings\"}", .{ .status = .bad_request, .extra_headers = &json_headers });
+                return;
+            },
+        };
     }
 
     // Single canonical Art-Director system prompt owned by `tau-imagine` (`#54`).
-    const eff_sys = try art.buildSystemPrompt(gpa, mode, model_opt);
+    const eff_sys = try art.buildSystemPrompt(gpa, mode, opts.model);
     defer gpa.free(eff_sys);
+    opts.cwd = cwd;
+    opts.system_prompt = eff_sys;
 
-    const fwd = try executor.buildCreateSessionBody(gpa, cwd, eff_sys, model_opt);
+    const fwd = try executor.buildCreateSessionBodyOpts(gpa, opts);
     defer gpa.free(fwd);
 
     var resp = http.requestJson(gpa, io, cfg.daemon_endpoint, "POST", "/sessions", fwd) catch {
@@ -262,16 +360,17 @@ fn handleTurnProxy(
         }
         var merged = try iprefs.mergeImagePrefsFromJson(gpa, tool_ctx.tracker.imagePrefs(), img_val);
         defer merged.deinit();
-        // Validate BEFORE any model call: impossible choice -> clear 400 (`#60`, `#69.7`).
-        if (try iprefs.validateImagePrefs(gpa, &caps, merged.prefs)) |err_msg| {
-            defer gpa.free(err_msg);
-            const err_json = try std.json.Stringify.valueAlloc(gpa, .{ .@"error" = err_msg }, .{});
+        // Validate BEFORE any model call: impossible choice or LoRA range conflict -> clear 400 (`#60`, `#69.7`, `#92`).
+        if (try iprefs.validateImagePrefsDetailed(gpa, &caps, merged.prefs)) |fail_val| {
+            var fail = fail_val;
+            defer fail.deinit(gpa);
+            const err_json = try fail.toErrorJsonAlloc(gpa);
             defer gpa.free(err_json);
             try req.respond(err_json, .{ .status = .bad_request, .extra_headers = &json_headers });
             return;
         }
         try iprefs.resolveLoraDefaults(merged.arena.allocator(), &merged.prefs, &caps);
-        try dstore.applyTurnImagePrefs(gpa, http_be.backend(), sid, &tool_ctx.tracker, merged.prefs, req_content);
+        try dstore.applyTurnImagePrefsWithCaps(gpa, http_be.backend(), sid, &tool_ctx.tracker, merged.prefs, req_content, &caps);
     }
     if (req_obj.get("limits")) |lim_val| {
         // Strictly validate `limits` (never silently drop or clamp out-of-range numbers, `#68`).
@@ -690,9 +789,24 @@ fn handleGenericProxy(
     };
     defer resp.deinit(gpa);
 
-    const is_png = std.mem.find(u8, raw_target, ".png") != null and req.head.method == .GET;
-    const hdrs: []const std.http.Header = if (is_png) &png_headers else &json_headers;
-    try req.respond(resp.body, .{ .status = @fromBackingInt(@intCast(resp.status)), .extra_headers = hdrs });
+    const ct_resp: []const u8 = if (req.head.method == .GET and std.mem.find(u8, raw_target, ".png") != null)
+        "image/png"
+    else if (req.head.method == .GET and (std.mem.find(u8, raw_target, ".jpg") != null or std.mem.find(u8, raw_target, ".jpeg") != null))
+        "image/jpeg"
+    else if (req.head.method == .GET and std.mem.find(u8, raw_target, ".webp") != null)
+        "image/webp"
+    else
+        "application/json";
+    if (std.mem.startsWith(u8, raw_target, "/sessions/p-")) {
+        const hdrs = [_]std.http.Header{
+            .{ .name = "content-type", .value = ct_resp },
+            .{ .name = "cache-control", .value = "no-store" },
+        };
+        try req.respond(resp.body, .{ .status = @fromBackingInt(@intCast(resp.status)), .extra_headers = &hdrs });
+        return;
+    }
+    const hdrs = [_]std.http.Header{.{ .name = "content-type", .value = ct_resp }};
+    try req.respond(resp.body, .{ .status = @fromBackingInt(@intCast(resp.status)), .extra_headers = &hdrs });
 }
 
 fn readBody(

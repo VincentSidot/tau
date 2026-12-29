@@ -394,6 +394,20 @@ fn execRefineImage(
     const ref_prompt = try iprefs.injectLoraTriggerWords(gpa, base_desc, ctx.caps, eff_loras);
     defer gpa.free(ref_prompt);
 
+    const draw_p = try iprefs.lora_ranges.resolveForDraw(
+        gpa,
+        ctx.caps,
+        eff_loras,
+        eff_model,
+        if (target_sz) |sz| sz.steps else null,
+        user_img.quality,
+        user_img.steps,
+        user_img.guidance,
+        null,
+        null,
+        null,
+    );
+
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(gpa);
     try body.appendSlice(gpa, "{\"prompt\":");
@@ -406,6 +420,8 @@ fn execRefineImage(
     }
     try body.print(gpa, ",\"width\":{d},\"height\":{d}", .{ out_w, out_h });
     if (eff_seed) |sd| try body.print(gpa, ",\"seed\":{d}", .{sd});
+    if (draw_p.steps) |st| try body.print(gpa, ",\"steps\":{d}", .{st});
+    if (draw_p.guidance) |gd| try body.print(gpa, ",\"guidance\":{d}", .{gd});
     if (eff_rgba) |rg| try body.print(gpa, ",\"rgba\":{}", .{rg});
     if (eff_loras.len > 0) {
         try body.appendSlice(gpa, ",\"loras\":[");
@@ -487,6 +503,10 @@ fn execRefineImage(
         .w = rec_w,
         .h = rec_h,
         .seed = rec_seed,
+        .steps = draw_p.steps,
+        .guidance = draw_p.guidance,
+        .steps_reason = draw_p.steps_reason,
+        .guidance_reason = draw_p.guidance_reason,
         .rgba = eff_rgba,
         .loras = ver_loras.items,
         .triggers = ver_triggers,
