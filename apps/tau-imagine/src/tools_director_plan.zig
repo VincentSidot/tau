@@ -566,3 +566,106 @@ pub fn execInspectRegion(
         .exit_code = 0,
     };
 }
+
+/// Loaded reference image for an edit-mode `audit_image` comparison (`#115`).
+pub const AuditEditRef = struct {
+    /// PNG data URI of the comparison image, or `null` if neither anchor nor parent could be read.
+    data_uri: ?[]u8 = null,
+    /// Optional diagnostic note when the request anchor could not be read and we fell back to the parent.
+    fallback_note: ?[]u8 = null,
+
+    /// Releases owned allocations.
+    pub fn deinit(self: *AuditEditRef, gpa: Allocator) void {
+        if (self.data_uri) |u| gpa.free(u);
+        if (self.fallback_note) |n| gpa.free(n);
+    }
+};
+
+/// Resolves and reads Image 1 for `audit_image` in `mode: "edit"` (`#115`):
+/// 1. Uses the current request's starting source via `DirectorTracker.requestAnchorForIter`
+///    (same `inspectRequestEditChain` function used by `#113`).
+/// 2. If that source cannot be read, falls back to the version's recorded parent and returns
+///    a clear `fallback_note` for the audit result.
+pub fn loadAuditEditReference(
+    gpa: Allocator,
+    ctx: *v1.ToolContext,
+    source: []const u8,
+) Allocator.Error!AuditEditRef {
+    const target_iter = ctx.tracker.resolveSourceIter(source);
+    const anchor_iter: u32 = if (target_iter) |tn| ctx.tracker.requestAnchorForIter(tn) else 0;
+    var anchor_buf: [32]u8 = undefined;
+    const anchor_label = std.mem.print(&anchor_buf, "{d}", .{anchor_iter}) catch "0";
+
+    if (art.readSourceBytes(gpa, ctx.io, ctx.backend, ctx.session_id, anchor_label) catch null) |raw| {
+        defer gpa.free(raw);
+        return .{ .data_uri = try art.encodePngDataUri(gpa, raw) };
+    }
+
+    // Fallback: read the direct recorded parent of `target_iter` (from version record or tracker).
+    var owned_ver: ?dstore.OwnedVersion = null;
+    defer if (owned_ver) |*ov| ov.deinit();
+    var parent_buf: [32]u8 = undefined;
+    var parent_label: ?[]const u8 = null;
+
+    if (target_iter) |tn| {
+        if (tn > 0) {
+            owned_ver = dstore.loadVersionRecord(gpa, ctx.backend, ctx.session_id, tn) catch null;
+            if (owned_ver) |ov| {
+                if (ov.record.parents.len > 0 and ov.record.parents[0].len > 0) {
+                    parent_label = ov.record.parents[0];
+                }
+            }
+            if (parent_label == null) {
+                if (ctx.tracker.parentSourceForIter(tn)) |pid| {
+                    parent_label = std.mem.print(&parent_buf, "{d}", .{pid}) catch null;
+                }
+            }
+        }
+    }
+
+    if (parent_label) |pl| {
+        if (!std.mem.eql(u8, pl, anchor_label)) {
+            if (art.readSourceBytes(gpa, ctx.io, ctx.backend, ctx.session_id, pl) catch null) |raw_p| {
+                defer gpa.free(raw_p);
+                return .{
+                    .data_uri = try art.encodePngDataUri(gpa, raw_p),
+                    .fallback_note = try gpa.print(
+                        "[NOTE: request starting source '{s}' could not be read; compared against recorded parent '{s}' instead.]",
+                        .{ anchor_label, pl },
+                    ),
+                };
+            }
+        }
+    }
+
+    return .{
+        .fallback_note = try gpa.print(
+            "[NOTE: request starting source '{s}' could not be read; audited candidate without reference image.]",
+            .{anchor_label},
+        ),
+    };
+}
+
+/// Appends optional fallback / stop-rule / round-limit notes onto an `audit_image` JSON output (`#115`).
+pub fn formatAuditResultOutput(
+    gpa: Allocator,
+    canonical: []const u8,
+    fallback_note: ?[]const u8,
+    stop_triggered: bool,
+    rounds_reached: bool,
+    audit_rounds: u32,
+    rounds_limit: u32,
+) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, canonical);
+    if (fallback_note) |note| {
+        try out.print(gpa, "\n\n{s}", .{note});
+    }
+    if (stop_triggered) {
+        try out.appendSlice(gpa, "\n\n[STOP RULE TRIGGERED (stop_reason=no_progress): 2 consecutive rejects on the same failed checklist IDs — call finish_imagine with your best iteration or ask the user.]");
+    } else if (rounds_reached) {
+        try out.print(gpa, "\n\n[ROUND LIMIT REACHED (stop_reason=round_limit, {d}/{d}) — call finish_imagine with your best iteration or ask the user.]", .{ audit_rounds, rounds_limit });
+    }
+    return out.toOwnedSlice(gpa);
+}

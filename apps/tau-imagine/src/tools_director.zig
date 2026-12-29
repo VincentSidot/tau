@@ -101,11 +101,17 @@ fn execAuditImage(
     }
 
     const is_edit = if (args.mode) |m| std.mem.eql(u8, m, "edit") else false;
+    var edit_ref_note: ?[]u8 = null;
+    defer if (edit_ref_note) |n| gpa.free(n);
     if (is_edit) {
-        if (art.readSourceBytes(gpa, ctx.io, ctx.backend, ctx.session_id, "0") catch null) |b0| {
-            defer gpa.free(b0);
-            try imgs.append(gpa, try art.encodePngDataUri(gpa, b0));
+        var ref = try plan_helpers.loadAuditEditReference(gpa, ctx, args.source);
+        errdefer ref.deinit(gpa);
+        if (ref.data_uri) |uri| {
+            try imgs.append(gpa, uri);
+            ref.data_uri = null;
         }
+        edit_ref_note = ref.fallback_note;
+        ref.fallback_note = null;
     }
 
     const b1 = art.readSourceBytes(gpa, ctx.io, ctx.backend, ctx.session_id, args.source) catch |err| {
@@ -283,19 +289,7 @@ fn execAuditImage(
         const canonical = try std.json.Stringify.valueAlloc(gpa, resp_payload, .{ .emit_null_optional_fields = false });
         defer gpa.free(canonical);
 
-        if (stop_triggered) {
-            return .{
-                .output = try gpa.print("{s}\n\n[STOP RULE TRIGGERED (stop_reason=no_progress): 2 consecutive rejects on the same failed checklist IDs — call finish_imagine with your best iteration or ask the user.]", .{canonical}),
-                .exit_code = 0,
-            };
-        }
-        if (rounds_reached) {
-            return .{
-                .output = try gpa.print("{s}\n\n[ROUND LIMIT REACHED (stop_reason=round_limit, {d}/{d}) — call finish_imagine with your best iteration or ask the user.]", .{ canonical, ctx.tracker.audit_rounds, ctx.tracker.limits.rounds orelse 0 }),
-                .exit_code = 0,
-            };
-        }
-        return .{ .output = try gpa.dupe(u8, canonical), .exit_code = 0 };
+        return .{ .output = try plan_helpers.formatAuditResultOutput(gpa, canonical, edit_ref_note, stop_triggered, rounds_reached, ctx.tracker.audit_rounds, ctx.tracker.limits.rounds orelse 0), .exit_code = 0 };
     }
 
     var owned_audit = dstore.parseAuditResponse(gpa, iter_n, content, left_defects.ids) catch {
@@ -323,19 +317,7 @@ fn execAuditImage(
     const canonical = try std.json.Stringify.valueAlloc(gpa, owned_audit.record, .{ .emit_null_optional_fields = false });
     defer gpa.free(canonical);
 
-    if (stop_triggered) {
-        return .{
-            .output = try gpa.print("{s}\n\n[STOP RULE TRIGGERED (stop_reason=no_progress): 2 consecutive rejects on the same failed checklist IDs — call finish_imagine with your best iteration or ask the user.]", .{canonical}),
-            .exit_code = 0,
-        };
-    }
-    if (rounds_reached) {
-        return .{
-            .output = try gpa.print("{s}\n\n[ROUND LIMIT REACHED (stop_reason=round_limit, {d}/{d}) — call finish_imagine with your best iteration or ask the user.]", .{ canonical, ctx.tracker.audit_rounds, ctx.tracker.limits.rounds orelse 0 }),
-            .exit_code = 0,
-        };
-    }
-    return .{ .output = try gpa.dupe(u8, canonical), .exit_code = 0 };
+    return .{ .output = try plan_helpers.formatAuditResultOutput(gpa, canonical, edit_ref_note, stop_triggered, rounds_reached, ctx.tracker.audit_rounds, ctx.tracker.limits.rounds orelse 0), .exit_code = 0 };
 }
 
 fn execRefineImage(

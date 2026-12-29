@@ -314,6 +314,20 @@ pub const DirectorTracker = struct {
         return self.inspectRequestEditChain(parent_iter).next_depth > max_edit_depth;
     }
 
+    /// Resolves the starting reference source (`0` for `base.png`, or iteration `N`) for auditing
+    /// an edited iteration `iter_n`, reusing `inspectRequestEditChain` (`#113`, `#115`).
+    pub fn requestAnchorForIter(self: *const DirectorTracker, iter_n: u32) u32 {
+        const rec = self.findIter(iter_n) orelse return 0;
+        const pid = rec.parent_source orelse return 0;
+        return self.inspectRequestEditChain(pid).anchor_iter orelse 0;
+    }
+
+    /// Returns the direct numeric parent source recorded for iteration `iter_n`, if any (`#115`).
+    pub fn parentSourceForIter(self: *const DirectorTracker, iter_n: u32) ?u32 {
+        const rec = self.findIter(iter_n) orelse return null;
+        return rec.parent_source;
+    }
+
     /// Records a newly saved iteration.
     pub fn record(
         self: *DirectorTracker,
