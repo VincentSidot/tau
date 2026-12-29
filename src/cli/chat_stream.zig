@@ -20,6 +20,7 @@ const chat_kit = @import("chat_kit.zig");
 const chat_pictures = @import("chat_pictures.zig");
 const chat_feed = @import("chat_feed.zig");
 const chat_folder = @import("chat_folder.zig");
+const chat_facts = @import("chat_facts.zig");
 const chat_know = @import("chat_know.zig");
 const chat_sessions = @import("chat_sessions.zig");
 const chat_tools = @import("chat_tools.zig");
@@ -248,6 +249,8 @@ pub const ChatAsyncEvent = union(enum) {
     toolbox: chat_tools.Snapshot,
     folders: chat_folder.Listing,
     know: chat_know.Told,
+    /// What is known of the picture one looks at.
+    facts: chat_facts.Facts,
     /// The editor of the person gave the terminal back.
     lent: chat_lend.Back,
     /// Someone begins to talk with tau, in this window or in another program.
@@ -273,7 +276,7 @@ pub const ChatAsyncEvent = union(enum) {
     /// Comes from the turn that is followed, not from the daemon in general.
     pub fn isOfTurn(self: ChatAsyncEvent) bool {
         return switch (self) {
-            .telemetry, .tasks_snapshot, .models_snapshot, .model_action_done, .shell_done, .full_picture, .painters, .kit_refused, .sessions, .toolbox, .folders, .know, .lent, .conversation, .servers_changed, .told_again, .renamed, .sessions_changed, .session_gone, .session_done, .listening, .dictated, .talk => false,
+            .telemetry, .tasks_snapshot, .models_snapshot, .model_action_done, .shell_done, .full_picture, .painters, .kit_refused, .sessions, .toolbox, .folders, .know, .lent, .facts, .conversation, .servers_changed, .told_again, .renamed, .sessions_changed, .session_gone, .session_done, .listening, .dictated, .talk => false,
             // Else it is one of a session that was opened.
             .picture => |p| p.call_id.len > 0,
             else => true,

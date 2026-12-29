@@ -4,6 +4,7 @@
 const std = @import("std");
 const tui = @import("tui");
 const chat_entry = @import("chat_entry.zig");
+const chat_facts = @import("chat_facts.zig");
 const chat_pictures = @import("chat_pictures.zig");
 const chat_stream = @import("chat_stream.zig");
 const chat_tui = @import("chat_tui.zig");
@@ -35,6 +36,9 @@ pub const Look = struct {
     full_id: u32 = 0,
     full_sent: bool = false,
     asked_for: u32 = 0,
+    /// What tau-imagine says of it, and the version it was asked for.
+    facts: chat_facts.Facts = .{},
+    facts_for: u32 = 0,
     ticket: u64 = 0,
 
     /// Releases the file.
@@ -71,6 +75,7 @@ fn open(m: *Model, s: Spot, ctx: *Context) void {
     m.look.pressed = null;
     m.look.lens = .{ .born_ms = m.now_ms };
     ask(m, ctx);
+    askFacts(m, ctx);
     ctx.markDirty();
 }
 
@@ -86,8 +91,24 @@ fn letGo(m: *Model, ctx: *Context) void {
     l.deinit(m.gpa);
     l.ticket += 1;
     l.asked_for = 0;
+    l.facts = .{};
+    l.facts_for = 0;
     if (l.full_id != 0 and ctx.caps.kitty_graphics) ctx.screen.queueImageDelete(l.full_id) catch |err| log.debug("a picture stays in the terminal: {t}", .{err});
     l.full_id = 0;
+}
+
+/// Asks what is known of a drawing, once its version has a number.
+fn askFacts(m: *Model, ctx: *Context) void {
+    const l = &m.look;
+    const s = l.at orelse return;
+    const n = chat_facts.versionOf(&m.entries.items[s.entry], imageAt(m, s) orelse return) orelse return;
+    if (n == l.facts_for or !m.enable_network) return;
+    l.facts_for = n;
+    const path = m.gpa.print("/sessions/{s}", .{m.state.session_id}) catch return;
+    ctx.spawn(chat_facts.worker, .{ m.gpa, ctx.io, m.state.endpoint, path, l.ticket, n, ctx.queue }) catch |err| {
+        m.gpa.free(path);
+        log.debug("a version is not described: {t}", .{err});
+    };
 }
 
 /// Asks for all that is known of the picture, when the copy at hand is smaller or cannot be drawn.
@@ -140,6 +161,7 @@ pub fn clock(m: *Model, ctx: *Context) void {
     const s = l.at orelse return;
     if (imageAt(m, s) == null) return close(m, ctx);
     ask(m, ctx);
+    askFacts(m, ctx);
     if (l.lens.clock(m.now_ms) == .close) close(m, ctx);
 }
 
@@ -297,11 +319,15 @@ pub fn render(m: *Model, surf: tui.buffer.Surface, theme: tui.style.Theme) void 
     if (l.lens.isNear()) x += surf.putText(x, h - 1, std.mem.print(&buf, "{d:.1}x", .{l.lens.k}) catch "", theme.text) + 3;
     const name: []const u8 = if (img.label.len > 0) img.label else if (img.isKept()) "the one tau kept" else if (img.src.len == 0) "still a draft" else "";
     const end = surf.width() - x0;
-    const keys: []const u8 = if (l.lens.isNear()) "arrows move   0 shows all of it   esc puts it back" else if (count > 1) "+ comes nearer   arrows change   esc puts it back" else "+ comes nearer   esc puts it back";
+    const long: []const u8 = if (l.lens.isNear()) "arrows move   0 shows all of it   esc puts it back" else if (count > 1) "+ comes nearer   arrows change   esc puts it back" else "+ comes nearer   esc puts it back";
+    // On a narrow window the size of the picture comes before the keys one can guess.
+    const needs = x + tui.unicode.displayWidth(l.facts.size()) + if (name.len > 0) tui.unicode.displayWidth(name) + 3 else 0;
+    const keys: []const u8 = if (l.facts.len > 0 and needs + 3 + tui.unicode.displayWidth(long) > end) "esc puts it back" else long;
     const keys_w = tui.unicode.displayWidth(keys);
     if (end > x + keys_w + 2) _ = surf.putText(@intCast(end - keys_w), h - 1, keys, theme.muted);
     const room = if (end > x + keys_w + 2) end - keys_w - 3 else end;
-    if (room > x) _ = surf.putText(x, h - 1, tui.unicode.truncateToWidth(name, room - x).slice, theme.muted);
+    if (room > x and name.len > 0) x += surf.putText(x, h - 1, tui.unicode.truncateToWidth(name, room - x).slice, theme.muted) + 3;
+    if (room > x) _ = surf.putText(x, h - 1, l.facts.within(room - x), theme.muted);
 }
 
 /// Corners around the picture under the pointer, and around the one the keys are on.

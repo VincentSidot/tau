@@ -175,7 +175,7 @@ pub fn populateHistoryFromDetail(
                         blk.call.?.setStep(node.step orelse .other);
                         var buf: [64]u8 = undefined;
                         if (blk.call.?.act == .keep and (node.exit_code orelse 0) == 0) try entry.awaitImage(gpa, chat_imagine.keptPicture(node.content orelse "", &buf));
-                        if (blk.call.?.act.draws()) for (node.images) |src| try entry.awaitImage(gpa, src);
+                        if (blk.call.?.act.draws()) try entry.awaitDrawn(gpa, node.call_id orelse "", node.images);
                     }
                 }
                 prev_was_asst_turn = true;

@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const protocol = @import("protocol");
+const chat_facts = @import("chat_facts.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -96,6 +97,9 @@ const picture_tools: std.StaticStringMap(Act) = .initComptime(.{
     .{ "finish_imagine", .keep },
 });
 
+/// The number tau-imagine gave to each picture of a group. 0: none.
+pub const Versions = [8]u32;
+
 /// One action of the model, reduced to what the screen shows.
 pub const ToolCall = struct {
     call_id: []u8,
@@ -110,6 +114,8 @@ pub const ToolCall = struct {
     exit_code: ?i32 = null,
     /// The format it asks for, when it draws.
     aspect: Aspect = .{},
+    /// The versions it made, once it is over.
+    versions: Versions = @splat(0),
 
     /// Proportions of a picture. `keeps`: it starts from another one, which has its own.
     pub const Aspect = struct {
@@ -405,6 +411,7 @@ pub const ChatEntry = struct {
     ) Allocator.Error!void {
         const blk = self.findCall(call_id) orelse return;
         blk.call.?.exit_code = exit_code;
+        if (blk.call.?.act.draws()) blk.call.?.versions = chat_facts.versionsIn(output);
         if (blk.since_ms != null) blk.close(now_ms);
         const tail = std.mem.trimEnd(u8, output, " \t\r\n");
         blk.body.clearRetainingCapacity();
@@ -444,6 +451,16 @@ pub const ChatEntry = struct {
         const own = try gpa.dupe(u8, src);
         errdefer gpa.free(own);
         try self.images.append(gpa, .{ .state = .coming, .src = own });
+    }
+
+    /// The same for the pictures an action drew, in their order.
+    pub fn awaitDrawn(self: *ChatEntry, gpa: Allocator, call_id: []const u8, srcs: []const []const u8) Allocator.Error!void {
+        for (srcs, 0..) |src, i| {
+            try self.awaitImage(gpa, src);
+            const img = &self.images.items[self.images.items.len - 1];
+            img.block = self.callAt(call_id) orelse 0;
+            img.index = @intCast(i);
+        }
     }
 
     /// The place of the drawing `index` of `call_id`, made when it is new.

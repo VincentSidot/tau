@@ -81,6 +81,10 @@ pub fn handleAsyncEvent(
             try chat_know.take(self, told, ctx);
             ctx.markDirty();
         },
+        .facts => |told| {
+            if (told.ticket == self.look.ticket) self.look.facts = told;
+            ctx.markDirty();
+        },
         .lent => |told| {
             var back = told;
             defer back.deinit(self.gpa);
