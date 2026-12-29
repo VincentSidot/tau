@@ -14,6 +14,9 @@ pub const MockBackend = struct {
     complete_reply: []const u8 = "{\"accepted\":true,\"verdicts\":[{\"id\":\"c1\",\"pass\":true,\"note\":\"ok\",\"bbox\":null}],\"summary\":\"good\",\"recommended_op\":\"accept\"}",
     /// Optional forced raw JSON response for `postImage` (e.g. simulating Neutrino errors or streamed output).
     image_raw_override: ?[]const u8 = null,
+    /// Optional per-call scripted raw JSON overrides (`null` entry falls through to normal PNG reply, `#101`).
+    image_raw_queue: []const ?[]const u8 = &.{},
+    image_queue_pos: usize = 0,
     /// Optional forced `BackendError` for `postImage` (e.g. simulating OOM/VRAM failure on final promote).
     image_err: ?dc.BackendError = null,
     /// When `true`, `postImage` rejects any edit whose `(width, height)` differs from `require_edit_w x require_edit_h`
@@ -57,6 +60,11 @@ pub const MockBackend = struct {
         if (self.last_image_body) |old| self.gpa.free(old);
         self.last_image_body = try self.gpa.dupe(u8, body);
         if (self.image_err) |e| return e;
+        if (self.image_queue_pos < self.image_raw_queue.len) {
+            const scripted = self.image_raw_queue[self.image_queue_pos];
+            self.image_queue_pos += 1;
+            if (scripted) |raw| return gpa.dupe(u8, raw);
+        }
         if (self.image_raw_override) |raw| return gpa.dupe(u8, raw);
 
         var echo_seed: i64 = 42;

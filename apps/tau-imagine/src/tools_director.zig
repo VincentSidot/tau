@@ -13,6 +13,7 @@ const dstore = @import("director_store.zig");
 const iprefs = @import("image_prefs.zig");
 const plan_helpers = @import("tools_director_plan.zig");
 const sfmt = @import("source_format.zig");
+const vram_retry = @import("vram_retry.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -325,6 +326,8 @@ fn execRefineImage(
         source: []const u8,
         model: ?[]const u8 = null,
         denoise: ?f32 = null,
+        aspect: ?[]const u8 = null,
+        megapixels: ?f64 = null,
         width: ?u32 = null,
         height: ?u32 = null,
     };
@@ -380,29 +383,67 @@ fn execRefineImage(
     var eff_aspect: []const u8 = "1:1";
     var out_w: u32 = args.width orelse 1328;
     var out_h: u32 = args.height orelse 1328;
+    var asked_w: u32 = 0;
+    var asked_h: u32 = 0;
+    var size_why: ?[]const u8 = if (user_img.megapixels != null or iprefs.isExplicit(user_img.tier) or iprefs.isExplicit(user_img.aspect))
+        "user"
+    else if (args.megapixels != null or args.width != null or args.height != null or iprefs.isExplicit(args.aspect))
+        "director"
+    else
+        null;
     var target_sz: ?iprefs.ResolvedSize = null;
+    const dir_mp: ?f64 = if (args.megapixels) |mp| (if (std.math.isFinite(mp) and mp >= 0.25) mp else null) else null;
     if (iprefs.isExplicit(user_img.aspect)) {
         eff_aspect = user_img.aspect.?;
-        target_sz = iprefs.resolveTargetSize(ctx.caps, eff_model, eff_aspect, user_img.tier, user_img.megapixels, false);
+        target_sz = iprefs.resolveTargetSize(ctx.caps, eff_model, eff_aspect, user_img.tier, user_img.megapixels orelse dir_mp, false);
+        if (target_sz) |sz| {
+            out_w = sz.width;
+            out_h = sz.height;
+        }
+    } else if (iprefs.isExplicit(args.aspect)) {
+        eff_aspect = args.aspect.?;
+        target_sz = iprefs.resolveTargetSize(ctx.caps, eff_model, eff_aspect, user_img.tier, user_img.megapixels orelse dir_mp, false);
         if (target_sz) |sz| {
             out_w = sz.width;
             out_h = sz.height;
         }
     } else if (sfmt.readImageDimensions(src_bytes)) |dims| {
-        // `#97`: Keep real visible source proportions (never fall back to 1:1!).
-        src_sz = sfmt.resolveEditSize(ctx.caps, eff_model, dims.width, dims.height, user_img.megapixels, user_img.tier, null, false);
-        out_w = if (args.width != null and user_img.megapixels == null) args.width.? else src_sz.width;
-        out_h = if (args.height != null and user_img.megapixels == null) args.height.? else src_sz.height;
+        // `#97`, `#101`: Keep real visible source proportions under `max_pixels_now_edit`.
+        src_sz = sfmt.resolveEditSize(ctx.caps, eff_model, dims.width, dims.height, user_img.megapixels, user_img.tier, dir_mp, false);
+        out_w = if (args.width != null and user_img.megapixels == null and dir_mp == null) args.width.? else src_sz.width;
+        out_h = if (args.height != null and user_img.megapixels == null and dir_mp == null) args.height.? else src_sz.height;
+        if (src_sz.brought_down and args.width == null) {
+            asked_w = src_sz.asked_width;
+            asked_h = src_sz.asked_height;
+            size_why = "fits";
+        }
         eff_aspect = src_sz.aspectLabel();
         aspect_from_source = true;
         try dstore.recordPlanAspectFrom(gpa, ctx.backend, ctx.session_id, "source");
     } else {
         eff_aspect = if (parent_num) |pn| (ctx.tracker.aspectForIter(pn) orelse "1:1") else "1:1";
-        target_sz = iprefs.resolveTargetSize(ctx.caps, eff_model, eff_aspect, user_img.tier, user_img.megapixels, false);
+        target_sz = iprefs.resolveTargetSize(ctx.caps, eff_model, eff_aspect, user_img.tier, user_img.megapixels orelse dir_mp, false);
         if (target_sz) |sz| {
-            out_w = if (user_img.megapixels != null) sz.width else (args.width orelse sz.width);
-            out_h = if (user_img.megapixels != null) sz.height else (args.height orelse sz.height);
+            out_w = if (user_img.megapixels != null or dir_mp != null) sz.width else (args.width orelse sz.width);
+            out_h = if (user_img.megapixels != null or dir_mp != null) sz.height else (args.height orelse sz.height);
         }
+    }
+    const ref_cl = sfmt.clampSizeToLiveCeiling(ctx.caps, eff_model, out_w, out_h, true);
+    if (ref_cl.clamped) {
+        if (asked_w == 0) {
+            asked_w = out_w;
+            asked_h = out_h;
+        }
+        out_w = ref_cl.width;
+        out_h = ref_cl.height;
+        size_why = "fits";
+    }
+    var send_src_uri = src_uri;
+    var down_src_uri: ?[]u8 = null;
+    defer if (down_src_uri) |u| gpa.free(u);
+    if (try vram_retry.maybeDownscalePrimaryPngDataUri(gpa, src_bytes, out_w, out_h, false)) |u| {
+        down_src_uri = u;
+        send_src_uri = u;
     }
 
     const base_desc = if (desc.len > 0) desc else "high-detail photograph preserving all existing details";
@@ -449,13 +490,49 @@ fn execRefineImage(
         try body.append(gpa, ']');
     }
     try body.print(gpa, ",\"denoise\":{d:.3},\"images\":[", .{denoise});
-    try protocol.appendJsonString(gpa, &body, src_uri);
+    try protocol.appendJsonString(gpa, &body, send_src_uri);
     try body.append(gpa, ']');
     try dc.appendImageStreamFields(gpa, &body, ctx.caps, ctx.session_id, ctx.call_id);
     try body.append(gpa, '}');
 
-    const resp = ctx.backend.postImage(gpa, true, body.items) catch |err| {
-        return .{ .output = try gpa.print("error: refine image pass failed: {t}", .{err}), .exit_code = 1 };
+    var ref_note: std.ArrayList(u8) = .empty;
+    defer ref_note.deinit(gpa);
+    if (asked_w > 0 and (asked_w != out_w or asked_h != out_h)) {
+        try ref_note.print(gpa, " (brought down from {d}x{d} to {d}x{d} to fit edit limit)", .{ asked_w, asked_h, out_w, out_h });
+    }
+
+    var call_out = try vram_retry.postImageWithVramRetry(
+        gpa,
+        ctx.backend,
+        ctx.caps,
+        eff_model,
+        true,
+        body.items,
+        out_w,
+        out_h,
+        src_bytes,
+        false,
+    );
+    const resp: []u8 = switch (call_out) {
+        .ok => |*ok_res| blk: {
+            if (ok_res.retried) {
+                if (asked_w == 0) {
+                    asked_w = ok_res.asked_w;
+                    asked_h = ok_res.asked_h;
+                }
+                out_w = ok_res.actual_w;
+                out_h = ok_res.actual_h;
+                size_why = "refused";
+                try ref_note.print(gpa, " (asked for {d}x{d}, drawn at {d}x{d}: no room for more now)", .{
+                    ok_res.asked_w, ok_res.asked_h, ok_res.actual_w, ok_res.actual_h,
+                });
+            }
+            break :blk ok_res.resp_json;
+        },
+        .err => |*e| {
+            defer e.deinit(gpa);
+            return .{ .output = try gpa.print("error: {s}", .{e.message}), .exit_code = 1 };
+        },
     };
     defer gpa.free(resp);
 
@@ -506,6 +583,10 @@ fn execRefineImage(
 
     const next_n = try art.nextArtifactIndex(gpa, ctx.backend, ctx.session_id, "iters");
     const parents = [_][]const u8{args.source};
+    const ref_asked: ?dstore.AskedSize = if (asked_w > 0 and asked_h > 0 and (asked_w != rec_w or asked_h != rec_h))
+        .{ .w = asked_w, .h = asked_h }
+    else
+        null;
     const ref_meta = try std.json.Stringify.valueAlloc(gpa, dstore.VersionRecord{
         .v = 1,
         .n = next_n,
@@ -518,6 +599,8 @@ fn execRefineImage(
         .tier = if (iprefs.isExplicit(user_img.tier)) user_img.tier.? else "full",
         .w = rec_w,
         .h = rec_h,
+        .asked = ref_asked,
+        .size_why = size_why,
         .seed = rec_seed,
         .steps = draw_p.steps,
         .guidance = draw_p.guidance,
@@ -543,8 +626,8 @@ fn execRefineImage(
     errdefer gpa.free(out_imgs);
     out_imgs[0] = try art.encodePngDataUri(gpa, out_png);
     return .{
-        .output = try gpa.print("refined source '{s}' -> saved as iteration {d} and final.png (denoise={d:.2})\nrefiner_prompt: {s}", .{
-            args.source, iter_n, denoise, desc,
+        .output = try gpa.print("refined source '{s}' -> saved as iteration {d} and final.png ({d}x{d}, denoise={d:.2}){s}\nrefiner_prompt: {s}", .{
+            args.source, iter_n, rec_w, rec_h, denoise, ref_note.items, desc,
         }),
         .images = out_imgs,
         .exit_code = 0,
@@ -747,8 +830,9 @@ fn execFinishImagine(
         if (iprefs.isExplicit(user_img.aspect)) {
             eff_aspect = user_img.aspect.?;
             if (iprefs.resolveTargetSize(ctx.caps, eff_model, eff_aspect, user_img.tier, user_img.megapixels, false)) |sz| {
-                prom_w = sz.width;
-                prom_h = sz.height;
+                const pcl = sfmt.clampSizeToLiveCeiling(ctx.caps, eff_model, sz.width, sz.height, true);
+                prom_w = pcl.width;
+                prom_h = pcl.height;
             }
         } else if (cur_w > 0 and cur_h > 0) {
             const prom_tier: []const u8 = if (iprefs.isExplicit(user_img.tier)) user_img.tier.? else "full";
@@ -761,8 +845,9 @@ fn execFinishImagine(
         } else {
             eff_aspect = if (win_ver_opt) |wv| (wv.record.aspect orelse "1:1") else "1:1";
             if (iprefs.resolveTargetSize(ctx.caps, eff_model, eff_aspect, user_img.tier, user_img.megapixels, false)) |sz| {
-                prom_w = sz.width;
-                prom_h = sz.height;
+                const pcl = sfmt.clampSizeToLiveCeiling(ctx.caps, eff_model, sz.width, sz.height, true);
+                prom_w = pcl.width;
+                prom_h = pcl.height;
             }
         }
 

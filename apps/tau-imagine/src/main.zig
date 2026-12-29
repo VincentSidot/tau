@@ -21,6 +21,7 @@ const director = @import("tools_director.zig");
 const v2 = @import("tools_v2.zig");
 const executor = @import("executor.zig");
 const studio = @import("studio.zig");
+const sfmt = @import("source_format.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -571,6 +572,16 @@ fn runCliTurn(
         if (stageUpload(gpa, io, http_be.backend(), sid, ep_path, "base.png")) |uri| {
             attached_uris.append(gpa, uri) catch return 1;
             note_buf.appendSlice(gpa, "[EDIT MODE: source \"0\" is the attached base.png image.]") catch return 1;
+            if (http_be.backend().getArtifact(gpa, sid, "base.png") catch null) |base_bytes| {
+                defer gpa.free(base_bytes);
+                if (sfmt.readImageDimensions(base_bytes)) |dims| {
+                    if (sfmt.formatSourceContextLineAlloc(gpa, &caps, opt.model, dims.width, dims.height) catch null) |line| {
+                        defer gpa.free(line);
+                        note_buf.append(gpa, '\n') catch return 1;
+                        note_buf.appendSlice(gpa, line) catch return 1;
+                    }
+                }
+            }
         } else {
             writeStderr(io, "tau-imagine: failed to read --edit image file\n");
             return 2;
@@ -889,4 +900,5 @@ test {
     _ = @import("imagine_72_74_test.zig");
     _ = @import("imagine_92_test.zig");
     _ = @import("imagine_97_test.zig");
+    _ = @import("imagine_101_test.zig");
 }

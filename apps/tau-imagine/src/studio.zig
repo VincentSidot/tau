@@ -15,6 +15,7 @@ const art = @import("artifacts.zig");
 const v1 = @import("tools_v1.zig");
 const dstore = @import("director_store.zig");
 const iprefs = @import("image_prefs.zig");
+const sfmt = @import("source_format.zig");
 const guides = @import("guides.zig");
 const executor = @import("executor.zig");
 
@@ -383,8 +384,19 @@ fn handleTurnProxy(
         }
     }
 
-    // Ensure `detach: true` and append active user-limits + image directives to turn content (`#47`, `#54`, `#57.4`, `#60`).
-    const fwd_body = try prepareTurnBodyWithImage(gpa, body, tool_ctx.tracker.user_limits, tool_ctx.tracker.imagePrefs(), &caps);
+    // Ensure `detach: true` and append active user-limits + image + source-size directives to turn note (`#47`, `#54`, `#57.4`, `#60`, `#101`).
+    const src_ctx_line: ?[]u8 = blk: {
+        const base_bytes = http_be.backend().getArtifact(gpa, sid, "base.png") catch break :blk null;
+        defer gpa.free(base_bytes);
+        const dims = sfmt.readImageDimensions(base_bytes) orelse break :blk null;
+        const eff_model = if (iprefs.isExplicit(tool_ctx.tracker.imagePrefs().model))
+            tool_ctx.tracker.imagePrefs().model
+        else
+            caps.default_image_model;
+        break :blk try sfmt.formatSourceContextLineAlloc(gpa, &caps, eff_model, dims.width, dims.height);
+    };
+    defer if (src_ctx_line) |s| gpa.free(s);
+    const fwd_body = try prepareTurnBodyWithImageAndSource(gpa, body, tool_ctx.tracker.user_limits, tool_ctx.tracker.imagePrefs(), &caps, src_ctx_line);
     defer gpa.free(fwd_body);
 
     var stream_buf: [4096]u8 = undefined;
@@ -588,6 +600,18 @@ pub fn prepareTurnBodyWithImage(
     active_image: iprefs.ImagePrefs,
     caps: *const dc.CapabilitiesInfo,
 ) Allocator.Error![]u8 {
+    return prepareTurnBodyWithImageAndSource(gpa, raw_body, active_limits, active_image, caps, null);
+}
+
+/// Like `prepareTurnBodyWithImage`, also appending an optional source-size / edit-limit line (`#101`).
+pub fn prepareTurnBodyWithImageAndSource(
+    gpa: Allocator,
+    raw_body: []const u8,
+    active_limits: dstore.PlanLimits,
+    active_image: iprefs.ImagePrefs,
+    caps: *const dc.CapabilitiesInfo,
+    source_context_line: ?[]const u8,
+) Allocator.Error![]u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -633,6 +657,12 @@ pub fn prepareTurnBodyWithImage(
     if (img_dir.len > 0) {
         if (note_buf.items.len > 0) try note_buf.append(a, '\n');
         try note_buf.appendSlice(a, img_dir);
+    }
+    if (source_context_line) |scl| {
+        if (scl.len > 0) {
+            if (note_buf.items.len > 0) try note_buf.append(a, '\n');
+            try note_buf.appendSlice(a, scl);
+        }
     }
     if (note_buf.items.len > 0) {
         try obj.put(a, "note", .{ .string = note_buf.items });

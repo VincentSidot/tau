@@ -88,6 +88,8 @@ pub const SizeConstraints = struct {
     max_pixels: u64 = 4_194_304,
     /// Optional VRAM-adjusted current pixel ceiling advertised by Neutrino (`#97`).
     max_pixels_now: ?u64 = null,
+    /// Optional VRAM-adjusted current pixel ceiling for edits (`neutrino#182`, `#101`).
+    max_pixels_now_edit: ?u64 = null,
     max_ratio: f64 = 6.0,
     default_w: u32 = 1024,
     default_h: u32 = 1024,
@@ -562,6 +564,9 @@ fn parseSizeConstraints(so: std.json.ObjectMap) SizeConstraints {
     };
     if (so.get("max_pixels_now")) |v| if (v == .integer and v.integer > 0) {
         c.max_pixels_now = @intCast(v.integer);
+    };
+    if (so.get("max_pixels_now_edit")) |v| if (v == .integer and v.integer > 0) {
+        c.max_pixels_now_edit = @intCast(v.integer);
     };
     if (so.get("max_ratio")) |v| switch (v) {
         .float => |f| if (f > 0) {

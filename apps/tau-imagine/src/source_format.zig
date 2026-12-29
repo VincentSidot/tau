@@ -11,10 +11,15 @@ pub const ImageDims = struct {
 };
 
 /// Result of resolving target `(width, height)` for an edit/refine/promotion while keeping
-/// a source image's real visible proportions (`#97`).
+/// a source image's real visible proportions (`#97`, `#101`).
 pub const EditSizeResult = struct {
     width: u32,
     height: u32,
+    /// Unclamped desired size before bringing down to `max_pixels_now_edit` / `max_pixels_now` (`#101`).
+    asked_width: u32 = 0,
+    asked_height: u32 = 0,
+    /// `true` when the requested or source size exceeded the live ceiling and was brought down (`#101`).
+    brought_down: bool = false,
     ratio_clamped: bool = false,
     aspect_buf: [32]u8 = @splat(0),
     aspect_len: usize = 0,
@@ -24,6 +29,81 @@ pub const EditSizeResult = struct {
         return self.aspect_buf[0..self.aspect_len];
     }
 };
+
+/// Returns the effective pixel ceiling for a model:
+/// - For edits (`is_edit == true`): `min(max_pixels, max_pixels_now_edit)` when available,
+///   else `min(max_pixels, max_pixels_now)`, else `max_pixels` (`#101`).
+/// - For new pictures (`is_edit == false`): `min(max_pixels, max_pixels_now)` when available,
+///   else `max_pixels`.
+pub fn effectiveMaxPixels(c: dc.SizeConstraints, is_edit: bool) u64 {
+    if (is_edit) {
+        const live = c.max_pixels_now_edit orelse c.max_pixels_now;
+        return if (live) |n| @min(c.max_pixels, n) else c.max_pixels;
+    }
+    return if (c.max_pixels_now) |n| @min(c.max_pixels, n) else c.max_pixels;
+}
+
+/// Computes the largest multiple-of-`multiple` size keeping `(ref_w, ref_h)` proportions
+/// at or below `max_px` (and within `min_side..max_side` and `max_ratio`, `#101`).
+pub fn fitSizeToPixelBudget(c: dc.SizeConstraints, ref_w: u32, ref_h: u32, max_px: u64) ?ImageDims {
+    if (ref_w == 0 or ref_h == 0 or max_px == 0) return null;
+    const mult = @max(c.multiple, 1);
+    const min_px = @as(u64, c.min_side) * @as(u64, c.min_side);
+    if (max_px < min_px) return null;
+
+    const raw_ratio: f64 = @as(f64, @floatFromInt(ref_w)) / @as(f64, @floatFromInt(ref_h));
+    const eff_ratio = std.math.clamp(raw_ratio, 1.0 / c.max_ratio, c.max_ratio);
+    const target_px: f64 = @floatFromInt(max_px);
+    return pickBestMultiplePair(c, mult, eff_ratio, target_px, max_px);
+}
+
+/// Result of clamping an explicit `(w, h)` to the model's live edit/new ceiling (`#101`).
+pub const ClampedSize = struct {
+    width: u32,
+    height: u32,
+    clamped: bool = false,
+};
+
+/// Brings `(w, h)` down with the same proportions when `w * h` exceeds the model's live
+/// ceiling (`max_pixels_now_edit` for edits, `max_pixels_now` for new pictures, `#101`).
+pub fn clampSizeToLiveCeiling(
+    caps: *const dc.CapabilitiesInfo,
+    model_id: ?[]const u8,
+    w: u32,
+    h: u32,
+    is_edit: bool,
+) ClampedSize {
+    const model_opt = caps.findModel(model_id);
+    const c: dc.SizeConstraints = if (model_opt) |m| m.constraints else .{};
+    const cap_px = effectiveMaxPixels(c, is_edit);
+    if (@as(u64, w) * @as(u64, h) <= cap_px) {
+        return .{ .width = w, .height = h, .clamped = false };
+    }
+    if (fitSizeToPixelBudget(c, w, h, cap_px)) |fit| {
+        return .{
+            .width = fit.width,
+            .height = fit.height,
+            .clamped = fit.width != w or fit.height != h,
+        };
+    }
+    return .{ .width = w, .height = h, .clamped = false };
+}
+
+/// Formats the director turn-context line describing source 0's real dimensions and the
+/// largest edit size that currently fits in memory (`#101`):
+/// `"source 0: 3840x2160; largest edit now: 2384x1344"`.
+pub fn formatSourceContextLineAlloc(
+    gpa: std.mem.Allocator,
+    caps: *const dc.CapabilitiesInfo,
+    model_id: ?[]const u8,
+    src_w: u32,
+    src_h: u32,
+) std.mem.Allocator.Error![]u8 {
+    const largest = resolveEditSize(caps, model_id, src_w, src_h, null, null, null, false);
+    return gpa.print("source 0: {d}x{d}; largest edit now: {d}x{d}", .{
+        src_w, src_h, largest.width, largest.height,
+    });
+}
 
 /// Reads real visible `(width, height)` from raw PNG, JPEG (including EXIF orientation),
 /// or WebP (VP8 / VP8L / VP8X + optional EXIF orientation) bytes.
@@ -187,9 +267,9 @@ pub fn formatAspectLabel(buf: *[32]u8, w: u32, h: u32) []const u8 {
     return std.mem.print(buf, "{d}:{d}", .{ rw, rh }) catch "1:1";
 }
 
-/// Resolves `(width, height)` preserving `(src_w, src_h)` proportions under `model`'s limits
-/// (`multiple`, `min_side`, `max_side`, `max_pixels`, `max_pixels_now`, `max_ratio`), choosing
-/// the multiple-of-16 rounding that distorts proportions least (`#97`).
+/// Resolves `(width, height)` preserving `(src_w, src_h)` proportions under `model`'s edit limits
+/// (`multiple`, `min_side`, `max_side`, `min(max_pixels, max_pixels_now_edit)` or `max_pixels_now`, `max_ratio`),
+/// choosing the multiple-of-16 rounding that distorts proportions least (`#97`, `#101`).
 pub fn resolveEditSize(
     caps: *const dc.CapabilitiesInfo,
     model_id: ?[]const u8,
@@ -203,7 +283,7 @@ pub fn resolveEditSize(
     const model_opt = caps.findModel(model_id);
     const c: dc.SizeConstraints = if (model_opt) |m| m.constraints else .{};
     const mult = @max(c.multiple, 1);
-    const eff_max_px_u64: u64 = if (c.max_pixels_now) |now| @min(c.max_pixels, now) else c.max_pixels;
+    const eff_max_px_u64: u64 = effectiveMaxPixels(c, true);
     const eff_max_px: f64 = @floatFromInt(eff_max_px_u64);
     const src_px: f64 = @as(f64, @floatFromInt(@max(src_w, 1))) * @as(f64, @floatFromInt(@max(src_h, 1)));
 
@@ -223,18 +303,61 @@ pub fn resolveEditSize(
         break :blk clean.len > 0 and !std.ascii.eqlIgnoreCase(clean, "auto");
     } else false;
 
-    const target_px: f64 = if (user_mp) |mp|
-        @min(mp * 1_000_000.0, eff_max_px)
+    const max_model_px_f: f64 = @floatFromInt(c.max_pixels);
+    const wanted_px: f64 = if (user_mp) |mp|
+        @min(mp * 1_000_000.0, max_model_px_f)
     else if (tier_explicit) blk: {
         const is_t_draft = std.ascii.eqlIgnoreCase(std.mem.trim(u8, user_tier.?, " \t\r\n"), "draft");
-        break :blk if (is_t_draft) @min(1_000_000.0, eff_max_px) else eff_max_px;
+        break :blk if (is_t_draft) @min(1_000_000.0, max_model_px_f) else max_model_px_f;
     } else if (dir_mp) |dmp|
-        @min(dmp * 1_000_000.0, @min(src_px, eff_max_px))
+        @min(dmp * 1_000_000.0, @min(src_px, max_model_px_f))
     else if (is_draft)
-        @min(1_000_000.0, @min(src_px, eff_max_px))
+        @min(1_000_000.0, @min(src_px, max_model_px_f))
     else
-        @min(src_px, eff_max_px);
+        @min(src_px, max_model_px_f);
 
+    const target_px: f64 = @min(wanted_px, eff_max_px);
+    const chosen = pickBestMultiplePair(c, mult, eff_ratio, target_px, eff_max_px_u64) orelse ImageDims{
+        .width = c.min_side,
+        .height = c.min_side,
+    };
+
+    var asked_w: u32 = chosen.width;
+    var asked_h: u32 = chosen.height;
+    var brought_down = false;
+    if (wanted_px > eff_max_px + 1.0) {
+        if (pickBestMultiplePair(c, mult, eff_ratio, wanted_px, c.max_pixels)) |unclamped| {
+            if (unclamped.width != chosen.width or unclamped.height != chosen.height) {
+                asked_w = unclamped.width;
+                asked_h = unclamped.height;
+                brought_down = true;
+            }
+        }
+    }
+
+    var res: EditSizeResult = .{
+        .width = chosen.width,
+        .height = chosen.height,
+        .asked_width = asked_w,
+        .asked_height = asked_h,
+        .brought_down = brought_down,
+        .ratio_clamped = ratio_clamped,
+    };
+    var tmp_lbl: [32]u8 = undefined;
+    const lbl = formatAspectLabel(&tmp_lbl, chosen.width, chosen.height);
+    const n = @min(lbl.len, res.aspect_buf.len);
+    @memcpy(res.aspect_buf[0..n], lbl[0..n]);
+    res.aspect_len = n;
+    return res;
+}
+
+fn pickBestMultiplePair(
+    c: dc.SizeConstraints,
+    mult: u32,
+    eff_ratio: f64,
+    target_px: f64,
+    max_px_u64: u64,
+) ?ImageDims {
     var ideal_w = @sqrt(target_px * eff_ratio);
     var ideal_h = @sqrt(target_px / eff_ratio);
     const max_s: f64 = @floatFromInt(c.max_side);
@@ -262,6 +385,7 @@ pub fn resolveEditSize(
     const h_cands = [_]u32{ h_lo, h_hi };
     var best_w: u32 = w_lo;
     var best_h: u32 = h_lo;
+    var found = false;
     var best_err: f64 = std.math.inf(f64);
     var best_area_err: f64 = std.math.inf(f64);
     const log_target = @log(eff_ratio);
@@ -270,7 +394,7 @@ pub fn resolveEditSize(
         for (h_cands) |ch_raw| {
             var cw = cw_raw;
             var ch = ch_raw;
-            while (@as(u64, cw) * @as(u64, ch) > eff_max_px_u64) {
+            while (@as(u64, cw) * @as(u64, ch) > max_px_u64) {
                 if (cw >= ch and cw >= c.min_side + mult) {
                     cw -= mult;
                 } else if (ch >= c.min_side + mult) {
@@ -280,7 +404,7 @@ pub fn resolveEditSize(
                 }
             }
             if (cw == 0 or ch == 0) continue;
-            if (@as(u64, cw) * @as(u64, ch) > eff_max_px_u64) continue;
+            if (@as(u64, cw) * @as(u64, ch) > max_px_u64) continue;
             const cr = @as(f64, @floatFromInt(cw)) / @as(f64, @floatFromInt(ch));
             const cr_sym = @max(cr, 1.0 / cr);
             if (cr_sym > c.max_ratio + 1e-6) continue;
@@ -291,21 +415,12 @@ pub fn resolveEditSize(
                 best_area_err = area_err;
                 best_w = cw;
                 best_h = ch;
+                found = true;
             }
         }
     }
-
-    var res: EditSizeResult = .{
-        .width = best_w,
-        .height = best_h,
-        .ratio_clamped = ratio_clamped,
-    };
-    var tmp_lbl: [32]u8 = undefined;
-    const lbl = formatAspectLabel(&tmp_lbl, best_w, best_h);
-    const n = @min(lbl.len, res.aspect_buf.len);
-    @memcpy(res.aspect_buf[0..n], lbl[0..n]);
-    res.aspect_len = n;
-    return res;
+    if (!found) return null;
+    return .{ .width = best_w, .height = best_h };
 }
 
 fn clampToMult(val: f64, mult: u32, min_side: u32, max_side: u32) u32 {

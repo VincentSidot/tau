@@ -39,14 +39,20 @@ pub fn readPngDimensions(data: []const u8) ?struct { width: u32, height: u32 } {
     return .{ .width = w, .height = h };
 }
 
-/// Resizes `src` to the nearest dimensions that are multiples of 16 (minimum 16x16, `#74.2`).
-pub fn resizeToMultiple16(gpa: Allocator, src: RgbImage) Error!RgbImage {
-    const out_w: u32 = @max(@as(u32, 16), ((src.width + 8) / 16) * 16);
-    const out_h: u32 = @max(@as(u32, 16), ((src.height + 8) / 16) * 16);
+/// Resizes `src` to `(out_w, out_h)` using bilinear sampling (`#101`).
+pub fn resizeRgb(gpa: Allocator, src: RgbImage, out_w: u32, out_h: u32) Error!RgbImage {
+    if (out_w == 0 or out_h == 0 or out_w > 8192 or out_h > 8192) return error.InvalidDimensions;
     const pixels = try gpa.alloc(u8, @as(usize, out_w) * out_h * 3);
     errdefer gpa.free(pixels);
     blitScaled(pixels, out_w, 0, out_w, out_h, src);
     return .{ .width = out_w, .height = out_h, .pixels = pixels };
+}
+
+/// Resizes `src` to the nearest dimensions that are multiples of 16 (minimum 16x16, `#74.2`).
+pub fn resizeToMultiple16(gpa: Allocator, src: RgbImage) Error!RgbImage {
+    const out_w: u32 = @max(@as(u32, 16), ((src.width + 8) / 16) * 16);
+    const out_h: u32 = @max(@as(u32, 16), ((src.height + 8) / 16) * 16);
+    return resizeRgb(gpa, src, out_w, out_h);
 }
 
 /// Decodes an 8-bit RGB or RGBA (or grayscale) PNG into an `RgbImage`.

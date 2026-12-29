@@ -10,6 +10,7 @@ const dstore = @import("director_store.zig");
 const iprefs = @import("image_prefs.zig");
 const guides = @import("guides.zig");
 const ierr = @import("image_errors.zig");
+const vram_retry = @import("vram_retry.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -248,9 +249,33 @@ pub fn promoteDraftToTargetSize(
     try dc.appendImageStreamFields(gpa, &body, ctx.caps, ctx.session_id, ctx.call_id);
     try body.append(gpa, '}');
 
-    const resp = ctx.backend.postImage(gpa, true, body.items) catch |err| {
-        const tr = try ierr.translateImageError(gpa, @errorName(err));
-        return .{ .failed = tr.message };
+    var call_out = try vram_retry.postImageWithVramRetry(
+        gpa,
+        ctx.backend,
+        ctx.caps,
+        eff_model,
+        true,
+        body.items,
+        target_w,
+        target_h,
+        src_bytes,
+        false,
+    );
+    var actual_w = target_w;
+    var actual_h = target_h;
+    var prom_asked: ?dstore.AskedSize = null;
+    var prom_why: ?[]const u8 = if (user_img.megapixels != null or iprefs.isExplicit(user_img.tier)) "user" else null;
+    const resp: []u8 = switch (call_out) {
+        .ok => |*ok_res| blk: {
+            if (ok_res.retried) {
+                actual_w = ok_res.actual_w;
+                actual_h = ok_res.actual_h;
+                prom_asked = .{ .w = ok_res.asked_w, .h = ok_res.asked_h };
+                prom_why = "refused";
+            }
+            break :blk ok_res.resp_json;
+        },
+        .err => |*e| return .{ .failed = e.message },
     };
     defer gpa.free(resp);
 
@@ -263,8 +288,8 @@ pub fn promoteDraftToTargetSize(
     const next_n = try art.nextArtifactIndex(gpa, ctx.backend, ctx.session_id, "iters");
     const parents = [_][]const u8{source_id};
     const out_dims = art.png.readPngDimensions(out_png);
-    const out_w: u32 = if (out_dims) |d| (if (d.width > 16) d.width else target_w) else target_w;
-    const out_h: u32 = if (out_dims) |d| (if (d.height > 16) d.height else target_h) else target_h;
+    const out_w: u32 = if (out_dims) |d| (if (d.width > 16) d.width else actual_w) else actual_w;
+    const out_h: u32 = if (out_dims) |d| (if (d.height > 16) d.height else actual_h) else actual_h;
 
     var ver_loras: std.ArrayList(iprefs.VersionLora) = .empty;
     defer ver_loras.deinit(gpa);
@@ -288,6 +313,8 @@ pub fn promoteDraftToTargetSize(
         .tier = "full",
         .w = out_w,
         .h = out_h,
+        .asked = prom_asked,
+        .size_why = prom_why,
         .seed = win_seed orelse 0,
         .steps = draw_p.steps,
         .guidance = draw_p.guidance,
@@ -439,6 +466,75 @@ pub fn execCompareImages(
     return .{
         .output = try gpa.print("side-by-side comparison attached: A (left) = '{s}', B (right) = '{s}' ({d}x{d})", .{
             srcs[0], srcs[1], side.width, side.height,
+        }),
+        .images = imgs,
+        .exit_code = 0,
+    };
+}
+
+/// Executes `inspect_region`: crops and enlarges a `[y0, x0, y1, x1]` region on CPU with anti-re-zoom (`IoU > 0.6`).
+pub fn execInspectRegion(
+    gpa: Allocator,
+    ctx: *v1.ToolContext,
+    arguments_json: []const u8,
+) Allocator.Error!art.ToolOutput {
+    const Args = struct {
+        source: []const u8,
+        bbox: [4]u32,
+        question: ?[]const u8 = null,
+    };
+    const parsed = std.json.parseFromSlice(Args, gpa, arguments_json, .{ .ignore_unknown_fields = true }) catch {
+        return .{ .output = try gpa.dupe(u8, "error: inspect_region expects {\"source\":\"...\",\"bbox\":[y0,x0,y1,x1]}"), .exit_code = 2 };
+    };
+    defer parsed.deinit();
+    const args = parsed.value;
+    if (args.bbox[0] >= args.bbox[2] or args.bbox[1] >= args.bbox[3] or args.bbox[2] > 1000 or args.bbox[3] > 1000) {
+        return .{ .output = try gpa.dupe(u8, "error: bbox must be [y0,x0,y1,x1] within 0..1000 with y0<y1 and x0<x1"), .exit_code = 2 };
+    }
+
+    for (ctx.inspected.items) |prev| {
+        if (std.mem.eql(u8, prev.source, args.source) and art.bboxIoU(prev.bbox, args.bbox) > 0.6) {
+            return .{
+                .output = try gpa.print("refused: you already zoomed this region of source '{s}' (IoU > 0.6); re-inspecting yields nothing new.", .{args.source}),
+                .exit_code = 0,
+            };
+        }
+    }
+
+    const raw = art.readSourceBytes(gpa, ctx.io, ctx.backend, ctx.session_id, args.source) catch |err| {
+        return .{ .output = try gpa.print("error: cannot read source '{s}': {t}", .{ args.source, err }), .exit_code = 2 };
+    };
+    defer gpa.free(raw);
+
+    var decoded = art.png.decodePngRgb(gpa, raw) catch |err| {
+        return .{ .output = try gpa.print("error: PNG decode failed for '{s}': {t}", .{ args.source, err }), .exit_code = 2 };
+    };
+    defer decoded.deinit(gpa);
+
+    var zoomed = art.png.cropAndZoom(gpa, decoded, args.bbox, 384, 768) catch |err| {
+        return .{ .output = try gpa.print("error: crop failed: {t}", .{err}), .exit_code = 1 };
+    };
+    defer zoomed.deinit(gpa);
+
+    const out_png = art.png.encodePngRgb(gpa, zoomed) catch |err| {
+        return .{ .output = try gpa.print("error: PNG encode failed: {t}", .{err}), .exit_code = 1 };
+    };
+    defer gpa.free(out_png);
+
+    const crop_rel = art.saveDerived(gpa, ctx.backend, ctx.session_id, "inspect", out_png) catch null;
+    defer if (crop_rel) |p| gpa.free(p);
+
+    try ctx.inspected.append(gpa, .{
+        .source = try gpa.dupe(u8, args.source),
+        .bbox = args.bbox,
+    });
+
+    const imgs = try gpa.alloc([]u8, 1);
+    errdefer gpa.free(imgs);
+    imgs[0] = try art.encodePngDataUri(gpa, out_png);
+    return .{
+        .output = try gpa.print("zoomed crop of source '{s}' bbox [{d},{d},{d},{d}] ({d}x{d}) attached", .{
+            args.source, args.bbox[0], args.bbox[1], args.bbox[2], args.bbox[3], zoomed.width, zoomed.height,
         }),
         .images = imgs,
         .exit_code = 0,

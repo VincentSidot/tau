@@ -10,9 +10,9 @@ const art = @import("artifacts.zig");
 const dstore = @import("director_store.zig");
 const iprefs = @import("image_prefs.zig");
 const pwriter = @import("prompt_writer.zig");
-const ierr = @import("image_errors.zig");
 const plan_helpers = @import("tools_director_plan.zig");
 const sfmt = @import("source_format.zig");
+const vram_retry = @import("vram_retry.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -331,7 +331,7 @@ pub fn execute(
         return execGenerateOrEdit(gpa, ctx, true, arguments_json);
     }
     if (std.mem.eql(u8, name, "inspect_region")) {
-        return execInspectRegion(gpa, ctx, arguments_json);
+        return plan_helpers.execInspectRegion(gpa, ctx, arguments_json);
     }
     if (std.mem.eql(u8, name, "compare_images")) {
         return plan_helpers.execCompareImages(gpa, ctx, arguments_json);
@@ -510,6 +510,14 @@ fn execGenerateOrEdit(
     var eff_parent_iter = primary_parent_iter;
     var req_w: u32 = args.width orelse 1024;
     var req_h: u32 = args.height orelse 1024;
+    var asked_w: u32 = 0;
+    var asked_h: u32 = 0;
+    var size_why: ?[]const u8 = if (user_img.megapixels != null or iprefs.isExplicit(user_img.tier) or iprefs.isExplicit(user_img.aspect))
+        "user"
+    else if (args.megapixels != null or args.width != null or args.height != null or iprefs.isExplicit(args.aspect))
+        "director"
+    else
+        null;
     var preset_steps: ?u32 = null;
     var eff_aspect: ?[]const u8 = null;
     var src_edit_size: sfmt.EditSizeResult = .{ .width = 1024, .height = 1024 };
@@ -527,7 +535,7 @@ fn execGenerateOrEdit(
     } else if (iprefs.isExplicit(args.aspect)) {
         eff_aspect = args.aspect.?;
     } else if (is_edit) {
-        // `#97`: Edit keeps real visible proportions of the first source (PNG/JPEG+EXIF/WebP), never 1:1!
+        // `#97`, `#101`: Edit keeps real visible proportions of the first source under `max_pixels_now_edit`.
         const src_dims: ?sfmt.ImageDims = if (primary_src_bytes) |pb|
             sfmt.readImageDimensions(pb)
         else if (eff_parent_iter) |pid|
@@ -541,6 +549,12 @@ fn execGenerateOrEdit(
             req_h = src_edit_size.height;
             eff_aspect = src_edit_size.aspectLabel();
             aspect_from_source = true;
+            if (src_edit_size.brought_down) {
+                asked_w = src_edit_size.asked_width;
+                asked_h = src_edit_size.asked_height;
+                size_why = "fits";
+                try user_notes.print(gpa, " (brought down from {d}x{d} to {d}x{d} to fit edit limit)", .{ asked_w, asked_h, req_w, req_h });
+            }
             if (src_edit_size.ratio_clamped) {
                 try user_notes.print(gpa, " (source narrower/wider than model max_ratio; nearest allowed format {s}, aspect_from=source)", .{eff_aspect.?});
             } else {
@@ -556,11 +570,25 @@ fn execGenerateOrEdit(
 
     if (!aspect_from_source) {
         if (eff_aspect) |asp| {
-            if (iprefs.resolveTargetSize(ctx.caps, eff_model, asp, eff_tier, user_img.megapixels, is_draft_call)) |sz| {
+            const eff_mp: ?f64 = user_img.megapixels orelse (if (args.megapixels) |mp| (if (std.math.isFinite(mp) and mp >= 0.25) mp else null) else null);
+            if (iprefs.resolveTargetSize(ctx.caps, eff_model, asp, eff_tier, eff_mp, is_draft_call)) |sz| {
                 req_w = sz.width;
                 req_h = sz.height;
                 preset_steps = sz.steps;
             }
+        }
+    }
+    if (args.region == null) {
+        const cl = sfmt.clampSizeToLiveCeiling(ctx.caps, eff_model, req_w, req_h, is_edit);
+        if (cl.clamped) {
+            if (asked_w == 0) {
+                asked_w = req_w;
+                asked_h = req_h;
+            }
+            req_w = cl.width;
+            req_h = cl.height;
+            size_why = "fits";
+            try user_notes.print(gpa, " (brought down from {d}x{d} to {d}x{d} to fit current limit)", .{ asked_w, asked_h, req_w, req_h });
         }
     }
     // Resolve effective `steps` & `guidance` enforcing combined LoRA ranges and `quality` (`#92`).
@@ -716,6 +744,14 @@ fn execGenerateOrEdit(
         };
     }
 
+    // `#101`: Bring the primary source down in memory to match the edit size when proportions match.
+    if (is_edit and !region_matched_source and ref_uris.items.len > 0) {
+        if (try vram_retry.maybeDownscalePrimaryPngDataUri(gpa, primary_src_bytes, req_w, req_h, false)) |down_uri| {
+            gpa.free(ref_uris.items[0]);
+            ref_uris.items[0] = down_uri;
+        }
+    }
+
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(gpa);
     try body.appendSlice(gpa, "{\"prompt\":");
@@ -770,17 +806,45 @@ fn execGenerateOrEdit(
     try dc.appendImageStreamFields(gpa, &body, ctx.caps, ctx.session_id, ctx.call_id);
     try body.append(gpa, '}');
 
-    const resp_json = ctx.backend.postImage(gpa, is_edit, body.items) catch |err| {
-        var tr = try ierr.translateImageError(gpa, @errorName(err));
-        defer tr.deinit(gpa);
-        const twice = ctx.tracker.recordToolError(call_op_hash, tr.cause_key);
-        return .{
-            .output = try gpa.print("error: {s}{s}", .{
-                tr.message,
-                if (twice) " This failed twice in a row — stop retrying and tell the user directly." else "",
-            }),
-            .exit_code = 1,
-        };
+    var call_out = try vram_retry.postImageWithVramRetry(
+        gpa,
+        ctx.backend,
+        ctx.caps,
+        eff_model,
+        is_edit,
+        body.items,
+        req_w,
+        req_h,
+        primary_src_bytes,
+        region_matched_source,
+    );
+    const resp_json: []u8 = switch (call_out) {
+        .ok => |*ok_res| blk: {
+            if (ok_res.retried) {
+                if (asked_w == 0) {
+                    asked_w = ok_res.asked_w;
+                    asked_h = ok_res.asked_h;
+                }
+                req_w = ok_res.actual_w;
+                req_h = ok_res.actual_h;
+                size_why = "refused";
+                try user_notes.print(gpa, " (asked for {d}x{d}, drawn at {d}x{d}: no room for more now)", .{
+                    ok_res.asked_w, ok_res.asked_h, ok_res.actual_w, ok_res.actual_h,
+                });
+            }
+            break :blk ok_res.resp_json;
+        },
+        .err => |*e| {
+            defer e.deinit(gpa);
+            const twice = ctx.tracker.recordToolError(call_op_hash, e.cause_key);
+            return .{
+                .output = try gpa.print("error: {s}{s}", .{
+                    e.message,
+                    if (twice) " This failed twice in a row — stop retrying and tell the user directly." else "",
+                }),
+                .exit_code = 1,
+            };
+        },
     };
     defer gpa.free(resp_json);
 
@@ -793,27 +857,7 @@ fn execGenerateOrEdit(
     }
     const ro = resp_parsed.value.object;
     const data_val = ro.get("data") orelse {
-        const raw_err: []const u8 = if (ro.get("error")) |ev|
-            (if (ev == .string and ev.string.len > 0)
-                ev.string
-            else if (ev == .object)
-                (if (ev.object.get("message")) |mv| (if (mv == .string) mv.string else resp_json) else resp_json)
-            else
-                resp_json)
-        else if (ro.get("message")) |mv|
-            (if (mv == .string and mv.string.len > 0) mv.string else resp_json)
-        else
-            resp_json;
-        var tr = try ierr.translateImageError(gpa, raw_err);
-        defer tr.deinit(gpa);
-        const twice = ctx.tracker.recordToolError(call_op_hash, tr.cause_key);
-        return .{
-            .output = try gpa.print("error: {s}{s}", .{
-                tr.message,
-                if (twice) " This failed twice in a row for the same reason — stop retrying and report it to the user (never silently replace a region edit with a full redraw)." else "",
-            }),
-            .exit_code = 1,
-        };
+        return .{ .output = try gpa.dupe(u8, "error: missing data array from /v1/images"), .exit_code = 1 };
     };
     if (data_val != .array or data_val.array.items.len == 0) {
         return .{ .output = try gpa.dupe(u8, "error: empty data array from /v1/images"), .exit_code = 1 };
@@ -865,6 +909,12 @@ fn execGenerateOrEdit(
         defer trig_arena.deinit();
         const ver_triggers = try iprefs.collectActiveTriggers(trig_arena.allocator(), ctx.caps, eff_loras);
 
+        const rec_w: u32 = if (out_w > 0) @intCast(out_w) else req_w;
+        const rec_h: u32 = if (out_h > 0) @intCast(out_h) else req_h;
+        const rec_asked: ?dstore.AskedSize = if (asked_w > 0 and asked_h > 0 and (asked_w != rec_w or asked_h != rec_h))
+            .{ .w = asked_w, .h = asked_h }
+        else
+            null;
         const rec: dstore.VersionRecord = .{
             .v = 1,
             .n = next_iter,
@@ -877,8 +927,10 @@ fn execGenerateOrEdit(
             .aspect = eff_aspect,
             .aspect_from = if (aspect_from_source) "source" else null,
             .tier = eff_tier,
-            .w = if (out_w > 0) @intCast(out_w) else req_w,
-            .h = if (out_h > 0) @intCast(out_h) else req_h,
+            .w = rec_w,
+            .h = rec_h,
+            .asked = rec_asked,
+            .size_why = size_why,
             .seed = item_seed,
             .steps = draw_p.steps,
             .guidance = draw_p.guidance,
@@ -911,74 +963,6 @@ fn execGenerateOrEdit(
     return .{
         .output = try summary.toOwnedSlice(gpa),
         .images = try out_imgs.toOwnedSlice(gpa),
-        .exit_code = 0,
-    };
-}
-
-fn execInspectRegion(
-    gpa: Allocator,
-    ctx: *ToolContext,
-    arguments_json: []const u8,
-) Allocator.Error!art.ToolOutput {
-    const Args = struct {
-        source: []const u8,
-        bbox: [4]u32,
-        question: ?[]const u8 = null,
-    };
-    const parsed = std.json.parseFromSlice(Args, gpa, arguments_json, .{ .ignore_unknown_fields = true }) catch {
-        return .{ .output = try gpa.dupe(u8, "error: inspect_region expects {\"source\":\"...\",\"bbox\":[y0,x0,y1,x1]}"), .exit_code = 2 };
-    };
-    defer parsed.deinit();
-    const args = parsed.value;
-    if (args.bbox[0] >= args.bbox[2] or args.bbox[1] >= args.bbox[3] or args.bbox[2] > 1000 or args.bbox[3] > 1000) {
-        return .{ .output = try gpa.dupe(u8, "error: bbox must be [y0,x0,y1,x1] within 0..1000 with y0<y1 and x0<x1"), .exit_code = 2 };
-    }
-
-    for (ctx.inspected.items) |prev| {
-        if (std.mem.eql(u8, prev.source, args.source) and art.bboxIoU(prev.bbox, args.bbox) > 0.6) {
-            return .{
-                .output = try gpa.print("refused: you already zoomed this region of source '{s}' (IoU > 0.6); re-inspecting yields nothing new.", .{args.source}),
-                .exit_code = 0,
-            };
-        }
-    }
-
-    const raw = art.readSourceBytes(gpa, ctx.io, ctx.backend, ctx.session_id, args.source) catch |err| {
-        return .{ .output = try gpa.print("error: cannot read source '{s}': {t}", .{ args.source, err }), .exit_code = 2 };
-    };
-    defer gpa.free(raw);
-
-    var decoded = art.png.decodePngRgb(gpa, raw) catch |err| {
-        return .{ .output = try gpa.print("error: PNG decode failed for '{s}': {t}", .{ args.source, err }), .exit_code = 2 };
-    };
-    defer decoded.deinit(gpa);
-
-    var zoomed = art.png.cropAndZoom(gpa, decoded, args.bbox, 384, 768) catch |err| {
-        return .{ .output = try gpa.print("error: crop failed: {t}", .{err}), .exit_code = 1 };
-    };
-    defer zoomed.deinit(gpa);
-
-    const out_png = art.png.encodePngRgb(gpa, zoomed) catch |err| {
-        return .{ .output = try gpa.print("error: PNG encode failed: {t}", .{err}), .exit_code = 1 };
-    };
-    defer gpa.free(out_png);
-
-    const crop_rel = art.saveDerived(gpa, ctx.backend, ctx.session_id, "inspect", out_png) catch null;
-    defer if (crop_rel) |p| gpa.free(p);
-
-    try ctx.inspected.append(gpa, .{
-        .source = try gpa.dupe(u8, args.source),
-        .bbox = args.bbox,
-    });
-
-    const imgs = try gpa.alloc([]u8, 1);
-    errdefer gpa.free(imgs);
-    imgs[0] = try art.encodePngDataUri(gpa, out_png);
-    return .{
-        .output = try gpa.print("zoomed crop of source '{s}' bbox [{d},{d},{d},{d}] ({d}x{d}) attached", .{
-            args.source, args.bbox[0], args.bbox[1], args.bbox[2], args.bbox[3], zoomed.width, zoomed.height,
-        }),
-        .images = imgs,
         .exit_code = 0,
     };
 }

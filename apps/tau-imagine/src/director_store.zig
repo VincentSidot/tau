@@ -230,6 +230,12 @@ pub const GuideRef = struct {
     }
 };
 
+/// Original desired pixel dimensions recorded when a version was drawn smaller (`#101`).
+pub const AskedSize = struct {
+    w: u32,
+    h: u32,
+};
+
 /// Durable per-version lineage metadata stored at `iters/iter_NN.json`.
 pub const VersionRecord = struct {
     v: u32 = 1,
@@ -250,6 +256,10 @@ pub const VersionRecord = struct {
     tier: ?[]const u8 = null,
     w: u32 = 1024,
     h: u32 = 1024,
+    /// Wanted size before being brought down to fit VRAM or after a refusal (`#101`).
+    asked: ?AskedSize = null,
+    /// Why this size was chosen: `"fits" | "refused" | "director" | "user"` (`#101`).
+    size_why: ?[]const u8 = null,
     seed: i64 = 0,
     steps: ?u32 = null,
     guidance: ?f32 = null,
@@ -875,6 +885,8 @@ fn parseVersionFlexible(a: Allocator, fallback_n: u32, raw_json: []const u8) ?Ve
         tier: ?[]const u8 = null,
         w: ?u32 = null,
         h: ?u32 = null,
+        asked: ?AskedSize = null,
+        size_why: ?[]const u8 = null,
         width: ?u32 = null,
         height: ?u32 = null,
         seed: i64 = 0,
@@ -911,6 +923,8 @@ fn parseVersionFlexible(a: Allocator, fallback_n: u32, raw_json: []const u8) ?Ve
         .tier = f.tier,
         .w = f.w orelse f.width orelse 1024,
         .h = f.h orelse f.height orelse 1024,
+        .asked = f.asked,
+        .size_why = f.size_why,
         .seed = f.seed,
         .steps = f.steps,
         .guidance = f.guidance,

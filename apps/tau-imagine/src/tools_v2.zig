@@ -10,6 +10,7 @@ const v1 = @import("tools_v1.zig");
 const dstore = @import("director_store.zig");
 const iprefs = @import("image_prefs.zig");
 const sfmt = @import("source_format.zig");
+const vram_retry = @import("vram_retry.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -108,7 +109,7 @@ fn execComposeLayers(
         out_w = hsz.width;
         out_h = hsz.height;
         comp_aspect = sfmt.formatAspectLabel(&comp_aspect_buf, out_w, out_h);
-        const uri = try art.encodePngDataUri(gpa, comp_png);
+        const uri = (try vram_retry.maybeDownscalePrimaryPngDataUri(gpa, comp_png, out_w, out_h, false)) orelse try art.encodePngDataUri(gpa, comp_png);
         defer gpa.free(uri);
         var body: std.ArrayList(u8) = .empty;
         defer body.deinit(gpa);
@@ -117,13 +118,19 @@ fn execComposeLayers(
         try body.print(gpa, ",\"width\":{d},\"height\":{d},\"denoise\":{d:.3},\"images\":[", .{ out_w, out_h, den });
         try protocol.appendJsonString(gpa, &body, uri);
         try body.appendSlice(gpa, "]}");
-        if (ctx.backend.postImage(gpa, true, body.items) catch null) |resp| {
-            defer gpa.free(resp);
-            if (art.extractFirstPngFromResp(gpa, resp)) |h_png| {
-                owned_harm = h_png;
-                final_png = h_png;
-                try dstore.recordPlanAspectFrom(gpa, ctx.backend, ctx.session_id, "source");
-            }
+        var h_out = try vram_retry.postImageWithVramRetry(gpa, ctx.backend, ctx.caps, user_img.model, true, body.items, out_w, out_h, comp_png, false);
+        switch (h_out) {
+            .ok => |*ok_res| {
+                defer ok_res.deinit(gpa);
+                out_w = ok_res.actual_w;
+                out_h = ok_res.actual_h;
+                if (art.extractFirstPngFromResp(gpa, ok_res.resp_json)) |h_png| {
+                    owned_harm = h_png;
+                    final_png = h_png;
+                    try dstore.recordPlanAspectFrom(gpa, ctx.backend, ctx.session_id, "source");
+                }
+            },
+            .err => |*e| e.deinit(gpa),
         }
     } else {
         comp_aspect_from = null;
@@ -254,6 +261,9 @@ fn execMergeCandidates(
     const eff_model: ?[]const u8 = if (iprefs.isExplicit(user_img.model)) user_img.model else args.model;
     var merge_w: u32 = 1024;
     var merge_h: u32 = 1024;
+    var merge_asked_w: u32 = 0;
+    var merge_asked_h: u32 = 0;
+    var merge_why: ?[]const u8 = if (user_img.megapixels != null or iprefs.isExplicit(user_img.tier) or iprefs.isExplicit(user_img.aspect)) "user" else null;
     var merge_aspect: ?[]const u8 = null;
     var merge_src_sz: sfmt.EditSizeResult = .{ .width = 1024, .height = 1024 };
     var merge_aspect_from: ?[]const u8 = null;
@@ -267,10 +277,28 @@ fn execMergeCandidates(
         merge_src_sz = sfmt.resolveEditSize(ctx.caps, eff_model, dims.width, dims.height, user_img.megapixels, user_img.tier, null, false);
         merge_w = merge_src_sz.width;
         merge_h = merge_src_sz.height;
+        if (merge_src_sz.brought_down) {
+            merge_asked_w = merge_src_sz.asked_width;
+            merge_asked_h = merge_src_sz.asked_height;
+            merge_why = "fits";
+        }
         merge_aspect = merge_src_sz.aspectLabel();
         merge_aspect_from = "source";
         try dstore.recordPlanAspectFrom(gpa, ctx.backend, ctx.session_id, "source");
     }
+    const mcl = sfmt.clampSizeToLiveCeiling(ctx.caps, eff_model, merge_w, merge_h, true);
+    if (mcl.clamped) {
+        if (merge_asked_w == 0) {
+            merge_asked_w = merge_w;
+            merge_asked_h = merge_h;
+        }
+        merge_w = mcl.width;
+        merge_h = mcl.height;
+        merge_why = "fits";
+    }
+    const send_ua_owned = try vram_retry.maybeDownscalePrimaryPngDataUri(gpa, ra, merge_w, merge_h, false);
+    defer if (send_ua_owned) |u| gpa.free(u);
+    const send_ua = send_ua_owned orelse ua;
 
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(gpa);
@@ -283,13 +311,29 @@ fn execMergeCandidates(
     try body.print(gpa, ",\"width\":{d},\"height\":{d}", .{ merge_w, merge_h });
     if (args.seed) |sd| try body.print(gpa, ",\"seed\":{d}", .{sd});
     try body.appendSlice(gpa, ",\"images\":[");
-    try protocol.appendJsonString(gpa, &body, ua);
+    try protocol.appendJsonString(gpa, &body, send_ua);
     try body.append(gpa, ',');
     try protocol.appendJsonString(gpa, &body, ub);
     try body.appendSlice(gpa, "]}");
 
-    const resp = ctx.backend.postImage(gpa, true, body.items) catch |err| {
-        return .{ .output = try gpa.print("error: merge_candidates image call failed: {t}", .{err}), .exit_code = 1 };
+    var m_out = try vram_retry.postImageWithVramRetry(gpa, ctx.backend, ctx.caps, eff_model, true, body.items, merge_w, merge_h, ra, false);
+    const resp: []u8 = switch (m_out) {
+        .ok => |*ok_res| blk: {
+            if (ok_res.retried) {
+                if (merge_asked_w == 0) {
+                    merge_asked_w = ok_res.asked_w;
+                    merge_asked_h = ok_res.asked_h;
+                }
+                merge_w = ok_res.actual_w;
+                merge_h = ok_res.actual_h;
+                merge_why = "refused";
+            }
+            break :blk ok_res.resp_json;
+        },
+        .err => |*e| {
+            defer e.deinit(gpa);
+            return .{ .output = try gpa.print("error: {s}", .{e.message}), .exit_code = 1 };
+        },
     };
     defer gpa.free(resp);
 
@@ -299,6 +343,10 @@ fn execMergeCandidates(
     defer gpa.free(out_png);
 
     const next_n = try art.nextArtifactIndex(gpa, ctx.backend, ctx.session_id, "iters");
+    const merge_asked: ?dstore.AskedSize = if (merge_asked_w > 0 and merge_asked_h > 0 and (merge_asked_w != merge_w or merge_asked_h != merge_h))
+        .{ .w = merge_asked_w, .h = merge_asked_h }
+    else
+        null;
     const merge_meta = try std.json.Stringify.valueAlloc(gpa, dstore.VersionRecord{
         .v = 1,
         .n = next_n,
@@ -310,6 +358,8 @@ fn execMergeCandidates(
         .aspect_from = merge_aspect_from,
         .w = merge_w,
         .h = merge_h,
+        .asked = merge_asked,
+        .size_why = merge_why,
         .seed = if (args.seed) |sd| @intCast(sd) else 0,
         .depth = 1,
         .status = "candidate",
