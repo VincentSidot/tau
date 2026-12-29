@@ -28,6 +28,9 @@ const min_query = 3;
 const pause_ms = 250;
 const fresh_ms = 20_000;
 
+/// A session with fewer nodes than that was opened, and never used.
+pub const first_nodes = 3;
+
 /// One session, ready to be drawn.
 pub const Item = struct {
     id: []const u8,
@@ -382,8 +385,7 @@ fn fromSummaries(a: Allocator, all: []const protocol.SessionSummary) Allocator.E
     var out: std.ArrayList(Item) = .empty;
     errdefer out.deinit(a);
     for (all) |s| {
-        // Opened, and never used: it holds its two first nodes only.
-        if (s.node_count < 3) continue;
+        if (s.node_count < first_nodes) continue;
         try out.append(a, .{
             .id = s.id,
             .name = if (s.title) |t| firstLine(t) else "Without a name",

@@ -10,6 +10,7 @@ const tui = @import("tui");
 const render = @import("render.zig");
 const Doors = @import("doors.zig").Doors;
 const chat_lend = @import("chat_lend.zig");
+const chat_sessions = @import("chat_sessions.zig");
 const Speaking = @import("talk_choices.zig").Asked;
 /// Thin client-side IPC bridge to `tau-desktop` (`#41`).
 pub const chat_desktop = @import("chat_desktop.zig");
@@ -249,16 +250,28 @@ fn hasVoice(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, name: []con
     return false;
 }
 
+/// Nothing was said in the session, from here or from another window, and nobody named it.
+fn isUntouched(st: *const ChatState) bool {
+    const Said = struct { summary: struct { node_count: u32, title: ?[]const u8 = null } };
+    var arena: std.heap.ArenaAllocator = .init(st.gpa);
+    defer arena.deinit();
+    const path = arena.allocator().print("/sessions/{s}", .{st.session_id}) catch return false;
+    const said = http.getLeaky(Said, arena.allocator(), st.io, st.endpoint, path) catch return false;
+    return said.summary.node_count < chat_sessions.first_nodes and said.summary.title == null;
+}
+
+/// Says how to come back, or has tau forget a session that is private or that was never used.
 fn finishSession(st: *const ChatState) void {
-    if (st.private or protocol.isPrivateSessionId(st.session_id)) {
+    const private = st.private or protocol.isPrivateSessionId(st.session_id);
+    if (private or (st.fresh and isUntouched(st))) {
         var path_buf: [128]u8 = undefined;
         if (std.mem.print(&path_buf, "/sessions/{s}", .{st.session_id})) |path| {
             if (http.requestJson(st.gpa, st.io, st.endpoint, "DELETE", path, null)) |*r_const| {
                 var r = r_const.*;
                 r.deinit(st.gpa);
-            } else |err| log.debug("private session cleanup skipped: {t}", .{err});
-        } else |err| log.debug("private session path format skipped: {t}", .{err});
-        render.writeStdout(st.io, ansi.dim ++ "private session discarded (nothing saved)" ++ ansi.reset ++ "\n");
+            } else |err| log.debug("session cleanup skipped: {t}", .{err});
+        } else |err| log.debug("session path format skipped: {t}", .{err});
+        if (private) render.writeStdout(st.io, ansi.dim ++ "private session discarded (nothing saved)" ++ ansi.reset ++ "\n");
         return;
     }
     var buf: [160]u8 = undefined;
