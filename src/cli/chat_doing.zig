@@ -2,6 +2,7 @@
 //! (`web/lib/doing.ts`). Only what tau said, or what is known here, is told.
 
 const std = @import("std");
+const protocol = @import("protocol");
 const tui = @import("tui");
 const chat_steps = @import("chat_steps.zig");
 const chat_tui = @import("chat_tui.zig");
@@ -28,32 +29,17 @@ pub const Work = struct {
     at_ms: i64 = 0,
 
     /// Reads a `progress` event. `null` when it says nothing that can be told.
-    pub fn read(gpa: std.mem.Allocator, line: []const u8) ?Work {
-        const Event = struct {
-            stage: ?[]const u8 = null,
-            phase: ?[]const u8 = null,
-            done: ?f64 = null,
-            total: ?f64 = null,
-            tps: ?f64 = null,
-            detail: ?[]const u8 = null,
-            stage_ms: ?f64 = null,
-            prefill_done: ?f64 = null,
-            prefill_total: ?f64 = null,
-            live_tps: ?f64 = null,
-        };
-        const p = std.json.parseFromSlice(Event, gpa, line, .{ .ignore_unknown_fields = true }) catch return null;
-        defer p.deinit();
-        const e = p.value;
+    pub fn of(e: protocol.TurnEvent) ?Work {
         const done = e.done orelse e.prefill_done orelse 0;
         const stage: Stage = if (e.stage) |s| std.meta.stringToEnum(Stage, s) orelse .other else blk: {
-            // A tau that does not tell the stages apart: only a reading that moves says something.
+            // A tau from before the stages: only a reading that moves says something.
             if (e.phase) |phase| if (std.mem.eql(u8, phase, "prefilling") and done > 0) break :blk .prefill;
             return null;
         };
         var out: Work = .{
             .stage = stage,
-            .done = done,
-            .total = e.total orelse e.prefill_total orelse 0,
+            .done = @floatFromInt(done),
+            .total = @floatFromInt(e.total orelse e.prefill_total orelse 0),
             .tps = e.tps orelse e.live_tps orelse 0,
             .stage_ms = if (e.stage_ms) |ms| std.math.lossyCast(i64, ms) else null,
         };
@@ -276,6 +262,14 @@ pub fn render(surf: tui.buffer.Surface, theme: tui.style.Theme, text_x: u16, d: 
     if (x + 4 < end) _ = surf.putText(x, 0, tui.unicode.truncateToWidth(d.farSlice(), end - x - 2).slice, theme.muted);
 }
 
+fn told(gpa: std.mem.Allocator, line: []const u8) ?Work {
+    const all = gpa.print("{{\"type\":\"progress\",{s}", .{line[1..]}) catch return null;
+    defer gpa.free(all);
+    const p = std.json.parseFromSlice(protocol.TurnEvent, gpa, all, .{ .ignore_unknown_fields = true }) catch return null;
+    defer p.deinit();
+    return .of(p.value);
+}
+
 fn expectTold(a: Around, text: []const u8, far: []const u8, kind: Kind) !void {
     var d: Doing = undefined;
     tell(a, &d);
@@ -312,16 +306,16 @@ test "each stage tau names has its words, and a number only when there is one" {
         .{ "{\"stage\":\"later\"}", "Reading what you said", "", .read },
         // An older tau: a reading that does not move is not one, and never a load.
         .{ "{\"phase\":\"prefilling\",\"prefill_done\":1200,\"prefill_total\":2400}", "Reading what you said", "50 %", .read },
-    }) |c| try expectTold(.{ .work = Work.read(gpa, c[0]).? }, c[1], c[2], c[3]);
-    try std.testing.expectEqual(null, Work.read(gpa, "{\"phase\":\"prefilling\",\"prefill_done\":0,\"prefill_total\":0}"));
-    try std.testing.expectEqual(null, Work.read(gpa, "{\"phase\":\"decoding\"}"));
+    }) |c| try expectTold(.{ .work = told(gpa, c[0]).? }, c[1], c[2], c[3]);
+    try std.testing.expectEqual(null, told(gpa, "{\"phase\":\"prefilling\",\"prefill_done\":0,\"prefill_total\":0}"));
+    try std.testing.expectEqual(null, told(gpa, "{\"phase\":\"decoding\"}"));
 
-    const writes = Work.read(gpa, "{\"stage\":\"decode\",\"tps\":118.4,\"stage_ms\":900}").?;
+    const writes = told(gpa, "{\"stage\":\"decode\",\"tps\":118.4,\"stage_ms\":900}").?;
     try expectTold(.{ .work = writes, .answer_ms = 5 }, "Writing", "118 tokens/s", .write);
     try expectTold(.{ .work = writes, .step = .{ .kind = .think, .from = 0, .to = 1, .live = true }, .title = "Thinking" }, "Thinking", "118 tokens/s", .think);
 
     // The clock is the one of the stage, not of each event.
-    var next = Work.read(gpa, "{\"stage\":\"load\"}").?;
+    var next = told(gpa, "{\"stage\":\"load\"}").?;
     next.follow(null, 1000);
     var after = next;
     after.follow(next, 3000);

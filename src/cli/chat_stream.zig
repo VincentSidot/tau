@@ -429,8 +429,9 @@ pub fn sseTurnWorker(
                     const dup = self.gpa.dupe(u8, t) catch return;
                     self.queue.putOneUncancelable(self.io, .{ .custom = .{ .text_delta = dup } }) catch self.gpa.free(dup);
                 },
-                .progress => {
-                    const how = chat_doing.Work.read(self.gpa, json_line);
+                // Those of an agent are not about this answer.
+                .progress => if (ev.task_id == null) {
+                    const how = chat_doing.Work.of(ev);
                     self.queue.putOneUncancelable(self.io, .{ .custom = .{ .progress = how } }) catch |err| log.debug("progress not told: {t}", .{err});
                 },
                 .steer_applied => {
