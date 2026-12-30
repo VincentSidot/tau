@@ -142,6 +142,12 @@ pub fn fullWorker(gpa: Allocator, io: std.Io, endpoint: protocol.Endpoint, want:
 /// How far the drawing under way is.
 pub const Progress = struct {
     stage: Stage = .denoise,
+    part: Part = .none,
+    done: u64 = 0,
+    total: u64 = 0,
+    unit_buf: [16]u8 = @splat(0),
+    unit_len: u8 = 0,
+    cached: bool = false,
     step: u32 = 0,
     steps: u32 = 0,
     image: u32 = 0,
@@ -149,11 +155,20 @@ pub const Progress = struct {
 
     /// What the card does for it.
     pub const Stage = enum { queued, waiting, encode, denoise, decode };
+    /// Sub-part of an `image_stage` event (`#127` / `neutrino#209`).
+    pub const Part = enum { none, vae, text, weights };
 
     /// Reads an `image_stage` or an `image_step` event.
     pub fn fromEvent(ev: protocol.TurnEvent) Progress {
-        return .{
+        var out: Progress = .{
             .stage = std.meta.stringToEnum(Stage, ev.stage orelse "") orelse .denoise,
+            .part = if (ev.part) |p| (std.meta.stringToEnum(Part, p) orelse .none) else .none,
+            .done = ev.done orelse 0,
+            .total = ev.total orelse 0,
+            .cached = if (ev.cached) |c| switch (c) {
+                .flag => |b| b,
+                .tokens => false,
+            } else false,
             .step = if (ev.step) |v| switch (v) {
                 .num => |n| n,
                 .kind => 0,
@@ -162,21 +177,53 @@ pub const Progress = struct {
             .image = ev.image orelse 0,
             .images = ev.images orelse 1,
         };
+        if (ev.unit) |u| {
+            const n = @min(u.len, out.unit_buf.len);
+            @memcpy(out.unit_buf[0..n], u[0..n]);
+            out.unit_len = @intCast(n);
+        }
+        return out;
     }
 
-    /// In a few words, for the strip.
+    fn unitSlice(self: *const Progress) []const u8 {
+        return self.unit_buf[0..self.unit_len];
+    }
+
+    /// In a few words, for the strip (`#127`: `VAE encode`, `Text encoder`, `Diffusion`, `VAE decode`).
     pub fn words(self: Progress, buf: []u8) []const u8 {
-        const what: []const u8 = switch (self.stage) {
-            .queued => "waits for its turn",
-            .waiting => "waits for room on the card",
-            .encode => "reads the words",
-            .decode => "develops it",
-            .denoise => "",
-        };
         var of: [32]u8 = undefined;
         const which = if (self.images > 1) std.mem.print(&of, "picture {d} of {d}, ", .{ self.image + 1, self.images }) catch "" else "";
-        if (what.len > 0 or self.steps == 0) return std.mem.print(buf, "{s}{s}", .{ which, what }) catch "";
-        return std.mem.print(buf, "{s}step {d} of {d}", .{ which, self.step, self.steps }) catch "";
+        const unit = self.unitSlice();
+
+        switch (self.stage) {
+            .queued => return std.mem.print(buf, "{s}waits for its turn", .{which}) catch "",
+            .waiting => return std.mem.print(buf, "{s}waits for room on the card", .{which}) catch "",
+            .encode => {
+                const name: []const u8 = if (self.part == .vae) "VAE encode" else "Text encoder";
+                return formatPartProgress(buf, which, name, self.done, self.total, unit, self.cached);
+            },
+            .denoise => {
+                if (self.steps > 0) {
+                    return std.mem.print(buf, "{s}Diffusion, step {d} of {d}", .{ which, self.step, self.steps }) catch "";
+                }
+                if (self.part == .weights) {
+                    return formatPartProgress(buf, which, "Diffusion, loading", self.done, self.total, unit, false);
+                }
+                return formatPartProgress(buf, which, "Diffusion", self.done, self.total, unit, self.cached);
+            },
+            .decode => {
+                return formatPartProgress(buf, which, "VAE decode", self.done, self.total, unit, self.cached);
+            },
+        }
+    }
+
+    fn formatPartProgress(buf: []u8, which: []const u8, name: []const u8, done: u64, total: u64, unit: []const u8, cached: bool) []const u8 {
+        if (cached) return std.mem.print(buf, "{s}{s}, cached", .{ which, name }) catch "";
+        if (total > 0) {
+            if (unit.len > 0) return std.mem.print(buf, "{s}{s} {d}/{d} {s}", .{ which, name, done, total, unit }) catch "";
+            return std.mem.print(buf, "{s}{s} {d}/{d}", .{ which, name, done, total }) catch "";
+        }
+        return std.mem.print(buf, "{s}{s}", .{ which, name }) catch "";
     }
 };
 
@@ -341,8 +388,55 @@ test "all of a picture comes as it is, its size when it is far, its colors when 
     try std.testing.expect(cells.w == 1000 and cells.pixels.?.width == 1000 and cells.png.len == 0);
 }
 
-test "progress is said in words" {
+test "progress is said in words for all four drawing parts and old events" {
     var buf: [96]u8 = undefined;
-    try std.testing.expectEqualStrings("step 4 of 12", (Progress{ .step = 4, .steps = 12 }).words(&buf));
+    try std.testing.expectEqualStrings("Diffusion, step 4 of 12", (Progress{ .step = 4, .steps = 12 }).words(&buf));
     try std.testing.expectEqualStrings("picture 2 of 4, waits for room on the card", (Progress{ .stage = .waiting, .image = 1, .images = 4 }).words(&buf));
+    try std.testing.expectEqualStrings("VAE encode 1/2 tiles", Progress.fromEvent(.{
+        .type = .image_stage,
+        .stage = "encode",
+        .part = "vae",
+        .done = 1,
+        .total = 2,
+        .unit = "tiles",
+    }).words(&buf));
+    try std.testing.expectEqualStrings("Text encoder 12/36 layers", Progress.fromEvent(.{
+        .type = .image_stage,
+        .stage = "encode",
+        .part = "text",
+        .done = 12,
+        .total = 36,
+        .unit = "layers",
+    }).words(&buf));
+    try std.testing.expectEqualStrings("Text encoder, cached", Progress.fromEvent(.{
+        .type = .image_stage,
+        .stage = "encode",
+        .part = "text",
+        .done = 36,
+        .total = 36,
+        .unit = "layers",
+        .cached = .{ .flag = true },
+    }).words(&buf));
+    try std.testing.expectEqualStrings("Diffusion, loading 2048/7300 MiB", Progress.fromEvent(.{
+        .type = .image_stage,
+        .stage = "denoise",
+        .part = "weights",
+        .done = 2048,
+        .total = 7300,
+        .unit = "MiB",
+    }).words(&buf));
+    try std.testing.expectEqualStrings("picture 1 of 4, VAE decode 3/12 tiles", Progress.fromEvent(.{
+        .type = .image_stage,
+        .stage = "decode",
+        .part = "vae",
+        .image = 0,
+        .images = 4,
+        .done = 3,
+        .total = 12,
+        .unit = "tiles",
+    }).words(&buf));
+    // Old neutrino without part/done/total/unit/cached invents nothing.
+    try std.testing.expectEqualStrings("Text encoder", Progress.fromEvent(.{ .type = .image_stage, .stage = "encode" }).words(&buf));
+    try std.testing.expectEqualStrings("Diffusion", Progress.fromEvent(.{ .type = .image_stage, .stage = "denoise" }).words(&buf));
+    try std.testing.expectEqualStrings("VAE decode", Progress.fromEvent(.{ .type = .image_stage, .stage = "decode" }).words(&buf));
 }

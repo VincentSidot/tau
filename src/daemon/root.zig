@@ -897,6 +897,7 @@ test {
     _ = runs_mod;
     _ = @import("runs_test.zig");
     _ = @import("media_89_test.zig");
+    _ = @import("media_127_test.zig");
     _ = notify_mod;
     _ = vram_relay_mod;
     _ = @import("mode_routes.zig");

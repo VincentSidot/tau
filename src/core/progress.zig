@@ -3,7 +3,11 @@
 
 const std = @import("std");
 const protocol = @import("protocol");
+const store = @import("store");
+const llm = @import("llm");
 const core = @import("root.zig");
+
+const Allocator = std.mem.Allocator;
 
 /// Default within-stage throttle interval (~4 Hz, 250 ms) per `#100`.
 pub const default_throttle_ms: i64 = 250;
@@ -163,6 +167,47 @@ pub const SinkBridge = struct {
         self.emitStage("tools", server_name, 0);
     }
 };
+
+/// Handles an LLM completion error during a turn: on `error.InsufficientVram` (`neutrino#208`),
+/// persists a clear `.assistant` error node in the session thread so Imagine/vision failures never
+/// leave an empty answer (`#127`), returning `error.VisionVramExceeded` when images were present.
+pub fn handleTurnLlmError(
+    st: *store.Store,
+    gpa: Allocator,
+    session_id: []const u8,
+    target_branch: []const u8,
+    model: []const u8,
+    nodes: []const protocol.SessionNode,
+    started_ms: i64,
+    t0_ns: i96,
+    err: llm.Error,
+) core.Error {
+    if (err != error.InsufficientVram) return err;
+    var has_images = false;
+    for (nodes) |n| {
+        if ((n.kind == .user or n.kind == .tool or n.kind == .compact) and n.images.len > 0) {
+            has_images = true;
+            break;
+        }
+    }
+    const msg = if (has_images)
+        try gpa.print("{s} could not look at the picture: not enough room on the card", .{model})
+    else
+        try gpa.print("{s} could not answer: not enough room on the card", .{model});
+    defer gpa.free(msg);
+    const elapsed_ns = std.Io.Clock.awake.now(st.io).nanoseconds - t0_ns;
+    const dur_ms: u64 = if (elapsed_ns > 0) @intCast(@divTrunc(elapsed_ns, std.time.ns_per_ms)) else 0;
+    const node_id = try st.appendNodeOnBranch(session_id, target_branch, null, .{
+        .id = "",
+        .kind = .assistant,
+        .content = msg,
+        .started_ms = started_ms,
+        .duration_ms = dur_ms,
+        .step = .answer,
+    });
+    gpa.free(node_id);
+    return if (has_images) error.VisionVramExceeded else error.InsufficientVram;
+}
 
 test "ProgressGate emits immediately on stage/detail/step change and throttles same stage at ~4 Hz (#100)" {
     var gate: ProgressGate = .{ .throttle_ms = 250 };

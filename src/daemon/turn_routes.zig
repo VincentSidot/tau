@@ -340,7 +340,28 @@ fn turnRunWorker(job: *TurnJob) void {
             _ = @import("meta_routes.zig").generateAndSaveAutoTitle(d, run.session_id, false);
         }
     } else |err| {
-        const msg = switch (err) {
+        var dynamic_msg: ?[]u8 = null;
+        defer if (dynamic_msg) |m| d.gpa.free(m);
+        var sess_title: ?[]u8 = null;
+        defer if (sess_title) |t| d.gpa.free(t);
+        const msg: []const u8 = switch (err) {
+            error.VisionVramExceeded, error.InsufficientVram => blk: {
+                var model_name: []const u8 = d.config.default_model;
+                var owned_refs = d.engine.store.loadRefs(run.session_id) catch null;
+                defer if (owned_refs) |*r| r.deinit();
+                if (owned_refs) |r| {
+                    if (r.refs.model.len > 0) model_name = r.refs.model;
+                    if (r.refs.title) |t| sess_title = d.gpa.dupe(u8, t) catch null;
+                }
+                dynamic_msg = if (err == error.VisionVramExceeded)
+                    d.gpa.print("{s} could not look at the picture: not enough room on the card", .{model_name}) catch null
+                else
+                    d.gpa.print("{s} could not answer: not enough room on the card", .{model_name}) catch null;
+                break :blk dynamic_msg orelse if (err == error.VisionVramExceeded)
+                    "could not look at the picture: not enough room on the card"
+                else
+                    "not enough room on the card";
+            },
             error.Cancelled => "turn cancelled",
             error.ConnectionFailed => "cannot connect to upstream neutrino-serve",
             error.ModelUnloaded => "no model loaded on neutrino (503) — run /model <id> or tau models use <id>",
@@ -359,6 +380,9 @@ fn turnRunWorker(job: *TurnJob) void {
         const st: protocol.RunStatus = if (err == error.Cancelled) .cancelled else .failed;
         d.runs.completeRun(run, st);
         d.notify.emitRun("run_failed", run.session_id, run.run_id, null, @tagName(st));
+        if (err == error.VisionVramExceeded or err == error.InsufficientVram) {
+            d.notify.emitSession("session_updated", run.session_id, sess_title);
+        }
         if (st == .failed) {
             d.notify.maybeNotify(.run_failed, run.session_id, run.run_id, msg, dur_s, run.detach, d.isVaultLocked());
         }

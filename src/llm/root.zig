@@ -113,6 +113,7 @@ pub const Error = error{
     ModelUnloaded,
     ModelBusy,
     ModelNotFound,
+    InsufficientVram,
     Cancelled,
     IoFailed,
     NoMockReply,
@@ -582,11 +583,18 @@ pub const HttpClient = struct {
         }
         if (status < 200 or status >= 300) {
             const snippet = sr.interface.allocRemaining(gpa, .limited(512)) catch null;
-            if (snippet) |s| {
-                defer gpa.free(s);
-                log.warn("upstream LLM HTTP {d}: {s}", .{ status, std.mem.trim(u8, s, " \t\r\n") });
+            defer if (snippet) |s| gpa.free(s);
+            const trimmed = if (snippet) |s| std.mem.trim(u8, s, " \t\r\n") else "";
+            if (trimmed.len > 0) {
+                log.warn("upstream LLM HTTP {d}: {s}", .{ status, trimmed });
             } else {
                 log.warn("upstream LLM HTTP {d}", .{status});
+            }
+            if (status == 507 or
+                std.mem.find(u8, trimmed, "vram_too_small") != null or
+                std.mem.find(u8, trimmed, "VramLimitExceeded") != null)
+            {
+                return error.InsufficientVram;
             }
             if (status == 503) return error.ModelUnloaded;
             if (status == 409) return error.ModelBusy;

@@ -260,18 +260,21 @@ pub const SessionRun = struct {
         const cur_gen = self.resolveCallGenLocked(ev.type, cid);
 
         // Compact buffered image events within the same `(call_id, call_gen, image)`:
+        // - `image_stage`: replace previous `image_stage` for that picture (`#127`).
         // - `image_step`: replace previous `image_step` for that picture (`#55`).
         // - `image_done`: replace all `image_step`, `image_stage`, and prior `image_done` (`#89`).
         const img_key: u32 = ev.image orelse 0;
-        if ((ev.type == .image_step or ev.type == .image_done) and self.ring_len > 0) {
+        if ((ev.type == .image_stage or ev.type == .image_step or ev.type == .image_done) and self.ring_len > 0) {
             var pos: usize = 0;
             while (pos < self.ring_len) {
                 const idx = (self.ring_head + pos) % self.ring_cap;
                 const slot = &self.ring[idx];
                 const kind_match = if (ev.type == .image_done)
                     (slot.kind == .image_step or slot.kind == .image_stage or slot.kind == .image_done)
+                else if (ev.type == .image_step)
+                    (slot.kind == .image_step)
                 else
-                    (slot.kind == .image_step);
+                    (slot.kind == .image_stage);
                 if (kind_match and slot.call_gen == cur_gen and slot.image_idx == img_key and std.mem.eql(u8, slot.call_id, cid)) {
                     slot.deinit(self.gpa);
                     var k = pos;

@@ -76,6 +76,15 @@ pub fn handleComplete(
         .cache_policy = "ephemeral",
         .max_tokens = cr.max_tokens orelse 1024,
     }, null, &cancel) catch |err| {
+        if (err == error.InsufficientVram) {
+            const msg = if (cr.images.len > 0)
+                try d.gpa.print("{s} could not look at the picture: not enough room on the card", .{eff_model})
+            else
+                try d.gpa.print("{s} could not answer: not enough room on the card", .{eff_model});
+            defer d.gpa.free(msg);
+            try routes.respondError(d.gpa, req, .insufficient_storage, msg);
+            return;
+        }
         try respondUpstreamError(d.gpa, req, err, "upstream /complete request failed");
         return;
     };
@@ -474,12 +483,25 @@ fn publishImageEventToRun(
         if (stg.len == 0) return;
         const img_idx = jsonU32(obj.get("image")) orelse 0;
         const img_cnt = jsonU32(obj.get("images"));
+        const part_opt: ?[]const u8 = if (obj.get("part")) |pv| (if (pv == .string and pv.string.len > 0) pv.string else null) else null;
+        const done_opt = jsonU64(obj.get("done"));
+        const total_opt = jsonU64(obj.get("total"));
+        const unit_opt: ?[]const u8 = if (obj.get("unit")) |uv| (if (uv == .string and uv.string.len > 0) uv.string else null) else null;
+        const cached_opt: ?protocol.timeline.CachedValue = if (obj.get("cached")) |cv| switch (cv) {
+            .bool => |b| .{ .flag = b },
+            else => null,
+        } else null;
         run.pushEvent(.{
             .type = .image_stage,
             .call_id = call_id,
             .image = img_idx,
             .images = img_cnt,
             .stage = stg,
+            .part = part_opt,
+            .done = done_opt,
+            .total = total_opt,
+            .unit = unit_opt,
+            .cached = cached_opt,
         });
         return;
     }
@@ -624,6 +646,14 @@ fn jsonU32(v_opt: ?std.json.Value) ?u32 {
     const v = v_opt orelse return null;
     return switch (v) {
         .integer => |n| if (n >= 0 and n <= std.math.maxInt(u32)) @intCast(n) else null,
+        else => null,
+    };
+}
+
+fn jsonU64(v_opt: ?std.json.Value) ?u64 {
+    const v = v_opt orelse return null;
+    return switch (v) {
+        .integer => |n| if (n >= 0) @intCast(n) else null,
         else => null,
     };
 }

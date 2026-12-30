@@ -595,7 +595,7 @@ pub fn progressTurnEvent(raw: LiveProgress) TurnEvent {
         .done = p.done,
         .total = p.total,
         .unit = if (p.unit.len > 0) p.unit else null,
-        .cached = p.cached,
+        .cached = .{ .tokens = p.cached },
         .tps = p.tps,
         .stage_ms = p.stage_ms,
         .elapsed_ms = p.elapsed_ms,
@@ -630,7 +630,7 @@ pub const TurnEvent = struct {
     done: ?u64 = null,
     total: ?u64 = null,
     unit: ?[]const u8 = null,
-    cached: ?u64 = null,
+    cached: ?timeline.CachedValue = null,
     tps: ?f64 = null,
     stage_ms: ?u64 = null,
     detail: ?[]const u8 = null,
@@ -660,6 +660,8 @@ pub const TurnEvent = struct {
     images: ?u32 = null,
     /// Live image pipeline stage (`"queued"|"waiting"|"encode"|"denoise"|"decode"`, `#66`).
     stage: ?[]const u8 = null,
+    /// Sub-part within an `image_stage` (`"vae"|"text"|"weights"`, `#127` / `neutrino#209`).
+    part: ?[]const u8 = null,
     /// Optional denoising preview object matching Neutrino `#171` (`{mime,w,h,b64}`, `#66`).
     preview: ?timeline.ImagePreview = null,
     /// Sidecar session media reference (`"media:..."`, never raw bytes, on `image_done`, `#89`).

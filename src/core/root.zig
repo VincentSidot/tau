@@ -101,6 +101,7 @@ pub const ClientToolBridge = struct {
 pub const Error = error{
     OutOfMemory,
     Cancelled,
+    VisionVramExceeded,
 } || store.Error || llm.Error;
 
 /// Summary returned after `Engine.runTurn` completes.
@@ -479,7 +480,7 @@ pub const Engine = struct {
             const kv_key_id = if (is_priv) null else self.store.sessionKvKeyId(session_id, &kv_id_buf);
             const asst_started_ms: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(self.store.io).nanoseconds, std.time.ns_per_ms));
             const asst_t0_ns = std.Io.Clock.awake.now(self.store.io).nanoseconds;
-            var completion = try client.completeStream(gpa, .{
+            var completion = client.completeStream(gpa, .{
                 .model = owned_refs.refs.model,
                 .nodes = resolved.nodes,
                 .tools = schemas,
@@ -497,7 +498,7 @@ pub const Engine = struct {
                 .cache_namespace = active_ns,
                 .no_disk_cache = is_priv,
                 .kv_key_id = kv_key_id,
-            }, delta_sink, cancel_flag);
+            }, delta_sink, cancel_flag) catch |err| return progress_mod.handleTurnLlmError(&self.store, gpa, session_id, target_branch, owned_refs.refs.model, resolved.nodes, asst_started_ms, asst_t0_ns, err);
             defer completion.deinit(gpa);
             if (completion.kv_key_missing) {
                 _ = self.syncVaultKeyToNeutrino(client);

@@ -31,6 +31,8 @@ pub const MockReply = struct {
     thinking_budget_hit: bool = false,
     /// Optional scripted repetition loop diagnostics.
     loop_metrics: ?protocol.LoopMetrics = null,
+    /// Optional forced LLM error returned instead of completing this reply (`#127`).
+    complete_err: ?llm.Error = null,
 };
 
 /// Deterministic thread-safe in-memory LLM stub for testing `core.AgentLoop` and async tasks.
@@ -221,6 +223,7 @@ pub const MockClient = struct {
         const idx = self.claimReplyIndex(req.reasoning_effort) orelse return error.NoMockReply;
         const r = self.replies[idx];
         _ = self.calls_seen.fetchAdd(1, .acq_rel);
+        if (r.complete_err) |err| return err;
 
         if (req.reasoning_effort) |re| {
             if (std.mem.eql(u8, re, "high")) {

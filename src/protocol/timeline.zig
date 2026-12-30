@@ -72,6 +72,45 @@ pub const ImagePreview = struct {
     b64: []const u8,
 };
 
+/// Polymorphic `cached` JSON field on `TurnEvent`:
+/// - `progress` emits a cached token count integer (`128`, `#100`).
+/// - `image_stage` emits a boolean cache-hit flag (`true`, `#127` / `neutrino#209`).
+pub const CachedValue = union(enum) {
+    tokens: u64,
+    flag: bool,
+
+    /// Serializes `.tokens` as a JSON integer and `.flag` as a JSON boolean.
+    pub fn jsonStringify(self: CachedValue, jw: *std.json.Stringify) std.Io.Writer.Error!void {
+        switch (self) {
+            .tokens => |n| try jw.write(n),
+            .flag => |b| try jw.write(b),
+        }
+    }
+
+    /// Parses either a JSON boolean (`bool`) or JSON integer (`u64`).
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!CachedValue {
+        _ = allocator;
+        _ = options;
+        return switch (try source.next()) {
+            .true => .{ .flag = true },
+            .false => .{ .flag = false },
+            .number, .allocated_number => |s| .{ .tokens = std.fmt.parseInt(u64, s, 10) catch 0 },
+            else => error.UnexpectedToken,
+        };
+    }
+
+    /// Parses from a `std.json.Value`.
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError!CachedValue {
+        _ = allocator;
+        _ = options;
+        return switch (source) {
+            .bool => |b| .{ .flag = b },
+            .integer => |n| .{ .tokens = if (n >= 0) @intCast(n) else 0 },
+            else => error.UnexpectedToken,
+        };
+    }
+};
+
 /// One compact `[kind, ms]` entry in the `GET /sessions?timeline=1` strip (`#50`).
 pub const TimelinePoint = struct {
     kind: StepKind,
