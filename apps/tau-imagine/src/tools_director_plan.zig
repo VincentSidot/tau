@@ -598,16 +598,19 @@ pub fn execInspectRegion(
     };
 }
 
-/// Loaded reference image for an edit-mode `audit_image` comparison (`#115`).
+/// Loaded reference image for an edit-mode `audit_image` comparison (`#115`, `#128`).
 pub const AuditEditRef = struct {
     /// PNG data URI of the comparison image, or `null` if neither anchor nor parent could be read.
     data_uri: ?[]u8 = null,
+    /// Raw PNG bytes of the reference image for pure-pixel edge comparison (`#128`).
+    raw_bytes: ?[]u8 = null,
     /// Optional diagnostic note when the request anchor could not be read and we fell back to the parent.
     fallback_note: ?[]u8 = null,
 
     /// Releases owned allocations.
     pub fn deinit(self: *AuditEditRef, gpa: Allocator) void {
         if (self.data_uri) |u| gpa.free(u);
+        if (self.raw_bytes) |b| gpa.free(b);
         if (self.fallback_note) |n| gpa.free(n);
     }
 };
@@ -629,8 +632,9 @@ pub fn loadAuditEditReference(
     const anchor_label = std.mem.print(&anchor_buf, "{d}", .{anchor_iter}) catch "0";
 
     if (art.readSourceBytes(gpa, ctx.io, ctx.backend, ctx.session_id, anchor_label) catch null) |raw| {
-        defer gpa.free(raw);
-        return .{ .data_uri = try art.encodePngDataUriCapped(gpa, raw, max_side) };
+        errdefer gpa.free(raw);
+        const uri = try art.encodePngDataUriCapped(gpa, raw, max_side);
+        return .{ .data_uri = uri, .raw_bytes = raw };
     }
 
     // Fallback: read the direct recorded parent of `target_iter` (from version record or tracker).
@@ -658,13 +662,17 @@ pub fn loadAuditEditReference(
     if (parent_label) |pl| {
         if (!std.mem.eql(u8, pl, anchor_label)) {
             if (art.readSourceBytes(gpa, ctx.io, ctx.backend, ctx.session_id, pl) catch null) |raw_p| {
-                defer gpa.free(raw_p);
+                errdefer gpa.free(raw_p);
+                const uri_p = try art.encodePngDataUriCapped(gpa, raw_p, max_side);
+                errdefer gpa.free(uri_p);
+                const note_p = try gpa.print(
+                    "[NOTE: request starting source '{s}' could not be read; compared against recorded parent '{s}' instead.]",
+                    .{ anchor_label, pl },
+                );
                 return .{
-                    .data_uri = try art.encodePngDataUriCapped(gpa, raw_p, max_side),
-                    .fallback_note = try gpa.print(
-                        "[NOTE: request starting source '{s}' could not be read; compared against recorded parent '{s}' instead.]",
-                        .{ anchor_label, pl },
-                    ),
+                    .data_uri = uri_p,
+                    .raw_bytes = raw_p,
+                    .fallback_note = note_p,
                 };
             }
         }

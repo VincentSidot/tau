@@ -23,33 +23,58 @@ pub const short_valid_example: []const u8 =
     \\{"high_level_description":"Neon cyberpunk city street at night","style_description":{"aesthetics":"cinematic","lighting":"wet neon reflections","photo":"35mm street photo","medium":"photograph","color_palette":["#0B132B","#FF2A85","#00E5FF"]},"compositional_deconstruction":{"background":"rainy city street with unchanged building facades","elements":[{"type":"obj","bbox":[120,80,880,920],"desc":"existing buildings lit by cyan and magenta neon signs","color_palette":["#0B132B","#00E5FF"]},{"type":"text","bbox":[200,300,320,700],"text":"NEO TOKYO","desc":"glowing magenta neon sign","color_palette":["#FF2A85"]}]}}
 ;
 
+/// Options controlling edit-mode Ideogram layout checks (`#128`).
+pub const EditCheckOptions = struct {
+    is_edit: bool = false,
+    has_region: bool = false,
+};
+
 /// Result of Ideogram 4 / 4.6 JSON validation + optional silently normalized JSON.
 pub const LintResult = struct {
     valid: bool,
     message: []u8,
     /// When `valid` and input was JSON, holds the canonical key-ordered + uppercase-hex JSON.
     normalized_json: ?[]u8 = null,
+    /// Non-null when edit-mode `#128` rules adjusted keep-only or near-edge bboxes (caller reports to director).
+    adjustments: ?[]u8 = null,
 
-    /// Releases owned message and normalized JSON.
+    /// Releases owned message, normalized JSON, and adjustment summary.
     pub fn deinit(self: *LintResult, gpa: Allocator) void {
         gpa.free(self.message);
         if (self.normalized_json) |nj| gpa.free(nj);
+        if (self.adjustments) |adj| gpa.free(adj);
     }
 };
 
 /// Validates an Ideogram JSON prompt, reporting ALL faults at once (`#112`), and produces
 /// a silently normalized canonical JSON string when valid. Non-JSON input passes through.
 pub fn lintAndNormalize(gpa: Allocator, prompt: []const u8) Allocator.Error!LintResult {
-    return lintAndNormalizeImpl(gpa, prompt, false);
+    return lintAndNormalizeForOp(gpa, prompt, false, .{});
 }
 
 /// Strictly validates a `json_bbox` (Ideogram 4.6) prompt: plain text (non-JSON) is rejected
 /// and ALL structural/key/bbox/palette faults are reported in one pass (`#112`).
 pub fn lintAndNormalizeStrict(gpa: Allocator, prompt: []const u8) Allocator.Error!LintResult {
-    return lintAndNormalizeImpl(gpa, prompt, true);
+    return lintAndNormalizeForOp(gpa, prompt, true, .{});
 }
 
-fn lintAndNormalizeImpl(gpa: Allocator, prompt: []const u8, require_json: bool) Allocator.Error!LintResult {
+/// Validates and normalizes an Ideogram JSON prompt, applying `#128` edit-mode layout
+/// safeguards whenever `opts.is_edit and !opts.has_region` (identical for hand-written and writer JSON).
+pub fn lintAndNormalizeForOp(
+    gpa: Allocator,
+    prompt: []const u8,
+    require_json: bool,
+    opts: EditCheckOptions,
+) Allocator.Error!LintResult {
+    return lintAndNormalizeImpl(gpa, prompt, require_json, opts);
+}
+
+fn lintAndNormalizeImpl(
+    gpa: Allocator,
+    prompt: []const u8,
+    require_json: bool,
+    opts: EditCheckOptions,
+) Allocator.Error!LintResult {
     const trimmed = std.mem.trim(u8, prompt, " \t\r\n");
     if (trimmed.len == 0 or trimmed[0] != '{') {
         if (require_json) {
@@ -120,11 +145,12 @@ fn lintAndNormalizeImpl(gpa: Allocator, prompt: []const u8, require_json: bool) 
     var text_boxes: std.ArrayList([4]u32) = .empty;
     defer text_boxes.deinit(gpa);
 
+    const allow_empty_edit_elems = opts.is_edit and !opts.has_region;
     if (root.get("compositional_deconstruction")) |cd_val| {
         if (cd_val != .object) {
             try faults.append(gpa, try gpa.dupe(u8, "'compositional_deconstruction' must be an object"));
         } else if (cd_val.object.get("elements")) |elems_val| {
-            if (elems_val != .array or elems_val.array.items.len == 0) {
+            if (elems_val != .array or (!allow_empty_edit_elems and elems_val.array.items.len == 0)) {
                 try faults.append(gpa, try gpa.dupe(u8, "'elements' must be a non-empty array"));
             } else {
                 elem_count = elems_val.array.items.len;
@@ -221,13 +247,35 @@ fn lintAndNormalizeImpl(gpa: Allocator, prompt: []const u8, require_json: bool) 
         return .{ .valid = false, .message = try formatFaults(gpa, faults.items) };
     }
 
-    // Re-serialize in canonical Ideogram key order with UPPERCASE `#RRGGBB` hex colors.
-    const norm = try serializeCanonical(gpa, root);
+    // Re-serialize in canonical Ideogram key order with UPPERCASE `#RRGGBB` hex colors,
+    // applying `#128` edit-mode safeguards when editing without `region`.
+    const apply_edit_guard = opts.is_edit and !opts.has_region;
+    var adj_notes: std.ArrayList([]u8) = .empty;
+    defer {
+        for (adj_notes.items) |n| gpa.free(n);
+        adj_notes.deinit(gpa);
+    }
+    const norm = try serializeCanonical(gpa, root, apply_edit_guard, &adj_notes);
     errdefer gpa.free(norm);
+
+    var adj_joined: ?[]u8 = null;
+    if (adj_notes.items.len > 0) {
+        var ab: std.ArrayList(u8) = .empty;
+        errdefer ab.deinit(gpa);
+        try ab.appendSlice(gpa, "Ideogram edit check: ");
+        for (adj_notes.items, 0..) |note, ni| {
+            if (ni > 0) try ab.appendSlice(gpa, "; ");
+            try ab.appendSlice(gpa, note);
+        }
+        adj_joined = try ab.toOwnedSlice(gpa);
+    }
+    errdefer if (adj_joined) |aj| gpa.free(aj);
+
     return .{
         .valid = true,
         .message = try gpa.print("ok ({d} elements, {d} text)", .{ elem_count, text_boxes.items.len }),
         .normalized_json = norm,
+        .adjustments = adj_joined,
     };
 }
 
@@ -271,7 +319,12 @@ fn isHexColor(s: []const u8) bool {
     return true;
 }
 
-fn serializeCanonical(gpa: Allocator, root: std.json.ObjectMap) Allocator.Error![]u8 {
+fn serializeCanonical(
+    gpa: Allocator,
+    root: std.json.ObjectMap,
+    apply_edit_guard: bool,
+    adj_notes: *std.ArrayList([]u8),
+) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     try out.append(gpa, '{');
@@ -296,7 +349,7 @@ fn serializeCanonical(gpa: Allocator, root: std.json.ObjectMap) Allocator.Error!
         if (cd == .object) {
             if (wrote_top) try out.append(gpa, ',');
             try out.appendSlice(gpa, "\"compositional_deconstruction\":");
-            try appendCanonicalComp(gpa, &out, cd.object);
+            try appendCanonicalComp(gpa, &out, cd.object, apply_edit_guard, adj_notes);
         }
     }
     try out.append(gpa, '}');
@@ -328,30 +381,104 @@ fn appendCanonicalStyle(gpa: Allocator, out: *std.ArrayList(u8), sdo: std.json.O
     try out.append(gpa, '}');
 }
 
-fn appendCanonicalComp(gpa: Allocator, out: *std.ArrayList(u8), cdo: std.json.ObjectMap) Allocator.Error!void {
+fn appendCanonicalComp(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    cdo: std.json.ObjectMap,
+    apply_edit_guard: bool,
+    adj_notes: *std.ArrayList([]u8),
+) Allocator.Error!void {
     try out.append(gpa, '{');
     var wrote = false;
-    if (cdo.get("background")) |bg| {
+
+    // Collect any keep-only elements (`#128`) whose `bbox` is dropped and whose description
+    // belongs in `background` instead of a bounding box.
+    var kept_descs: std.ArrayList([]const u8) = .empty;
+    defer kept_descs.deinit(gpa);
+    var skip_flags: std.ArrayList(bool) = .empty;
+    defer skip_flags.deinit(gpa);
+
+    if (cdo.get("elements")) |ev| {
+        if (ev == .array) {
+            try skip_flags.resize(gpa, ev.array.items.len);
+            @memset(skip_flags.items, false);
+            if (apply_edit_guard) {
+                for (ev.array.items, 0..) |item, i| {
+                    if (isKeepOnlyObjElement(item.object)) {
+                        skip_flags.items[i] = true;
+                        const desc = if (item.object.get("desc")) |dv| (if (dv == .string) std.mem.trim(u8, dv.string, " \t\r\n") else "") else "";
+                        if (desc.len > 0) try kept_descs.append(gpa, desc);
+                        const preview = protocol.truncateUtf8(desc, 48);
+                        try adj_notes.append(gpa, try gpa.print("removed bbox from unchanged element \"{s}\" (moved to background)", .{preview}));
+                    }
+                }
+            }
+        }
+    }
+
+    const orig_bg: ?[]const u8 = if (cdo.get("background")) |bg| (if (bg == .string) bg.string else null) else null;
+    if (orig_bg != null or kept_descs.items.len > 0) {
+        var merged_bg: std.ArrayList(u8) = .empty;
+        defer merged_bg.deinit(gpa);
+        if (orig_bg) |bg_s| {
+            try merged_bg.appendSlice(gpa, std.mem.trim(u8, bg_s, " \t\r\n"));
+        }
+        for (kept_descs.items) |kd| {
+            if (containsAsciiIgnoreCase(merged_bg.items, kd)) continue;
+            if (merged_bg.items.len > 0) {
+                const last = merged_bg.items[merged_bg.items.len - 1];
+                if (last != '.' and last != ';') try merged_bg.append(gpa, ';');
+                try merged_bg.append(gpa, ' ');
+            }
+            try merged_bg.appendSlice(gpa, kd);
+        }
+        try out.appendSlice(gpa, "\"background\":");
+        try protocol.appendJsonString(gpa, out, merged_bg.items);
+        wrote = true;
+    } else if (cdo.get("background")) |bg| {
         const raw = try std.json.Stringify.valueAlloc(gpa, bg, .{});
         defer gpa.free(raw);
         try out.appendSlice(gpa, "\"background\":");
         try out.appendSlice(gpa, raw);
         wrote = true;
     }
+
     if (cdo.get("elements")) |ev| {
         if (ev == .array) {
             if (wrote) try out.append(gpa, ',');
             try out.appendSlice(gpa, "\"elements\":[");
             const elem_order = [_][]const u8{ "type", "bbox", "text", "desc", "color_palette" };
+            var emitted_elems: usize = 0;
             for (ev.array.items, 0..) |item, i| {
-                if (i > 0) try out.append(gpa, ',');
+                if (i < skip_flags.items.len and skip_flags.items[i]) continue;
+                if (emitted_elems > 0) try out.append(gpa, ',');
+                emitted_elems += 1;
+
+                const is_obj = if (item.object.get("type")) |tv| (tv == .string and std.mem.eql(u8, tv.string, "obj")) else false;
+                var snapped_box: ?[4]u32 = null;
+                if (apply_edit_guard and is_obj) {
+                    if (extractBbox(item.object)) |orig_box| {
+                        const next_box = snapEdgeSpanningBbox(orig_box);
+                        if (!std.mem.eql(u32, &orig_box, &next_box)) {
+                            snapped_box = next_box;
+                            try adj_notes.append(gpa, try gpa.print(
+                                "extended edge-spanning bbox [{d},{d},{d},{d}] -> [{d},{d},{d},{d}]",
+                                .{ orig_box[0], orig_box[1], orig_box[2], orig_box[3], next_box[0], next_box[1], next_box[2], next_box[3] },
+                            ));
+                        }
+                    }
+                }
+
                 try out.append(gpa, '{');
                 var ew = false;
                 for (elem_order) |ek| {
                     const fv = item.object.get(ek) orelse continue;
                     if (ew) try out.append(gpa, ',');
                     try out.print(gpa, "\"{s}\":", .{ek});
-                    if (std.mem.eql(u8, ek, "color_palette") and fv == .array) {
+                    if (std.mem.eql(u8, ek, "bbox") and snapped_box != null) {
+                        const sb = snapped_box.?;
+                        try out.print(gpa, "[{d},{d},{d},{d}]", .{ sb[0], sb[1], sb[2], sb[3] });
+                    } else if (std.mem.eql(u8, ek, "color_palette") and fv == .array) {
                         try appendUppercasePalette(gpa, out, fv.array.items);
                     } else {
                         const raw = try std.json.Stringify.valueAlloc(gpa, fv, .{});
@@ -366,6 +493,135 @@ fn appendCanonicalComp(gpa: Allocator, out: *std.ArrayList(u8), cdo: std.json.Ob
         }
     }
     try out.append(gpa, '}');
+}
+
+/// Returns `true` iff `eo` is a `type: "obj"` element whose description ONLY states that
+/// existing source content stays as it is (never touching real edits or `type: "text"` elements, `#128`).
+fn isKeepOnlyObjElement(eo: std.json.ObjectMap) bool {
+    const tv = eo.get("type") orelse return false;
+    if (tv != .string or !std.mem.eql(u8, tv.string, "obj")) return false;
+    const dv = eo.get("desc") orelse return false;
+    if (dv != .string) return false;
+    const desc = std.mem.trim(u8, dv.string, " \t\r\n");
+    if (desc.len == 0) return false;
+
+    const strong_keep_cues = [_][]const u8{
+        "unchanged",
+        "preserved",
+        "preserve ",
+        "preserving",
+        "same as the source",
+        "same as source",
+        "as in the source",
+        "as in source",
+        "as it is",
+        "as they are",
+        "stay as",
+        "stays as",
+        "remain as",
+        "remains as",
+        "kept intact",
+        "keep intact",
+        "intact",
+        "untouched",
+        "do not change",
+        "no change",
+        "inchang",
+        "identique",
+    };
+    const explicit_change_cues = [_][]const u8{
+        "covered in",
+        "covered with",
+        "added ",
+        "add ",
+        "adding ",
+        "replaced",
+        "replace ",
+        "transformed into",
+        "changed to",
+        "turned into",
+        "painted ",
+        "neon sign",
+        "with new ",
+    };
+    for (strong_keep_cues) |cue| {
+        if (containsAsciiIgnoreCase(desc, cue)) {
+            for (explicit_change_cues) |cc| {
+                if (containsAsciiIgnoreCase(desc, cc)) return false;
+            }
+            return true;
+        }
+    }
+
+    // Bare "existing ..." / "original ..." description with zero change/visual-effect cues.
+    const weak_keep_cues = [_][]const u8{ "existing ", "original " };
+    var has_weak = false;
+    for (weak_keep_cues) |wc| {
+        if (containsAsciiIgnoreCase(desc, wc)) {
+            has_weak = true;
+            break;
+        }
+    }
+    if (!has_weak) return false;
+
+    const any_edit_cues = [_][]const u8{
+        "covered",     "lit by",  "illuminated", "glowing", "neon",
+        "rain",        "storm",   "lightning",   "snow",    "fire",
+        "smoke",       "wet",     "flooded",     "replace", "change",
+        "turn",        "wear",    "hold",        "paint",   "add",
+        "new ",        "with ",   "bright",      "dark",    "dramatic",
+        "reflections", "reflect", "shadow",      "fog",     "mist",
+    };
+    for (any_edit_cues) |ec| {
+        if (containsAsciiIgnoreCase(desc, ec)) return false;
+    }
+    return true;
+}
+
+/// Snaps any edge within 12% (`120` on `0..1000`) to `0` or `1000` ONLY when the element
+/// already fills the full width (`x0 <= 10 and x1 >= 990`) or full height (`y0 <= 10 and y1 >= 990`)
+/// so localized changes near an edge (such as a caption `[880,100,960,900]`) stay untouched (`#128`).
+pub fn snapEdgeSpanningBbox(box: [4]u32) [4]u32 {
+    const edge_snap_margin: u32 = 120; // 12% of 1000
+    const span_tol: u32 = 10; // 1% tolerance for "fills width/height"
+    const fills_width = box[1] <= span_tol and box[3] >= 1000 - span_tol;
+    const fills_height = box[0] <= span_tol and box[2] >= 1000 - span_tol;
+    if (!fills_width and !fills_height) return box;
+
+    var out = box;
+    if (fills_width) {
+        if (out[1] > 0) out[1] = 0;
+        if (out[3] < 1000) out[3] = 1000;
+        if (out[0] > 0 and out[0] <= edge_snap_margin) out[0] = 0;
+        if (out[2] >= 1000 - edge_snap_margin and out[2] < 1000) out[2] = 1000;
+    }
+    if (fills_height) {
+        if (out[0] > 0) out[0] = 0;
+        if (out[2] < 1000) out[2] = 1000;
+        if (out[1] > 0 and out[1] <= edge_snap_margin) out[1] = 0;
+        if (out[3] >= 1000 - edge_snap_margin and out[3] < 1000) out[3] = 1000;
+    }
+    return out;
+}
+
+fn extractBbox(eo: std.json.ObjectMap) ?[4]u32 {
+    const bv = eo.get("bbox") orelse return null;
+    if (bv != .array or bv.array.items.len != 4) return null;
+    var out: [4]u32 = undefined;
+    for (bv.array.items, 0..) |c, i| {
+        if (c != .integer or c.integer < 0 or c.integer > 1000) return null;
+        out[i] = @intCast(c.integer);
+    }
+    return out;
+}
+
+fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
 }
 
 fn appendUppercasePalette(gpa: Allocator, out: *std.ArrayList(u8), items: []const std.json.Value) Allocator.Error!void {

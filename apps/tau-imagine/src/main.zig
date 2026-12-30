@@ -926,4 +926,6 @@ test {
     _ = @import("imagine_117_118_119_test.zig");
     _ = @import("imagine_120_121_test.zig");
     _ = @import("imagine_122_123_test.zig");
+    _ = @import("edge_check.zig");
+    _ = @import("imagine_128_test.zig");
 }

@@ -9,6 +9,7 @@ const v1 = @import("tools_v1.zig");
 const dstore = @import("director_store.zig");
 const aparse = @import("audit_parse.zig");
 const plan_helpers = @import("tools_director_plan.zig");
+const edge_check = @import("edge_check.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -167,13 +168,17 @@ pub fn execAuditImage(
     const is_edit = if (args.mode) |m| std.mem.eql(u8, m, "edit") else false;
     var edit_ref_note: ?[]u8 = null;
     defer if (edit_ref_note) |n| gpa.free(n);
+    var edit_src_bytes: ?[]u8 = null;
+    defer if (edit_src_bytes) |sb| gpa.free(sb);
     if (is_edit) {
         var ref = try plan_helpers.loadAuditEditReference(gpa, ctx, args.source, max_img_side);
-        errdefer ref.deinit(gpa);
+        defer ref.deinit(gpa);
         if (ref.data_uri) |uri| {
             try imgs.append(gpa, uri);
             ref.data_uri = null;
         }
+        edit_src_bytes = ref.raw_bytes;
+        ref.raw_bytes = null;
         edit_ref_note = ref.fallback_note;
         ref.fallback_note = null;
     }
@@ -185,15 +190,27 @@ pub fn execAuditImage(
     try imgs.append(gpa, try art.encodePngDataUriCapped(gpa, b1, max_img_side));
 
     var pairwise = false;
+    var b2_bytes: ?[]u8 = null;
+    defer if (b2_bytes) |b2| gpa.free(b2);
     if (args.compare_with) |cw| {
         if (cw.len > 0) {
             if (art.readSourceBytes(gpa, ctx.io, ctx.backend, ctx.session_id, cw) catch null) |b2| {
-                defer gpa.free(b2);
+                b2_bytes = b2;
                 try imgs.append(gpa, try art.encodePngDataUriCapped(gpa, b2, max_img_side));
                 pairwise = true;
             }
         }
     }
+
+    // `#128`: Pure-pixel 4-edge defect check in edit mode (no model needed; overrides VLM if collapsed).
+    const edge_report_a: edge_check.EdgeReport = if (is_edit and edit_src_bytes != null)
+        try edge_check.checkEditEdgesPng(gpa, edit_src_bytes.?, b1, args.request, active_items.items)
+    else
+        .{};
+    const edge_report_b: edge_check.EdgeReport = if (is_edit and pairwise and edit_src_bytes != null and b2_bytes != null)
+        try edge_check.checkEditEdgesPng(gpa, edit_src_bytes.?, b2_bytes.?, args.request, active_items.items)
+    else
+        .{};
 
     var brief: std.ArrayList(u8) = .empty;
     defer brief.deinit(gpa);
@@ -297,6 +314,8 @@ pub fn execAuditImage(
             active_items.items,
             active_ids.items,
             edit_ref_note,
+            edge_report_a,
+            edge_report_b,
         );
     }
 
@@ -315,6 +334,7 @@ pub fn execAuditImage(
         active_items.items,
         active_ids.items,
         edit_ref_note,
+        edge_report_a,
     );
 }
 
@@ -333,6 +353,7 @@ fn finishSingleAudit(
     active_items: []const dstore.ChecklistItem,
     active_ids: []const []const u8,
     edit_ref_note: ?[]const u8,
+    edge_report: edge_check.EdgeReport,
 ) Allocator.Error!art.ToolOutput {
     var owned_opt: ?dstore.OwnedAudit = aparse.parseAuditResponseWithChecklist(
         gpa,
@@ -408,6 +429,7 @@ fn finishSingleAudit(
             final_audit.record.recommended_op = "edit";
         }
     }
+    _ = try edge_check.applyToAuditRecord(final_audit.arena.allocator(), &final_audit.record, edge_report, left_ids);
 
     if (iter_n > 0) {
         dstore.saveAuditRecord(gpa, ctx.backend, ctx.session_id, final_audit.record) catch |err| {
@@ -466,6 +488,8 @@ fn finishPairwiseAudit(
     active_items: []const dstore.ChecklistItem,
     active_ids: []const []const u8,
     edit_ref_note: ?[]const u8,
+    edge_report_a: edge_check.EdgeReport,
+    edge_report_b: edge_check.EdgeReport,
 ) Allocator.Error!art.ToolOutput {
     var pw_opt: ?dstore.OwnedPairwiseAudit = aparse.parsePairwiseAuditResponseWithChecklist(
         gpa,
@@ -544,6 +568,19 @@ fn finishPairwiseAudit(
         pw.b.accepted = false;
         if (std.mem.eql(u8, pw.a.recommended_op, "accept")) pw.a.recommended_op = "edit";
         if (std.mem.eql(u8, pw.b.recommended_op, "accept")) pw.b.recommended_op = "edit";
+    }
+    const edge_bad_a = try edge_check.applyToAuditRecord(pw.arena.allocator(), &pw.a, edge_report_a, left_ids);
+    const edge_bad_b = try edge_check.applyToAuditRecord(pw.arena.allocator(), &pw.b, edge_report_b, left_ids);
+    if (edge_bad_a and !edge_bad_b and pw.winner_n == iter_n) {
+        pw.winner_n = iter_b;
+        pw.loser_n = iter_n;
+        pw.a.winner = iter_b;
+        pw.b.winner = iter_b;
+    } else if (edge_bad_b and !edge_bad_a and pw.winner_n == iter_b) {
+        pw.winner_n = iter_n;
+        pw.loser_n = iter_b;
+        pw.a.winner = iter_n;
+        pw.b.winner = iter_n;
     }
 
     if (iter_n > 0) {

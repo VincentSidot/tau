@@ -485,16 +485,19 @@ fn execGenerateOrEdit(
         }
     }
 
-    // Prompt writer (`#61`): runs ONLY when `brief` is given without explicit `prompt`.
-    // When `prompt` is given directly, the writer is skipped completely.
+    // Prompt writer (`#61`, `#128`): runs when `brief` is given without explicit `prompt`,
+    // OR when a `json_bbox` model (Ideogram) receives a plain-text `prompt` (not starting with `{`)
+    // — plain text is treated as a brief and routed through the guide instead of failing.
     var written_opt: ?pwriter.WrittenPrompt = null;
     defer if (written_opt) |*w| w.deinit(gpa);
     var used_brief: ?[]const u8 = null;
     var used_guide: ?dstore.GuideRef = null;
     var used_brief_fallback = false;
     var active_text: []const u8 = base_prompt;
+    const is_json_bbox_model = ctx.caps.isJsonBboxModel(eff_model);
+    const plain_ideogram_as_brief = is_json_bbox_model and args.prompt != null and base_prompt.len > 0 and base_prompt[0] != '{';
 
-    if (args.prompt == null and args.brief != null) {
+    if ((args.prompt == null and args.brief != null) or plain_ideogram_as_brief) {
         used_brief = base_prompt;
         var plan_opt = try dstore.loadPlan(gpa, ctx.backend, ctx.session_id);
         defer if (plan_opt) |*p| p.deinit();
@@ -554,11 +557,11 @@ fn execGenerateOrEdit(
     var prompt_owned = try iprefs.injectLoraTriggerWords(gpa, active_text, ctx.caps, eff_loras);
     defer gpa.free(prompt_owned);
 
-    if (ctx.caps.isJsonBboxModel(eff_model) or (prompt_owned.len > 0 and prompt_owned[0] == '{')) {
-        var lint = if (ctx.caps.isJsonBboxModel(eff_model))
-            try ideo_lint.lintAndNormalizeStrict(gpa, prompt_owned)
-        else
-            try ideo_lint.lintAndNormalize(gpa, prompt_owned);
+    if (is_json_bbox_model or (prompt_owned.len > 0 and prompt_owned[0] == '{')) {
+        var lint = try ideo_lint.lintAndNormalizeForOp(gpa, prompt_owned, is_json_bbox_model, .{
+            .is_edit = is_edit,
+            .has_region = args.region != null,
+        });
         defer lint.deinit(gpa);
         if (!lint.valid) {
             return .{ .output = try gpa.print("error: Ideogram JSON bbox lint failed (0 ms GPU spent): {s}\nValid example: {s}", .{ lint.message, ideo_lint.short_valid_example }), .exit_code = 2 };
@@ -566,6 +569,9 @@ fn execGenerateOrEdit(
         if (lint.normalized_json) |nj| {
             gpa.free(prompt_owned);
             prompt_owned = try gpa.dupe(u8, nj);
+        }
+        if (lint.adjustments) |adj| {
+            try user_notes.print(gpa, " ({s})", .{adj});
         }
     }
     const prompt = prompt_owned;
