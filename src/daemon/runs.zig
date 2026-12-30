@@ -90,7 +90,8 @@ pub const SessionRun = struct {
 
     thread: ?std.Thread = null,
     thread_joined: bool = false,
-    last_phase: ?[]const u8 = null,
+    last_phase_buf: [32]u8 = @splat(0),
+    last_phase_len: usize = 0,
     on_event_ctx: ?*anyopaque = null,
     onPhaseFn: ?*const fn (ctx: *anyopaque, session_id: []const u8, run_id: []const u8, phase: []const u8) void = null,
     onApprovalFn: ?*const fn (ctx: *anyopaque, session_id: []const u8, run_id: []const u8, approval_id_opt: ?[]const u8, cmd_opt: ?[]const u8) void = null,
@@ -187,6 +188,16 @@ pub const SessionRun = struct {
         self.pushEvent(ev);
     }
 
+    fn updateLastPhaseLocked(self: *SessionRun, ph: []const u8) bool {
+        if (ph.len == 0) return false;
+        const n = @min(ph.len, self.last_phase_buf.len);
+        const clipped = ph[0..n];
+        if (self.last_phase_len == n and std.mem.eql(u8, self.last_phase_buf[0..n], clipped)) return false;
+        @memcpy(self.last_phase_buf[0..n], clipped);
+        self.last_phase_len = n;
+        return true;
+    }
+
     /// Appends one `TurnEvent` to the bounded ring and wakes all waiting subscribers.
     /// Ephemeral `.progress` events are stored ONLY as the latest snapshot (never in the
     /// replay ring or JSONL, `#100`) so mid-turn joiners get the current one first.
@@ -209,9 +220,7 @@ pub const SessionRun = struct {
                 self.current_progress = pjson;
                 self.progress_gen += 1;
                 if (ev.stage orelse ev.phase) |ph| {
-                    const changed = if (self.last_phase) |prev| !std.mem.eql(u8, prev, ph) else true;
-                    if (changed) {
-                        self.last_phase = ph;
+                    if (self.updateLastPhaseLocked(ph)) {
                         emit_phase = ph;
                     }
                 }
@@ -331,9 +340,7 @@ pub const SessionRun = struct {
         };
         var emit_phase: ?[]const u8 = null;
         if (next_phase) |ph| {
-            const changed = if (self.last_phase) |prev| !std.mem.eql(u8, prev, ph) else true;
-            if (changed) {
-                self.last_phase = ph;
+            if (self.updateLastPhaseLocked(ph)) {
                 emit_phase = ph;
             }
         }

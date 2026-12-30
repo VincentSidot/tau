@@ -122,3 +122,55 @@ test "SessionRun image_step compaction retains only latest preview per image acr
         try std.testing.expect(std.mem.find(u8, s, "IMG0_STEP1\"") == null);
     }
 }
+
+test "SessionRun copies last_phase inline so freed transient progress stage never UAFs on tool phase" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var reg = runs_mod.RunRegistry.init(gpa, io);
+    defer reg.deinit();
+
+    const run = try reg.beginRun("s-uaf", .turn, "test", true, false);
+    defer run.release();
+
+    const PhaseLog = struct {
+        count: usize = 0,
+        last_buf: [32]u8 = @splat(0),
+        last_len: usize = 0,
+
+        fn onPhase(raw: *anyopaque, _: []const u8, _: []const u8, ph: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.count += 1;
+            const n = @min(ph.len, self.last_buf.len);
+            @memcpy(self.last_buf[0..n], ph[0..n]);
+            self.last_len = n;
+        }
+    };
+    var plog: PhaseLog = .{};
+    run.on_event_ctx = &plog;
+    run.onPhaseFn = PhaseLog.onPhase;
+
+    // Push a 4-byte transient stage ("room") from heap memory that is immediately poisoned and freed.
+    {
+        const tmp_stage = try gpa.dupe(u8, "room");
+        run.pushEvent(.{ .type = .progress, .stage = tmp_stage, .phase = "prefilling" });
+        @memset(tmp_stage, 0xAA);
+        gpa.free(tmp_stage);
+    }
+    try std.testing.expectEqual(@as(usize, 1), plog.count);
+    try std.testing.expectEqualStrings("room", plog.last_buf[0..plog.last_len]);
+
+    // Same 4-byte stage ("room") from a new buffer must deduplicate cleanly without reading freed memory.
+    {
+        const tmp_stage2 = try gpa.dupe(u8, "room");
+        defer gpa.free(tmp_stage2);
+        run.pushEvent(.{ .type = .progress, .stage = tmp_stage2, .phase = "prefilling" });
+    }
+    try std.testing.expectEqual(@as(usize, 1), plog.count);
+
+    // Following 4-byte phase ("tool") must compare against the copied buffer and emit cleanly.
+    run.pushEvent(.{ .type = .tool_start, .call_id = "c1", .name = "read", .arguments = "{}" });
+    try std.testing.expectEqual(@as(usize, 2), plog.count);
+    try std.testing.expectEqualStrings("tool", plog.last_buf[0..plog.last_len]);
+    reg.completeRun(run, .done);
+}
