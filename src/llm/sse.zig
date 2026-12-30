@@ -348,15 +348,12 @@ pub const StreamAccumulator = struct {
             else
                 try self.gpa.print("call_{d}", .{idx + 1});
             errdefer self.gpa.free(id);
-            const raw_name = c.name.items;
+            const raw_name = std.mem.trim(u8, c.name.items, " \t\r\n");
             const raw_args = std.mem.trim(u8, c.arguments.items, " \t\r\n");
-            const repaired = repairMalformedToolCall(raw_name, raw_args);
-            const name = try self.gpa.dupe(u8, repaired.name);
+            const name = try self.gpa.dupe(u8, raw_name);
             errdefer self.gpa.free(name);
-            const args = if (repaired.prepend_open_brace_quote)
-                try self.gpa.print("{{\"{s}", .{repaired.arguments})
-            else if (repaired.arguments.len > 0)
-                try self.gpa.dupe(u8, repaired.arguments)
+            const args = if (raw_args.len > 0)
+                try self.gpa.dupe(u8, raw_args)
             else
                 try self.gpa.dupe(u8, "{}");
             errdefer self.gpa.free(args);

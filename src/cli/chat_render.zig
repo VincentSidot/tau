@@ -25,6 +25,7 @@ pub fn formatStopWarningAlloc(
             return try gpa.dupe(u8, "It was repeating itself, so it was stopped");
         },
         .max_tokens => return try gpa.dupe(u8, "The answer was too long and stops here\nAsk it to go on."),
+        .unreadable_tool_calls => return try gpa.dupe(u8, "Stopped: the model kept emitting unreadable tool calls"),
         else => {},
     };
     if (max_steps_reached) {

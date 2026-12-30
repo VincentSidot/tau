@@ -331,6 +331,9 @@ pub fn runEphemeralExplorationOpts(
         }
         if (comp.mean_entropy != null) mean_entropy = comp.mean_entropy;
 
+        var guard_batch = try core.tool_guard_mod.processToolCalls(engine, gpa, session_id, refs.model, schemas_list.items, opts.tool_mode, eff_allowed, no_disk_cache, comp.tool_calls);
+        defer guard_batch.deinit(gpa);
+
         const content_copy = if (comp.content.len > 0) try a.dupe(u8, comp.content) else null;
         if (content_copy) |c| {
             if (std.mem.trim(u8, c, " \t\r\n").len > 0) last_nonempty_text = c;
@@ -356,8 +359,20 @@ pub fn runEphemeralExplorationOpts(
             break;
         }
 
-        for (comp.tool_calls) |tc| {
+        for (comp.tool_calls, 0..) |tc, tc_idx| {
             if (cancel_flag.load(.acquire)) return error.Cancelled;
+            if (guard_batch.refused_errors[tc_idx]) |refused_msg| {
+                try scratch_nodes.append(a, .{
+                    .id = "distill-tool",
+                    .kind = .tool,
+                    .call_id = try a.dupe(u8, tc.id),
+                    .tool_name = try a.dupe(u8, tc.name),
+                    .content = try a.dupe(u8, refused_msg),
+                    .exit_code = 2,
+                });
+                last_had_error = true;
+                continue;
+            }
             if (hooks) |h| {
                 if (std.mem.eql(u8, tc.name, "report_progress")) {
                     const out_json = try handleReportProgress(a, gpa, h, tc.arguments, &escalated);

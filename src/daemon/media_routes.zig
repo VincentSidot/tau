@@ -95,6 +95,7 @@ pub fn handleComplete(
         .eos, .stop_sequence => "stop",
         .tool_calls => "tool_calls",
         .repetition_loop => "repetition_loop",
+        .unreadable_tool_calls => "unreadable_tool_calls",
         .cancelled => "cancelled",
     } else null;
 

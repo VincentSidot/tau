@@ -20,6 +20,8 @@ pub const explore = @import("explore.zig");
 pub const thinking_mod = @import("thinking.zig");
 /// Tool schema assembly, `client_tools` validation, allow-list enforcement, and host tool dispatch.
 pub const tool_dispatch = @import("tool_dispatch.zig");
+/// Malformed tool-call repair accounting, helpful refusal messages, and retry/stop guard (`#129`).
+pub const tool_guard_mod = @import("tool_guard.zig");
 const compact_mod = @import("compact.zig");
 /// Bounded per-session `/void/` workspace pool (`#20` / `#22`).
 pub const workspace_pool_mod = @import("workspace_pool.zig");
@@ -178,6 +180,7 @@ pub const Engine = struct {
     loops: loop_mod.LoopManager,
     crons: scheduler_mod.CronScheduler,
     ctx_tracker: eval_ctx_mod.SessionCtxTracker,
+    tool_call_stats: tool_guard_mod.ToolCallStats,
     bash_spill_seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
     /// Initializes the engine over a session store directory and optional global config dir.
@@ -200,11 +203,13 @@ pub const Engine = struct {
             .loops = loop_mod.LoopManager.init(gpa, io),
             .crons = cr,
             .ctx_tracker = eval_ctx_mod.SessionCtxTracker.init(gpa, io),
+            .tool_call_stats = tool_guard_mod.ToolCallStats.init(gpa, io),
         };
     }
 
     /// Cancels/joins background tasks and releases store, MCP pool, approvals, permissions, and workspace resources.
     pub fn deinit(self: *Engine) void {
+        self.tool_call_stats.deinit();
         self.ctx_tracker.deinit();
         self.crons.deinit();
         self.loops.deinit();
@@ -413,6 +418,8 @@ pub const Engine = struct {
         var last_cached_toks: u32 = 0;
         var stop_tracker: thinking_mod.TurnStopTracker = .{};
         var auto_compacted_this_turn = false;
+        var unreadable_tracker = try tool_guard_mod.UnreadableTurnTracker.init(gpa, last_head);
+        defer unreadable_tracker.deinit(gpa);
 
         var session_max_ctx: u64 = self.ctx_tracker.snapshot(session_id).max_ctx;
         if (session_max_ctx == 0) {
@@ -456,6 +463,7 @@ pub const Engine = struct {
                         });
                         gpa.free(last_head);
                         last_head = steer_node_id;
+                        if (unreadable_tracker.consecutive_unreadable == 0) try unreadable_tracker.markGood(gpa, last_head);
                         if (sink) |s| {
                             s.emit(.{ .type = .steer_applied, .text = steered.text });
                         }
@@ -475,6 +483,8 @@ pub const Engine = struct {
                 bridge.emitStage("context", null, @intCast(ctx_ms));
             }
 
+            const is_unreadable_retry = unreadable_tracker.takeRetryFlag();
+            const req_nodes = unreadable_tracker.sliceNodesForRequest(resolved.nodes, is_unreadable_retry);
             const step_effort: ?[]const u8 = if (auto_thinking.effort.len > 0) auto_thinking.effort else null;
             var kv_id_buf: [store.vault.kv_key_id_len]u8 = undefined;
             const kv_key_id = if (is_priv) null else self.store.sessionKvKeyId(session_id, &kv_id_buf);
@@ -482,7 +492,7 @@ pub const Engine = struct {
             const asst_t0_ns = std.Io.Clock.awake.now(self.store.io).nanoseconds;
             var completion = client.completeStream(gpa, .{
                 .model = owned_refs.refs.model,
-                .nodes = resolved.nodes,
+                .nodes = req_nodes,
                 .tools = schemas,
                 .tool_mode = eff_tool_mode,
                 .allowed_tools = llm_allowed_tools,
@@ -527,6 +537,9 @@ pub const Engine = struct {
                     .thinking_budget_hit = if (completion.thinking_budget_hit) true else null,
                 });
             }
+
+            var guard_batch = try tool_guard_mod.processToolCalls(self, gpa, session_id, owned_refs.refs.model, schemas, eff_tool_mode, eff_allowed_tools, is_priv, completion.tool_calls);
+            defer guard_batch.deinit(gpa);
 
             const proto_calls = try llm.sse.asProtocolCalls(gpa, completion.tool_calls);
             defer gpa.free(proto_calls);
@@ -574,30 +587,9 @@ pub const Engine = struct {
                 break;
             }
 
-            // Pre-register and dispatch every allowed client tool call in this batch up front
-            // so frontends can execute parallel client tool calls concurrently without
-            // racing `POST /sessions/:id/tool_result` against registration.
             const ct_batch_started_ms: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(self.store.io).nanoseconds, std.time.ns_per_ms));
             const ct_batch_t0_ns = std.Io.Clock.awake.now(self.store.io).nanoseconds;
-            for (completion.tool_calls) |tc| {
-                if ((is_priv and tool_dispatch.isPrivateBlockedTool(tc.name)) or !isToolAllowed(eff_tool_mode, eff_allowed_tools, tc.name)) continue;
-                if (tool_dispatch.findClientTool(owned_refs.refs.client_tools, tc.name)) |ct_def| {
-                    if (client_bridge) |cb| {
-                        try cb.registerFn(cb.ctx, tc.id, ct_def.timeout_ms);
-                    }
-                    if (sink) |s| {
-                        const ct_step = step_kind.classifyTool(tc.name, tc.arguments, ct_def.step);
-                        s.emit(.{
-                            .type = .tool_call_request,
-                            .call_id = tc.id,
-                            .name = tc.name,
-                            .arguments = tc.arguments,
-                            .timeout_ms = ct_def.timeout_ms,
-                            .step = .{ .kind = ct_step },
-                        });
-                    }
-                }
-            }
+            try tool_guard_mod.preRegisterClientTools(completion.tool_calls, &guard_batch, owned_refs.refs.client_tools, eff_tool_mode, eff_allowed_tools, is_priv, client_bridge, sink);
 
             const branch_imgs = eval_ctx_mod.countBranchStats(branch.nodes).images;
             var pending_compact: ?eval_ctx_mod.PendingCompact = null;
@@ -606,33 +598,19 @@ pub const Engine = struct {
             var cancelled_mid_batch = false;
             var delegate_ok_count: usize = 0;
             for (completion.tool_calls, 0..) |tc, tc_idx| {
+                if (guard_batch.refused_errors[tc_idx]) |refused_msg| {
+                    const tool_node_id = try tool_guard_mod.appendToolErrorNode(&self.store, session_id, target_branch, tc.id, tc.name, refused_msg, 2, sink);
+                    gpa.free(last_head);
+                    last_head = tool_node_id;
+                    continue;
+                }
                 if ((is_priv and tool_dispatch.isPrivateBlockedTool(tc.name)) or !isToolAllowed(eff_tool_mode, eff_allowed_tools, tc.name)) {
                     const denied_msg = try gpa.print("error: tool '{s}' is not allowed in this turn", .{tc.name});
                     defer gpa.free(denied_msg);
-                    log.warn("blocked disallowed tool call '{s}' (session={s}, tool_mode={s})", .{
-                        tc.name,
-                        session_id,
-                        eff_tool_mode orelse "auto",
-                    });
-                    const tool_node_id = try self.store.appendNodeOnBranch(session_id, target_branch, null, .{
-                        .id = "",
-                        .kind = .tool,
-                        .call_id = tc.id,
-                        .tool_name = tc.name,
-                        .content = denied_msg,
-                        .exit_code = 126,
-                    });
+                    log.warn("blocked disallowed tool call '{s}' (session={s}, tool_mode={s})", .{ tc.name, session_id, eff_tool_mode orelse "auto" });
+                    const tool_node_id = try tool_guard_mod.appendToolErrorNode(&self.store, session_id, target_branch, tc.id, tc.name, denied_msg, 126, sink);
                     gpa.free(last_head);
                     last_head = tool_node_id;
-                    if (sink) |s| {
-                        s.emit(.{
-                            .type = .tool_end,
-                            .call_id = tc.id,
-                            .name = tc.name,
-                            .output = denied_msg,
-                            .exit_code = 126,
-                        });
-                    }
                     continue;
                 }
 
@@ -680,14 +658,7 @@ pub const Engine = struct {
                 }
 
                 if (cancel_flag.load(.acquire)) {
-                    const tool_node_id = try self.store.appendNodeOnBranch(session_id, target_branch, null, .{
-                        .id = "",
-                        .kind = .tool,
-                        .call_id = tc.id,
-                        .tool_name = tc.name,
-                        .content = "error: tool call cancelled",
-                        .exit_code = 130,
-                    });
+                    const tool_node_id = try tool_guard_mod.appendToolErrorNode(&self.store, session_id, target_branch, tc.id, tc.name, "error: tool call cancelled", 130, null);
                     gpa.free(last_head);
                     last_head = tool_node_id;
                     cancelled_mid_batch = true;
@@ -845,6 +816,20 @@ pub const Engine = struct {
                     log.warn("92% safety-net auto-compact skipped: {t}", .{err});
                 }
             }
+            switch (try unreadable_tracker.recordStepOutcome(gpa, guard_batch.allUnreadable(completion.tool_calls.len), is_unreadable_retry, last_head)) {
+                .continue_normal => {},
+                .retry_from_good => log.warn("3 consecutive unreadable tool-call answers (model={s}, session={s}); retrying once from {s}", .{ owned_refs.refs.model, session_id, unreadable_tracker.good_prefix_node_id }),
+                .stop_unreadable => {
+                    log.warn("stopping turn after retry from last good state still emitted unreadable tool calls (model={s}, session={s})", .{ owned_refs.refs.model, session_id });
+                    const stop_id = try tool_guard_mod.appendUnreadableStopNode(&self.store, session_id, target_branch, sink);
+                    gpa.free(last_head);
+                    last_head = stop_id;
+                    stop_tracker.stop_reason = .unreadable_tool_calls;
+                    stop_tracker.broke_cleanly = true;
+                    steps += 1;
+                    break;
+                },
+            }
             // Avoid a redundant second acknowledgement turn ONLY when EVERY call in the
             // batch was a `delegate_async` that succeeded and the assistant already spoke (`#59`).
             const only_delegate_ok = completion.tool_calls.len > 0 and delegate_ok_count == completion.tool_calls.len;
@@ -972,6 +957,7 @@ pub const defaultTemperatureForEffort = thinking_mod.defaultTemperatureForEffort
 
 test {
     _ = progress_mod;
+    _ = tool_guard_mod;
     _ = mcp_bridge_mod;
     _ = mcp_pool_mod;
     _ = mcp_notice_mod;
@@ -994,6 +980,7 @@ test {
     _ = @import("tests_mcp.zig");
     _ = @import("tests_modes_109.zig");
     _ = @import("tests_mcp_110.zig");
+    _ = @import("tests_tool_guard_129.zig");
     _ = step_kind;
     _ = search;
 }

@@ -16,6 +16,8 @@ pub const encode = @import("encode.zig");
 pub const proxy = @import("proxy.zig");
 /// Neutrino Unified AI Daemon model catalog and hot-swap lifecycle helpers (`#27`).
 pub const models = @import("models.zig");
+/// Strict schema-aware recovery and sanitization of malformed LLM tool calls (`#129`).
+pub const tool_repair = @import("tool_repair.zig");
 
 const log = std.log.scoped(.llm);
 const Allocator = std.mem.Allocator;
@@ -697,5 +699,6 @@ test {
     _ = image_api;
     _ = encode;
     _ = models;
+    _ = tool_repair;
     _ = @import("qa_test.zig");
 }

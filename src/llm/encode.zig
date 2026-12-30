@@ -4,6 +4,7 @@
 const std = @import("std");
 const protocol = @import("protocol");
 const llm = @import("root.zig");
+const tool_repair = @import("tool_repair.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -173,12 +174,21 @@ pub fn encodeChatRequestBody(gpa: Allocator, out: *std.ArrayList(u8), req: llm.C
                     try out.appendSlice(gpa, ",\"tool_calls\":[");
                     for (node.tool_calls, 0..) |tc, ci| {
                         if (ci > 0) try out.append(gpa, ',');
+                        const name_ok = if (req.tools.len > 0)
+                            tool_repair.findSchema(req.tools, tc.name) != null or protocol.isReservedOrchestrationTool(tc.name)
+                        else
+                            tool_repair.isSimpleToolIdent(tc.name);
+                        const safe_name: []const u8 = if (name_ok) tc.name else tool_repair.invalid_tool_placeholder;
+                        const safe_args: []const u8 = if (name_ok and tool_repair.isValidJsonObject(gpa, tc.arguments))
+                            tc.arguments
+                        else
+                            "{}";
                         try out.appendSlice(gpa, "{\"id\":");
                         try protocol.appendJsonString(gpa, out, tc.id);
                         try out.appendSlice(gpa, ",\"type\":\"function\",\"function\":{\"name\":");
-                        try protocol.appendJsonString(gpa, out, tc.name);
+                        try protocol.appendJsonString(gpa, out, safe_name);
                         try out.appendSlice(gpa, ",\"arguments\":");
-                        try protocol.appendJsonString(gpa, out, tc.arguments);
+                        try protocol.appendJsonString(gpa, out, safe_args);
                         try out.appendSlice(gpa, "}}");
                     }
                     try out.append(gpa, ']');
@@ -455,4 +465,56 @@ test "encodeChatRequestBody omits temperature by default and serializes explicit
         defer parsed.deinit();
         try std.testing.expectApproxEqAbs(@as(f64, 0.2), parsed.value.object.get("temperature").?.float, 0.001);
     }
+}
+
+test "#129: encodeChatRequestBody sanitizes unreadable tool arguments and unknown tool names" {
+    const gpa = std.testing.allocator;
+    const tools = [_]llm.ToolSchema{
+        .{
+            .name = "bash",
+            .description = "shell",
+            .parameters_json = "{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\"}},\"required\":[\"cmd\"]}",
+        },
+    };
+    const bad_calls = [_]protocol.ToolCall{
+        .{ .id = "c1", .name = "bash", .arguments = "true\"}" },
+        .{ .id = "c2", .name = "bash", .arguments = "{\"cmd\": \"rm -rf /tm" },
+        .{ .id = "c3", .name = "oD2wK9wQpP:bogus", .arguments = "{\"cmd\": \"ls\"}" },
+        .{ .id = "c4", .name = "bash", .arguments = "{\"cmd\": \"pwd\"}" },
+    };
+    const nodes = [_]protocol.SessionNode{
+        .{ .id = "n1", .kind = .system, .content = "You are tau." },
+        .{ .id = "n2", .kind = .user, .content = "Check" },
+        .{ .id = "n3", .kind = .assistant, .tool_calls = &bad_calls },
+    };
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try encodeChatRequestBody(gpa, &out, .{
+        .model = "mistral-v15",
+        .nodes = &nodes,
+        .tools = &tools,
+    });
+
+    try std.testing.expect(std.mem.find(u8, out.items, "true\\\"}") == null);
+    try std.testing.expect(std.mem.find(u8, out.items, "rm -rf /tm") == null);
+    try std.testing.expect(std.mem.find(u8, out.items, "oD2wK9wQpP:bogus") == null);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.items, .{});
+    defer parsed.deinit();
+    const msgs = parsed.value.object.get("messages").?.array.items;
+    const tcs = msgs[2].object.get("tool_calls").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), tcs.len);
+
+    try std.testing.expectEqualStrings("bash", tcs[0].object.get("function").?.object.get("name").?.string);
+    try std.testing.expectEqualStrings("{}", tcs[0].object.get("function").?.object.get("arguments").?.string);
+
+    try std.testing.expectEqualStrings("bash", tcs[1].object.get("function").?.object.get("name").?.string);
+    try std.testing.expectEqualStrings("{}", tcs[1].object.get("function").?.object.get("arguments").?.string);
+
+    try std.testing.expectEqualStrings(tool_repair.invalid_tool_placeholder, tcs[2].object.get("function").?.object.get("name").?.string);
+    try std.testing.expectEqualStrings("{}", tcs[2].object.get("function").?.object.get("arguments").?.string);
+
+    try std.testing.expectEqualStrings("bash", tcs[3].object.get("function").?.object.get("name").?.string);
+    try std.testing.expectEqualStrings("{\"cmd\": \"pwd\"}", tcs[3].object.get("function").?.object.get("arguments").?.string);
 }

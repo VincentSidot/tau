@@ -11,6 +11,7 @@ pub const StopReason = enum {
     tool_calls,
     max_tokens,
     repetition_loop,
+    unreadable_tool_calls,
     cancelled,
 
     /// Parses a Neutrino `stop_reason` string (returns `null` for unknown/empty).
@@ -20,6 +21,7 @@ pub const StopReason = enum {
         if (std.mem.eql(u8, raw, "tool_calls")) return .tool_calls;
         if (std.mem.eql(u8, raw, "max_tokens")) return .max_tokens;
         if (std.mem.eql(u8, raw, "repetition_loop")) return .repetition_loop;
+        if (std.mem.eql(u8, raw, "unreadable_tool_calls")) return .unreadable_tool_calls;
         if (std.mem.eql(u8, raw, "cancelled")) return .cancelled;
         return null;
     }
